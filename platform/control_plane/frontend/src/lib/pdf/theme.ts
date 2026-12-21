@@ -30,8 +30,8 @@ export const CONTENT_BOTTOM = PAGE.height - PAGE.margin.bottom - FOOTER_HEIGHT;
 
 // Core palette — mirrors the Tailwind slate/blue/indigo scale used across the UI.
 export const COLORS = {
-  brand: [79, 70, 229] as RGB, // indigo-600
-  brandAlt: [37, 99, 235] as RGB, // blue-600
+  brand: [7, 0, 77] as RGB, // CK federal blue
+  brandAlt: [29, 190, 156] as RGB, // CK mint
   ink: [15, 23, 42] as RGB, // slate-900
   body: [51, 65, 85] as RGB, // slate-700
   muted: [100, 116, 139] as RGB, // slate-500

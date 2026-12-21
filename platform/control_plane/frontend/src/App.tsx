@@ -1,3 +1,4 @@
+import Header from './components/Header';
 import { BrowserRouter as Router, Routes, Route, Navigate, useLocation } from 'react-router-dom';
 import ErrorBoundary from './components/ErrorBoundary';
 import { AuthProvider, useAuth } from './auth/AuthContext';
@@ -145,13 +146,9 @@ function AuthGate() {
     <UserProvider>
     <div className="h-screen flex overflow-hidden">
       <Sidebar />
-      <main className="flex-1 overflow-y-auto relative">
-        {/* Shared ombre gradient */}
-        <div className="fixed inset-0 pointer-events-none z-0" style={{
-          background: 'radial-gradient(ellipse 80% 70% at 20% 50%, rgba(219,234,254,0.8) 0%, transparent 60%), radial-gradient(ellipse 60% 80% at 80% 40%, rgba(221,214,254,0.6) 0%, transparent 55%), radial-gradient(ellipse 50% 60% at 50% 80%, rgba(252,231,243,0.5) 0%, transparent 50%)',
-          animation: 'gradientDrift 20s ease-in-out infinite',
-        }} />
-        <div className="relative h-full">
+      <main className="min-w-0 flex-1 overflow-y-auto relative bg-background">
+        <Header />
+        <div className="relative min-h-[calc(100dvh-4rem)]">
           <ErrorBoundary resetKey={location.pathname}>
           <Routes>
         <Route path="/" element={<Home />} />

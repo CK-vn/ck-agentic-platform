@@ -1,3 +1,6 @@
+import { Button } from '@/components/ui/button';
+import { Input } from '@/components/ui/input';
+import { Card, CardContent } from '@/components/ui/card';
 import { BRAND } from '../brand';
 import BrandMark from './BrandMark';
 import { useState } from 'react';
@@ -150,41 +153,14 @@ export default function SignIn() {
     }
   };
 
-  const inputClass = "w-full px-4 py-3 border border-slate-200 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500 transition-all bg-white";
-  const btnClass = "w-full py-3 px-4 bg-blue-600 text-white text-sm font-semibold rounded-lg hover:bg-blue-700 disabled:opacity-50 transition-all shadow-sm hover:shadow-md disabled:cursor-not-allowed";
+  const inputClass = "h-11 w-full px-4 py-2 border border-slate-200 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-ring/20 focus:border-ring transition-all bg-white";
+  const btnClass = "h-11 w-full py-2 px-4 bg-blue-600 text-white text-sm font-semibold rounded-lg hover:bg-blue-700 disabled:opacity-50 transition-all shadow-sm hover:shadow-md disabled:cursor-not-allowed";
 
   return (
-    <div className="min-h-screen flex items-center justify-center relative px-4 overflow-hidden">
-      {/* Soft animated gradient ombre background */}
-      <div className="absolute inset-0 pointer-events-none" style={{
-        background: 'radial-gradient(ellipse 80% 70% at 20% 50%, rgba(219,234,254,0.8) 0%, transparent 60%), radial-gradient(ellipse 60% 80% at 80% 40%, rgba(221,214,254,0.6) 0%, transparent 55%), radial-gradient(ellipse 50% 60% at 50% 80%, rgba(252,231,243,0.5) 0%, transparent 50%)',
-        animation: 'gradientDrift 20s ease-in-out infinite',
-      }} />
-      {/* Animated wave layers */}
-      <div className="absolute bottom-0 left-0 right-0 pointer-events-none">
-        <svg className="w-full" viewBox="0 0 1440 320" preserveAspectRatio="none" style={{ height: '180px', animation: 'waveFloat 8s ease-in-out infinite' }}>
-          <path fill="rgba(59,130,246,0.06)" d="M0,192L48,186.7C96,181,192,171,288,186.7C384,203,480,245,576,250.7C672,256,768,224,864,208C960,192,1056,192,1152,197.3C1248,203,1344,213,1392,218.7L1440,224L1440,320L1392,320C1344,320,1248,320,1152,320C1056,320,960,320,864,320C768,320,672,320,576,320C480,320,384,320,288,320C192,320,96,320,48,320L0,320Z" />
-        </svg>
-      </div>
-      <div className="absolute bottom-0 left-0 right-0 pointer-events-none">
-        <svg className="w-full" viewBox="0 0 1440 320" preserveAspectRatio="none" style={{ height: '140px', animation: 'waveFloat 6s ease-in-out infinite reverse' }}>
-          <path fill="rgba(99,102,241,0.05)" d="M0,256L48,240C96,224,192,192,288,181.3C384,171,480,181,576,197.3C672,213,768,235,864,229.3C960,224,1056,192,1152,181.3C1248,171,1344,181,1392,186.7L1440,192L1440,320L1392,320C1344,320,1248,320,1152,320C1056,320,960,320,864,320C768,320,672,320,576,320C480,320,384,320,288,320C192,320,96,320,48,320L0,320Z" />
-        </svg>
-      </div>
-      <div className="absolute bottom-0 left-0 right-0 pointer-events-none">
-        <svg className="w-full" viewBox="0 0 1440 320" preserveAspectRatio="none" style={{ height: '100px', animation: 'waveFloat 10s ease-in-out infinite' }}>
-          <path fill="rgba(139,92,246,0.04)" d="M0,288L48,272C96,256,192,224,288,218.7C384,213,480,235,576,245.3C672,256,768,256,864,240C960,224,1056,192,1152,186.7C1248,181,1344,203,1392,213.3L1440,224L1440,320L1392,320C1344,320,1248,320,1152,320C1056,320,960,320,864,320C768,320,672,320,576,320C480,320,384,320,288,320C192,320,96,320,48,320L0,320Z" />
-        </svg>
-      </div>
-      <style>{`
-        @keyframes waveFloat {
-          0%, 100% { transform: translateY(0); }
-          50% { transform: translateY(-10px); }
-        }
-      `}</style>
-      <div className="w-full max-w-md bg-white rounded-2xl border border-slate-200 p-10 relative z-10" style={{ boxShadow: '0 10px 40px rgba(0,0,0,0.08), 0 2px 8px rgba(0,0,0,0.04)' }}>
+    <div className="min-h-dvh bg-background flex items-center justify-center relative px-4 py-10 overflow-hidden">
+      <Card className="w-full max-w-md border-border shadow-sm relative z-10 py-8"><CardContent className="px-8">
         <div className="text-center mb-8">
-          <div className="flex justify-center mb-4"><BrandMark className="w-14 h-14" /></div>
+          <div className="flex justify-center mb-4"><BrandMark className="w-52 h-auto" /></div>
           <p className="text-sm font-semibold text-blue-700 mb-2">{BRAND.company} · {BRAND.edition}</p>
           <h1 className="text-2xl font-bold text-slate-900 mb-2">Welcome Back</h1>
           <p className="text-sm text-slate-500">Sign in to {BRAND.productName}</p>
@@ -211,7 +187,7 @@ export default function SignIn() {
           <form onSubmit={handleSignIn} className="space-y-5">
             <div>
               <label className="block text-sm font-semibold text-slate-700 mb-2">Email</label>
-              <input
+              <Input
                 type="email"
                 value={email}
                 onChange={e => setEmail(e.target.value)}
@@ -222,7 +198,7 @@ export default function SignIn() {
             </div>
             <div>
               <label className="block text-sm font-semibold text-slate-700 mb-2">Password</label>
-              <input
+              <Input
                 type="password"
                 value={password}
                 onChange={e => setPassword(e.target.value)}
@@ -231,21 +207,21 @@ export default function SignIn() {
                 required
               />
             </div>
-            <button type="submit" disabled={loading} className={btnClass}>
+            <Button type="submit" disabled={loading} className={btnClass}>
               {loading ? 'Signing in...' : 'Sign In'}
-            </button>
-            <button type="button" onClick={() => { setError(''); setMessage(''); setView('forgotPassword'); }} className="w-full text-sm text-blue-600 hover:text-blue-700 font-medium transition-colors mt-3">
+            </Button>
+            <Button variant="link" type="button" onClick={() => { setError(''); setMessage(''); setView('forgotPassword'); }} className="w-full text-sm text-blue-600 hover:text-blue-700 font-medium transition-colors mt-3">
               Forgot password?
-            </button>
+            </Button>
             <div className="pt-4 mt-2 border-t border-slate-100 text-center">
               <span className="text-sm text-slate-500">Don't have an account? </span>
-              <button
+              <Button variant="link"
                 type="button"
                 onClick={() => { setError(''); setMessage(''); setPassword(''); setView('signUp'); }}
                 className="text-sm text-blue-600 hover:text-blue-700 font-semibold transition-colors"
               >
                 Create account
-              </button>
+              </Button>
             </div>
           </form>
         )}
@@ -255,7 +231,7 @@ export default function SignIn() {
             <p className="text-sm text-slate-600 bg-blue-50 p-4 rounded-xl border border-blue-100">You must set a new password to continue.</p>
             <div>
               <label className="block text-sm font-semibold text-slate-700 mb-2">New Password</label>
-              <input
+              <Input
                 type="password"
                 value={newPwd}
                 onChange={e => setNewPwd(e.target.value)}
@@ -264,9 +240,9 @@ export default function SignIn() {
                 required
               />
             </div>
-            <button type="submit" disabled={loading} className={btnClass}>
+            <Button type="submit" disabled={loading} className={btnClass}>
               {loading ? 'Setting password...' : 'Set Password'}
-            </button>
+            </Button>
           </form>
         )}
 
@@ -275,7 +251,7 @@ export default function SignIn() {
             <p className="text-sm text-slate-600 bg-blue-50 p-4 rounded-xl border border-blue-100">Enter your email to receive a verification code.</p>
             <div>
               <label className="block text-sm font-semibold text-slate-700 mb-2">Email</label>
-              <input
+              <Input
                 type="email"
                 value={email}
                 onChange={e => setEmail(e.target.value)}
@@ -284,12 +260,12 @@ export default function SignIn() {
                 required
               />
             </div>
-            <button type="submit" disabled={loading} className={btnClass}>
+            <Button type="submit" disabled={loading} className={btnClass}>
               {loading ? 'Sending...' : 'Send Code'}
-            </button>
-            <button type="button" onClick={() => { setError(''); setMessage(''); setView('signIn'); }} className="w-full text-sm text-blue-600 hover:text-blue-700 font-medium transition-colors mt-3">
+            </Button>
+            <Button variant="link" type="button" onClick={() => { setError(''); setMessage(''); setView('signIn'); }} className="w-full text-sm text-blue-600 hover:text-blue-700 font-medium transition-colors mt-3">
               Back to sign in
-            </button>
+            </Button>
           </form>
         )}
 
@@ -298,7 +274,7 @@ export default function SignIn() {
             <p className="text-sm text-slate-600 bg-blue-50 p-4 rounded-xl border border-blue-100">Enter the code sent to your email and your new password.</p>
             <div>
               <label className="block text-sm font-semibold text-slate-700 mb-2">Verification Code</label>
-              <input
+              <Input
                 type="text"
                 value={code}
                 onChange={e => setCode(e.target.value)}
@@ -309,7 +285,7 @@ export default function SignIn() {
             </div>
             <div>
               <label className="block text-sm font-semibold text-slate-700 mb-2">New Password</label>
-              <input
+              <Input
                 type="password"
                 value={newPwd}
                 onChange={e => setNewPwd(e.target.value)}
@@ -318,12 +294,12 @@ export default function SignIn() {
                 required
               />
             </div>
-            <button type="submit" disabled={loading} className={btnClass}>
+            <Button type="submit" disabled={loading} className={btnClass}>
               {loading ? 'Resetting...' : 'Reset Password'}
-            </button>
-            <button type="button" onClick={() => { setError(''); setMessage(''); setView('signIn'); }} className="w-full text-sm text-blue-600 hover:text-blue-700 font-medium transition-colors mt-3">
+            </Button>
+            <Button variant="link" type="button" onClick={() => { setError(''); setMessage(''); setView('signIn'); }} className="w-full text-sm text-blue-600 hover:text-blue-700 font-medium transition-colors mt-3">
               Back to sign in
-            </button>
+            </Button>
           </form>
         )}
 
@@ -334,7 +310,7 @@ export default function SignIn() {
             </p>
             <div>
               <label className="block text-sm font-semibold text-slate-700 mb-2">Full Name</label>
-              <input
+              <Input
                 type="text"
                 value={name}
                 onChange={e => setName(e.target.value)}
@@ -345,7 +321,7 @@ export default function SignIn() {
             </div>
             <div>
               <label className="block text-sm font-semibold text-slate-700 mb-2">Work Email</label>
-              <input
+              <Input
                 type="email"
                 value={email}
                 onChange={e => setEmail(e.target.value)}
@@ -357,7 +333,7 @@ export default function SignIn() {
             </div>
             <div>
               <label className="block text-sm font-semibold text-slate-700 mb-2">Password</label>
-              <input
+              <Input
                 type="password"
                 value={password}
                 onChange={e => setPassword(e.target.value)}
@@ -368,12 +344,12 @@ export default function SignIn() {
               />
               <p className="mt-2 text-xs text-slate-500">{PASSWORD_POLICY_HINT}</p>
             </div>
-            <button type="submit" disabled={loading} className={btnClass}>
+            <Button type="submit" disabled={loading} className={btnClass}>
               {loading ? 'Creating account...' : 'Create Account'}
-            </button>
-            <button type="button" onClick={() => { setError(''); setMessage(''); setView('signIn'); }} className="w-full text-sm text-blue-600 hover:text-blue-700 font-medium transition-colors mt-3">
+            </Button>
+            <Button variant="link" type="button" onClick={() => { setError(''); setMessage(''); setView('signIn'); }} className="w-full text-sm text-blue-600 hover:text-blue-700 font-medium transition-colors mt-3">
               Back to sign in
-            </button>
+            </Button>
           </form>
         )}
 
@@ -384,7 +360,7 @@ export default function SignIn() {
             </p>
             <div>
               <label className="block text-sm font-semibold text-slate-700 mb-2">Email</label>
-              <input
+              <Input
                 type="email"
                 value={email}
                 onChange={e => setEmail(e.target.value)}
@@ -396,7 +372,7 @@ export default function SignIn() {
             </div>
             <div>
               <label className="block text-sm font-semibold text-slate-700 mb-2">Verification Code</label>
-              <input
+              <Input
                 type="text"
                 value={code}
                 onChange={e => setCode(e.target.value)}
@@ -407,39 +383,19 @@ export default function SignIn() {
                 required
               />
             </div>
-            <button type="submit" disabled={loading} className={btnClass}>
+            <Button type="submit" disabled={loading} className={btnClass}>
               {loading ? 'Confirming...' : 'Confirm Account'}
-            </button>
-            <button type="button" onClick={handleResendCode} disabled={loading || !email} className="w-full text-sm text-blue-600 hover:text-blue-700 font-medium transition-colors mt-3 disabled:opacity-50 disabled:cursor-not-allowed">
+            </Button>
+            <Button variant="link" type="button" onClick={handleResendCode} disabled={loading || !email} className="w-full text-sm text-blue-600 hover:text-blue-700 font-medium transition-colors mt-3 disabled:opacity-50 disabled:cursor-not-allowed">
               Resend code
-            </button>
-            <button type="button" onClick={() => { setError(''); setMessage(''); setView('signIn'); }} className="w-full text-sm text-slate-500 hover:text-slate-700 font-medium transition-colors">
+            </Button>
+            <Button variant="link" type="button" onClick={() => { setError(''); setMessage(''); setView('signIn'); }} className="w-full text-sm text-slate-500 hover:text-slate-700 font-medium transition-colors">
               Back to sign in
-            </button>
+            </Button>
           </form>
         )}
-      </div>
-
-      {/* Footer */}
-      <div className="absolute bottom-8 left-0 right-0 text-center">
-        <p className="text-slate-400 text-sm flex items-center justify-center gap-1.5">
-          Made with
-          <svg
-            className="w-4 h-4 text-red-500 animate-heartbeat"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="2"
-            viewBox="0 0 20 20"
-          >
-            <path
-              strokeLinecap="round"
-              strokeLinejoin="round"
-              d="M3.172 5.172a4 4 0 015.656 0L10 6.343l1.172-1.171a4 4 0 115.656 5.656L10 17.657l-6.828-6.829a4 4 0 010-5.656z"
-            />
-          </svg>
-          by FSI PACE
-        </p>
-      </div>
+      </CardContent></Card>
+      <p className="absolute bottom-3 text-xs text-muted-foreground">{BRAND.company} · {BRAND.edition}</p>
     </div>
   );
 }

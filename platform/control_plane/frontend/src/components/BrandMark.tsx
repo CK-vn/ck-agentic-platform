@@ -1,10 +1,26 @@
-import { BRAND } from '../brand';
+import { BRAND } from "../brand";
+import { cn } from "@/lib/utils";
 
-/** Text monogram; not an official corporate logo asset. */
-export default function BrandMark({ className = 'w-8 h-8' }: { className?: string }) {
+export default function BrandMark({
+  className,
+  compact = false,
+}: {
+  className?: string;
+  compact?: boolean;
+}) {
   return (
-    <span aria-label={BRAND.company} className={`${className} shrink-0 rounded-lg bg-blue-600 text-white inline-flex items-center justify-center text-xs font-bold tracking-tight`}>
-      CK
-    </span>
+    <img
+      src={
+        compact
+          ? "/brand/cloud-kinetics-icon.png"
+          : "/brand/cloud-kinetics-logo.svg"
+      }
+      alt={BRAND.company}
+      className={cn(
+        "object-contain shrink-0",
+        compact ? "size-9" : "h-10 w-48",
+        className,
+      )}
+    />
   );
 }

@@ -1,4 +1,5 @@
 import { BRAND } from '../brand';
+import { Button } from '@/components/ui/button';
 import BrandMark from './BrandMark';
 import { Link, useLocation } from 'react-router-dom';
 import { useRef, useEffect, useState } from 'react';
@@ -12,7 +13,14 @@ export default function Sidebar() {
   const { signOut, user } = useAuth();
   const { user: currentUser } = useUser();
   const [profileOpen, setProfileOpen] = useState(false);
-  const [isCollapsed, setIsCollapsed] = useState(false);
+  const [isCollapsed, setIsCollapsed] = useState(() => window.matchMedia('(max-width: 767px)').matches);
+
+  useEffect(() => {
+    const media = window.matchMedia('(max-width: 767px)');
+    const onChange = () => setIsCollapsed(media.matches);
+    media.addEventListener('change', onChange);
+    return () => media.removeEventListener('change', onChange);
+  }, []);
 
   // Collapsible state (expanded sidebar) — persisted to localStorage
   const [expanded, setExpanded] = useState<Record<SectionKey, boolean>>(() => {
@@ -67,10 +75,10 @@ export default function Sidebar() {
   const navLink = (to: string, label: string, icon: string, active: boolean) => (
     <Link
       to={to}
-      className={`flex items-center gap-2.5 px-3 py-2 rounded-lg text-sm font-medium transition-all duration-200 hover:scale-105 group ${active ? 'bg-blue-50 text-blue-700 shadow-sm' : 'text-slate-700 hover:text-slate-900 hover:bg-slate-100/60 hover:shadow-sm'}`}
+      className={`flex items-center gap-2.5 px-3 py-2 rounded-lg text-sm font-medium transition-all duration-200 group ${active ? 'bg-sidebar-accent text-sidebar-accent-foreground' : 'text-slate-700 hover:text-slate-900 hover:bg-slate-100/60 hover:shadow-sm'}`}
       title={isCollapsed ? label : ''}
     >
-      <svg className={`w-4 h-4 flex-shrink-0 transition-transform group-hover:scale-110 ${active ? 'text-blue-600' : 'text-slate-500'}`} fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1.5}>
+      <svg className={`w-4 h-4 flex-shrink-0 transition-transform ${active ? 'text-blue-600' : 'text-slate-500'}`} fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1.5}>
         <path strokeLinecap="round" strokeLinejoin="round" d={icon} />
       </svg>
       {!isCollapsed && <span className="truncate">{label}</span>}
@@ -101,7 +109,7 @@ export default function Sidebar() {
           <div
             ref={(el) => { iconRefs.current[key] = el; }}
             onClick={() => openFlyout(key)}
-            className={`flex items-center justify-center px-3 py-2 rounded-lg cursor-pointer transition-all duration-200 hover:scale-105 ${isActiveSection ? 'bg-blue-50 text-blue-700 shadow-sm' : 'text-slate-700 hover:bg-slate-100/60'}`}
+            className={`flex items-center justify-center px-3 py-2 rounded-lg cursor-pointer transition-all duration-200 ${isActiveSection ? 'bg-sidebar-accent text-sidebar-accent-foreground' : 'text-slate-700 hover:bg-slate-100/60'}`}
             title={label}
           >
             <svg className={`w-4 h-4 ${isActiveSection ? 'text-blue-600' : 'text-slate-500'}`} fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1.5}>
@@ -113,7 +121,7 @@ export default function Sidebar() {
     }
 
     return (
-      <div className={`flex items-center rounded-lg transition-all duration-200 ${isActiveSection ? 'bg-blue-50 shadow-sm' : 'hover:bg-slate-100/60'}`}>
+      <div className={`flex items-center rounded-lg transition-all duration-200 ${isActiveSection ? 'bg-sidebar-accent' : 'hover:bg-slate-100/60'}`}>
         <Link
           to={linkTo}
           className={`flex items-center gap-2.5 flex-1 min-w-0 px-3 py-2 text-sm font-medium transition-colors ${isActiveSection ? 'text-blue-700' : 'text-slate-700 hover:text-slate-900'}`}
@@ -123,7 +131,7 @@ export default function Sidebar() {
           </svg>
           <span className="truncate">{label}</span>
         </Link>
-        <button
+        <Button variant="ghost"
           onClick={(e) => { e.preventDefault(); toggleSection(key); }}
           className="p-1.5 mr-1 rounded-md hover:bg-slate-200/60 transition-colors"
           aria-label={isExpanded ? `Collapse ${label}` : `Expand ${label}`}
@@ -131,7 +139,7 @@ export default function Sidebar() {
           <svg className={`w-3 h-3 text-slate-400 transition-transform duration-200 ${isExpanded ? 'rotate-90' : ''}`} fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2.5}>
             <path strokeLinecap="round" strokeLinejoin="round" d="M9 5l7 7-7 7" />
           </svg>
-        </button>
+        </Button>
       </div>
     );
   };
@@ -237,18 +245,16 @@ export default function Sidebar() {
 
   return (
     <>
-      <aside className={`flex-shrink-0 h-screen sticky top-0 flex flex-col border-r border-slate-200/40 z-10 transition-all duration-300 relative ${isCollapsed ? 'w-16' : 'w-60'}`} style={{
-        background: 'linear-gradient(180deg, rgba(239,246,255,0.95) 0%, rgba(238,242,255,0.9) 40%, rgba(245,243,255,0.9) 70%, rgba(252,244,255,0.85) 100%)',
-      }}>
+      <aside aria-label="Main navigation" className={`flex-shrink-0 h-dvh sticky top-0 flex flex-col border-r border-sidebar-border bg-sidebar z-20 transition-[width] duration-200 relative ${isCollapsed ? 'w-16' : 'w-64'}`}>
         {/* Collapse button */}
-        <button
+        <Button variant="ghost"
           onClick={() => setIsCollapsed(!isCollapsed)}
           className={`absolute z-20 h-10 flex items-center justify-center group border-l border-slate-200/40 transition-all duration-300 ${isCollapsed ? 'top-20 -right-6 rounded-r-lg shadow-md' : 'top-5 right-0'}`}
           style={{
             width: '32px',
             background: isCollapsed
-              ? 'linear-gradient(90deg, rgba(239,246,255,0.95) 0%, rgba(239,246,255,1) 100%)'
-              : 'linear-gradient(90deg, rgba(229,239,255,0.5) 0%, rgba(239,246,255,0.95) 100%)',
+              ? '#ffffff'
+              : '#ffffff',
             borderTopLeftRadius: isCollapsed ? '0' : '8px',
             borderBottomLeftRadius: isCollapsed ? '0' : '8px',
           }}
@@ -257,16 +263,12 @@ export default function Sidebar() {
           <svg className={`w-3.5 h-3.5 text-slate-400 group-hover:text-blue-500 transition-all duration-300 ${isCollapsed ? 'rotate-180' : ''}`} fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2.5}>
             <path strokeLinecap="round" strokeLinejoin="round" d="M15 19l-7-7 7-7" />
           </svg>
-        </button>
+        </Button>
 
-        {/* Logo */}
-        <div className={`px-5 py-5 border-b border-slate-100 flex items-center ${isCollapsed ? 'justify-center' : 'justify-start'}`}>
-          <Link to="/" className="flex items-center gap-2.5">
-            <BrandMark />
-            {!isCollapsed && <div className="leading-tight tracking-tight">
-              <div className="text-sm font-semibold text-slate-900">{BRAND.company}</div>
-              <div className="text-[10px] text-slate-500 mt-1">Agentic Platform · {BRAND.edition}</div>
-            </div>}
+        <div className={`border-b border-sidebar-border flex min-h-24 items-center ${isCollapsed ? 'justify-center px-2' : 'px-6'}`}>
+          <Link to="/" aria-label={`${BRAND.company} home`} className="block">
+            <BrandMark compact={isCollapsed} className={isCollapsed ? '' : 'h-auto w-44'} />
+            {!isCollapsed && <div className="text-[10px] font-medium uppercase tracking-[0.16em] text-muted-foreground mt-3">Agentic Platform · {BRAND.edition}</div>}
           </Link>
         </div>
 
@@ -440,15 +442,15 @@ export default function Sidebar() {
         {/* User section */}
         {user && (
           <div className="border-t border-slate-100 px-3 py-3" ref={profileRef}>
-            <button onClick={() => setProfileOpen(!profileOpen)}
-              className={`w-full flex items-center gap-2.5 px-3 py-2 rounded-lg hover:bg-slate-100/60 transition-all duration-200 hover:scale-105 ${isCollapsed ? 'justify-center' : ''}`} title={isCollapsed ? 'Account' : ''}>
+            <Button variant="ghost" onClick={() => setProfileOpen(!profileOpen)}
+              className={`w-full flex items-center gap-2.5 px-3 py-2 rounded-lg hover:bg-slate-100/60 transition-all duration-200 ${isCollapsed ? 'justify-center' : ''}`} title={isCollapsed ? 'Account' : ''}>
               <div className="w-7 h-7 rounded-full bg-slate-100 flex items-center justify-center">
                 <svg className="w-4 h-4 text-slate-400" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1.5}>
                   <path strokeLinecap="round" strokeLinejoin="round" d="M15.75 6a3.75 3.75 0 11-7.5 0 3.75 3.75 0 017.5 0zM4.501 20.118a7.5 7.5 0 0114.998 0A17.933 17.933 0 0112 21.75c-2.676 0-5.216-.584-7.499-1.632z" />
                 </svg>
               </div>
               {!isCollapsed && <span className="text-sm text-slate-600 truncate flex-1 text-left">Account</span>}
-            </button>
+            </Button>
 
             {profileOpen && (
               <div className="mt-1 bg-white rounded-xl border border-slate-200 py-1.5 shadow-lg">
@@ -458,13 +460,13 @@ export default function Sidebar() {
                     <div className="text-xs text-slate-500 capitalize mt-0.5">Role: {currentUser.role}</div>
                   </div>
                 )}
-                <button onClick={signOut}
+                <Button variant="ghost" onClick={signOut}
                   className="w-full flex items-center px-4 py-2 text-sm text-red-600 hover:bg-red-50 gap-2.5">
                   <svg className="w-4 h-4 text-red-400" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1.5}>
                     <path strokeLinecap="round" strokeLinejoin="round" d="M15.75 9V5.25A2.25 2.25 0 0013.5 3h-6a2.25 2.25 0 00-2.25 2.25v13.5A2.25 2.25 0 007.5 21h6a2.25 2.25 0 002.25-2.25V15m3 0l3-3m0 0l-3-3m3 3H9" />
                   </svg>
                   Sign Out
-                </button>
+                </Button>
               </div>
             )}
           </div>
@@ -478,17 +480,17 @@ export default function Sidebar() {
           className="fixed left-16 z-30 rounded-r-xl border border-slate-200/40 shadow-lg transition-all duration-300 animate-slide-in-right"
           style={{
             top: `${flyoutTop}px`,
-            background: 'linear-gradient(90deg, rgba(239,246,255,0.98) 0%, rgba(238,242,255,0.95) 50%, rgba(245,243,255,0.95) 100%)',
+            background: '#ffffff',
             backdropFilter: 'blur(10px)',
           }}
         >
-          <div className="flex items-center gap-1 px-3 py-2">
+          <div className="flex flex-wrap max-w-[calc(100vw-4rem)] items-center gap-1 px-3 py-2">
             {flyoutItems[flyout].map((item) => (
               <Link
                 key={item.to}
                 to={item.to}
                 onClick={() => setFlyout(null)}
-                className="px-4 py-2 text-sm font-medium text-slate-700 hover:bg-blue-500 hover:text-white rounded-lg transition-all duration-200 hover:scale-105 hover:shadow-md whitespace-nowrap"
+                className="px-4 py-2 text-sm font-medium text-slate-700 hover:bg-blue-500 hover:text-white rounded-lg transition-all duration-200 hover:shadow-md whitespace-nowrap"
               >
                 {item.label}
               </Link>

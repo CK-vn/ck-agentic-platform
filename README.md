@@ -2,11 +2,13 @@
 
 # Cloud Kinetics Agentic Platform — CK VN
 
+Cloud Kinetics Agentic Platform là giải pháp do Cloud Kinetics đóng gói, tùy biến và hỗ trợ, chạy trên AWS, phát triển từ dự án mã nguồn mở Agentic Value Accelerator.
+
 > **Development preview.** Cloud Kinetics VN's fork of the [AWS Agentic Value Accelerator](https://github.com/aws-samples/sample-agentic-value-accelerator).
 >
 > This initial foundation retains AVA's capabilities and architecture with Cloud Kinetics branding on the main entry surfaces. Future CK offerings may include an AI Gateway alongside other options; detailed propositions and improvements are deferred.
 >
-> The UI uses a CK text development mark. Detailed module prose, reference applications and technical identifiers retain upstream naming. Original AWS attribution, LICENSE and NOTICE are preserved.
+> The UI uses the official Cloud Kinetics logo, website palette and IBM Plex Sans with shadcn/ui components. Asset provenance is recorded in [brand assets](platform/control_plane/frontend/public/brand/README.md). Detailed module prose, reference applications and technical identifiers retain upstream naming. Original AWS attribution, LICENSE and NOTICE are preserved.
 
 ## Inherited AVA documentation
 
