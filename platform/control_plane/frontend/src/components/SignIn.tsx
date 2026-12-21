@@ -1,3 +1,5 @@
+import { BRAND } from '../brand';
+import BrandMark from './BrandMark';
 import { useState } from 'react';
 import { useAuth } from '../auth/AuthContext';
 
@@ -182,13 +184,10 @@ export default function SignIn() {
       `}</style>
       <div className="w-full max-w-md bg-white rounded-2xl border border-slate-200 p-10 relative z-10" style={{ boxShadow: '0 10px 40px rgba(0,0,0,0.08), 0 2px 8px rgba(0,0,0,0.04)' }}>
         <div className="text-center mb-8">
-          <div className="w-14 h-14 rounded-xl flex items-center justify-center bg-blue-600 mx-auto mb-4" style={{ boxShadow: '0 4px 12px rgba(37, 99, 235, 0.3)' }}>
-            <svg className="w-7 h-7 text-white" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1.5}>
-              <path strokeLinecap="round" strokeLinejoin="round" d="M9 3v2m6-2v2M9 19v2m6-2v2M5 9H3m2 6H3m18-6h-2m2 6h-2M7 19h10a2 2 0 002-2V7a2 2 0 00-2-2H7a2 2 0 00-2 2v10a2 2 0 002 2zM9 9h6v6H9V9z" />
-            </svg>
-          </div>
+          <div className="flex justify-center mb-4"><BrandMark className="w-14 h-14" /></div>
+          <p className="text-sm font-semibold text-blue-700 mb-2">{BRAND.company} · {BRAND.edition}</p>
           <h1 className="text-2xl font-bold text-slate-900 mb-2">Welcome Back</h1>
-          <p className="text-sm text-slate-500">Sign in to Agentic Value Accelerator</p>
+          <p className="text-sm text-slate-500">Sign in to {BRAND.productName}</p>
         </div>
 
         {error && (

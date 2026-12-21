@@ -1,6 +1,14 @@
 <div align="center">
 
-# AVA - Agentic Value Accelerator
+# Cloud Kinetics Agentic Platform — CK VN
+
+> **Development preview.** Cloud Kinetics VN's fork of the [AWS Agentic Value Accelerator](https://github.com/aws-samples/sample-agentic-value-accelerator).
+>
+> This initial foundation retains AVA's capabilities and architecture with Cloud Kinetics branding on the main entry surfaces. Future CK offerings may include an AI Gateway alongside other options; detailed propositions and improvements are deferred.
+>
+> The UI uses a CK text development mark. Detailed module prose, reference applications and technical identifiers retain upstream naming. Original AWS attribution, LICENSE and NOTICE are preserved.
+
+## Inherited AVA documentation
 
 **Plan, build, operate, and secure AI agents for financial services on AWS.**
 

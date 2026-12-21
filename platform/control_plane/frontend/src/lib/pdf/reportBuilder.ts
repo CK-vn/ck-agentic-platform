@@ -1,3 +1,4 @@
+import { BRAND } from '../../brand';
 // ReportBuilder — wraps jsPDF + jspdf-autotable and renders a declarative
 // ReportDefinition (see ./types) into a themed PDF. This is the ONLY module
 // that talks to jsPDF; every Plan report shares it, which is what guarantees
@@ -169,7 +170,7 @@ export class ReportBuilder {
     this.font(FONT.small, 'normal');
     this.ink(COLORS.faint);
     this.doc.text(
-      `Confidential · Generated ${displayTimestamp(this.generatedAt)}`,
+      `${BRAND.shortName} · Confidential · Generated ${displayTimestamp(this.generatedAt)}`,
       LEFT,
       PAGE.height - 20,
     );
@@ -484,7 +485,7 @@ export class ReportBuilder {
       this.doc.line(LEFT, fy, RIGHT, fy);
       this.font(FONT.tiny, 'normal');
       this.ink(COLORS.faint);
-      this.doc.text(`Confidential · Generated ${displayTimestamp(this.generatedAt)}`, LEFT, fy + 12);
+      this.doc.text(`${BRAND.shortName} · Confidential · Generated ${displayTimestamp(this.generatedAt)}`, LEFT, fy + 12);
       this.doc.text(`Page ${p - 1} of ${total - 1}`, RIGHT, fy + 12, { align: 'right' });
     }
   }

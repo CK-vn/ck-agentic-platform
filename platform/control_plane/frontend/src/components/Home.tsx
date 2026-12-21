@@ -1,3 +1,4 @@
+import { BRAND } from '../brand';
 import { Link } from 'react-router-dom';
 import Footer from './Footer';
 
@@ -125,7 +126,7 @@ const PILLARS: Pillar[] = [
       { label: 'AaaS',         to: '/aaas',          note: 'Frontier + Custom Agents',         tags: ['Managed'],         icon: ICON.wand },
       { label: 'Harness',      to: '/harness',       note: 'Managed agent loop',                tags: ['AgentCore'],       icon: ICON.cpu },
       { label: 'Capabilities', to: '/capabilities',  note: 'Tools · Knowledge · Prompts',       tags: ['Building Blocks'], icon: ICON.wand },
-      { label: 'Registry',     to: '/registry',      note: 'Agents · MCP · A2A · Skills · +',   tags: ['AVA Registry'],    icon: ICON.book },
+      { label: 'Registry',     to: '/registry',      note: 'Agents · MCP · A2A · Skills · +',   tags: ['CK Registry'],    icon: ICON.book },
     ],
   },
   {
@@ -243,12 +244,14 @@ export default function Home() {
               color: 'transparent',
             }}
           >
-            Agentic Value Accelerator
+            {BRAND.productName}
           </h1>
           <p className="text-2xl md:text-3xl font-bold text-emerald-700 mt-3">
-            Agents from Inception to Production
+            {BRAND.tagline}
           </p>
         </div>
+
+        <p className="text-center text-sm text-slate-500 mb-6">{BRAND.edition} · {BRAND.releaseStage}</p>
 
         {/* 5-pillar grid */}
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-5 gap-4">
