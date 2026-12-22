@@ -773,15 +773,18 @@ def _execute_create(lease: "commands.ExecutionLease") -> Dict[str, Any]:
 
     svc = get_deploy_svc()
     try:
-        deployment = svc.create_deployment(req)
+        # created_by is the VERIFIED REQUESTER bound to the intent, not the approver whose
+        # vote triggered the dispatch.
+        deployment = svc.create_deployment(req, created_by=lease.requested_by)
     except Exception as e:
-        # Lane B's secure.secrets.SecretInputError (matched by name: that module is not on
-        # this branch yet). The caller gets a sanitized 400, never the message. It is NOT
-        # treated as definitive: until B confirms every secret input is validated before
-        # any bucket or Secrets Manager write, dispatch records the outcome `unknown`, so
-        # the intent is reconciled rather than re-run.
+        # Lane B's secure.secrets contract (matched by class name until that module is
+        # composed onto this branch; switch to the real class then):
+        # * SecretInputError is raised while VALIDATING declared inputs, before any bucket
+        #   or Secrets Manager write -> definitive, sanitized 400 (`failed`).
+        # * SecretStoreError (or anything else) may follow a write -> propagates, so
+        #   dispatch records `unknown` and the intent is reconciled, never re-run.
         if type(e).__name__ == "SecretInputError":
-            raise HTTPException(status_code=400, detail="Invalid secret input") from None
+            raise commands.DefinitiveFailure("Invalid secret input", status_code=400) from None
         raise
 
     # Set cross-account fields from request

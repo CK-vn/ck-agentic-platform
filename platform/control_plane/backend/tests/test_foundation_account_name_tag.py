@@ -327,7 +327,7 @@ class _FakeDeployService:
         self.stored: Deployment | None = None
         self.table = MagicMock()
 
-    def create_deployment(self, req: DeploymentCreate) -> Deployment:
+    def create_deployment(self, req: DeploymentCreate, created_by: str = "system") -> Deployment:
         self.stored = Deployment(
             deployment_name=req.deployment_name,
             template_id=req.template_id,

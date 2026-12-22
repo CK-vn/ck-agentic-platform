@@ -44,7 +44,8 @@ class _Svc:
         self.table = MagicMock()
         self.records = {}
 
-    def create_deployment(self, req):  # creates the S3 bucket in the real service
+    def create_deployment(self, req, created_by="system"):  # creates the S3 bucket in the real service
+        self.created_by = created_by
         d = Deployment(deployment_name=req.deployment_name, template_id=req.template_id,
                        iac_type=req.iac_type, parameters=dict(req.parameters), s3_bucket="b",
                        status_history=[StatusHistoryEntry(status="pending", timestamp="t")])
@@ -602,13 +603,13 @@ def test_changed_stored_inputs_invalidate_redeploy_and_destroy(env, op):
     _no_side_effects(env)
 
 
-def test_secret_input_error_is_a_sanitized_400_recorded_unknown(env, monkeypatch):
+def test_secret_input_error_is_a_definitive_sanitized_400(env, monkeypatch):
     class SecretInputError(ValueError):
         pass
 
     env.gate.policies.policies = [policy(mode="auto_approve")]
 
-    def refuse(req):
+    def refuse(req, created_by=None):
         raise SecretInputError("master_key sk-raw-should-not-leak is malformed")
 
     monkeypatch.setattr(env.svc, "create_deployment", refuse)
@@ -616,8 +617,8 @@ def test_secret_input_error_is_a_sanitized_400_recorded_unknown(env, monkeypatch
         _deploy(key="idem-secret-err")
     assert ei.value.status_code == 400 and "sk-raw" not in str(ei.value.detail)
     (row,) = env.gate.table.rows.values()
-    # Not definitive until lane B confirms validate-before-write: reconcile, never re-run.
-    assert row["execution_state"] == "unknown"
+    # B's contract: SecretInputError is raised before any write -> definitive.
+    assert row["execution_state"] == "failed"
     assert "sk-raw" not in str(row)
     _no_side_effects(env)
 
@@ -653,3 +654,27 @@ def test_legacy_record_secrets_never_reach_the_persisted_revision(env):
     assert deployments._deployment_revision({"op": "destroy", "deployment_id": d.deployment_id}) != rev2
     import hashlib, json
     assert hashlib.sha256(b"sk-legacy-raw-1").hexdigest() not in json.dumps(env.gate.table.rows)
+
+
+def test_secret_store_error_after_a_write_is_unknown_not_retried(env, monkeypatch):
+    class SecretStoreError(RuntimeError):
+        pass
+
+    env.gate.policies.policies = [policy(mode="auto_approve")]
+
+    def fail_store(req, created_by=None):
+        raise SecretStoreError("PutSecretValue timed out for sk-raw-store")
+
+    monkeypatch.setattr(env.svc, "create_deployment", fail_store)
+    with pytest.raises(SecretStoreError):
+        _deploy(key="idem-store-err")
+    (row,) = env.gate.table.rows.values()
+    assert row["execution_state"] == "unknown"
+    assert "sk-raw" not in str(row)
+
+
+def test_deployment_is_created_by_the_verified_requester_not_the_approver(env):
+    _deploy(key="idem-created-by")
+    rid = next(iter(env.gate.table.rows))
+    assert _vote(_client(), rid, APPROVER_1).status_code == 200
+    assert env.svc.created_by == REQUESTER
