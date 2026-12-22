@@ -199,6 +199,42 @@ def test_unreadable_reference_metadata_is_a_rejection(aws, monkeypatch):
         externalize_secret_parameters("llm-gateway", {"master_key_secret_arn": ref}, owner="op")
 
 
+@pytest.mark.parametrize("params", [{"master_key": RAW, "db_password": "x"}, {"db_password": "x"}])
+def test_unsupported_raw_secret_is_rejected_before_any_write(aws, params):
+    """Includes the generate-when-omitted path: no master key is minted first."""
+    sm, _, _ = aws
+    with pytest.raises(SecretInputError, match="unsupported"):
+        externalize_secret_parameters("llm-gateway", params, owner="op")
+    assert sm.created == []
+
+
+def test_all_fields_are_validated_before_the_first_create(aws, monkeypatch):
+    """A later invalid field must not leave an earlier field's secret behind."""
+    sm, _, _ = aws
+    monkeypatch.setitem(sec.TEMPLATE_SECRET_INPUTS, "two-secrets", {"alpha_password": True, "beta_password": True})
+    params = {"alpha_password": RAW, "beta_password_secret_arn": _arn("not-ours")}
+    with pytest.raises(SecretInputError):
+        externalize_secret_parameters("two-secrets", params, owner="op")
+    assert sm.created == []
+
+
+def test_a_failed_write_is_an_unknown_outcome_not_a_definitive_rejection(aws, monkeypatch):
+    sm, _, _ = aws
+    monkeypatch.setitem(sec.TEMPLATE_SECRET_INPUTS, "two-secrets", {"alpha_password": True, "beta_password": True})
+    real = sm.create_secret
+
+    def second_fails(**kw):
+        if sm.created:
+            raise RuntimeError("ThrottlingException")
+        return real(**kw)
+
+    monkeypatch.setattr(sm, "create_secret", second_fails)
+    with pytest.raises(sec.SecretStoreError) as excinfo:
+        externalize_secret_parameters("two-secrets", {"alpha_password": RAW, "beta_password": RAW}, owner="op")
+    assert not isinstance(excinfo.value, SecretInputError)
+    assert len(sm.created) == 1  # the first secret exists: caller must reconcile, not retry blind
+
+
 def test_well_formed_but_unknown_reference_is_rejected(aws):
     with pytest.raises(SecretInputError, match="could not be verified"):
         externalize_secret_parameters("llm-gateway", {"master_key_secret_arn": _arn()}, owner="op")

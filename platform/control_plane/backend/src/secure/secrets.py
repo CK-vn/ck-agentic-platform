@@ -66,11 +66,16 @@ GENERATED_SECRET_INPUTS: Dict[tuple, Callable[[], str]] = {
 
 
 class SecretInputError(ValueError):
-    """A secret input is missing, ambiguous or not a backend-created reference."""
+    """Definitive rejection: input missing, ambiguous, unsupported or out of scope.
+
+    From `externalize_secret_parameters` it is always raised before any CreateSecret, so
+    the caller may record it as a failure with no side effect (HTTP 400).
+    """
 
 
 class SecretStoreError(RuntimeError):
-    """Secrets Manager refused the write or read. The message never carries a value."""
+    """Secrets Manager failed a write or read. Outcome UNKNOWN for writes: an earlier
+    secret in the same call may exist. The message never carries a value."""
 
 
 @dataclass(frozen=True)
@@ -272,8 +277,18 @@ def externalize_secret_parameters(
     declared = TEMPLATE_SECRET_INPUTS.get(template_id, {})
     out = dict(parameters or {})
     refs: Dict[str, SecretReference] = {}
+    if not declared:
+        return ExternalizedParameters(parameters=out, references=refs, revision="")
+
+    # Phase 1: validate EVERYTHING with no writes (DescribeSecret reads only). Any
+    # SecretInputError raised here is definitive: nothing was created.
+    unsupported = [n for n in find_raw_secret_parameters(out) if n not in declared]
+    if unsupported:
+        raise SecretInputError(f"unsupported secret parameters for {template_id}: {unsupported}")
+    writes: List[tuple] = []  # (name, value) to create in phase 2
     for name, required in declared.items():
         ref_key = reference_name(name)
+        kind = f"deployment/{template_id}/{name}"
         raw = out.pop(name, None)
         ref = out.get(ref_key)
         if raw not in (None, "") and ref:
@@ -281,26 +296,23 @@ def externalize_secret_parameters(
         if raw not in (None, ""):
             if not isinstance(raw, str):
                 raise SecretInputError(f"{name}: secret value must be a string")
-            refs[name] = _create_secret(
-                f"deployment/{template_id}/{name}", raw, owner=owner, json_field=name, region=region, client=client
-            )
-            out[ref_key] = refs[name].secret_arn
+            writes.append((name, raw))
         elif ref:
-            arn = verify_reference_scope(
-                ref, kind=f"deployment/{template_id}/{name}", owner=owner, region=region,
-                account=account, client=client,
-            )
+            arn = verify_reference_scope(ref, kind=kind, owner=owner, region=region, account=account, client=client)
             refs[name] = SecretReference(secret_arn=arn, json_field=name)
         elif (template_id, name) in GENERATED_SECRET_INPUTS:
-            refs[name] = _create_secret(
-                f"deployment/{template_id}/{name}", GENERATED_SECRET_INPUTS[(template_id, name)](),
-                owner=owner, json_field=name, region=region, client=client,
-            )
-            out[ref_key] = refs[name].secret_arn
+            writes.append((name, GENERATED_SECRET_INPUTS[(template_id, name)]()))
         elif required:
             raise SecretInputError(f"{name}: a value or {ref_key} is required")
-    revision = "" if find_raw_secret_parameters(out) else parameters_revision(out)
-    return ExternalizedParameters(parameters=out, references=refs, revision=revision)
+
+    # Phase 2: writes. A SecretStoreError here is NOT definitive: an earlier secret in
+    # this loop may already exist, so callers must treat it as an unknown outcome.
+    for name, value in writes:
+        refs[name] = _create_secret(
+            f"deployment/{template_id}/{name}", value, owner=owner, json_field=name, region=region, client=client
+        )
+        out[reference_name(name)] = refs[name].secret_arn
+    return ExternalizedParameters(parameters=out, references=refs, revision=parameters_revision(out))
 
 
 def redact_secret_values(obj: Any) -> tuple[Any, bool]:
