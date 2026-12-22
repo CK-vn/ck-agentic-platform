@@ -1,15 +1,27 @@
 # Secure integration registry: gated mutation contract
 
-**Status:** design note for the approval-gated registry mutation work. The registry primitives in section 5 are implemented; the gate is not; the three mutations are blocked (HTTP 503 `approval_gate_not_configured`) until it is. Lane D owns the integration after the reviewed lane C handoff.
+**Status:** implemented on `feat/secure-registry-approval-gate`: the registry primitives (section 5), the approval gate wiring and strict durable audit (sections 1 and 7).
 **Lane:** D (PR 5). Written so lane C's `secure.commands` can wrap the three registry writers without a stale-snapshot overwrite.
 
-## 1. Where PR 5 stands
+## 1. Where the routes stand
 
-**Mutation operations are unavailable.** `POST /secure/integrations/discover` with `apply=true`, `/{id}/verify` and `/{id}/reconcile` answer HTTP 503 with `detail = {"code": "approval_gate_not_configured", "action": "<action id>", "message": ...}`. The refusal happens right after the ADMIN role check and before any dependency is built: the discovery registry (and with it every AWS client) is resolved through a factory dependency that blocked paths never call, verify/reconcile take no registry dependency, and no vendor client is constructed. There is no request flag, header, query parameter or environment variable that opens them; unknown body fields are rejected with 422.
+**Mutations are approval-gated and implemented** (`feat/secure-registry-approval-gate`, based on `integration/secure-p0p2` b6129fd). `POST /discover` with `apply=true`, `/{id}/verify` and `/{id}/reconcile` never write on the request path. Each one:
 
-Route tests pin this with tripwires on the dependency builder, `aws_clients.client/resource` and both vendor `capabilities()`, plus a spy store showing zero reads and writes.
+1. computes the read-only target (plan digest, or the binding the requester named by `expected_version`; a stale `expected_version` is 409 `requires_new_approval` before any intent exists, except that a retry of a finished request replays its stored result);
+2. `commands.prepare_command(actor, "integration:<verb>", target, revision, key, payload=ids+digest+version)`; policy deny is 403, unreadable or raising policy and an unconfigured approval store are 503, all with no intent and no write. No matching policy is fail-closed `require_approval` (ADMIN);
+3. strict durable audit `requested`; if it cannot be made durable the intent is cancelled and the route answers 503 `audit_unavailable`;
+4. pending: 202. Auto-approved: `commands.dispatch` immediately. After quorum the approval routes dispatch the same executors.
 
-ADMIN is authorization, not approval, so the writers stay closed until the gate below is wired. The registry methods (`discover(apply=True)`, `verify`, `reconcile`) still exist and are unit-tested; no route reaches them.
+Executors (`secure.registry_gate`, registered for `integration:discover|verify|reconcile`) write strict `started` before the first registry write (audit unavailable is a definite 503 failure with no write; the lease is spent, so a new approval is needed), call `apply_discovery(expected_digest)` / `verify` / `reconcile(expected_version)`, then record `succeeded|stale|failed|unknown`.
+
+| Executor outcome | Command state | HTTP on the request path |
+|---|---|---|
+| `requires_new_approval` before any write (preflight stale) | `failed` (definite, zero writes) | 409 |
+| definite store refusal of the first write, plan-phase error, audit unavailable before write | `failed` (definite, zero writes) | 503 / 404 / 422 |
+| partial batch, conflict after earlier writes, unsettled timeout (`PartialApply`, `StaleTarget(written)`, `WriteOutcomeUnknown`) | `unknown`, reconcile only | 502 `command_outcome_unknown` |
+| all entries written | `succeeded` (`audit=incomplete` if the final event was not durable) | 200 |
+
+Drift detected by `dispatch`'s revision recomputation (before the claim) is 409 `revision_mismatch` with the intent unclaimed and zero writes.
 
 Read paths are already safe and stay that way:
 
@@ -121,9 +133,10 @@ Events, in order, for one command:
 
 Each event also carries `is_test=false` and `source=ck-integration-registry`. The `requested` event is written before any registry write and may exist while the command is pending; that is the only metadata a pending command produces.
 
-## 8. Decisions and next task
+## 8. Decisions and remaining work
 
-- Decided: lane D wires `register_executor` for these actions after the lane C handoff is reviewed. Nothing from C is imported or cherry-picked before then.
-- Decided: until then the three routes fail closed with 503 `approval_gate_not_configured` (done in PR 5).
-- Open: strict durable audit. Either a strict-append helper in `govern_audit_service.py` (another lane's file) or the gate checks `was_buffered`.
-- Done in PR 5: `plan_discovery`, `apply_discovery(expected_digest)`, required `expected_version` on verify/reconcile, with deterministic stale/race/digest tests (`test_secure_registry_gated_primitives.py`). Still to do, after the reviewed C handoff: route wiring, strict durable audit, and gate tests: pending, deny, expired, policy unreadable and audit unavailable each leave zero registry writes, and a stale target or digest returns 409.
+- Decided: lane D owns the gate wiring and `register_executor` for these actions; nothing from lane C is imported beyond the merged `secure.commands` API.
+- Done: `plan_discovery`, `apply_discovery(expected_digest)`, required `expected_version` on verify/reconcile, partial/ambiguous write semantics (PR 5) and the gate wiring, executors, strict durable audit and the no-write matrix (`test_secure_registry_gate.py`).
+- Open: `integration` is not in the approval-policy authoring vocabulary (`RESOURCE_KINDS`/`ACTION_VERBS` in `approval_policies.py`, not this lane's file); until it is, these actions are governed by the fail-closed default (`require_approval`, ADMIN, quorum 1) and a specific policy can only use kind `*`.
+- Open: the verified-principal helper is `commands.actor_from_request`; B's canonical helper replaces it when it reaches the base.
+- Open: the Approval Queue "execute"/"reconcile" UI paths work unchanged for these intents (generic `dispatch` result handling); UI copy for them belongs to lane C.
