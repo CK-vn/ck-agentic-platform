@@ -1,7 +1,8 @@
 # CloudFront Functions for the LLM Gateway admin UI.
 #
 # Two functions, both on the default cache behavior:
-#   - viewer-request: AVA SSO gate + LiteLLM cookie mint (cf_auth.js)
+#   - viewer-request: AVA admin-audience SSO gate (cf_auth.js). It does NOT mint a
+#                     LiteLLM session and is never given the master key.
 #   - viewer-response: strip X-Frame-Options + CSP frame-ancestors so the
 #                      admin UI can be iframed inside the AVA console
 #
@@ -22,9 +23,8 @@ resource "aws_cloudfront_function" "auth" {
   publish = true
 
   code = templatefile("${path.module}/cf_auth.js.tftpl", {
-    signing_secret     = var.fsi_app_signing_secret
-    login_url          = var.ava_ui_login_url
-    litellm_master_key = var.master_key
+    signing_secret = var.fsi_app_signing_secret
+    login_url      = var.ava_ui_login_url
   })
 }
 

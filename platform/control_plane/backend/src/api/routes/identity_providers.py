@@ -24,6 +24,8 @@ from core import safe_fetch
 from core.config import settings
 from core.rbac import Role, audit_actor, require_role
 from core.safe_fetch import SafeFetchError
+from secure.access import principal_from_request
+from secure.secrets import SecretInputError, SecretStoreError, store_secret_input
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/identity-providers", tags=["identity-providers"])
@@ -38,6 +40,30 @@ def _table():
             settings.IDENTITY_PROVIDERS_TABLE_NAME
         ),
     )
+
+
+def _public(item: Dict[str, Any]) -> Dict[str, Any]:
+    """Browser view of a provider row: no secret value and no secret reference."""
+    has_secret = bool(item.pop("client_secret", None)) | bool(item.pop("client_secret_arn", None))
+    item["client_secret_configured"] = has_secret
+    return item
+
+
+def _store_client_secret(request: Request, value: str) -> str:
+    """ADMIN-only write of a confidential client secret; returns its ARN."""
+    try:
+        ref = store_secret_input(
+            principal_from_request(request),
+            "identity/client_secret",
+            value,
+            json_field="client_secret",
+            region=settings.AWS_REGION,
+        )
+    except SecretInputError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except SecretStoreError:
+        raise HTTPException(status_code=502, detail="Client secret could not be stored")
+    return ref.secret_arn
 
 
 # ─── Shapes ─────────────────────────────────────────────────────────────────
@@ -356,10 +382,8 @@ def list_providers(_=RBACDepends(require_role(Role.VIEWER))):
     try:
         resp = _table().scan()
         items = resp.get("Items", []) or []
-        # Never leak client_secret to list callers.
-        for it in items:
-            it.pop("client_secret", None)
-        return {"providers": items}
+        # Never leak client_secret (legacy rows) or its reference to list callers.
+        return {"providers": [_public(it) for it in items]}
     except ClientError as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -371,8 +395,7 @@ def get_provider(provider_id: str, _=RBACDepends(require_role(Role.VIEWER))):
         item = resp.get("Item")
         if not item:
             raise HTTPException(status_code=404, detail=f"Identity provider {provider_id} not found")
-        item.pop("client_secret", None)
-        return item
+        return _public(item)
     except ClientError as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -438,9 +461,8 @@ def register_provider(
         "updated_at": now,
     }
     if req.client_secret:
-        # Note: production should store this in Secrets Manager, not DDB. This
-        # is v1 scaffolding — flagged in the UI copy.
-        item["client_secret"] = req.client_secret
+        # Write-only: the value goes to Secrets Manager (ADMIN only); the row keeps the ARN.
+        item["client_secret_arn"] = _store_client_secret(request, req.client_secret)
     try:
         _table().put_item(Item=item)
     except ClientError as e:
@@ -481,20 +503,31 @@ def register_provider(
     except Exception as e:
         logger.warning(f"enqueue_approval for identity {provider_id} failed: {e}")
 
-    # Response should not echo the secret back.
-    item.pop("client_secret", None)
-    return item
+    # Response should not echo the secret, or where it lives, back.
+    return _public(item)
 
 
 @router.patch("/{provider_id}")
-def update_provider(provider_id: str, req: ProviderUpdate, _=RBACDepends(require_role(Role.OPERATOR))):
+def update_provider(
+    provider_id: str,
+    req: ProviderUpdate,
+    request: Request,
+    _=RBACDepends(require_role(Role.OPERATOR)),
+):
     updates = {k: v for k, v in req.model_dump().items() if v is not None}
     if not updates:
         raise HTTPException(status_code=400, detail="No fields to update")
+    secret = updates.pop("client_secret", None)
+    if secret:
+        updates["client_secret_arn"] = _store_client_secret(request, secret)
     updates["updated_at"] = datetime.now(timezone.utc).isoformat()
     expr_names = {f"#{k}": k for k in updates}
     expr_values = {f":{k}": v for k, v in updates.items()}
     set_clause = ", ".join(f"#{k} = :{k}" for k in updates)
+    if secret:
+        # A legacy row may still hold the raw value; the reference replaces it.
+        expr_names["#legacy_cs"] = "client_secret"
+        set_clause += " REMOVE #legacy_cs"
     try:
         resp = _table().update_item(
             Key={"provider_id": provider_id},
@@ -503,9 +536,7 @@ def update_provider(provider_id: str, req: ProviderUpdate, _=RBACDepends(require
             ExpressionAttributeValues=expr_values,
             ReturnValues="ALL_NEW",
         )
-        item = resp.get("Attributes") or {}
-        item.pop("client_secret", None)
-        return item
+        return _public(resp.get("Attributes") or {})
     except ClientError as e:
         raise HTTPException(status_code=500, detail=str(e))
 

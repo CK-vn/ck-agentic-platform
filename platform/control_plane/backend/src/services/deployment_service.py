@@ -20,6 +20,7 @@ from core.deployment_outputs import RUNTIME_ARN_OUTPUT_KEYS
 # written to satisfy either was invisible to the other. A literal here would re-open it.
 from core.use_case_scope import AGENT_USE_CASE_TAG
 from core import aws_clients
+from secure.secrets import TEMPLATE_SECRET_INPUTS, SecretInputError, externalize_secret_parameters
 from models.deployment import (
     Deployment, DeploymentCreate, DeploymentStatus, StatusHistoryEntry, VALID_TRANSITIONS
 )
@@ -136,6 +137,23 @@ class DeploymentService:
         return Deployment(**item)
 
     def create_deployment(self, req: DeploymentCreate, created_by: str = "system") -> Deployment:
+        # Write-only secret inputs (LiteLLM master key, Langfuse admin password) become
+        # backend-created Secrets Manager references BEFORE anything is persisted. The
+        # swap is IN PLACE on req.parameters on purpose: the route hands that same dict
+        # to S3DeliveryService.deliver_template next, so the tfvars archive gets the
+        # reference too without the route changing. Reference-only input is a no-op, so
+        # an approval flow that externalized earlier can resubmit the same parameters.
+        if TEMPLATE_SECRET_INPUTS.get(req.template_id):
+            if req.target_account_id:
+                raise SecretInputError(
+                    "cross-account targets cannot read control-plane secret references yet"
+                )
+            ext = externalize_secret_parameters(
+                req.template_id, req.parameters, owner=created_by, region=req.aws_region
+            )
+            req.parameters.clear()
+            req.parameters.update(ext.parameters)
+
         bucket_name = _generate_bucket_name(req.template_id)
         account_id = _get_current_account()
 

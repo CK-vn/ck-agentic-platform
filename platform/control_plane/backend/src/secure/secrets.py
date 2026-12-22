@@ -1,0 +1,326 @@
+"""Secret references for Secure: raw values go to Secrets Manager, rows keep an ARN.
+
+Rules this module enforces:
+
+* A raw secret typed into the UI is write-only. `store_secret_input` puts it in Secrets
+  Manager and returns a `SecretReference`; the value never reaches a DynamoDB business
+  row, a deployment archive (tfvars), an API response or a log line.
+* Only references this backend created are accepted (`ck-secure-input/` name prefix), so a
+  caller cannot point a gateway at some other secret in the account.
+* `resolve_secret_reference` is server-side only. Nothing here returns a value to a
+  serializer.
+* Every AWS call goes through one injectable `client`, so tests use a fake or moto and
+  never write a live secret.
+
+Legacy rows that still hold raw values are found by `plan_legacy_secret_migration`, which
+is a dry run unless `apply=True` is passed together with explicit writers.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import re
+import uuid
+from secrets import token_urlsafe
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, List, Optional
+
+from core import aws_clients
+
+if TYPE_CHECKING:  # secure.access is imported lazily: this module must not need core.rbac
+    from secure.access import AuthorizedActor  # noqa: F401
+
+logger = logging.getLogger(__name__)
+
+#: Secrets Manager name prefix for every secret this module creates. IAM for the
+#: control-plane task (CreateSecret/TagResource/GetSecretValue) and for gateway ECS
+#: execution roles (GetSecretValue) is scoped to `secret:ck-secure-input/*`.
+SECRET_NAME_PREFIX = "ck-secure-input/"
+
+REDACTED = "[REDACTED]"
+
+_SENSITIVE_NAME = re.compile(
+    r"(?:^|_)(?:password|passwd|secret|master_key|api_key|secret_key|private_key|token)$",
+    re.IGNORECASE,
+)
+_REFERENCE_ARN = re.compile(
+    r"^arn:aws[a-z-]*:secretsmanager:[a-z0-9-]+:\d{12}:secret:" + re.escape(SECRET_NAME_PREFIX) + r"[A-Za-z0-9/_+=.@-]+$"
+)
+
+#: Templates whose Terraform accepts `<name>_secret_arn` for these write-only inputs, and
+#: whether one usable source is required. Other templates are left untouched on purpose:
+#: their Terraform takes the raw variable, and renaming it would break a non-Secure deploy.
+TEMPLATE_SECRET_INPUTS: Dict[str, Dict[str, bool]] = {
+    "llm-gateway": {"master_key": True},
+    "foundation-stack": {"langfuse_admin_password": True},
+}
+
+
+#: Inputs the backend may generate itself when none is supplied, so no person ever has
+#: to see or type them. `secrets.token_urlsafe` is the stdlib CSPRNG; no custom crypto.
+GENERATED_SECRET_INPUTS: Dict[tuple, Callable[[], str]] = {
+    ("llm-gateway", "master_key"): lambda: "sk-" + token_urlsafe(32),
+}
+
+
+class SecretInputError(ValueError):
+    """A secret input is missing, ambiguous or not a backend-created reference."""
+
+
+class SecretStoreError(RuntimeError):
+    """Secrets Manager refused the write or read. The message never carries a value."""
+
+
+@dataclass(frozen=True)
+class SecretReference:
+    secret_arn: str
+    json_field: Optional[str] = None
+
+
+@dataclass
+class ExternalizedParameters:
+    parameters: Dict[str, Any]
+    references: Dict[str, SecretReference] = field(default_factory=dict)
+    revision: str = ""
+
+
+def is_sensitive_name(name: str) -> bool:
+    low = name.lower()
+    if low.endswith("_secret_arn") or low.endswith("_secret_name"):
+        return False
+    return bool(_SENSITIVE_NAME.search(name))
+
+
+def reference_name(name: str) -> str:
+    return f"{name}_SECRET_ARN" if name.isupper() else f"{name}_secret_arn"
+
+
+def validate_reference(arn: str) -> str:
+    if not isinstance(arn, str) or not _REFERENCE_ARN.match(arn):
+        raise SecretInputError("secret reference must be a backend-created ck-secure-input/ ARN")
+    return arn
+
+
+def _sm(client: Any, region: Optional[str]) -> Any:
+    return client if client is not None else aws_clients.client("secretsmanager", region)
+
+
+def _create_secret(
+    kind: str,
+    value: str,
+    *,
+    owner: str,
+    json_field: str,
+    region: Optional[str] = None,
+    client: Any = None,
+) -> SecretReference:
+    if not isinstance(value, str) or not value:
+        raise SecretInputError(f"{kind}: empty secret value")
+    name = f"{SECRET_NAME_PREFIX}{kind}/{uuid.uuid4()}"
+    try:
+        resp = _sm(client, region).create_secret(
+            Name=name,
+            SecretString=json.dumps({json_field: value}),
+            Description=f"CK Secure write-only input ({kind})",
+            Tags=[
+                {"Key": "ck-secure:kind", "Value": kind},
+                {"Key": "ck-secure:owner", "Value": (owner or "unknown")[:256]},
+                {"Key": "ck-secure:managed-by", "Value": "control-plane"},
+            ],
+        )
+    except Exception as exc:
+        # Type only: botocore messages do not echo SecretString, but keep it that way.
+        logger.error("Secret input store failed for kind=%s: %s", kind, type(exc).__name__)
+        raise SecretStoreError(f"secret store failed for {kind}") from None
+    logger.info("Stored write-only secret input kind=%s name=%s", kind, name)
+    return SecretReference(secret_arn=resp["ARN"], json_field=json_field)
+
+
+def store_secret_input(
+    principal: "AuthorizedActor",
+    kind: str,
+    value: str,
+    *,
+    json_field: str = "value",
+    region: Optional[str] = None,
+    client: Any = None,
+) -> SecretReference:
+    """Write-only: store `value`, return its reference. IdP secrets need ADMIN."""
+    from secure.access import authorize_secure_command
+
+    action = "identity.secret.store" if kind.startswith("identity") else "deployment.secret_input.store"
+    actor = authorize_secure_command(principal, action)
+    return _create_secret(kind, value, owner=actor.email or actor.sub, json_field=json_field, region=region, client=client)
+
+
+def resolve_secret_reference(ref: SecretReference, *, region: Optional[str] = None, client: Any = None) -> str:
+    """Server-side only. Never pass the result to a response model or a log."""
+    try:
+        raw = _sm(client, region).get_secret_value(SecretId=ref.secret_arn)["SecretString"]
+    except Exception as exc:
+        logger.error("Secret reference read failed: %s", type(exc).__name__)
+        raise SecretStoreError("secret read failed") from None
+    if not ref.json_field:
+        return raw
+    try:
+        return str(json.loads(raw)[ref.json_field])
+    except (ValueError, KeyError, TypeError):
+        raise SecretStoreError("secret reference field missing") from None
+
+
+def find_raw_secret_parameters(parameters: Dict[str, Any]) -> List[str]:
+    """Names of parameters that look like secrets and carry a non-empty string value."""
+    return sorted(
+        k for k, v in (parameters or {}).items() if is_sensitive_name(k) and isinstance(v, str) and v
+    )
+
+
+def parameters_revision(parameters: Dict[str, Any]) -> str:
+    """Stable fingerprint of reference-only parameters, for binding an approval to them.
+
+    Refuses raw secrets: a hash of a typed password is an offline-guessable copy of it.
+    """
+    raw = find_raw_secret_parameters(parameters)
+    if raw:
+        raise SecretInputError(f"raw secret parameters cannot be fingerprinted: {raw}")
+    canonical = json.dumps(parameters or {}, sort_keys=True, separators=(",", ":"), default=str)
+    return "sha256:" + hashlib.sha256(canonical.encode()).hexdigest()
+
+
+def externalize_secret_parameters(
+    template_id: str,
+    parameters: Dict[str, Any],
+    *,
+    owner: str,
+    region: Optional[str] = None,
+    client: Any = None,
+) -> ExternalizedParameters:
+    """Replace declared write-only inputs with backend-created references.
+
+    Idempotent: reference-only input passes through with no AWS call, so a caller that
+    externalized before persisting an approval intent can resubmit the same parameters.
+    Callers have already authorized the deployment (OPERATOR) before reaching here.
+    """
+    declared = TEMPLATE_SECRET_INPUTS.get(template_id, {})
+    out = dict(parameters or {})
+    refs: Dict[str, SecretReference] = {}
+    for name, required in declared.items():
+        ref_key = reference_name(name)
+        raw = out.pop(name, None)
+        ref = out.get(ref_key)
+        if raw not in (None, "") and ref:
+            raise SecretInputError(f"{name}: supply either the write-only value or {ref_key}, not both")
+        if raw not in (None, ""):
+            if not isinstance(raw, str):
+                raise SecretInputError(f"{name}: secret value must be a string")
+            refs[name] = _create_secret(
+                f"deployment/{template_id}/{name}", raw, owner=owner, json_field=name, region=region, client=client
+            )
+            out[ref_key] = refs[name].secret_arn
+        elif ref:
+            refs[name] = SecretReference(secret_arn=validate_reference(ref), json_field=name)
+        elif (template_id, name) in GENERATED_SECRET_INPUTS:
+            refs[name] = _create_secret(
+                f"deployment/{template_id}/{name}", GENERATED_SECRET_INPUTS[(template_id, name)](),
+                owner=owner, json_field=name, region=region, client=client,
+            )
+            out[ref_key] = refs[name].secret_arn
+        elif required:
+            raise SecretInputError(f"{name}: a value or {ref_key} is required")
+    revision = "" if find_raw_secret_parameters(out) else parameters_revision(out)
+    return ExternalizedParameters(parameters=out, references=refs, revision=revision)
+
+
+def redact_secret_values(obj: Any) -> tuple[Any, bool]:
+    """Copy of `obj` with literal secret values replaced. `os.environ/` refs are kept."""
+    changed = False
+
+    def walk(node: Any) -> Any:
+        nonlocal changed
+        if isinstance(node, dict):
+            res = {}
+            for k, v in node.items():
+                if (
+                    isinstance(k, str)
+                    and is_sensitive_name(k)
+                    and isinstance(v, str)
+                    and v
+                    and not v.startswith("os.environ/")
+                ):
+                    res[k] = REDACTED
+                    changed = True
+                else:
+                    res[k] = walk(v)
+            return res
+        if isinstance(node, list):
+            return [walk(v) for v in node]
+        return node
+
+    return walk(obj), changed
+
+
+# ---------------------------------------------------------------------------
+# Legacy migration (dry run by default; never run live without review)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class MigrationStep:
+    table: str
+    row_key: Dict[str, str]
+    attribute: str
+    action: str  # "externalize" | "manual_reconcile"
+    reason: str = ""
+
+
+def plan_legacy_secret_migration(
+    deployment_rows: Iterable[Dict[str, Any]] = (),
+    identity_rows: Iterable[Dict[str, Any]] = (),
+    *,
+    apply: bool = False,
+    store: Optional[Callable[[str, str, str], SecretReference]] = None,
+    update_deployment: Optional[Callable[[Dict[str, str], str, str], None]] = None,
+    update_identity: Optional[Callable[[Dict[str, str], str], None]] = None,
+) -> List[MigrationStep]:
+    """List (and only with `apply=True`, perform) raw-secret row migrations.
+
+    Steps carry names and keys only, never values. Raw secrets in templates without a
+    reference-aware Terraform input become `manual_reconcile`: moving them would break
+    redeploy/destroy of that template, so an operator decides.
+
+    `store(kind, value, json_field)` must create a secret and return its reference;
+    `update_deployment(row_key, raw_name, ref_arn)` must atomically set the reference
+    and remove the raw attribute; `update_identity(row_key, ref_arn)` likewise for
+    `client_secret`.
+    """
+    if apply and not (store and update_deployment and update_identity):
+        raise ValueError("apply=True needs explicit store/update writers")
+    steps: List[MigrationStep] = []
+    for row in deployment_rows:
+        key = {"pk": str(row.get("pk", "")), "sk": str(row.get("sk", ""))}
+        template_id = str(row.get("template_id", ""))
+        params = row.get("parameters") or {}
+        declared = TEMPLATE_SECRET_INPUTS.get(template_id, {})
+        for name in find_raw_secret_parameters(params):
+            if name in declared:
+                steps.append(MigrationStep("deployments", key, f"parameters.{name}", "externalize"))
+                if apply:
+                    ref = store(f"deployment/{template_id}/{name}", params[name], name)
+                    update_deployment(key, name, ref.secret_arn)
+            else:
+                steps.append(
+                    MigrationStep(
+                        "deployments", key, f"parameters.{name}", "manual_reconcile",
+                        f"template {template_id or '?'} has no reference-aware input",
+                    )
+                )
+    for row in identity_rows:
+        if isinstance(row.get("client_secret"), str) and row["client_secret"]:
+            key = {"provider_id": str(row.get("provider_id", ""))}
+            steps.append(MigrationStep("identity_providers", key, "client_secret", "externalize"))
+            if apply:
+                ref = store("identity/client_secret", row["client_secret"], "client_secret")
+                update_identity(key, ref.secret_arn)
+    return steps

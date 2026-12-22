@@ -53,9 +53,16 @@ variable "existing_vpc_id" {
 }
 
 variable "master_key" {
-  description = "LiteLLM master key (admin). Stored in Secrets Manager; never logged."
+  description = "LEGACY raw LiteLLM master key. New deployments pass master_key_secret_arn instead; set exactly one."
   type        = string
   sensitive   = true
+  default     = ""
+}
+
+variable "master_key_secret_arn" {
+  description = "Backend-created Secrets Manager reference (JSON field master_key). ECS reads it at runtime; Terraform never reads the value."
+  type        = string
+  default     = ""
 }
 
 variable "enabled_models" {

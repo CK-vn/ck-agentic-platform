@@ -103,10 +103,7 @@ data "archive_file" "strip_frame_headers" {
   output_path = "${path.module}/.lambda/strip_frame_headers.zip"
 
   source {
-    content = templatefile("${path.module}/lambda_origin_response.js", {
-      langfuse_email    = var.langfuse_init_user_email
-      langfuse_password = var.langfuse_init_user_password
-    })
+    content  = file("${path.module}/lambda_origin_response.js")
     filename = "index.js"
   }
 }

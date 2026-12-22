@@ -29,9 +29,16 @@ variable "public_subnet_ids" {
 }
 
 variable "master_key" {
-  description = "LiteLLM master/admin key"
+  description = "LEGACY raw LiteLLM master/admin key. Empty when master_key_secret_arn is set."
   type        = string
   sensitive   = true
+  default     = ""
+}
+
+variable "master_key_secret_arn" {
+  description = "Secrets Manager ARN holding {\"master_key\": ...}. Takes the place of master_key."
+  type        = string
+  default     = ""
 }
 
 variable "enabled_models" {

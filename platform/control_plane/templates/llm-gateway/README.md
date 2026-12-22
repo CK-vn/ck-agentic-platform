@@ -45,7 +45,8 @@ graph TB
 | `project_name` | yes | `llm-gateway` | Resource name prefix |
 | `aws_region` | no | `us-east-1` | Deployment region |
 | `environment` | no | `dev` | dev / staging / prod |
-| `master_key` | yes | — | LiteLLM admin master key — sealed in Secrets Manager |
+| `master_key` | no | — | Legacy write-only master key. Leave empty: the control plane generates one into a `ck-secure-input/` secret and passes `master_key_secret_arn` |
+| `master_key_secret_arn` | no | — | Backend-created secret reference (`{"master_key": ...}`); ECS reads it at runtime. Set exactly one of the two |
 | `enabled_models` | no | Claude Haiku 4.5 + Sonnet 5 + Nova | Bedrock model IDs to expose (Claude 3.5 and older excluded) |
 | `attach_guardrail_id` | no | — | Bedrock Guardrail ID to apply on every call |
 | `attach_guardrail_version` | no | `DRAFT` | Guardrail version |
@@ -62,7 +63,7 @@ Deploy from the Control Plane:
 
 1. Navigate to **Secure → LLM Gateway**
 2. Click **Deploy Gateway**
-3. Set `master_key`, choose enabled models, optionally pick a Bedrock Guardrail
+3. Choose enabled models (the master key is generated server-side), optionally pick a Bedrock Guardrail
 4. Click **Deploy**
 
 The deployment provisions:
