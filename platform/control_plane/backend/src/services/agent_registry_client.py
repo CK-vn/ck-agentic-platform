@@ -830,7 +830,11 @@ def enqueue_approval(
         **scope_item_attrs(scope_use_case_id),
     }
     try:
-        ddb = aws_clients.resource("dynamodb", settings.AWS_REGION).Table(
+        # table_region, not AWS_REGION: the same resolution the approval gate and the
+        # queue routes use, so a relocated approval table does not lose registry rows.
+        from core.region_config import table_region
+
+        ddb = aws_clients.resource("dynamodb", table_region("APPROVAL_REQUESTS")).Table(
             settings.APPROVAL_REQUESTS_TABLE_NAME
         )
         ddb.put_item(Item=row)

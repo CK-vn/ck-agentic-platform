@@ -301,3 +301,27 @@ def test_gate_and_queue_resolve_the_same_approval_table_region(monkeypatch, over
     monkeypatch.setenv("APPROVAL_POLICIES_TABLE_REGION", "ap-southeast-1")
     assert approval_policy_engine._policies_table()[1] == "ap-southeast-1"
     assert approval_policies._table()[1] == "ap-southeast-1"
+
+
+@pytest.mark.parametrize("override, expected", [("eu-west-1", "eu-west-1"), ("", "us-east-1")])
+def test_registry_enqueue_writes_to_the_same_approval_table_region(monkeypatch, override, expected):
+    import services.agent_registry_client as arc
+    from core import aws_clients
+
+    seen = []
+
+    class _T:
+        def put_item(self, **kw):
+            return {}
+
+    monkeypatch.setattr(aws_clients, "resource",
+                        lambda svc, region: seen.append(region) or type("R", (), {"Table": lambda self, n: _T()})())
+    monkeypatch.setattr(arc.settings, "APPROVAL_REQUESTS_TABLE_NAME", "reqs", raising=False)
+    monkeypatch.setattr(arc.settings, "CONTROL_PLANE_TABLE_REGION", "", raising=False)
+    monkeypatch.setattr(arc.settings, "AWS_REGION", "us-east-1", raising=False)
+    monkeypatch.delenv("APPROVAL_REQUESTS_TABLE_REGION", raising=False)
+    if override:
+        monkeypatch.setenv("APPROVAL_REQUESTS_TABLE_REGION", override)
+    arc.enqueue_approval(record={"recordId": "r", "recordArn": "", "displayName": "d"},
+                         kind="mcp", requested_by="alice@example.com")
+    assert seen == [expected]
