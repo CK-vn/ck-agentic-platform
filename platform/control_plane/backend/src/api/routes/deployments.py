@@ -500,10 +500,19 @@ def _create_revision(payload: Dict[str, Any]) -> str:
 
 
 def _deployment_revision(payload: Dict[str, Any]) -> str:
-    """Revision of an EXISTING deployment: any status/bundle/execution change invalidates."""
+    """Revision of an EXISTING deployment, over everything redeploy/destroy consume.
+
+    The record state (status, bundle, execution, history) PLUS the inputs the executor
+    actually uses: the stored parameters and target fields it repackages and sends to
+    Step Functions, the CURRENT template file content it re-delivers (standard templates;
+    Foundry destroys build the SFN input from the record), and the state machine. A
+    template edited without a version bump therefore needs a new approval.
+    """
     deployment = get_deploy_svc().get_deployment(payload["deployment_id"])
     if not deployment:
         raise commands.RevisionMismatch("deployment no longer exists")
+    is_foundry = bool(deployment.template_id and deployment.template_id.startswith("foundry-"))
+    template = None if is_foundry else get_catalog().get_template(deployment.template_id)
     return commands.revision_of({
         "op": payload["op"],
         "deployment_id": deployment.deployment_id,
@@ -511,7 +520,22 @@ def _deployment_revision(payload: Dict[str, Any]) -> str:
         "status": getattr(deployment.status, "value", deployment.status),
         "execution_arn": deployment.execution_arn,
         "s3_key": deployment.s3_key,
+        "s3_bucket": deployment.s3_bucket,
         "history": len(deployment.status_history or []),
+        # Hashed, never stored: the revision is a digest.
+        "inputs": {
+            "parameters": deployment.parameters or {},
+            "iac_type": deployment.iac_type,
+            "framework_id": deployment.framework_id,
+            "aws_region": deployment.aws_region,
+            "target_account_id": deployment.target_account_id,
+            "target_role_arn": deployment.target_role_arn,
+        },
+        "template": None if template is None else [
+            template.metadata.id, getattr(template.metadata, "version", ""),
+            _template_content_digest(getattr(template, "path", "")),
+        ],
+        "config": {"sfn": settings.STATE_MACHINE_ARN},
     })
 
 
@@ -731,7 +755,16 @@ def _execute_create(lease: "commands.ExecutionLease") -> Dict[str, Any]:
                 req.parameters["LANGFUSE_SECRET_NAME"] = langfuse_secret
 
     svc = get_deploy_svc()
-    deployment = svc.create_deployment(req)
+    try:
+        deployment = svc.create_deployment(req)
+    except Exception as e:
+        # Lane B's secure.secrets.SecretInputError (matched by name: that module is not on
+        # this branch yet). Contract: B raises it while validating/externalizing secret
+        # inputs BEFORE any bucket or secret is created, so it is a definitive, sanitized
+        # 400 and never an ambiguous execution.
+        if type(e).__name__ == "SecretInputError":
+            raise commands.DefinitiveFailure("Invalid secret input", status_code=400) from None
+        raise
 
     # Set cross-account fields from request
     if req.target_account_id:

@@ -557,3 +557,56 @@ def test_queue_row_says_the_run_awaits_the_requesters_resubmission(env, monkeypa
     assert row["effective_execution_state"] == "awaiting_write_only_inputs"
     assert sorted(row["write_only_fields"]) == sorted(f"parameters.{k}" for k in SECRETS)
     assert "command_payload" not in row
+
+
+def _approve_existing(env, op, deployment):
+    fn = deployments.redeploy_deployment if op == "redeploy" else deployments.destroy_deployment
+    resp = _call(fn, deployment.deployment_id, request=fake_request(REQUESTER), _=Role.OPERATOR,
+                 idempotency_key=f"idem-{op}-rev-{deployment.deployment_id[:8]}")
+    assert resp.status_code == 202
+    return next(r for r in env.gate.table.rows.values() if r["command_action"].endswith(
+        "deploy" if op == "redeploy" else "delete"))["request_id"]
+
+
+@pytest.mark.parametrize("op", ["redeploy", "destroy"])
+def test_template_edit_without_version_bump_invalidates_redeploy_and_destroy(env, monkeypatch, tmp_path, op):
+    env.gate.policies.policies = [policy(), policy(policy_id="p-app-delete", action_pattern="delete")]
+    (tmp_path / "main.tf").write_text("resource a {}")
+    t = _template()
+    t.path = str(tmp_path)
+    monkeypatch.setattr(deployments, "get_catalog", lambda: SimpleNamespace(get_template=lambda _id: t))
+    rid = _approve_existing(env, op, _existing(env))
+    (tmp_path / "main.tf").write_text("resource a { changed = true }")
+    r = _vote(_client(), rid, APPROVER_1)
+    assert r.status_code == 502 and "target changed" in r.json()["detail"]["message"]
+    _no_side_effects(env)
+
+
+@pytest.mark.parametrize("op", ["redeploy", "destroy"])
+def test_changed_stored_inputs_invalidate_redeploy_and_destroy(env, op):
+    env.gate.policies.policies = [policy(), policy(policy_id="p-app-delete", action_pattern="delete")]
+    d = _existing(env)
+    rid = _approve_existing(env, op, d)
+    d.parameters = {"instance_size": "xlarge"}  # what the executor would repackage/send
+    r = _vote(_client(), rid, APPROVER_1)
+    assert r.status_code == 502
+    _no_side_effects(env)
+
+
+def test_secret_input_error_is_a_definitive_sanitized_400(env, monkeypatch):
+    class SecretInputError(ValueError):
+        pass
+
+    env.gate.policies.policies = [policy(mode="auto_approve")]
+
+    def refuse(req):
+        raise SecretInputError("master_key sk-raw-should-not-leak is malformed")
+
+    monkeypatch.setattr(env.svc, "create_deployment", refuse)
+    with pytest.raises(HTTPException) as ei:
+        _deploy(key="idem-secret-err")
+    assert ei.value.status_code == 400 and "sk-raw" not in str(ei.value.detail)
+    (row,) = env.gate.table.rows.values()
+    assert row["execution_state"] == "failed"
+    assert "sk-raw" not in str(row)
+    _no_side_effects(env)
