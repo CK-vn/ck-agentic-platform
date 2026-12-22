@@ -51,7 +51,7 @@ resource "aws_rds_cluster" "postgres" {
 }
 
 resource "aws_rds_cluster_instance" "postgres" {
-  count                                 = 2
+  count                                 = var.postgres_instance_count
   identifier                            = "${var.name}-postgres-${count.index + 1}"
   cluster_identifier                    = aws_rds_cluster.postgres.id
   instance_class                        = "db.serverless"

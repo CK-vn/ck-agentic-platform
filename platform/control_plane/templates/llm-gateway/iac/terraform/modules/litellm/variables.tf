@@ -108,6 +108,16 @@ variable "litellm_desired_count" {
   default     = 2
 }
 
+variable "postgres_instance_count" {
+  description = "Aurora instance count; use one for a pilot and two for production failover"
+  type        = number
+  default     = 2
+  validation {
+    condition     = contains([1, 2], var.postgres_instance_count)
+    error_message = "postgres_instance_count must be one or two."
+  }
+}
+
 variable "postgres_min_capacity" {
   description = "Aurora Serverless v2 min ACU"
   type        = number
