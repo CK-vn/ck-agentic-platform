@@ -1,0 +1,781 @@
+"""Integration registry: read-only listing plus explicit ADMIN discovery/verify/reconcile.
+
+Reads (`list_integrations`, `get_binding`, `probe_binding`) never write. A failed or
+unconfigured store is reported as such; it is never replaced by a synthetic binding, and
+nothing is auto-created because a GET found the table empty.
+
+Writes happen only in `apply_discovery(expected_digest=...)`, `verify(expected_version=...)` and
+`reconcile(expected_version=...)`. Each is bound to the exact target the caller approved and
+raises `StaleTarget` (HTTP 409 `requires_new_approval`) instead of writing when it has moved.
+`discover()` / `plan_discovery()` are read-only previews. The routes currently expose only the
+preview; the writers are closed behind `approval_gate_not_configured`. Discovery works from existing deployment records and real
+tagged inventory. When the record lacks the ECS cluster/service, the service is resolved
+from tag inventory and accepted only if its load balancer and the CloudFront distribution in
+the record confirm the gateway endpoint. Ambiguity or a missing match is reported as
+`unresolved`; a name is never guessed.
+
+IDs are `derive_integration_id(region, gateway_id)`, so scan order, insertion order and
+re-discovery cannot change them, and every listing is sorted by id.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+from dataclasses import dataclass, field
+from datetime import datetime
+from typing import Any, Callable, Dict, List, Literal, Mapping, Optional, Protocol, Tuple, Union
+
+from pydantic import BaseModel, ValidationError
+
+from .contracts import (
+    CapabilityReport, IntegrationBinding, PublicIntegration, SourceMeta, SourceResult, derive_integration_id,
+    empty, is_integration_id, live, not_configured, partial, unavailable,
+)
+
+MAX_PAGE = 100
+DEFAULT_PAGE = 50
+PARTITION_KEY = "INTEGRATION"
+GATEWAY_TEMPLATE = "llm-gateway"
+FOUNDATION_TEMPLATE = "foundation-stack"
+
+# Fields that discovery owns. Everything else on a binding (guardrail bindings, revisions,
+# capabilities) is server-managed state that re-discovery must not overwrite.
+_IDENTITY = (
+    "gateway_endpoint", "cluster_arn", "service_arn", "config_parameter_arn", "master_secret_arn",
+    "langfuse_endpoint", "langfuse_project_id", "langfuse_secret_arn",
+)
+
+
+# ----------------------------------------------------------------------------- errors
+
+
+class RegistryError(Exception):
+    def __init__(self, code: str):
+        super().__init__(code)
+        self.code = code
+
+
+#: Store codes after which a WRITE may still have committed (a read timeout, an unclassified
+#: error). Everything else is a definite "not written": throttled, denied, missing, unreachable
+#: (connect failed before the request was sent) and conflict.
+_AMBIGUOUS_WRITE = frozenset({"store_timeout", "store_error"})
+
+
+class StoreError(RegistryError):
+    @property
+    def ambiguous_write(self) -> bool:
+        return self.code in _AMBIGUOUS_WRITE
+
+
+class StoreNotConfigured(StoreError):
+    def __init__(self):
+        super().__init__("table_not_configured")
+
+
+class BindingNotFound(RegistryError):
+    def __init__(self):
+        super().__init__("binding_not_found")
+
+
+class StaleTarget(RegistryError):
+    """The approved target no longer matches the registry or inventory (HTTP 409).
+
+    Raised before any write (preflight: zero writes), except mid-batch in `apply_discovery`
+    where `written` lists the entries already persisted and `not_attempted` the ones skipped
+    when a later one conflicted."""
+
+    def __init__(self, written: Optional[List[str]] = None, not_attempted: Optional[List[str]] = None):
+        super().__init__("requires_new_approval")
+        self.written = list(written or [])
+        self.not_attempted = list(not_attempted or [])
+
+
+@dataclass(frozen=True)
+class FailedWrite:
+    integration_id: str
+    code: str  # a store reason code, never store text
+    ambiguous: bool  # True only when a read-back could not tell whether the write committed
+
+
+class PartialApply(RegistryError):
+    """A write failed after the batch started. The outcome is NOT success.
+
+    `written` were persisted (including ones confirmed by read-back after a timeout),
+    `failed` carries the entry that stopped the batch, `not_attempted` were never tried.
+    `ambiguous` is true when a store timeout could not be resolved by reading back: the
+    executor must reconcile that entry from the store, never replay the approval."""
+
+    def __init__(self, written: List[str], failed: List[FailedWrite], not_attempted: List[str]):
+        super().__init__("partial_apply")
+        self.written, self.failed, self.not_attempted = list(written), list(failed), list(not_attempted)
+        self.ambiguous = any(f.ambiguous for f in failed)
+
+    def detail(self) -> Dict[str, Any]:
+        return {
+            "code": self.code, "ambiguous": self.ambiguous, "written": self.written,
+            "failed": [{"integration_id": f.integration_id, "code": f.code, "ambiguous": f.ambiguous} for f in self.failed],
+            "not_attempted": self.not_attempted,
+        }
+
+
+class WriteOutcomeUnknown(RegistryError):
+    """A single write timed out and the read-back failed too: it may or may not have committed."""
+
+    def __init__(self, cause_code: str):
+        super().__init__("write_outcome_unknown")
+        self.cause_code = cause_code
+
+
+class BindingInvalid(RegistryError):
+    def __init__(self):
+        super().__init__("binding_invalid")
+
+
+# ----------------------------------------------------------------------------- stores
+
+
+class IntegrationStore(Protocol):
+    def read_page(self, *, after: Optional[str], limit: int) -> List[Mapping[str, Any]]: ...
+    def get(self, integration_id: str) -> Optional[Mapping[str, Any]]: ...
+    def put(self, binding: IntegrationBinding) -> None: ...
+
+
+class NotConfiguredStore:
+    """Used when SECURE_INTEGRATIONS_TABLE_NAME is unset. Reads say so; writes refuse."""
+
+    def read_page(self, *, after, limit):
+        raise StoreNotConfigured()
+
+    def get(self, integration_id):
+        raise StoreNotConfigured()
+
+    def put(self, binding):
+        raise StoreNotConfigured()
+
+
+_DDB_CODES = {
+    "AccessDeniedException": "store_access_denied",
+    "UnrecognizedClientException": "store_access_denied",
+    "ResourceNotFoundException": "store_missing",
+    "ProvisionedThroughputExceededException": "store_throttled",
+    "ThrottlingException": "store_throttled",
+    "RequestLimitExceeded": "store_throttled",
+    "ConditionalCheckFailedException": "store_conflict",
+}
+
+
+def _ddb_error(exc: Exception) -> StoreError:
+    response = getattr(exc, "response", None)
+    code = response.get("Error", {}).get("Code") if isinstance(response, dict) else None
+    if code is None:
+        try:
+            from botocore.exceptions import ConnectTimeoutError, EndpointConnectionError, ReadTimeoutError
+        except ImportError:  # pragma: no cover
+            return StoreError("store_error")
+        if isinstance(exc, ReadTimeoutError):
+            return StoreError("store_timeout")  # request was sent; a write may have committed
+        if isinstance(exc, (ConnectTimeoutError, EndpointConnectionError)):
+            return StoreError("store_unreachable")  # never reached the service
+    return StoreError(_DDB_CODES.get(code or "", "store_error"))
+
+
+class DynamoIntegrationStore:
+    """Single-partition table (pk=INTEGRATION, sk=id). Reads use Query/GetItem only."""
+
+    def __init__(self, table: Any):
+        self._t = table
+
+    def read_page(self, *, after: Optional[str], limit: int) -> List[Mapping[str, Any]]:
+        from boto3.dynamodb.conditions import Key
+
+        cond = Key("pk").eq(PARTITION_KEY)
+        if after is not None:
+            cond = cond & Key("sk").gt(after)
+        items: List[Mapping[str, Any]] = []
+        start = None
+        try:
+            for _ in range(5):  # Query returns <=1 MiB per call; our items are far smaller
+                kw: Dict[str, Any] = {"KeyConditionExpression": cond, "Limit": limit - len(items), "ScanIndexForward": True}
+                if start:
+                    kw["ExclusiveStartKey"] = start
+                resp = self._t.query(**kw)
+                items += [{"id": i["sk"], "binding_json": i.get("binding_json")} for i in resp.get("Items", [])]
+                start = resp.get("LastEvaluatedKey")
+                if not start or len(items) >= limit:
+                    break
+        except Exception as exc:  # noqa: BLE001
+            raise _ddb_error(exc) from None
+        return items[:limit]
+
+    def get(self, integration_id: str) -> Optional[Mapping[str, Any]]:
+        try:
+            item = self._t.get_item(Key={"pk": PARTITION_KEY, "sk": integration_id}, ConsistentRead=True).get("Item")
+        except Exception as exc:  # noqa: BLE001
+            raise _ddb_error(exc) from None
+        return {"id": item["sk"], "binding_json": item.get("binding_json")} if item else None
+
+    def put(self, binding: IntegrationBinding) -> None:
+        """Optimistic write: a stale binding_version is refused rather than overwritten."""
+        item = {
+            "pk": PARTITION_KEY, "sk": binding.id, "binding_json": binding.model_dump_json(),
+            "binding_version": binding.binding_version, "gateway_id": binding.gateway_id, "region": binding.region,
+        }
+        kw: Dict[str, Any] = {"Item": item}
+        if binding.binding_version == 1:
+            kw["ConditionExpression"] = "attribute_not_exists(pk)"
+        else:
+            kw.update(ConditionExpression="binding_version = :prev", ExpressionAttributeValues={":prev": binding.binding_version - 1})
+        try:
+            self._t.put_item(**kw)
+        except Exception as exc:  # noqa: BLE001
+            raise _ddb_error(exc) from None
+
+
+# ----------------------------------------------------------------------------- discovery inputs
+
+
+@dataclass(frozen=True)
+class EcsMatch:
+    cluster_arn: str
+    service_arn: str
+    endpoint_confirmed: bool
+
+
+@dataclass(frozen=True)
+class LangfuseRef:
+    endpoint: str
+    project_id: str
+    secret_arn: str
+
+
+@dataclass(frozen=True)
+class Rollout:
+    desired_revision: Optional[int]
+    observed_revision: Optional[int]
+
+
+class DeploymentSource(Protocol):
+    def list_gateway_records(self) -> List[Dict[str, Any]]: ...
+
+
+class Inventory(Protocol):
+    def find_ecs_service(self, record: Mapping[str, Any]) -> Union[EcsMatch, str]: ...
+    def read_rollout(self, binding: IntegrationBinding) -> Rollout: ...
+
+
+class LangfuseDirectory(Protocol):
+    def resolve(self, region: str) -> Union[LangfuseRef, str]: ...
+
+
+class Candidate(BaseModel):
+    integration_id: Optional[str] = None
+    gateway_id: Optional[str] = None
+    region: Optional[str] = None
+    status: Literal["resolved", "unresolved"]
+    reason: Optional[str] = None
+    action: Optional[Literal["create", "update", "unchanged"]] = None
+    warnings: List[str] = []
+
+
+class DiscoveryReport(BaseModel):
+    applied: bool
+    candidates: List[Candidate]
+    written: List[str]
+    confirmed_after_error: List[str] = []  # written entries whose put raised a timeout but read back as committed
+
+
+class PlanEntry(BaseModel):
+    """One write a discovery plan would make. Carries hashes, not references."""
+
+    model_config = {"frozen": True}
+    integration_id: str
+    action: Literal["create", "update"]
+    expected_version: int  # 0 for create, else the stored binding_version
+    identity_sha256: str
+
+
+@dataclass(frozen=True)
+class DiscoveryPlan:
+    """Read-only preview of discovery plus the digest an approval is bound to."""
+
+    entries: Tuple[PlanEntry, ...]
+    plan_digest: str
+    candidates: Tuple[Candidate, ...]
+    bindings: Dict[str, IntegrationBinding] = field(default_factory=dict, repr=False)
+
+    def report(self) -> DiscoveryReport:
+        return DiscoveryReport(applied=False, candidates=list(self.candidates), written=[])
+
+
+def _canonical(value: Any) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"))
+
+
+def identity_sha256(binding: IntegrationBinding) -> str:
+    return hashlib.sha256(_canonical({f: getattr(binding, f) for f in _IDENTITY}).encode()).hexdigest()
+
+
+def digest_entries(entries: List[PlanEntry]) -> str:
+    rows = [[e.integration_id, e.action, e.expected_version, e.identity_sha256] for e in sorted(entries, key=lambda e: e.integration_id)]
+    return hashlib.sha256(_canonical(rows).encode()).hexdigest()
+
+
+_DIGEST = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _ssm_arn_from_name(name: str, master_arn: str) -> str:
+    _, partition, _, region, account = master_arn.split(":")[:5]
+    return f"arn:{partition}:ssm:{region}:{account}:parameter/{name.lstrip('/')}"
+
+
+# ----------------------------------------------------------------------------- registry
+
+
+class IntegrationRegistry:
+    def __init__(
+        self,
+        store: IntegrationStore,
+        *,
+        now: Callable[[], datetime],
+        region: str = "us-east-1",
+        client_factory: Optional[Callable[[IntegrationBinding], Tuple[Any, Optional[Any]]]] = None,
+        deployments: Optional[DeploymentSource] = None,
+        inventory: Optional[Inventory] = None,
+        langfuse: Optional[LangfuseDirectory] = None,
+    ):
+        self._store, self._now, self._region = store, now, region
+        self._clients, self._deployments, self._inventory, self._langfuse = client_factory, deployments, inventory, langfuse
+
+    # ---------------------------------------------------------------- reads (no writes)
+
+    def _meta(self, **kw: Any) -> SourceMeta:
+        return SourceMeta(system="ck-integration-registry", region=self._region, fetched_at=self._now(), complete=True, **kw)
+
+    @staticmethod
+    def _parse(record: Mapping[str, Any]) -> IntegrationBinding:
+        b = IntegrationBinding.model_validate_json(record["binding_json"])
+        if b.id != record["id"]:
+            raise ValueError("record id mismatch")
+        return b
+
+    def list_integrations(self, limit: int = DEFAULT_PAGE, cursor: Optional[str] = None) -> SourceResult[Any]:
+        meta = self._meta()
+        if cursor is not None and not is_integration_id(cursor):
+            return unavailable(meta, "bad_cursor")
+        limit = max(1, min(limit, MAX_PAGE))
+        try:
+            rows = sorted(self._store.read_page(after=cursor, limit=limit + 1), key=lambda r: r["id"])
+        except StoreNotConfigured:
+            return not_configured(meta, "table_not_configured")
+        except StoreError as exc:
+            return unavailable(meta, exc.code)
+        more = len(rows) > limit
+        rows = rows[:limit]
+        next_cursor = rows[-1]["id"] if more else None
+
+        good: List[PublicIntegration] = []
+        bad = 0
+        for r in rows:
+            try:
+                good.append(PublicIntegration.from_binding(self._parse(r)))
+            except (ValidationError, ValueError, KeyError, TypeError):
+                bad += 1
+        ok = self._meta(last_success_at=self._now())
+        if not rows:
+            return empty([], ok)
+        if bad and not good:
+            return unavailable(meta, f"invalid_records:{bad}")
+        if bad:
+            return partial(good, ok, f"invalid_records:{bad}", next_cursor=next_cursor)
+        return live(good, ok, next_cursor=next_cursor)
+
+    def get_binding(self, integration_id: str) -> IntegrationBinding:
+        if not is_integration_id(integration_id):
+            raise BindingNotFound()
+        record = self._store.get(integration_id)  # StoreError propagates as a typed failure
+        if record is None:
+            raise BindingNotFound()
+        try:
+            return self._parse(record)
+        except (ValidationError, ValueError, KeyError, TypeError):
+            raise BindingInvalid() from None
+
+    def probe_binding(self, integration_id: str) -> CapabilityReport:
+        """Read-only probes of both vendors. Persists nothing."""
+        return self._probe(self.get_binding(integration_id))
+
+    # ---------------------------------------------------------------- commands (write)
+
+    def _save(self, binding: IntegrationBinding) -> None:
+        self._store.put(binding)
+
+    def _probe(self, binding: IntegrationBinding) -> CapabilityReport:
+        if self._clients is None:
+            raise RegistryError("probe_not_configured")
+        litellm, langfuse = self._clients(binding)
+        reports = [litellm.capabilities()] + ([langfuse.capabilities()] if langfuse is not None else [])
+        return CapabilityReport.merge(binding.id, self._now(), *reports)
+
+    def _load_expected(self, integration_id: str, expected_version: int) -> IntegrationBinding:
+        binding = self.get_binding(integration_id)
+        if binding.binding_version != expected_version:
+            raise StaleTarget()  # nothing probed, nothing written
+        return binding
+
+    def _confirm(self, binding: IntegrationBinding) -> str:
+        """After an ambiguous write error, what the store shows: written | superseded | unknown.
+
+        An absent or older row proves nothing: a timed-out request may still complete after
+        this read, so it is `unknown`, never "not written". Only these are definite:
+        * written: the stored row is exactly the intended binding (version and identity);
+        * superseded: another writer holds this version or a newer one, so our conditional
+          put can never succeed later (it requires binding_version == ours - 1)."""
+        try:
+            record = self._store.get(binding.id)
+        except StoreError:
+            return "unknown"
+        if record is None:
+            return "unknown"
+        try:
+            stored = self._parse(record)
+        except (ValidationError, ValueError, KeyError, TypeError):
+            return "unknown"
+        if stored == binding:
+            return "written"
+        return "superseded" if stored.binding_version >= binding.binding_version else "unknown"
+
+    def _write(self, binding: IntegrationBinding) -> bool:
+        """Conditional put. Returns True when it only succeeded by read-back after an error.
+
+        Conflict re-raises (the caller maps it to StaleTarget). After an ambiguous failure the
+        store is read back: exactly our binding -> success; someone else holds the version ->
+        store_conflict; anything else -> WriteOutcomeUnknown (no definitive failure, no retry)."""
+        try:
+            self._save(binding)
+            return False
+        except StoreError as exc:
+            if not exc.ambiguous_write:
+                raise
+            outcome = self._confirm(binding)
+            if outcome == "written":
+                return True
+            if outcome == "superseded":
+                raise StoreError("store_conflict") from None
+            raise WriteOutcomeUnknown(exc.code) from None
+
+    def _save_expected(self, updated: IntegrationBinding) -> None:
+        """Conditional write. A concurrent change between load and write is stale, not an overwrite."""
+        try:
+            self._write(updated)
+        except StoreError as exc:
+            if exc.code == "store_conflict":
+                raise StaleTarget() from None
+            raise
+
+    def verify(self, integration_id: str, *, expected_version: int) -> IntegrationBinding:
+        """Probe both vendors and persist the result at exactly `expected_version + 1`."""
+        binding = self._load_expected(integration_id, expected_version)
+        report = self._probe(binding)
+        updated = binding.updated(capabilities=report, verified_at=self._now(), binding_version=expected_version + 1)
+        self._save_expected(updated)
+        return updated
+
+    def reconcile(self, integration_id: str, *, expected_version: int) -> IntegrationBinding:
+        """Refresh desired/observed config revision from SSM and the ECS deployment."""
+        binding = self._load_expected(integration_id, expected_version)
+        if self._inventory is None:
+            raise RegistryError("inventory_not_configured")
+        rollout = self._inventory.read_rollout(binding)
+        desired = rollout.desired_revision if rollout.desired_revision is not None else binding.desired_revision
+        observed = rollout.observed_revision if rollout.observed_revision is not None else binding.observed_revision
+        if (desired, observed) == (binding.desired_revision, binding.observed_revision):
+            return binding
+        updated = binding.updated(desired_revision=desired, observed_revision=observed, binding_version=expected_version + 1)
+        self._save_expected(updated)
+        return updated
+
+    # ---------------------------------------------------------------- discovery (plan, then apply)
+
+    def discover(self) -> DiscoveryReport:
+        """Read-only preview. Never writes."""
+        return self.plan_discovery().report()
+
+    def plan_discovery(self) -> DiscoveryPlan:
+        """Resolve every candidate and bind the would-be writes into a digest. Side-effect free."""
+        if self._deployments is None:
+            raise RegistryError("discovery_not_configured")
+        try:
+            records = self._deployments.list_gateway_records()
+        except Exception:  # noqa: BLE001
+            raise RegistryError("deployments_unreadable") from None
+        records = sorted(
+            (r for r in records if r.get("template_id") == GATEWAY_TEMPLATE and str(r.get("status", "")).lower() == "deployed"),
+            key=lambda r: (str(r.get("region")), str(r.get("deployment_id"))),
+        )
+        candidates: List[Candidate] = []
+        bindings: Dict[str, IntegrationBinding] = {}
+        entries: List[PlanEntry] = []
+        for rec in records:
+            cand, binding, discovered = self._resolve(rec)
+            candidates.append(cand)
+            if binding is not None and cand.action in ("create", "update") and discovered is not None:
+                bindings[binding.id] = binding
+                entries.append(PlanEntry(
+                    integration_id=binding.id, action=cand.action,
+                    expected_version=0 if cand.action == "create" else binding.binding_version - 1,
+                    identity_sha256=identity_sha256(discovered),
+                ))
+        candidates.sort(key=lambda c: c.integration_id or "")
+        entries.sort(key=lambda e: e.integration_id)
+        return DiscoveryPlan(entries=tuple(entries), plan_digest=digest_entries(entries), candidates=tuple(candidates), bindings=bindings)
+
+    def apply_discovery(self, *, expected_digest: str) -> DiscoveryReport:
+        """Write the plan the approval was bound to, and only that plan.
+
+        Re-plans from live inventory and store state. If the digest differs (a candidate
+        appeared, changed or vanished, an endpoint or ARN changed, or a stored binding_version
+        moved) raises StaleTarget before any write (preflight, zero writes). Each write is a
+        conditional put. Once writes start, nothing is reported as success unless every entry
+        was written: a conflict raises StaleTarget(written, not_attempted); any other failure
+        raises PartialApply, ambiguous when a timeout could not be resolved by read-back."""
+        if not isinstance(expected_digest, str) or not _DIGEST.match(expected_digest):
+            raise StaleTarget()
+        plan = self.plan_discovery()
+        if plan.plan_digest != expected_digest:
+            raise StaleTarget()
+        written: List[str] = []
+        confirmed: List[str] = []
+        ids = [e.integration_id for e in plan.entries]
+        for i, integration_id in enumerate(ids):
+            rest = ids[i + 1:]
+            try:
+                if self._write(plan.bindings[integration_id]):
+                    confirmed.append(integration_id)
+                written.append(integration_id)
+            except WriteOutcomeUnknown as exc:
+                raise PartialApply(written, [FailedWrite(integration_id, exc.cause_code, True)], rest) from None
+            except StoreError as exc:
+                if exc.code == "store_conflict":
+                    raise StaleTarget(written, rest) from None
+                raise PartialApply(written, [FailedWrite(integration_id, exc.code, False)], rest) from None
+        return DiscoveryReport(applied=True, candidates=list(plan.candidates), written=written, confirmed_after_error=confirmed)
+
+    def _resolve(self, rec: Mapping[str, Any]) -> Tuple[Candidate, Optional[IntegrationBinding], Optional[IntegrationBinding]]:
+        gid, region = rec.get("deployment_id"), rec.get("region")
+        cand = Candidate(gateway_id=gid if isinstance(gid, str) else None, region=region if isinstance(region, str) else None, status="unresolved")
+
+        def fail(reason: str) -> Tuple[Candidate, None, None]:
+            cand.reason = reason
+            return cand, None, None
+
+        if not (isinstance(gid, str) and isinstance(region, str)):
+            return fail("record_invalid")
+        cand.integration_id = derive_integration_id(region, gid)
+        outputs = rec.get("outputs") or {}
+        endpoint, master = outputs.get("gateway_endpoint"), outputs.get("master_key_secret_arn")
+        if not endpoint:
+            return fail("endpoint_missing")
+        if not master:
+            return fail("master_secret_missing")
+
+        if outputs.get("cluster_arn") and outputs.get("service_arn"):
+            cluster_arn, service_arn = outputs["cluster_arn"], outputs["service_arn"]
+        else:
+            if self._inventory is None:
+                return fail("inventory_not_configured")
+            match = self._inventory.find_ecs_service(rec)
+            if isinstance(match, str):
+                return fail(match)
+            if not match.endpoint_confirmed:
+                return fail("endpoint_unconfirmed")
+            cluster_arn, service_arn = match.cluster_arn, match.service_arn
+
+        param = outputs.get("config_parameter_arn")
+        if not param:
+            if not outputs.get("config_parameter_name"):
+                return fail("config_parameter_missing")
+            try:
+                param = _ssm_arn_from_name(outputs["config_parameter_name"], master)
+            except ValueError:
+                return fail("master_secret_malformed")
+
+        lf: Dict[str, Any] = {}
+        if self._langfuse is not None:
+            ref = self._langfuse.resolve(region)
+            if isinstance(ref, str):
+                cand.warnings.append(ref)
+            elif ref is not None:
+                lf = dict(langfuse_endpoint=ref.endpoint, langfuse_project_id=ref.project_id, langfuse_secret_arn=ref.secret_arn)
+        else:
+            cand.warnings.append("langfuse_not_configured")
+
+        try:
+            binding = IntegrationBinding.create(
+                gateway_id=gid, region=region, gateway_endpoint=endpoint, cluster_arn=cluster_arn, service_arn=service_arn,
+                config_parameter_arn=param, master_secret_arn=master, discovered_at=self._now(), **lf,
+            )
+        except ValidationError:
+            return fail("binding_invalid")
+
+        try:
+            existing_rec = self._store.get(binding.id)
+        except StoreError as exc:
+            return fail(exc.code)
+        cand.status = "resolved"
+        if existing_rec is None:
+            cand.action = "create"
+            return cand, binding, binding
+        try:
+            existing = self._parse(existing_rec)
+        except (ValidationError, ValueError, KeyError, TypeError):
+            return fail("existing_binding_invalid")
+        if all(getattr(existing, f) == getattr(binding, f) for f in _IDENTITY):
+            cand.action = "unchanged"
+            return cand, None, binding
+        cand.action = "update"
+        fresh = {f: getattr(binding, f) for f in _IDENTITY}
+        return cand, existing.updated(**fresh, binding_version=existing.binding_version + 1, capabilities=None, verified_at=None), binding
+
+
+# ----------------------------------------------------------------------------- AWS-backed inputs
+#
+# Read-only implementations of the discovery protocols. They are exercised in unit tests with
+# stubbed clients; running them against the real account is a separate, reviewed step.
+
+
+class AwsDeploymentSource:
+    """Deployed llm-gateway rows from the deployments table (Scan with a filter, bounded)."""
+
+    def __init__(self, table: Any, max_pages: int = 20):
+        self._t, self._max = table, max_pages
+
+    def _scan(self, template_id: str) -> List[Dict[str, Any]]:
+        from boto3.dynamodb.conditions import Attr
+
+        out: List[Dict[str, Any]] = []
+        start = None
+        for _ in range(self._max):
+            kw: Dict[str, Any] = {"FilterExpression": Attr("template_id").eq(template_id)}
+            if start:
+                kw["ExclusiveStartKey"] = start
+            resp = self._t.scan(**kw)
+            out += resp.get("Items", [])
+            start = resp.get("LastEvaluatedKey")
+            if not start:
+                return out
+        raise RegistryError("deployments_scan_truncated")  # never act on a partial inventory
+
+    def list_gateway_records(self) -> List[Dict[str, Any]]:
+        return self._scan(GATEWAY_TEMPLATE)
+
+    def list_foundation_records(self) -> List[Dict[str, Any]]:
+        return self._scan(FOUNDATION_TEMPLATE)
+
+
+class AwsInventory:
+    """Resolve ECS from tagged inventory and read rollout state. `client(service, region)`."""
+
+    def __init__(self, client: Callable[[str, str], Any], max_pages: int = 5):
+        self._client, self._max = client, max_pages
+
+    def find_ecs_service(self, rec: Mapping[str, Any]) -> Union[EcsMatch, str]:
+        region, outputs = rec["region"], rec.get("outputs") or {}
+        params = rec.get("parameters") or {}
+        project = params.get("project_name") or rec.get("project_name")
+        env = params.get("environment")
+        if not (project and env):
+            return "inventory_tags_missing"
+        filters = [{"Key": "Module", "Values": [GATEWAY_TEMPLATE]}, {"Key": "Project", "Values": [str(project)]},
+                   {"Key": "Environment", "Values": [str(env)]}]
+        try:
+            tagging, ecs = self._client("resourcegroupstaggingapi", region), self._client("ecs", region)
+            arns: List[str] = []
+            pages = tagging.get_paginator("get_resources").paginate(TagFilters=filters, ResourceTypeFilters=["ecs:service"])
+            for i, page in enumerate(pages):
+                if i >= self._max:
+                    return "inventory_truncated"
+                arns += [m["ResourceARN"] for m in page.get("ResourceTagMappingList", [])]
+            if not arns:
+                return "ecs_service_not_found"
+            confirmed: List[EcsMatch] = []
+            for arn in sorted(arns):
+                parts = arn.split("/")
+                if len(parts) != 3:
+                    continue  # old-format ARN has no cluster; cannot be confirmed
+                svc = ecs.describe_services(cluster=parts[1], services=[arn]).get("services", [])
+                if len(svc) == 1 and self._confirms(svc[0], outputs, region):
+                    confirmed.append(EcsMatch(cluster_arn=svc[0]["clusterArn"], service_arn=svc[0]["serviceArn"], endpoint_confirmed=True))
+        except Exception as exc:  # noqa: BLE001
+            response = getattr(exc, "response", None)
+            code = response.get("Error", {}).get("Code", "") if isinstance(response, dict) else ""
+            return "inventory_denied" if "AccessDenied" in code or "Unauthorized" in code else "inventory_error"
+        if len(confirmed) == 1:
+            return confirmed[0]
+        return "ecs_service_ambiguous" if len(confirmed) > 1 else "endpoint_unconfirmed"
+
+    def _confirms(self, service: Mapping[str, Any], outputs: Mapping[str, Any], region: str) -> bool:
+        """ECS service -> target group -> ALB DNS == outputs.alb_dns_name, and that DNS is the origin
+        of the CloudFront distribution that serves outputs.gateway_endpoint."""
+        alb_dns, dist_id, endpoint = outputs.get("alb_dns_name"), outputs.get("cloudfront_distribution_id"), outputs.get("gateway_endpoint")
+        lbs = service.get("loadBalancers") or []
+        if not (alb_dns and dist_id and endpoint and lbs and lbs[0].get("targetGroupArn")):
+            return False
+        elb = self._client("elbv2", region)
+        tg = elb.describe_target_groups(TargetGroupArns=[lbs[0]["targetGroupArn"]])["TargetGroups"][0]
+        lb = elb.describe_load_balancers(LoadBalancerArns=tg["LoadBalancerArns"][:1])["LoadBalancers"][0]
+        if lb.get("DNSName", "").lower() != str(alb_dns).lower():
+            return False
+        distribution = self._client("cloudfront", "us-east-1").get_distribution(Id=dist_id)["Distribution"]
+        dist = distribution["DistributionConfig"]
+        host = re.sub(r"^https://", "", str(endpoint)).rstrip("/").lower()
+        names = {a.lower() for a in (dist.get("Aliases", {}).get("Items") or [])}
+        domain = distribution.get("DomainName", "").lower()
+        origins = {o.get("DomainName", "").lower() for o in dist.get("Origins", {}).get("Items", [])}
+        return host in (names | {domain}) and str(alb_dns).lower() in origins
+
+    def read_rollout(self, binding: IntegrationBinding) -> Rollout:
+        ssm, ecs = self._client("ssm", binding.region), self._client("ecs", binding.region)
+        p = ssm.get_parameter(Name=binding.config_parameter_arn)["Parameter"]
+        desired = p.get("Version") if isinstance(p.get("Version"), int) else None
+        cluster = binding.cluster_arn.split("/", 1)[1]
+        svc = ecs.describe_services(cluster=cluster, services=[binding.service_arn])["services"][0]
+        primary = next((d for d in svc.get("deployments", []) if d.get("status") == "PRIMARY"), None)
+        # ponytail: observed is inferred (primary deployment COMPLETED, started after the last
+        # parameter write, all tasks running). A runtime config-hash endpoint would observe it
+        # directly; that arrives with the gateway callback work.
+        observed = None
+        if primary and desired is not None and primary.get("rolloutState") == "COMPLETED" \
+                and primary.get("createdAt") and p.get("LastModifiedDate") and primary["createdAt"] >= p["LastModifiedDate"] \
+                and primary.get("runningCount") == primary.get("desiredCount"):
+            observed = desired
+        return Rollout(desired_revision=desired, observed_revision=observed)
+
+
+class FoundationLangfuseDirectory:
+    """Langfuse host + seed secret from the deployed foundation stack in the same region.
+
+    `project_lookup(endpoint, secret_arn)` asks Langfuse which project the key belongs to
+    (see clients.langfuse.fetch_project_id); the project id is never taken from a guess."""
+
+    def __init__(self, foundation_records: Callable[[], List[Dict[str, Any]]], describe_secret: Callable[[str, str], str],
+                 project_lookup: Callable[[str, str], Optional[str]]):
+        self._records, self._describe, self._project = foundation_records, describe_secret, project_lookup
+
+    def resolve(self, region: str) -> Union[LangfuseRef, str]:
+        try:
+            recs = [r for r in self._records() if str(r.get("status", "")).lower() == "deployed" and r.get("region") == region
+                    and (r.get("outputs") or {}).get("langfuse_host") and (r.get("outputs") or {}).get("langfuse_secret_name")]
+            if not recs:
+                return "langfuse_not_found"
+            if len(recs) > 1:
+                return "langfuse_ambiguous"
+            out = recs[0]["outputs"]
+            host = str(out["langfuse_host"])
+            endpoint = host if host.startswith("https://") else f"https://{host}"
+            arn = self._describe(region, out["langfuse_secret_name"])
+            project = self._project(endpoint.rstrip("/"), arn)
+        except Exception:  # noqa: BLE001
+            return "langfuse_lookup_failed"
+        return LangfuseRef(endpoint=endpoint.rstrip("/"), project_id=project, secret_arn=arn) if project else "langfuse_project_unresolved"

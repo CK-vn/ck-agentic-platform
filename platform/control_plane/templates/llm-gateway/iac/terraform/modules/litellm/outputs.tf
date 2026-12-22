@@ -53,3 +53,18 @@ output "service_name" {
   description = "ECS service name"
   value       = aws_ecs_service.litellm.name
 }
+
+output "cluster_arn" {
+  description = "ECS cluster ARN (exact-scope IAM and registry binding for the CK control plane)"
+  value       = aws_ecs_cluster.litellm.arn
+}
+
+output "service_arn" {
+  description = "ECS service ARN (the service resource id is its ARN)"
+  value       = aws_ecs_service.litellm.id
+}
+
+output "config_parameter_arn" {
+  description = "SSM parameter ARN holding the rendered LiteLLM config.yaml"
+  value       = aws_ssm_parameter.config.arn
+}

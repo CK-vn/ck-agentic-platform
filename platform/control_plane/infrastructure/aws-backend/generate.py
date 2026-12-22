@@ -97,6 +97,13 @@ for node in ast.walk(settings_ast):
 # A small process-level store lives outside Settings.
 r['TableHarnessKillswitch']=retain(resource('DynamoDB::Table',TableName=PREFIX+'-harness-killswitch',BillingMode='PAY_PER_REQUEST',AttributeDefinitions=[{'AttributeName':k,'AttributeType':'S'} for k in ['pk','sk']],KeySchema=[{'AttributeName':'pk','KeyType':'HASH'},{'AttributeName':'sk','KeyType':'RANGE'}],PointInTimeRecoverySpecification={'PointInTimeRecoveryEnabled':True},SSESpecification={'SSEEnabled':True}))
 env_tables['GOVERN_KILLSWITCH_TABLE_NAME']=PREFIX+'-harness-killswitch'
+# Secure integration stores (design spec section 4). They are not Settings fields on purpose: the
+# registry reads the environment variable directly, so this lane stays out of core/config.py.
+for env_key, suffix in [('SECURE_INTEGRATIONS_TABLE_NAME','secure-integrations'),('SECURE_OPERATIONS_TABLE_NAME','secure-operations')]:
+    logical='Table'+''.join(p.title() for p in suffix.split('-'))
+    r[logical]=retain(resource('DynamoDB::Table',TableName=PREFIX+'-'+suffix,BillingMode='PAY_PER_REQUEST',AttributeDefinitions=[{'AttributeName':k,'AttributeType':'S'} for k in ['pk','sk']],KeySchema=[{'AttributeName':'pk','KeyType':'HASH'},{'AttributeName':'sk','KeyType':'RANGE'}],SSESpecification={'SSEEnabled':True},PointInTimeRecoverySpecification={'PointInTimeRecoveryEnabled':True}))
+    table_keys[suffix]=logical
+    env_tables[env_key]=PREFIX+'-'+suffix
 # Reuse the repository's signup and login-audit trigger implementations.
 r['TriggerRole']=resource('IAM::Role',AssumeRolePolicyDocument=trust('lambda.amazonaws.com'),ManagedPolicyArns=['arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole'],Policies=[{'PolicyName':'PoolGroupsAndLoginEvents','PolicyDocument':policy([stmt(['cognito-idp:AdminAddUserToGroup'],sub('arn:${AWS::Partition}:cognito-idp:${AWS::Region}:${AWS::AccountId}:userpool/*')),stmt(['dynamodb:PutItem'],get('TableLoginEvents'))])}])
 triggers={}
@@ -116,6 +123,21 @@ print(f'Generated core stack: {len(r)} resources, {len(table_keys)+1} DynamoDB t
 # Runtime stack is separate so durable data can be provisioned while the image builds.
 params={name:{'Type': 'String'} for name in ['VpcId','PublicSubnets','PrivateSubnets','TaskSecurityGroup','AlbSecurityGroup','LinkSecurityGroup','DatabaseHost','DatabaseSecretArn','SigningSecretArn','ArtifactsBucket','UserPoolId','UserClientId','ImageUri']}
 params['DeploymentStateMachineArn']={'Type':'String','Default':''}
+# Exact-ARN grants for the Secure integration adapters. Empty by default = no grant. Each list is
+# supplied per managed gateway from the registry/inventory; nothing here widens the role to every secret.
+for name, text in [
+    ('SecureGatewaySecretArns','Secrets Manager ARNs (full, with suffix) the integration adapters may read: each managed gateway master key and Langfuse project key secret'),
+    ('SecureConfigParameterArns','SSM parameter ARNs the integration adapters may read to reconcile desired config revision'),
+    ('SecureRolloutParameterArns','SSM parameter ARNs a future approved rollout may write. Leave empty until the rollout lane ships'),
+    ('SecureRolloutServiceArns','ECS service ARNs a future approved rollout may update. Leave empty until the rollout lane ships'),
+]:
+    params[name]={'Type':'CommaDelimitedList','Default':'','Description':text}
+has=lambda n:{'Fn::Not':[{'Fn::Equals':[{'Fn::Join':['',ref(n)]},'']}]}
+conditions={'HasSecureSecrets':has('SecureGatewaySecretArns'),'HasSecureConfigParams':has('SecureConfigParameterArns'),'HasSecureRolloutParams':has('SecureRolloutParameterArns'),'HasSecureRolloutServices':has('SecureRolloutServiceArns')}
+conditions['HasSecureReads']={'Fn::Or':[{'Condition':'HasSecureSecrets'},{'Condition':'HasSecureConfigParams'}]}
+conditions['HasSecureRollout']={'Fn::Or':[{'Condition':'HasSecureRolloutParams'},{'Condition':'HasSecureRolloutServices'}]}
+NO=ref('AWS::NoValue')
+iff=lambda cond,then:{'Fn::If':[cond,then,NO]}
 split=lambda n:{'Fn::Split':[',',ref(n)]}
 r={}
 r['Cluster']=resource('ECS::Cluster',ClusterName=PREFIX,ClusterSettings=[{'Name':'containerInsights','Value':'enabled'}])
@@ -144,6 +166,29 @@ r['TaskRole']['Properties']['Policies'].append({'PolicyName':'InfrastructureDepl
     stmt(['ssm:GetParameter','ssm:PutParameter'], sub('arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/ck-gw/dev/litellm/config.yaml')),
     stmt(['ecs:UpdateService'], sub('arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:service/ck-gw-litellm-*/ck-gw-litellm-*-litellm'))
 ])})
+# Secure integration adapters. Read credentials and config rollout are separate policies. Discovery
+# needs only the tag-inventory chain (tag:GetResources and ecs:Describe* are already granted above).
+r['TaskRole']['Properties']['Policies'].append({'PolicyName':'SecureIntegrationDiscovery','PolicyDocument':policy([
+    stmt(['cloudfront:GetDistribution'], sub('arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/*')),
+    stmt(['elasticloadbalancing:DescribeTargetGroups','elasticloadbalancing:DescribeLoadBalancers'], '*'),
+])})
+# Write-only secret inputs created by the backend (lane B, secure/secrets.py). Fixed namespace and
+# tags on purpose: the backend constant SECRET_NAME_PREFIX is `ck-secure-input/`. Create/tag only
+# with the managed-by tag and the three allowed tag keys; read only secrets carrying that tag.
+# No Put/Update/Delete/Rotate/List/BatchGet: a stored input is immutable. DescribeSecret lets the backend verify a reference's metadata and tags before use.
+INPUT_SECRETS=sub('arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:ck-secure-input/*')
+r['TaskRole']['Properties']['Policies'].append({'PolicyName':'SecureInputSecrets','PolicyDocument':policy([
+    {**stmt(['secretsmanager:CreateSecret','secretsmanager:TagResource'], INPUT_SECRETS),'Condition':{'StringEquals':{'aws:RequestTag/ck-secure:managed-by':'control-plane'},'ForAllValues:StringEquals':{'aws:TagKeys':['ck-secure:kind','ck-secure:managed-by','ck-secure:owner']}}},
+    {**stmt(['secretsmanager:GetSecretValue','secretsmanager:DescribeSecret'], INPUT_SECRETS),'Condition':{'StringEquals':{'aws:ResourceTag/ck-secure:managed-by':'control-plane'}}},
+])})
+r['TaskRole']['Properties']['Policies'].append(iff('HasSecureReads',{'PolicyName':'SecureIntegrationReadAdapters','PolicyDocument':policy([
+    iff('HasSecureSecrets', stmt(['secretsmanager:GetSecretValue','secretsmanager:DescribeSecret'], ref('SecureGatewaySecretArns'))),
+    iff('HasSecureConfigParams', stmt(['ssm:GetParameter'], ref('SecureConfigParameterArns'))),
+])}))
+r['TaskRole']['Properties']['Policies'].append(iff('HasSecureRollout',{'PolicyName':'SecureIntegrationConfigRollout','PolicyDocument':policy([
+    iff('HasSecureRolloutParams', stmt(['ssm:PutParameter'], ref('SecureRolloutParameterArns'))),
+    iff('HasSecureRolloutServices', stmt(['ecs:UpdateService'], ref('SecureRolloutServiceArns'))),
+])}))
 env={**env_tables,'ENVIRONMENT':'production','USE_DEV_AUTH':'false','DEBUG':'false','EXPOSE_FASTAPI_DOCS':'false','AWS_REGION':'us-east-1','AWS_DEFAULT_REGION':'us-east-1','GOVERN_AWS_REGION':'us-east-1','CONTROL_PLANE_TABLE_REGION':'us-east-1','REGION_TIERS_EXPECTED':'control=us-east-1,governed=us-east-1','COGNITO_REGION':'us-east-1','COGNITO_USER_POOL_ID':ref('UserPoolId'),'COGNITO_CLIENT_ID':ref('UserClientId'),'DB_HOST':ref('DatabaseHost'),'CORS_ORIGINS':json.dumps([SITE]),'S3_BUCKET_NAME':ref('ArtifactsBucket'),'PROJECT_ARCHIVES_BUCKET':ref('ArtifactsBucket'),'S3_DELIVERY_BUCKET':ref('ArtifactsBucket'),'ADVPO_BUCKET':ref('ArtifactsBucket'),'SERVICE_APPROVAL_BUCKET':ref('ArtifactsBucket'),'HARNESS_AUDIT_BUCKET':ref('ArtifactsBucket'),'STATE_MACHINE_ARN':ref('DeploymentStateMachineArn'),'CONTROL_PLANE_VPC_ID':''}
 r['Task']=resource('ECS::TaskDefinition',Family=PREFIX,RequiresCompatibilities=['FARGATE'],NetworkMode='awsvpc',Cpu='1024',Memory='3072',ExecutionRoleArn=get('ExecutionRole'),TaskRoleArn=get('TaskRole'),RuntimePlatform={'CpuArchitecture':'X86_64','OperatingSystemFamily':'LINUX'},ContainerDefinitions=[{'Name':'backend','Image':ref('ImageUri'),'Essential':True,'PortMappings':[{'ContainerPort':8000,'Protocol':'tcp'}],'Command':['python','/app/src/deployment_start.py'],'Environment':[{'Name':k,'Value':v} for k,v in env.items()],'Secrets':[{'Name':'DB_USERNAME','ValueFrom':{'Fn::Join':['',[ref('DatabaseSecretArn'),':username::']]}},{'Name':'DB_PASSWORD','ValueFrom':{'Fn::Join':['',[ref('DatabaseSecretArn'),':password::']]}},{'Name':'FSI_APP_SIGNING_SECRET','ValueFrom':ref('SigningSecretArn')}],'LogConfiguration':{'LogDriver':'awslogs','Options':{'awslogs-group':ref('Logs'),'awslogs-region':ref('AWS::Region'),'awslogs-stream-prefix':'backend'}},'HealthCheck':{'Command':['CMD-SHELL','curl -fsS http://localhost:8000/ping || exit 1'],'Interval':30,'Timeout':5,'Retries':3,'StartPeriod':120}}])
 r['Alb']=resource('ElasticLoadBalancingV2::LoadBalancer',Scheme='internal',Subnets=split('PrivateSubnets'),SecurityGroups=[ref('AlbSecurityGroup')],Type='application')
@@ -157,5 +202,5 @@ r['JwtAuthorizer']=resource('ApiGatewayV2::Authorizer',ApiId=ref('HttpApi'),Name
 r['ProtectedApiRoute']=resource('ApiGatewayV2::Route',ApiId=ref('HttpApi'),RouteKey='ANY /api/{proxy+}',AuthorizationType='JWT',AuthorizerId=ref('JwtAuthorizer'),Target={'Fn::Join':['/',['integrations',ref('ApiIntegration')]]})
 r['PublicPingRoute']=resource('ApiGatewayV2::Route',ApiId=ref('HttpApi'),RouteKey='GET /api/v1/ping',AuthorizationType='NONE',Target={'Fn::Join':['/',['integrations',ref('ApiIntegration')]]})
 r['Stage']=resource('ApiGatewayV2::Stage',ApiId=ref('HttpApi'),StageName='$default',AutoDeploy=True,DefaultRouteSettings={'ThrottlingBurstLimit':100,'ThrottlingRateLimit':50})
-write('service.json',{'AWSTemplateFormatVersion':'2010-09-09','Description':'Authenticated CK control-plane backend on ECS Fargate behind HTTPS API Gateway and private ALB','Parameters':params,'Resources':r,'Outputs':{'ApiUrl':output(get('HttpApi','ApiEndpoint')),'ClusterName':output(ref('Cluster')),'ServiceName':output(get('Service','Name')),'TaskRoleArn':output(get('TaskRole'))}})
+write('service.json',{'AWSTemplateFormatVersion':'2010-09-09','Description':'Authenticated CK control-plane backend on ECS Fargate behind HTTPS API Gateway and private ALB','Parameters':params,'Conditions':conditions,'Resources':r,'Outputs':{'ApiUrl':output(get('HttpApi','ApiEndpoint')),'ClusterName':output(ref('Cluster')),'ServiceName':output(get('Service','Name')),'TaskRoleArn':output(get('TaskRole'))}})
 print(f'Generated runtime stack: {len(r)} resources.')
