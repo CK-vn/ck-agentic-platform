@@ -903,6 +903,12 @@ def get_deploy_intent_for_resume(
         raise not_found
     except commands.CommandError as e:
         raise HTTPException(status_code=e.status_code, detail=e.to_detail(), headers=no_store)
+    # A legacy row whose identities cannot be compared safely is refused BEFORE the owner
+    # comparison (which could otherwise match a case-folded subject). Code + message only.
+    try:
+        commands.require_comparable_identity(row)
+    except commands.RequiresNewApproval as e:
+        raise HTTPException(status_code=409, detail={"code": e.code, "message": e.message}, headers=no_store)
     if commands.normalize_principal(row.get("requested_by")) != commands.normalize_principal(actor.principal):
         raise not_found
     payload = commands.payload_of(row)

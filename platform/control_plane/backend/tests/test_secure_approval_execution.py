@@ -731,3 +731,24 @@ def test_resume_get_refuses_non_create_intents(env):
     rid = next(iter(env.gate.table.rows))
     r = _deploy_client().get(f"/deployments/intents/{rid}", headers={"x-test-principal": REQUESTER})
     assert r.status_code == 404
+
+
+def test_resume_get_refuses_legacy_opaque_rows_without_metadata(env):
+    from datetime import datetime, timedelta, timezone
+
+    sub = "AbC-subject-0001"
+    rid = "legacy-resume-1"
+    env.gate.table.rows[rid] = {
+        "request_id": rid, "resource_kind": "application", "resource_id": "agent-x", "action": "deploy",
+        "status": "approved", "decisions": [], "requested_by": sub.lower(), "required_role": "ADMIN",
+        "quorum": 1, "expires_at": (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat(), "version": 1,
+        "command_action": "application:deploy", "command_revision": "rev-1", "idempotency_key": "idem-legacy-r",
+        "execution_state": "none", "command_payload": '{"op": "create", "request": {"template_id": "agent-x"}}',
+    }
+    writes = env.gate.table.writes
+    r = _deploy_client().get(f"/deployments/intents/{rid}", headers={"x-test-principal": sub})
+    assert r.status_code == 409
+    assert r.headers.get("cache-control") == "no-store"
+    assert r.json()["detail"] == {"code": "requires_new_approval", "message": r.json()["detail"]["message"]}
+    assert "idem-legacy-r" not in r.text and "agent-x" not in r.text
+    assert env.gate.table.writes == writes

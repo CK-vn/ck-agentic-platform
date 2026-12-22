@@ -8,7 +8,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { InternalAxiosRequestConfig } from 'axios';
 
 import client, {
-  ApprovalPendingError,
   deploymentsApi,
   deployErrorMessage,
   newIdempotencyKey,
@@ -86,10 +85,9 @@ describe('client: 202 is an approval outcome, not a Deployment', () => {
     expect(seen.map((c) => c.headers['Idempotency-Key'])).toEqual(['ui-key-d', 'ui-key-r']);
   });
 
-  it('INTERIM legacy create never resolves a 202 as a Deployment', async () => {
-    respond(202, PENDING);
-    await expect(deploymentsApi.create(REQ)).rejects.toBeInstanceOf(ApprovalPendingError);
-    await expect(deploymentsApi.destroyDeployment('d-1')).rejects.toBeInstanceOf(ApprovalPendingError);
+  it('the untyped create/destroy/redeploy calls are gone: every caller handles DeployOutcome', () => {
+    const api = deploymentsApi as Record<string, unknown>;
+    for (const legacy of ['create', 'destroyDeployment', 'redeployDeployment']) expect(api[legacy]).toBeUndefined();
   });
 
   it('resume GET is the read-only intents endpoint', async () => {

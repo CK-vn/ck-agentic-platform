@@ -314,18 +314,6 @@ export type DeployOutcome =
   | { kind: 'done'; deployment: Deployment }
   | { kind: 'pending_approval'; pending: DeployApprovalPending };
 
-/** INTERIM compatibility for callers still on `create/destroyDeployment/redeployDeployment`:
- *  a 202 must never resolve as a Deployment (no false "success", no /deployments/undefined).
- *  New code uses `submit*` and renders `ApprovalPendingNotice` instead. */
-export class ApprovalPendingError extends Error {
-  readonly pending: DeployApprovalPending;
-  constructor(pending: DeployApprovalPending) {
-    super(pending.message || 'Approval required before this operation runs.');
-    this.pending = pending;
-    this.name = 'ApprovalPendingError';
-  }
-}
-
 /** What the REQUESTER sees to resume a gated create (GET /deployments/intents/{id}). */
 export interface DeployResumeInfo {
   approval_request_id: string;
@@ -375,11 +363,6 @@ function deployOutcome(response: { status: number; data: unknown }): DeployOutco
   return { kind: 'done', deployment: response.data as Deployment };
 }
 
-function legacyDeployment(outcome: DeployOutcome): Deployment {
-  if (outcome.kind === 'pending_approval') throw new ApprovalPendingError(outcome.pending);
-  return outcome.deployment;
-}
-
 const idemHeaders = (key: string) => ({ headers: { 'Idempotency-Key': key } });
 
 /** Gated create. Same `idempotencyKey` for the original submit and its resubmission. */
@@ -417,18 +400,12 @@ export const deploymentsApi = {
     return response.data;
   },
 
-  /** @deprecated interim: throws ApprovalPendingError on 202. Use `submit`. */
-  create: async (data: DeploymentCreate): Promise<Deployment> =>
-    legacyDeployment(await submitCreate(data, newIdempotencyKey())),
 
   getDeploymentStatus: async (id: string): Promise<DeploymentStatusResponse> => {
     const response = await client.get<DeploymentStatusResponse>(`/api/v1/deployments/${id}/status`);
     return response.data;
   },
 
-  /** @deprecated interim: throws ApprovalPendingError on 202. Use `submitDestroy`. */
-  destroyDeployment: async (id: string): Promise<Deployment> =>
-    legacyDeployment(await submitDestroy(id, newIdempotencyKey())),
 
   provisionGateway: async (id: string): Promise<{ status: string; gateway_id?: string; gateway_url?: string; gateway_name?: string }> => {
     const response = await client.post(`/api/v1/deployments/${id}/provision-gateway`);
@@ -449,9 +426,6 @@ export const deploymentsApi = {
     return response.data;
   },
 
-  /** @deprecated interim: throws ApprovalPendingError on 202. Use `submitRedeploy`. */
-  redeployDeployment: async (id: string): Promise<Deployment> =>
-    legacyDeployment(await submitRedeploy(id, newIdempotencyKey())),
 
   getDeploymentLogs: async (
     id: string,

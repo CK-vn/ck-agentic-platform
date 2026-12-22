@@ -146,7 +146,7 @@ const sentBody = () => {
 
 describe('the deploy POST body is sparse in the scope anchor', () => {
   it('OMITS scope_use_case_id entirely when no use case was chosen', async () => {
-    await deploymentsApi.create(deploymentCreatePayload(FORM, ''));
+    await deploymentsApi.submit(deploymentCreatePayload(FORM, ''), 'ui-test-key-0001');
     const body = sentBody();
     // THE CENTRAL PROPERTY. `Object.keys(...)` with `not.toContain` THROWS on an absent
     // key rather than passing vacuously, unlike `not.toBe(undefined)`. The key must be
@@ -158,27 +158,27 @@ describe('the deploy POST body is sparse in the scope anchor', () => {
   });
 
   it('CARRIES scope_use_case_id when a use case was chosen', async () => {
-    await deploymentsApi.create(deploymentCreatePayload(FORM, UC));
+    await deploymentsApi.submit(deploymentCreatePayload(FORM, UC), 'ui-test-key-0001');
     expect(sentBody()).toEqual({ ...FORM, scope_use_case_id: UC });
     expect(sentBody().scope_use_case_id).toBe(UC);
   });
 
   it.each(['', '   ', '\t', '\n'])('omits the key for the blank value %j', async (blank) => {
-    await deploymentsApi.create(deploymentCreatePayload(FORM, blank));
+    await deploymentsApi.submit(deploymentCreatePayload(FORM, blank), 'ui-test-key-0001');
     const body = sentBody();
     expect(Object.keys(body)).not.toContain('scope_use_case_id');
     expect(body).toEqual(FORM);
   });
 
   it('never sends a null, and never sends the key at all, when unattributed', async () => {
-    await deploymentsApi.create(deploymentCreatePayload(FORM, ''));
+    await deploymentsApi.submit(deploymentCreatePayload(FORM, ''), 'ui-test-key-0001');
     const wire = JSON.stringify(sentBody());
     expect(wire).not.toContain('scope_use_case_id');
     expect(wire).not.toContain('null');
   });
 
   it('trims the chosen id rather than sending surrounding whitespace', async () => {
-    await deploymentsApi.create(deploymentCreatePayload(FORM, `  ${UC}  `));
+    await deploymentsApi.submit(deploymentCreatePayload(FORM, `  ${UC}  `), 'ui-test-key-0001');
     expect(sentBody().scope_use_case_id).toBe(UC);
   });
 
@@ -190,7 +190,7 @@ describe('the deploy POST body is sparse in the scope anchor', () => {
   });
 
   it('posts to the existing deployments endpoint — no new endpoint was added', async () => {
-    await deploymentsApi.create(deploymentCreatePayload(FORM, UC));
+    await deploymentsApi.submit(deploymentCreatePayload(FORM, UC), 'ui-test-key-0001');
     expect(posts[posts.length - 1][0]).toBe('/api/v1/deployments');
   });
 });
