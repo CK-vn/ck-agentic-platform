@@ -48,3 +48,7 @@ State column: **real** = existing backend read/write, unchanged. **not_configure
 ## Not changed on purpose
 
 `GuardrailLivePreview`, `GuardrailUseCaseMapping`, `GuardrailObservability`, `PolicyBuilder`, `PolicyTemplateList` are not imported by any route (static or API-backed). `GuardrailSelector` is used by `AppDeployCreate` (outside this lane).
+
+## Temporary P0 assertions
+
+The closure guard in `src/tests/secure-production-sources.test.ts` forbids identifiers such as `groundingScore`, `relevanceScore`, `isHallucination`, `falsePositives`, `truePositives`, `falseNegatives`, `precision` and `f1` in mounted Secure files. This is a P0-only stopgap that keeps invented assessment output out while no source exists. It must not block real metrics permanently. When F/H implement actual evaluation, they replace it with behavioral checks that such figures render only from a `SourceResult` with provenance (`isMeasured`, source, window) and real ground truth, and that unavailable/not_configured states show none.

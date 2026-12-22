@@ -299,6 +299,8 @@ describe('active import closure of /secure/guardrails* and /secure/policy*', () 
       if (/setInterval\s*\(/.test(code)) offenders.push(`${f}: setInterval`);
       if (/\bMOCK_[A-Z_]+/.test(code)) offenders.push(`${f}: MOCK_ fixture`);
       if (/new Promise\([^)]*setTimeout/.test(code)) offenders.push(`${f}: simulated latency`);
+      // P0-TEMPORARY: F/H must replace this identifier ban with provenance/ground-truth behavioral checks
+      // once real evaluation exists (see the route ledger). It must not block real metrics permanently.
       // Assessment outputs that need ground truth: no scored examples, hallucination labels or derived precision/F1.
       for (const id of ['groundingScore', 'relevanceScore', 'isHallucination', 'falsePositives', 'truePositives', 'falseNegatives', 'EXAMPLE_OUTPUTS', 'precision', 'f1']) {
         if (new RegExp(`\\b${id}\\b`).test(code)) offenders.push(`${f}: ${id}`);
