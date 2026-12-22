@@ -316,6 +316,28 @@ def test_botocore_does_not_enforce_max_so_the_cap_is_load_bearing():
         )
 
 
+def _stub_current_draft(stub, svc, template, params):
+    """The live DRAFT the update now reads first (UpdateGuardrail is a full replacement, so
+    the request is built from GetGuardrail plus the template). Here the DRAFT already holds
+    exactly what the template builds, so the resent request equals `params`."""
+    from secure_guardrail_fakes import config_to_output
+
+    body = {k: v for k, v in params.items() if k != "guardrailIdentifier"}
+    stub.add_response(
+        "get_guardrail",
+        {
+            **config_to_output(body),
+            "guardrailId": template.guardrail_id,
+            "guardrailArn": _arn(template.guardrail_id),
+            "version": "DRAFT",
+            "status": "READY",
+            "createdAt": _WHEN,
+            "updatedAt": _WHEN,
+        },
+        {"guardrailIdentifier": template.guardrail_id, "guardrailVersion": "DRAFT"},
+    )
+
+
 # --- the update call ------------------------------------------------------------------
 
 
@@ -327,6 +349,7 @@ def test_update_resends_name_and_validates_against_the_real_model():
     params["guardrailIdentifier"] = template.guardrail_id
 
     stub = Stubber(svc.bedrock_client)
+    _stub_current_draft(stub, svc, template, params)
     stub.add_response(
         "update_guardrail",
         {
@@ -374,6 +397,7 @@ def test_update_template_no_longer_silently_records_a_failure(initial_status):
     params = svc._build_bedrock_params(template)
     params["guardrailIdentifier"] = template.guardrail_id
     stub = Stubber(svc.bedrock_client)
+    _stub_current_draft(stub, svc, template, params)
     stub.add_response(
         "update_guardrail",
         {

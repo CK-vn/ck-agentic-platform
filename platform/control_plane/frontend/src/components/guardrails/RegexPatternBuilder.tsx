@@ -1,5 +1,9 @@
 /**
- * RegexPatternBuilder — Build and test custom regex patterns for sensitive info detection
+ * RegexPatternBuilder: draft and check regex patterns for sensitive information.
+ *
+ * LOCAL ONLY, on purpose. Checks run in this browser with JavaScript RegExp. They are not
+ * a Bedrock evaluation, Bedrock's regex engine may differ, and no request leaves the page.
+ * To see what a guardrail really does with a pattern, save it and use the case tests.
  */
 
 import { useState, useMemo } from 'react';
@@ -140,6 +144,9 @@ export default function RegexPatternBuilder({ patterns: initialPatterns, onPatte
         <div>
           <h2 className="text-lg font-semibold text-slate-900">Regex Pattern Builder</h2>
           <p className="text-sm text-slate-500 mt-1">Create custom patterns to detect sensitive information</p>
+          <p data-testid="local-regex-notice" className="text-xs text-amber-800 mt-1">
+            Local check only: patterns run in your browser with JavaScript RegExp, not in Bedrock, whose regex engine may differ. Nothing is sent anywhere.
+          </p>
         </div>
         {onClose && (
           <button onClick={onClose} className="p-2 hover:bg-slate-100 rounded-lg">

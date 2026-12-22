@@ -1,8 +1,12 @@
 """Guardrail template CRUD API routes"""
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
-from typing import Optional, List
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field
+from typing import Any, Dict, Literal, Optional, List
+import hashlib
 import logging
+import re
 
 from models.guardrail import (
     GuardrailTemplate,
@@ -13,6 +17,8 @@ from models.guardrail import (
     GuardrailMetrics,
 )
 from services.guardrail_service import GuardrailService
+from services.guardrail_tools_service import GuardrailToolsService, ToolError, MAX_CASES
+from secure import commands, guardrail_tools as gt
 from core.aws_paging import paginate_bounded
 from core.config import settings
 from core.security_utils import mask_account_id, mask_arn_in_text
@@ -477,3 +483,464 @@ def get_guardrail_metrics(template_id: str, hours: int = Query(default=24, ge=1,
         raise HTTPException(status_code=400, detail="Guardrail has no Bedrock resource (still in draft)")
 
     return svc.get_metrics(template.guardrail_id, hours=hours)
+
+
+# ═══════════════════════════ Secure T08: authoring tools on real resources ═══════════════════════════
+#
+# Reads (VIEWER): versions, one version's snapshot, compare, export. Every one is a real
+# GetGuardrail/ListGuardrails; a failed read is `state: unavailable`, never an empty list.
+# Dry run (VIEWER): POST /import/validate writes nothing, ever.
+# Writes (OPERATOR + approval gate): import apply, Automated Reasoning create/build. They go
+# through `secure.commands`: server-side policy verdict, durable intent, votes, then ONE
+# executor run bound to the revision that was approved.
+# Tests (OPERATOR): ApplyGuardrail on a saved version, or on a temporary guardrail that is
+# ledgered first and always deleted. Regex drafting stays in the browser, by design.
+
+
+def _tools() -> GuardrailToolsService:
+    return GuardrailToolsService(get_service())
+
+
+def _mask_tree(obj: Any) -> Any:
+    """Mask account ids in every string of a DISPLAY payload (snapshots, diffs, dry runs).
+
+    The export file is the one exception: it is the input of an import, so it keeps the real
+    references (KMS key, Automated Reasoning policy ARNs), which is why it needs OPERATOR."""
+    if isinstance(obj, str):
+        return mask_account_id(obj)
+    if isinstance(obj, list):
+        return [_mask_tree(v) for v in obj]
+    if isinstance(obj, dict):
+        return {k: _mask_tree(v) for k, v in obj.items()}
+    return obj
+
+
+def _tool_http(e: ToolError) -> HTTPException:
+    return HTTPException(status_code=e.status, detail=e.detail())
+
+
+def _gate_http(e: "commands.CommandError") -> HTTPException:
+    return HTTPException(status_code=e.status_code, detail=e.to_detail())
+
+
+def _tracked(svc: GuardrailService, template_id: str):
+    template = svc.get_template(template_id)
+    if not template:
+        unreadable = _store_unreadable_detail(svc)
+        if unreadable:
+            raise HTTPException(status_code=503, detail=unreadable)
+        raise HTTPException(status_code=404, detail="Guardrail template not found")
+    if not template.guardrail_id:
+        raise HTTPException(status_code=400, detail="Guardrail has no Bedrock resource (still in draft)")
+    return template
+
+
+@router.get("/{template_id}/versions")
+def list_guardrail_versions(template_id: str, _=Depends(require_role(Role.VIEWER))):
+    """Versions of the guardrail as AWS lists them (DRAFT plus every published number)."""
+    return _tools().versions_result(_tracked(get_service(), template_id))
+
+
+@router.get("/{template_id}/versions/{version}")
+def get_guardrail_version(template_id: str, version: str, _=Depends(require_role(Role.VIEWER))):
+    """The configuration of one version, read from AWS."""
+    try:
+        tools = _tools()
+        tools.check_version(version)
+        return _mask_tree(tools.snapshot_result(_tracked(get_service(), template_id), version))
+    except ToolError as e:
+        raise _tool_http(e)
+
+
+@router.get("/{template_id}/versions/{version}/export")
+def export_guardrail_version(template_id: str, version: str, _=Depends(require_role(Role.OPERATOR))):
+    """Download the selected id and version as a portable file (`ck.guardrail.export/v1`).
+
+    OPERATOR, not VIEWER: the file carries the real KMS and policy references (account ids
+    included) because import needs them. Snapshots and diffs shown to a VIEWER are masked."""
+    tools = _tools()
+    try:
+        tools.check_version(version)
+        template = _tracked(get_service(), template_id)
+        envelope = tools.export(template, version)
+    except ToolError as e:
+        raise _tool_http(e)
+    except Exception as e:  # noqa: BLE001 - a failed read is an error, not an empty file
+        if isinstance(e, HTTPException):
+            raise
+        raise HTTPException(status_code=502, detail={"code": "read_failed", "message": "the guardrail could not be read from AWS"})
+    filename = f"guardrail-{template.guardrail_id}-v{version}.json"
+    return JSONResponse(content=envelope, headers={"Content-Disposition": f'attachment; filename="{filename}"'})
+
+
+@router.get("/{template_id}/compare")
+def compare_guardrail_versions(
+    template_id: str,
+    left: str = Query(..., description="DRAFT or a published version number"),
+    right: str = Query(..., description="DRAFT or a published version number"),
+    _=Depends(require_role(Role.VIEWER)),
+):
+    """Semantic difference between two REAL snapshots (two GetGuardrail calls)."""
+    try:
+        tools = _tools()
+        tools.check_version(left)
+        tools.check_version(right)
+        return _mask_tree(tools.compare_result(_tracked(get_service(), template_id), left, right))
+    except ToolError as e:
+        raise _tool_http(e)
+
+
+@router.post("/{template_id}/sync-from-aws", response_model=GuardrailTemplate)
+def sync_guardrail_from_aws(template_id: str, _=Depends(require_role(Role.OPERATOR))):
+    """Refresh the template row from the live DRAFT. Reads AWS, writes only the control-plane row."""
+    svc = get_service()
+    _tracked(svc, template_id)
+    try:
+        template = svc.sync_template_from_aws(template_id)
+    except Exception as e:  # noqa: BLE001
+        logger.error("sync-from-aws failed: %s", type(e).__name__)
+        raise HTTPException(status_code=502, detail={"code": "read_failed", "message": "the guardrail could not be read from AWS"})
+    return _mask_egress(template)
+
+
+# --- import ---
+
+class ImportRequest(BaseModel):
+    envelope: Dict[str, Any]
+    mode: Literal["create", "replace"]
+    name: Optional[str] = Field(default=None, max_length=50, description="create: name of the new guardrail")
+    template_id: Optional[str] = Field(default=None, description="replace: the tracked guardrail to overwrite")
+
+
+def _plan(req: ImportRequest):
+    svc = get_service()
+    template = _tracked(svc, req.template_id) if (req.mode == "replace" and req.template_id) else None
+    return _tools().plan_import(req.envelope, req.mode, req.name, template)
+
+
+@router.post("/import/validate")
+def validate_guardrail_import(req: ImportRequest, _=Depends(require_role(Role.OPERATOR))):
+    """Dry run: validate against the AWS service model and show what a replace would change.
+    Writes nothing. OPERATOR because it is a POST (the RBAC write census treats every
+    mutating verb at VIEWER as an ungated write) and because it is the first step of an import."""
+    report, _config = _plan(req)
+    return _mask_tree(report)
+
+
+_PENDING = "pending"
+
+
+def _pending_response(intent: "commands.CommandIntent") -> JSONResponse:
+    return JSONResponse(status_code=202, content={
+        "approval_request_id": intent.intent_id, "status": _PENDING, "action": intent.action,
+        "required_role": intent.required_role, "quorum": intent.quorum, "expires_at": intent.expires_at,
+        "message": "Waiting for approval. Nothing has been changed in AWS.",
+    })
+
+
+def _run_intent(intent: "commands.CommandIntent", transient: Optional[Dict[str, Any]] = None) -> JSONResponse:
+    """Pending -> 202. Approved and unexecuted -> run once. Already succeeded -> replay."""
+    if intent.status == commands.PENDING:
+        return _pending_response(intent)
+    if intent.status == commands.APPROVED and intent.execution_state == commands.EXEC_NONE:
+        try:
+            result = commands.dispatch(intent.intent_id, transient=transient)
+        except commands.CommandError as e:
+            raise _gate_http(e)
+        except commands.DefinitiveFailure as e:
+            raise HTTPException(status_code=e.status_code, detail={"code": "execution_failed", "message": str(e)})
+        return JSONResponse(status_code=200, content={"approval_request_id": intent.intent_id, "result": result})
+    if intent.execution_state == commands.EXEC_SUCCEEDED:
+        return JSONResponse(status_code=200, content={
+            "approval_request_id": intent.intent_id, "result": dict(intent.row.get("execution_result") or {}), "replayed": True})
+    raise HTTPException(status_code=409, detail={
+        "code": "intent_not_executable", "approval_request_id": intent.intent_id,
+        "message": f"approval request is {intent.status} with execution {intent.execution_state}"})
+
+
+def _idem(key: Optional[str]) -> str:
+    key = (key or "").strip()
+    if not key:
+        raise HTTPException(status_code=400, detail={"code": "idempotency_key_required",
+                                                      "message": "send an Idempotency-Key header (8-128 chars of A-Z a-z 0-9 . _ : -)"})
+    return key
+
+
+def _prepare(request: Request, role, action: str, target: str, revision: str, key: str, payload: Dict[str, Any],
+             label: str, justification: str) -> "commands.CommandIntent":
+    try:
+        return commands.prepare_command(
+            commands.actor_from_request(request, role), action, target, revision, key,
+            payload=payload, label=label, justification=justification,
+        )
+    except commands.CommandError as e:
+        raise _gate_http(e)
+
+
+_ACT_REGISTER = "guardrail:register"
+_ACT_UPDATE = "guardrail:update"
+
+
+@router.post("/import/apply")
+def apply_guardrail_import(
+    req: ImportRequest,
+    request: Request,
+    idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
+    role=Depends(require_role(Role.OPERATOR)),
+):
+    """Persist a validated import as a real guardrail, behind the approval gate.
+
+    400 for an invalid import (nothing is recorded). Otherwise 202 until approved; when
+    approved the executor runs once, bound to the revision approved: for `replace` that is
+    the exact current DRAFT, so an edit made after approval fails the run rather than being
+    overwritten. The result is a DRAFT; publishing a numbered version is a separate act.
+    """
+    key = _idem(idempotency_key)
+    report, config = _plan(req)
+    if not report["valid"] or config is None:
+        raise HTTPException(status_code=400, detail={"code": "invalid_import", "errors": report["errors"]})
+    digest = report["config_digest"]
+    if req.mode == "create":
+        payload = {"op": "import_create", "config": config, "config_digest": digest}
+        intent = _prepare(request, role, _ACT_REGISTER, f"new:{config['name']}",
+                          commands.revision_of({"op": "import_create", "config_digest": digest}), key, payload,
+                          label=f"Import guardrail {config['name']}", justification="Import a guardrail configuration")
+    else:
+        tgt = report["target"]
+        payload = {"op": "import_replace", "config": config, "config_digest": digest,
+                   "guardrail_id": tgt["guardrail_id"], "template_id": tgt["template_id"],
+                   "expected_draft_digest": tgt["draft_digest"]}
+        rev = commands.revision_of({"op": "import_replace", "guardrail_id": tgt["guardrail_id"],
+                                    "draft_digest": tgt["draft_digest"], "config_digest": digest})
+        intent = _prepare(request, role, _ACT_UPDATE, tgt["guardrail_id"], rev, key, payload,
+                          label=f"Replace guardrail {tgt['guardrail_id']} from import",
+                          justification="Overwrite the DRAFT with an imported configuration")
+    return _run_intent(intent)
+
+
+# --- Automated Reasoning ---
+
+_AR_NAME = re.compile(r"^[0-9a-zA-Z_ -]{1,256}$")
+_AR_ARN = re.compile(r"^arn:aws(-[^:]+)?:bedrock:[a-z0-9-]{1,20}:[0-9]{12}:automated-reasoning-policy/[a-z0-9]{12}(:[1-9][0-9]{0,11})?$")
+_AR_BUILD_ID = re.compile(r"^[a-f0-9]{8}-?[a-f0-9]{4}-?4[a-f0-9]{3}-?[89ab][a-f0-9]{3}-?[a-f0-9]{12}$")
+_AR_DOC_MAX = 5_000_000
+
+
+class ArPolicyRequest(BaseModel):
+    name: str = Field(..., min_length=1, max_length=256)
+    description: Optional[str] = Field(default=None, max_length=1024)
+
+
+class ArBuildRequest(BaseModel):
+    policy_arn: str
+    document_text: str = Field(..., min_length=1)
+    document_name: str = Field(..., min_length=1, max_length=256)
+
+
+@router.get("/automated-reasoning/capability")
+def automated_reasoning_capability(_=Depends(require_role(Role.VIEWER))):
+    """Can this account and region use Automated Reasoning? One real read, no write.
+
+    `data.capability.state` is available, permission_denied or unsupported with a reason
+    code. A probe that could not complete is `state: unavailable`, not `unsupported`."""
+    return _tools().ar_capability()
+
+
+def _require_ar(tools: GuardrailToolsService) -> None:
+    blocked = tools.ar_available()
+    if blocked:
+        raise HTTPException(status_code=409, detail={
+            "code": "capability_blocked", "capability": blocked,
+            "message": "Automated Reasoning is not usable here (see GET /guardrails/automated-reasoning/capability)."})
+
+
+@router.post("/automated-reasoning/policies")
+def create_automated_reasoning_policy(
+    req: ArPolicyRequest, request: Request,
+    idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
+    role=Depends(require_role(Role.OPERATOR)),
+):
+    """Create an (empty) Automated Reasoning policy. Gated; AWS decides what happens next
+    (see the build endpoints). 409 `capability_blocked` before any approval when the
+    account/region/permission cannot do it."""
+    key = _idem(idempotency_key)
+    if not _AR_NAME.match(req.name):
+        raise HTTPException(status_code=400, detail="name may only contain letters, digits, space, '-' and '_'")
+    _require_ar(_tools())
+    payload = {"op": "ar_create", "name": req.name, "description": req.description}
+    intent = _prepare(request, role, _ACT_REGISTER, f"ar-policy:{req.name}", commands.revision_of(payload), key, payload,
+                      label=f"Create Automated Reasoning policy {req.name}", justification="Create an Automated Reasoning policy")
+    return _run_intent(intent)
+
+
+@router.post("/automated-reasoning/builds")
+def start_automated_reasoning_build(
+    req: ArBuildRequest, request: Request,
+    idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
+    role=Depends(require_role(Role.OPERATOR)),
+):
+    """Start an INGEST_CONTENT build workflow from a text document. Gated.
+
+    The document is write-only input: the approval records its SHA-256 and name, not its
+    text. After approval the requester resubmits the same request with the same
+    Idempotency-Key and the run proceeds only if the text hashes to what was approved."""
+    key = _idem(idempotency_key)
+    if not _AR_ARN.match(req.policy_arn):
+        raise HTTPException(status_code=400, detail="policy_arn is not an Automated Reasoning policy ARN")
+    raw = req.document_text.encode()
+    if len(raw) > _AR_DOC_MAX:
+        raise HTTPException(status_code=400, detail=f"document_text is larger than {_AR_DOC_MAX} bytes")
+    _require_ar(_tools())
+    digest = hashlib.sha256(raw).hexdigest()
+    payload = {"op": "ar_build", "policy_arn": req.policy_arn, "document_sha256": digest,
+               "document_name": req.document_name, "write_only_fields": ["document_text"]}
+    intent = _prepare(request, role, _ACT_UPDATE, req.policy_arn, commands.revision_of(
+        {k: v for k, v in payload.items() if k != "write_only_fields"}), key, payload,
+        label=f"Build Automated Reasoning policy from {req.document_name}",
+        justification="Start an Automated Reasoning ingest build")
+    return _run_intent(intent, transient={"document_text": req.document_text})
+
+
+@router.get("/automated-reasoning/builds/{build_id}")
+def get_automated_reasoning_build(build_id: str, policy_arn: str = Query(...), _=Depends(require_role(Role.VIEWER))):
+    """Status of a build workflow exactly as AWS reports it."""
+    if not _AR_ARN.match(policy_arn) or not _AR_BUILD_ID.match(build_id):
+        raise HTTPException(status_code=400, detail="policy_arn or build id is malformed")
+    try:
+        return _tools().ar_build_status(policy_arn, build_id)
+    except ToolError as e:
+        raise _tool_http(e)
+
+
+# --- topic / grounding tests ---
+
+class EvalCase(BaseModel):
+    id: str = Field(..., min_length=1, max_length=64)
+    text: str = Field(..., min_length=1, max_length=5000, description="topics: the user input. grounding: the response to check")
+    source: Optional[str] = Field(default=None, max_length=5000, description="grounding: the reference the response must be grounded in")
+    query: Optional[str] = Field(default=None, max_length=1000, description="grounding: the user question")
+    expected: Optional[Literal["blocked", "allowed"]] = None
+
+
+class EvalTarget(BaseModel):
+    template_id: str
+    version: str
+
+
+class EvalLabels(BaseModel):
+    origin: str
+    dataset_id: str = Field(..., min_length=1, max_length=128)
+    dataset_version: str = Field(..., min_length=1, max_length=64)
+
+
+class EvalRequest(BaseModel):
+    kind: Literal["topics", "grounding"]
+    target: Optional[EvalTarget] = None
+    draft: Optional[GuardrailTemplateCreate] = None
+    cases: List[EvalCase] = Field(..., min_length=1, max_length=MAX_CASES)
+    labels: Optional[EvalLabels] = None
+
+
+_LABEL_ORIGINS = {"human_annotated", "dataset"}
+
+
+@router.post("/tools/evaluate-cases")
+def evaluate_guardrail_cases(req: EvalRequest, request: Request, role=Depends(require_role(Role.OPERATOR))):
+    """Run cases through Bedrock ApplyGuardrail on a saved version, or on a temporary
+    guardrail built from an unsaved draft (ledgered, always deleted).
+
+    Precision and recall are returned ONLY when every case is labeled and `labels` names a
+    human-annotated or stored dataset. Otherwise `metrics` is null and `metrics_reason` says
+    why. A model judge is not ground truth and is refused."""
+    if (req.target is None) == (req.draft is None):
+        raise HTTPException(status_code=400, detail="send exactly one of target (a saved guardrail) or draft")
+    if req.labels and req.labels.origin not in _LABEL_ORIGINS:
+        raise HTTPException(status_code=400, detail=f"labels.origin must be one of {sorted(_LABEL_ORIGINS)}; a model judge is not ground truth")
+    if len({c.id for c in req.cases}) != len(req.cases):
+        raise HTTPException(status_code=400, detail="case ids must be unique")
+    if req.kind == "grounding":
+        bad = [c.id for c in req.cases if not (c.source and c.query)]
+        if bad:
+            raise HTTPException(status_code=400, detail=f"grounding cases need source and query: {', '.join(bad[:5])}")
+    tools = _tools()
+    saved = draft = None
+    if req.target is not None:
+        try:
+            tools.check_version(req.target.version)
+        except ToolError as e:
+            raise _tool_http(e)
+        template = _tracked(get_service(), req.target.template_id)
+        saved = {"guardrail_id": template.guardrail_id, "version": req.target.version}
+    else:
+        draft = req.draft
+        _validate_draft_for(draft, req.kind)
+    try:
+        return tools.evaluate(
+            kind=req.kind, cases=[c.model_dump() for c in req.cases],
+            labels=req.labels.model_dump() if req.labels else None, saved=saved, draft=draft,
+            actor=audit_actor(request, None),
+        )
+    except ToolError as e:
+        raise _tool_http(e)
+
+
+def _validate_draft_for(draft: GuardrailTemplateCreate, kind: str) -> None:
+    if kind == "topics" and not draft.denied_topics:
+        raise HTTPException(status_code=400, detail="a topics test needs at least one denied topic in the draft")
+    if kind == "grounding" and not (draft.contextual_grounding and draft.contextual_grounding.enabled):
+        raise HTTPException(status_code=400, detail="a grounding test needs contextual grounding enabled in the draft")
+    for t in draft.denied_topics:
+        if not (t.definition and t.definition.strip()):
+            raise HTTPException(status_code=400, detail=f"Denied topic '{t.name}' needs a definition")
+
+
+@router.post("/temp-drafts/reconcile")
+def reconcile_temp_drafts(_=Depends(require_role(Role.OPERATOR))):
+    """Delete temporary test guardrails left behind (failed delete, TTL passed, unknown create).
+    Idempotent. Touches only guardrails recorded in the ledger or named `ck-tmp-*`."""
+    return _tools().reconcile_temp_drafts()
+
+
+# --- gated executors (run by secure.commands.dispatch, only after approval and claim) ---
+
+def _revision_register(payload: Dict[str, Any]) -> str:
+    if payload.get("op") == "import_create":
+        return commands.revision_of({"op": "import_create", "config_digest": payload["config_digest"]})
+    if payload.get("op") == "ar_create":
+        return commands.revision_of({"op": "ar_create", "name": payload["name"], "description": payload.get("description")})
+    raise commands.InvalidRequest("unknown guardrail registration operation")
+
+
+def _revision_update(payload: Dict[str, Any]) -> str:
+    if payload.get("op") == "import_replace":
+        live = _tools().live_draft_digest(payload["guardrail_id"])
+        return commands.revision_of({"op": "import_replace", "guardrail_id": payload["guardrail_id"],
+                                     "draft_digest": live, "config_digest": payload["config_digest"]})
+    if payload.get("op") == "ar_build":
+        return commands.revision_of({k: v for k, v in payload.items() if k != "write_only_fields"})
+    raise commands.InvalidRequest("unknown guardrail update operation")
+
+
+def _check_config_digest(payload: Dict[str, Any]) -> None:
+    if gt.config_digest(payload["config"]) != payload["config_digest"]:
+        raise commands.DefinitiveFailure("stored configuration does not match its digest, nothing written", status_code=409)
+
+
+def _execute_register(lease: "commands.ExecutionLease") -> Dict[str, Any]:
+    p = lease.payload
+    if p.get("op") == "import_create":
+        _check_config_digest(p)
+        return _tools().execute_import_create(p, lease.intent_id, lease.requested_by)
+    return _tools().execute_ar_create(p, lease.intent_id)
+
+
+def _execute_update(lease: "commands.ExecutionLease") -> Dict[str, Any]:
+    p = lease.payload
+    if p.get("op") == "import_replace":
+        _check_config_digest(p)
+        return _tools().execute_import_replace(p, lease.intent_id)
+    return _tools().execute_ar_build(p, lease.intent_id, lease.transient["document_text"])
+
+
+commands.register_executor(_ACT_REGISTER, _execute_register, _revision_register)
+commands.register_executor(_ACT_UPDATE, _execute_update, _revision_update)

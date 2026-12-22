@@ -19,13 +19,13 @@ State column: **real** = existing backend read/write, unchanged. **not_configure
 | | Audit Trail | `GuardrailAuditTrail` | not_configured | T10 |
 | `/secure/guardrails/fsi-library` | Template Library | `FSIGuardrailTemplates` | static, labeled "not measured, tested or certified" | none |
 | `/secure/guardrails/playground` | Playground | `GuardrailPlayground` | not_configured (browser keyword matcher and random latency removed) | T07 |
-| `/secure/guardrails/tools` | Version History | `GuardrailVersionHistory` | not_configured | T08 |
-| | Compare | `GuardrailComparison` | not_configured | T08 |
-| | Import/Export | `GuardrailImportExport` | not_configured (no fake download or import success) | T08 |
-| | Reasoning Panel | `AutomatedReasoningPanel` | not_configured | T08 |
+| `/secure/guardrails/tools` | Version History | `GuardrailVersionHistory` | T08: real. `GET /guardrails/{id}/versions` (ListGuardrails by id) + `/versions/{v}` (GetGuardrail); no authors (AWS records none); unavailable is not empty | none |
+| | Compare | `GuardrailComparison` | T08: real. `GET /guardrails/{id}/compare`, two GetGuardrail snapshots, semantic diff | none |
+| | Import/Export | `GuardrailImportExport` | T08: real. Export = GetGuardrail of the selected id/version (OPERATOR); import = dry-run validate, then approval-gated apply (202 is pending, never success); creates/overwrites a DRAFT | none |
+| | Reasoning Panel | `AutomatedReasoningPanel` | T08: capability probe (ListAutomatedReasoningPolicies), gated create + INGEST_CONTENT build, AWS build status. Policy test workflow and policy rule tables not wired (pending) | AR test workflow, live canary |
 | | Regex Builder | `RegexPatternBuilder` | static local tool, regex runs in the browser on user text; built-in sample text labeled | none |
-| | Topics Builder | `DeniedTopicsBuilder` | static drafting aid, nothing saved, no outcome shown; simulated test (random confidence) removed, test pane is not_configured | T07/T09 |
-| | Grounding Tuner | `GroundingThresholdTuner` | static threshold authoring only (two sliders + presets are settings, not measurements); invented example scores, pass/block counts, precision/F1, FP tags and recommendation removed; effect panel is not_configured | F/H real assessments with ground truth (T09) |
+| | Topics Builder | `DeniedTopicsBuilder` | drafting is local; T08: tests run through Bedrock ApplyGuardrail on a saved version or a ledgered temporary guardrail (always deleted); rates only for labeled datasets with provenance | durable jobs/datasets (T09) |
+| | Grounding Tuner | `GroundingThresholdTuner` | sliders are settings; T08: cases (source/query/response) run through ApplyGuardrail with grounding qualifiers; precision/recall only for a fully labeled dataset with provenance, never from a model judge; no recommendation | durable evaluation jobs (T09) |
 | `/secure/guardrails/assignments` | n/a | redirect to observability | n/a | n/a |
 
 ## /secure/policy*

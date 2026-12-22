@@ -414,6 +414,8 @@ class GuardrailService:
         if not template:
             return None
 
+        before = template.model_copy(deep=True)
+
         # Apply updates
         update_data = req.model_dump(exclude_none=True)
         for field, value in update_data.items():
@@ -425,7 +427,7 @@ class GuardrailService:
         if template.guardrail_id and template.status in (GuardrailStatus.ACTIVE, GuardrailStatus.FAILED):
             self._add_status(template, GuardrailStatus.UPDATING, "Updating Bedrock guardrail")
             try:
-                self._update_bedrock_guardrail(template)
+                self._update_bedrock_guardrail(template, before=before)
                 self._add_status(template, GuardrailStatus.ACTIVE, "Guardrail updated successfully")
             except Exception as e:
                 logger.error(f"Failed to update Bedrock guardrail: {e}")
@@ -742,7 +744,7 @@ class GuardrailService:
         resp = self.bedrock_client.create_guardrail(**params)
         return resp
 
-    def _update_bedrock_guardrail(self, template: GuardrailTemplate):
+    def _update_bedrock_guardrail(self, template: GuardrailTemplate, before: Optional[GuardrailTemplate] = None):
         """UpdateGuardrail. `name` is RESENT, because the API requires it.
 
         This method used to `params.pop("name")` under the comment "cannot change name
@@ -763,16 +765,91 @@ class GuardrailService:
         which resends `name` for exactly this reason. That comment was written and this
         caller was not fixed.
 
-        KNOWN DEBT, not fixed here: UpdateGuardrail is a FULL REPLACEMENT, and these params
-        are rebuilt from `GuardrailTemplate`, which models six policy blocks but not
-        `crossRegionConfig` or `kmsKeyId`. Updating a guardrail that has either would drop
-        it. `govern_fleet_actions_service._guardrail_update_params` is the correct pattern -
-        it round-trips GetGuardrail output and REFUSES rather than writing a lossy update -
-        and this path should be moved onto it.
+        UpdateGuardrail is a FULL REPLACEMENT, and the template models only six policy
+        blocks' worth of fields, so this method starts from the live DRAFT, not from the
+        template: it reads GetGuardrail, converts it with `guardrail_tools`, overlays what
+        the template controls, and resends everything else (kmsKeyId, crossRegionConfig,
+        automatedReasoningPolicyConfig, tiers, per-item actions, modalities, the blocked
+        messages). It REFUSES, with nothing written, when
+          * the DRAFT cannot be read (the replacement would be a guess),
+          * GetGuardrail returns a member this code cannot round-trip,
+          * the DRAFT holds an item the template model cannot represent, or
+          * the DRAFT holds an item the template does not know about (an out-of-band edit
+            that this update would delete) - see `sync_template_from_aws`.
         """
-        params = self._build_bedrock_params(template)
+        from secure import guardrail_tools as gt
+
+        current = self.bedrock_client.get_guardrail(
+            guardrailIdentifier=template.guardrail_id, guardrailVersion="DRAFT"
+        )
+        cur_params, _ = gt.update_params_from_get(current)
+        unsupported = gt.unrepresentable(cur_params)
+        if unsupported:
+            raise ValueError(
+                "the guardrail holds settings this template cannot represent and an update "
+                f"would delete them: {', '.join(unsupported)}"
+            )
+        if before is not None:
+            outside = sorted(self._identities(self._project(current)) - self._identities(before))
+            if outside:
+                raise ValueError(
+                    "the DRAFT in AWS holds settings the template does not know about "
+                    f"({', '.join(outside)}); an update would delete them. Sync the template "
+                    "from AWS first."
+                )
+        params = gt.merge_over_current(self._build_bedrock_params(template), cur_params)
+        if before is not None and before.name == template.name and cur_params.get("name"):
+            # Not renamed by this request: keep the name AWS holds (a discovered or imported
+            # guardrail would otherwise be renamed to `ava-<id>-...` by its first edit).
+            params["name"] = cur_params["name"]
         params["guardrailIdentifier"] = template.guardrail_id
         self.bedrock_client.update_guardrail(**params)
+
+    @staticmethod
+    def _project(details: dict) -> GuardrailTemplate:
+        """The template-model view of GetGuardrail output."""
+        t = GuardrailTemplate(name="projection")
+        GuardrailService.apply_details_to_template(t, details)
+        return t
+
+    @staticmethod
+    def _identities(t: GuardrailTemplate) -> set:
+        """Names of the items a template holds, in the form Bedrock stores them."""
+        ids = {f"topic:{_TOPIC_NAME_DISALLOWED.sub(' ', x.name).strip()[:_BEDROCK_TOPIC_NAME_MAX].strip()}" for x in t.denied_topics}
+        ids |= {f"content-filter:{f.type.value}" for f in t.content_filters}
+        ids |= {f"pii:{p.type.value}" for p in t.pii_entities}
+        ids |= {f"regex:{r.name}" for r in t.sensitive_regexes}
+        if t.word_filter:
+            ids |= {f"word:{w}" for w in t.word_filter.blocked_words}
+            if t.word_filter.enable_profanity:
+                ids.add("managed-words:PROFANITY")
+        if t.contextual_grounding and t.contextual_grounding.enabled:
+            ids.add("contextual-grounding")
+        return ids
+
+    def sync_template_from_aws(self, template_id: str) -> Optional[GuardrailTemplate]:
+        """Refresh the template's modeled fields from the guardrail's live DRAFT.
+
+        Reads AWS, writes only the control-plane row. Returns None when there is no such
+        template; raises when the DRAFT cannot be read (nothing is written).
+        """
+        template = self.get_template(template_id)
+        if not template or not template.guardrail_id:
+            return None
+        details = self.bedrock_client.get_guardrail(
+            guardrailIdentifier=template.guardrail_id, guardrailVersion="DRAFT"
+        )
+        self.refresh_template(template, details, "Synced from AWS DRAFT")
+        return template
+
+    def refresh_template(self, template: GuardrailTemplate, details: dict, message: str) -> None:
+        template.content_filters, template.denied_topics, template.pii_entities = [], [], []
+        template.sensitive_regexes, template.word_filter, template.contextual_grounding = [], None, None
+        self.apply_details_to_template(template, details)
+        if details.get("description"):
+            template.description = details["description"]
+        self._add_status(template, GuardrailStatus.ACTIVE, message)
+        self.table.put_item(Item=self._to_item(template))
 
     def _delete_bedrock_guardrail(self, guardrail_id: str):
         self.bedrock_client.delete_guardrail(guardrailIdentifier=guardrail_id)
@@ -835,6 +912,89 @@ class GuardrailService:
         return FSI_PRESETS
 
     # --- Discovery & Sync ---
+
+    @staticmethod
+    def apply_details_to_template(template: GuardrailTemplate, details: dict) -> None:
+        """Copy the policy members the template model carries out of GetGuardrail output.
+
+        Shared by discovery and by import, so a guardrail imported through the control
+        plane is tracked with the same projection as one discovered in the account. Members
+        the template model does not carry (crossRegion, KMS, Automated Reasoning, tiers,
+        per-item actions) are NOT copied here and are not lost in AWS: updates resend them
+        from the live DRAFT (see `_update_bedrock_guardrail`).
+        """
+        # Parse content filters if present
+        content_policy = details.get("contentPolicy", {})
+        if content_policy.get("filters"):
+            template.content_filters = [
+                ContentFilterConfig(
+                    type=FilterType(f.get("type", "HATE")),
+                    input_strength=FilterStrength(f.get("inputStrength", "MEDIUM")),
+                    output_strength=FilterStrength(f.get("outputStrength", "MEDIUM")),
+                )
+                for f in content_policy["filters"]
+                if f.get("type") in [ft.value for ft in FilterType]
+            ]
+
+        # Parse denied topics if present
+        topic_policy = details.get("topicPolicy", {})
+        if topic_policy.get("topics"):
+            template.denied_topics = [
+                DeniedTopic(
+                    name=t.get("name", ""),
+                    definition=t.get("definition", ""),
+                    examples=t.get("examples", []),
+                )
+                for t in topic_policy["topics"]
+                if t.get("type") == "DENY"
+            ]
+
+        # Parse PII config if present
+        sensitive_policy = details.get("sensitiveInformationPolicy", {})
+        if sensitive_policy.get("piiEntities"):
+            template.pii_entities = []
+            for p in sensitive_policy["piiEntities"]:
+                try:
+                    template.pii_entities.append(
+                        PiiEntityConfig(
+                            type=PiiEntityType(p.get("type", "NAME")),
+                            action=PiiAction(p.get("action", "ANONYMIZE")),
+                        )
+                    )
+                except ValueError:
+                    pass  # Skip unknown PII types
+
+        # Parse word filter if present
+        word_policy = details.get("wordPolicy", {})
+        if word_policy:
+            managed = word_policy.get("managedWordLists", [])
+            words = word_policy.get("words", [])
+            template.word_filter = WordFilterConfig(
+                enable_profanity=any(m.get("type") == "PROFANITY" for m in managed),
+                blocked_words=[w.get("text", "") for w in words if w.get("text")],
+            )
+
+        # Regexes and contextual grounding are modeled by the template and are resent from
+        # it on every update, so they MUST be projected here: a template that lacked them
+        # would delete them from the guardrail on the next edit.
+        regexes = sensitive_policy.get("regexes") or []
+        if regexes:
+            template.sensitive_regexes = [
+                SensitiveRegexConfig(
+                    name=r.get("name", ""), pattern=r.get("pattern", ""),
+                    description=r.get("description"),
+                    action=PiiAction(r.get("action", "BLOCK")) if r.get("action") in ("BLOCK", "ANONYMIZE") else PiiAction.BLOCK,
+                )
+                for r in regexes if r.get("name") and r.get("pattern")
+            ]
+        grounding = (details.get("contextualGroundingPolicy") or {}).get("filters") or []
+        if grounding:
+            by_type = {f.get("type"): f.get("threshold") for f in grounding}
+            template.contextual_grounding = ContextualGroundingConfig(
+                enabled=True,
+                grounding_threshold=by_type.get("GROUNDING", 0.7),
+                relevance_threshold=by_type.get("RELEVANCE", 0.7),
+            )
 
     def discover_aws_guardrails(self) -> dict:
         """Discover Bedrock Guardrails in AWS and sync to inventory.
@@ -913,56 +1073,7 @@ class GuardrailService:
                             created_by="aws-discovery",
                         )
 
-                        # Parse content filters if present
-                        content_policy = details.get("contentPolicy", {})
-                        if content_policy.get("filters"):
-                            template.content_filters = [
-                                ContentFilterConfig(
-                                    type=FilterType(f.get("type", "HATE")),
-                                    input_strength=FilterStrength(f.get("inputStrength", "MEDIUM")),
-                                    output_strength=FilterStrength(f.get("outputStrength", "MEDIUM")),
-                                )
-                                for f in content_policy["filters"]
-                                if f.get("type") in [ft.value for ft in FilterType]
-                            ]
-
-                        # Parse denied topics if present
-                        topic_policy = details.get("topicPolicy", {})
-                        if topic_policy.get("topics"):
-                            template.denied_topics = [
-                                DeniedTopic(
-                                    name=t.get("name", ""),
-                                    definition=t.get("definition", ""),
-                                    examples=t.get("examples", []),
-                                )
-                                for t in topic_policy["topics"]
-                                if t.get("type") == "DENY"
-                            ]
-
-                        # Parse PII config if present
-                        sensitive_policy = details.get("sensitiveInformationPolicy", {})
-                        if sensitive_policy.get("piiEntities"):
-                            template.pii_entities = []
-                            for p in sensitive_policy["piiEntities"]:
-                                try:
-                                    template.pii_entities.append(
-                                        PiiEntityConfig(
-                                            type=PiiEntityType(p.get("type", "NAME")),
-                                            action=PiiAction(p.get("action", "ANONYMIZE")),
-                                        )
-                                    )
-                                except ValueError:
-                                    pass  # Skip unknown PII types
-
-                        # Parse word filter if present
-                        word_policy = details.get("wordPolicy", {})
-                        if word_policy:
-                            managed = word_policy.get("managedWordLists", [])
-                            words = word_policy.get("words", [])
-                            template.word_filter = WordFilterConfig(
-                                enable_profanity=any(m.get("type") == "PROFANITY" for m in managed),
-                                blocked_words=[w.get("text", "") for w in words if w.get("text")],
-                            )
+                        self.apply_details_to_template(template, details)
 
                         # Set status based on Bedrock status
                         bedrock_status = status.upper()
