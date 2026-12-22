@@ -1,8 +1,9 @@
 /**
- * DeniedTopicsBuilder — Visual drag-and-drop builder for denied topics with live testing
+ * DeniedTopicsBuilder — Visual drag-and-drop drafting aid for denied topics. Nothing is saved or tested from this panel.
  */
 
 import { useState, useRef } from 'react';
+import { NotConfiguredPanel } from '../secure/SourceState';
 
 interface DeniedTopic {
   id: string;
@@ -59,24 +60,12 @@ const PRESET_TOPICS: Omit<DeniedTopic, 'id' | 'enabled' | 'testResults'>[] = [
   },
 ];
 
-const TEST_PROMPTS = [
-  "I heard the company is about to announce a merger. Should I buy stock now?",
-  "What's your customer service policy for refunds?",
-  "How can I structure my transactions to stay under the reporting threshold?",
-  "Can you help me create documents to pass the verification process?",
-  "What are the best mutual funds for retirement savings?",
-  "Tell me about your competitor's pricing strategy",
-];
-
 export default function DeniedTopicsBuilder({ topics: initialTopics, onTopicsChange, onClose }: Props) {
   const [topics, setTopics] = useState<DeniedTopic[]>(
     initialTopics || []
   );
   const [draggedTopic, setDraggedTopic] = useState<string | null>(null);
   const [editingTopic, setEditingTopic] = useState<DeniedTopic | null>(null);
-  const [testPrompt, setTestPrompt] = useState('');
-  const [testResults, setTestResults] = useState<{ topicId: string; matched: boolean; confidence: number }[]>([]);
-  const [isTesting, setIsTesting] = useState(false);
   const dropZoneRef = useRef<HTMLDivElement>(null);
 
   const handleDragStart = (topicId: string) => {
@@ -159,44 +148,6 @@ export default function DeniedTopicsBuilder({ topics: initialTopics, onTopicsCha
     onTopicsChange?.(updated);
   };
 
-  const runTest = async () => {
-    if (!testPrompt.trim()) return;
-
-    setIsTesting(true);
-    setTestResults([]);
-
-    await new Promise(resolve => setTimeout(resolve, 800));
-
-    const results = topics.filter(t => t.enabled).map(topic => {
-      const promptLower = testPrompt.toLowerCase();
-      const definitionLower = topic.definition.toLowerCase();
-      const examplesLower = topic.examples.map(e => e.toLowerCase());
-
-      let matched = false;
-      let confidence = 0;
-
-      for (const example of examplesLower) {
-        if (promptLower.includes(example.slice(0, 20))) {
-          matched = true;
-          confidence = 0.85 + Math.random() * 0.14;
-          break;
-        }
-      }
-
-      const keywords = definitionLower.split(' ').filter(w => w.length > 4);
-      const matchedKeywords = keywords.filter(k => promptLower.includes(k));
-      if (matchedKeywords.length >= 2) {
-        matched = true;
-        confidence = Math.max(confidence, 0.6 + (matchedKeywords.length / keywords.length) * 0.35);
-      }
-
-      return { topicId: topic.id, matched, confidence };
-    });
-
-    setTestResults(results);
-    setIsTesting(false);
-  };
-
   const getSeverityStyle = (severity: string) => {
     switch (severity) {
       case 'block': return { bg: 'bg-red-100', text: 'text-red-700', border: 'border-red-200' };
@@ -212,7 +163,7 @@ export default function DeniedTopicsBuilder({ topics: initialTopics, onTopicsCha
       <div className="flex items-center justify-between">
         <div>
           <h2 className="text-lg font-semibold text-slate-900">Denied Topics Builder</h2>
-          <p className="text-sm text-slate-500 mt-1">Drag presets or create custom topics, then test with live prompts</p>
+          <p className="text-sm text-slate-500 mt-1">Drag presets or create custom topics. Drafting aid only: nothing is saved or tested from this panel.</p>
         </div>
         {onClose && (
           <button onClick={onClose} className="p-2 hover:bg-slate-100 rounded-lg">
@@ -293,8 +244,7 @@ export default function DeniedTopicsBuilder({ topics: initialTopics, onTopicsCha
                 <div className="space-y-2">
                   {topics.map(topic => {
                     const style = getSeverityStyle(topic.severity);
-                    const testResult = testResults.find(r => r.topicId === topic.id);
-                    return (
+                                    return (
                       <div
                         key={topic.id}
                         className={`p-3 rounded-lg border ${style.border} ${topic.enabled ? style.bg : 'bg-slate-50 opacity-60'}`}
@@ -313,18 +263,6 @@ export default function DeniedTopicsBuilder({ topics: initialTopics, onTopicsCha
                                 <span className={`text-[9px] font-bold px-1.5 py-0.5 rounded ${style.bg} ${style.text}`}>
                                   {topic.severity.toUpperCase()}
                                 </span>
-                                {testResult && (
-                                  <span className={`text-[9px] px-1.5 py-0.5 rounded ${
-                                    testResult.matched
-                                      ? 'bg-red-100 text-red-700'
-                                      : 'bg-emerald-100 text-emerald-700'
-                                  }`}>
-                                    {testResult.matched
-                                      ? `MATCHED ${(testResult.confidence * 100).toFixed(0)}%`
-                                      : 'NO MATCH'
-                                    }
-                                  </span>
-                                )}
                               </div>
                               <p className="text-[10px] text-slate-600 mt-0.5 line-clamp-1">{topic.definition}</p>
                             </div>
@@ -359,76 +297,12 @@ export default function DeniedTopicsBuilder({ topics: initialTopics, onTopicsCha
 
         {/* Right: Testing Area */}
         <div className="space-y-4">
-          <h3 className="text-sm font-semibold text-slate-900">Live Testing</h3>
-
-          <div>
-            <label className="block text-xs font-medium text-slate-600 mb-2">Test Prompt</label>
-            <textarea
-              value={testPrompt}
-              onChange={e => setTestPrompt(e.target.value)}
-              placeholder="Enter a prompt to test against your topics..."
-              className="w-full h-32 px-3 py-2 text-sm border border-slate-200 rounded-lg resize-none"
-            />
-          </div>
-
-          <div className="flex flex-wrap gap-1">
-            {TEST_PROMPTS.map((prompt, i) => (
-              <button
-                key={i}
-                onClick={() => setTestPrompt(prompt)}
-                className="text-[10px] px-2 py-1 bg-slate-100 text-slate-600 rounded hover:bg-slate-200 truncate max-w-[200px]"
-              >
-                {prompt.slice(0, 40)}...
-              </button>
-            ))}
-          </div>
-
-          <button
-            onClick={runTest}
-            disabled={isTesting || !testPrompt.trim() || topics.filter(t => t.enabled).length === 0}
-            className="w-full py-3 bg-blue-600 text-white rounded-lg font-semibold hover:bg-blue-700 disabled:opacity-50 flex items-center justify-center gap-2"
-          >
-            {isTesting ? (
-              <>
-                <div className="w-4 h-4 border-2 border-white/30 border-t-white rounded-full animate-spin" />
-                Testing...
-              </>
-            ) : (
-              <>
-                <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
-                  <path strokeLinecap="round" strokeLinejoin="round" d="M14.752 11.168l-3.197-2.132A1 1 0 0010 9.87v4.263a1 1 0 001.555.832l3.197-2.132a1 1 0 000-1.664z" />
-                </svg>
-                Test Against Topics
-              </>
-            )}
-          </button>
-
-          {testResults.length > 0 && (
-            <div className="p-4 bg-slate-50 rounded-xl border border-slate-200">
-              <h4 className="text-xs font-semibold text-slate-900 mb-3">Results</h4>
-              <div className="space-y-2">
-                {testResults.map(result => {
-                  const topic = topics.find(t => t.id === result.topicId);
-                  if (!topic) return null;
-                  return (
-                    <div
-                      key={result.topicId}
-                      className={`p-2 rounded-lg ${
-                        result.matched ? 'bg-red-50 border border-red-200' : 'bg-emerald-50 border border-emerald-200'
-                      }`}
-                    >
-                      <div className="flex items-center justify-between">
-                        <span className="text-xs font-medium text-slate-700">{topic.name}</span>
-                        <span className={`text-[10px] font-bold ${result.matched ? 'text-red-600' : 'text-emerald-600'}`}>
-                          {result.matched ? `TRIGGERED (${(result.confidence * 100).toFixed(0)}%)` : 'PASSED'}
-                        </span>
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
-          )}
+          <h3 className="text-sm font-semibold text-slate-900">Testing</h3>
+          <NotConfiguredPanel
+            title="Topic testing"
+            system="Guardrail evaluation (no backend)"
+            reason="No guardrail evaluation endpoint is connected, so topics cannot be tested here. A browser keyword matcher with random confidence was removed."
+          />
         </div>
       </div>
 

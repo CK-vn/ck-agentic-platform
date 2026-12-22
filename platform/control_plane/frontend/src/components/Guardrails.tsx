@@ -176,7 +176,7 @@ export default function Guardrails({ initialTab }: { initialTab?: Tab }) {
               <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg w-fit">
                 {([
                   { id: 'metrics', label: 'Metrics', icon: 'chart-bar' },
-                  { id: 'feed', label: 'Live Feed', icon: 'signal' },
+                  { id: 'feed', label: 'Event Feed', icon: 'signal' },
                   { id: 'alerting', label: 'Alerting', icon: 'bell-alert' },
                   { id: 'coverage', label: 'Coverage', icon: 'globe-alt' },
                   { id: 'validation', label: 'Validation', icon: 'check' },
@@ -219,7 +219,7 @@ export default function Guardrails({ initialTab }: { initialTab?: Tab }) {
             />
           )}
           {activeTab === 'playground' && (
-            <GuardrailPlayground guardrailName="Selected Guardrail" />
+            <GuardrailPlayground />
           )}
           {activeTab === 'tools' && (
             <div className="space-y-6">
@@ -254,26 +254,16 @@ export default function Guardrails({ initialTab }: { initialTab?: Tab }) {
               {activeToolPanel && (
                 <div className="bg-white rounded-xl border border-slate-200 p-6 shadow-sm">
                   {activeToolPanel === 'history' && (
-                    <GuardrailVersionHistory
-                      guardrailId="gr-001"
-                      guardrailName="FSI Standard"
-                      onClose={() => setActiveToolPanel(null)}
-                    />
+                    <GuardrailVersionHistory />
                   )}
                   {activeToolPanel === 'compare' && (
-                    <GuardrailComparison
-                      availableGuardrails={[]}
-                      onClose={() => setActiveToolPanel(null)}
-                    />
+                    <GuardrailComparison />
                   )}
                   {activeToolPanel === 'import-export' && (
-                    <GuardrailImportExport onClose={() => setActiveToolPanel(null)} />
+                    <GuardrailImportExport />
                   )}
                   {activeToolPanel === 'reasoning' && (
-                    <AutomatedReasoningPanel
-                      enabled={true}
-                      onClose={() => setActiveToolPanel(null)}
-                    />
+                    <AutomatedReasoningPanel />
                   )}
                   {activeToolPanel === 'regex' && (
                     <RegexPatternBuilder onClose={() => setActiveToolPanel(null)} />
