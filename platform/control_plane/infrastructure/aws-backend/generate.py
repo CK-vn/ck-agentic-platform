@@ -1,0 +1,161 @@
+"""Generate the standalone AWS backend stacks. Run with uv --with python-hcl2."""
+from pathlib import Path
+import argparse
+import ast
+import json
+from urllib.parse import urlsplit
+import hcl2
+
+HERE = Path(__file__).resolve().parent
+CP = HERE.parent.parent
+PREFIX = 'ck-agentic-platform'
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument('--site-url', required=True, help='HTTPS origin of the deployed frontend, without a path')
+args = parser.parse_args()
+site = urlsplit(args.site_url)
+if site.scheme != 'https' or not site.hostname or site.username or site.password or site.path not in ('', '/') or site.query or site.fragment:
+    parser.error('--site-url must be an HTTPS origin without credentials, a path, query or fragment')
+SITE = args.site_url.rstrip('/')
+ref = lambda n: {'Ref': n}
+get = lambda n, a='Arn': {'Fn::GetAtt': [n, a]}
+sub = lambda s: {'Fn::Sub': s}
+
+def clean(x):
+    if isinstance(x, dict): return {clean(k): clean(v) for k, v in x.items() if k != '__is_block__'}
+    if isinstance(x, list): return [clean(v) for v in x]
+    if isinstance(x, str) and x.startswith('"'):
+        try: return json.loads(x)
+        except json.JSONDecodeError: pass
+    return x
+
+def resource(kind, **props): return {'Type': 'AWS::'+kind, 'Properties': props}
+def retain(r): return {**r, 'DeletionPolicy': 'Retain', 'UpdateReplacePolicy': 'Retain'}
+def stmt(actions, resources='*'): return {'Effect': 'Allow', 'Action': actions, 'Resource': resources}
+def policy(statements): return {'Version': '2012-10-17', 'Statement': statements}
+def trust(service): return policy([{'Effect':'Allow','Action':'sts:AssumeRole','Principal':{'Service':service}}])
+def output(value): return {'Value': value}
+def write(name, template): (HERE/name).write_text(json.dumps(template, indent=2)+'\n')
+
+r = {}
+r['Vpc'] = resource('EC2::VPC', CidrBlock='10.74.0.0/16', EnableDnsSupport=True, EnableDnsHostnames=True, Tags=[{'Key':'Name','Value':PREFIX}])
+r['Igw'] = resource('EC2::InternetGateway')
+r['IgwAttachment'] = resource('EC2::VPCGatewayAttachment', VpcId=ref('Vpc'), InternetGatewayId=ref('Igw'))
+r['PublicRoutes'] = resource('EC2::RouteTable', VpcId=ref('Vpc'))
+r['InternetRoute'] = {**resource('EC2::Route', RouteTableId=ref('PublicRoutes'), DestinationCidrBlock='0.0.0.0/0', GatewayId=ref('Igw')), 'DependsOn':'IgwAttachment'}
+for idx in range(2):
+    az = {'Fn::Select':[idx,{'Fn::GetAZs':''}]}
+    for kind, base in [('Public',0),('Private',10)]:
+        name=f'{kind}Subnet{idx}'
+        r[name] = resource('EC2::Subnet', VpcId=ref('Vpc'), CidrBlock=f'10.74.{base+idx}.0/24', AvailabilityZone=az, MapPublicIpOnLaunch=kind=='Public')
+        if kind=='Public': r[name+'Route'] = resource('EC2::SubnetRouteTableAssociation', SubnetId=ref(name), RouteTableId=ref('PublicRoutes'))
+for name in ['TaskSg','AlbSg','LinkSg','DatabaseSg']:
+    r[name] = resource('EC2::SecurityGroup', GroupDescription=PREFIX+' '+name, VpcId=ref('Vpc'))
+for name, source, target, port in [('LinkToAlb','LinkSg','AlbSg',80),('AlbToTask','AlbSg','TaskSg',8000),('TaskToDb','TaskSg','DatabaseSg',5432)]:
+    r[name] = resource('EC2::SecurityGroupIngress', GroupId=ref(target), SourceSecurityGroupId=ref(source), IpProtocol='tcp', FromPort=port, ToPort=port)
+r['Repository'] = retain(resource('ECR::Repository', RepositoryName=PREFIX+'-backend', ImageScanningConfiguration={'ScanOnPush':True}, ImageTagMutability='IMMUTABLE', LifecyclePolicy={'LifecyclePolicyText': json.dumps({'rules':[{'rulePriority':1,'description':'Retain latest ten builds','selection':{'tagStatus':'any','countType':'imageCountMoreThan','countNumber':10},'action':{'type':'expire'}}]})}))
+r['DatabaseSecret'] = retain(resource('SecretsManager::Secret', GenerateSecretString={'SecretStringTemplate':'{"username":"ckadmin"}','GenerateStringKey':'password','PasswordLength':40,'ExcludePunctuation':True}))
+r['SigningSecret'] = retain(resource('SecretsManager::Secret', GenerateSecretString={'PasswordLength':64,'ExcludePunctuation':True}))
+r['DatabaseSubnets'] = resource('RDS::DBSubnetGroup', DBSubnetGroupDescription='Private control-plane database subnets', SubnetIds=[ref('PrivateSubnet0'),ref('PrivateSubnet1')])
+r['Database'] = resource('RDS::DBInstance', Engine='postgres', EngineVersion='16', DBInstanceClass='db.t4g.micro', AllocatedStorage='20', StorageType='gp3', StorageEncrypted=True, DBName='controlplane', MasterUsername=sub('{{resolve:secretsmanager:${DatabaseSecret}:SecretString:username}}'), MasterUserPassword=sub('{{resolve:secretsmanager:${DatabaseSecret}:SecretString:password}}'), DBSubnetGroupName=ref('DatabaseSubnets'), VPCSecurityGroups=[ref('DatabaseSg')], PubliclyAccessible=False, BackupRetentionPeriod=7, MultiAZ=False, AutoMinorVersionUpgrade=True, CopyTagsToSnapshot=True)
+r['Database']['DeletionPolicy']='Snapshot';r['Database']['UpdateReplacePolicy']='Snapshot'
+r['Artifacts'] = retain(resource('S3::Bucket', PublicAccessBlockConfiguration={'BlockPublicAcls':True,'IgnorePublicAcls':True,'BlockPublicPolicy':True,'RestrictPublicBuckets':True}, BucketEncryption={'ServerSideEncryptionConfiguration':[{'ServerSideEncryptionByDefault':{'SSEAlgorithm':'AES256'}}]}, VersioningConfiguration={'Status':'Enabled'}))
+r['ArtifactsPolicy'] = resource('S3::BucketPolicy', Bucket=ref('Artifacts'), PolicyDocument=policy([{'Effect':'Deny','Principal':'*','Action':'s3:*','Resource':[get('Artifacts'),sub('${Artifacts.Arn}/*')],'Condition':{'Bool':{'aws:SecureTransport':'false'}}}]))
+with (CP/'infrastructure/modules/dynamodb/main.tf').open() as f: tables=clean(hcl2.load(f))['resource']
+table_keys={}
+for item in tables:
+    for key, t in item.get('aws_dynamodb_table',{}).items():
+        suffix=t['name'].replace('${var.name_prefix}-','')
+        logical='Table'+''.join(p.title() for p in key.split('_'))
+        props={'TableName':PREFIX+'-'+suffix,'BillingMode':'PAY_PER_REQUEST','AttributeDefinitions':[{'AttributeName':a['name'],'AttributeType':a['type']} for a in t['attribute']], 'KeySchema':[{'AttributeName':t['hash_key'],'KeyType':'HASH'}], 'SSESpecification':{'SSEEnabled':True},'PointInTimeRecoverySpecification':{'PointInTimeRecoveryEnabled':True}}
+        if t.get('range_key'): props['KeySchema'].append({'AttributeName':t['range_key'],'KeyType':'RANGE'})
+        if t.get('global_secondary_index'):
+            props['GlobalSecondaryIndexes']=[]
+            for i in t['global_secondary_index']:
+                ix={'IndexName':i['name'],'KeySchema':[{'AttributeName':i['hash_key'],'KeyType':'HASH'}],'Projection':{'ProjectionType':i['projection_type']}}
+                if i.get('range_key'): ix['KeySchema'].append({'AttributeName':i['range_key'],'KeyType':'RANGE'})
+                props['GlobalSecondaryIndexes'].append(ix)
+        if t.get('ttl'):
+            ttl=t['ttl'][0];props['TimeToLiveSpecification']={'AttributeName':ttl['attribute_name'],'Enabled':ttl['enabled']}
+        r[logical]=retain(resource('DynamoDB::Table',**props));table_keys[suffix]=logical
+# Settings are the runtime contract. Provision the additional Govern stores too.
+env_tables={}
+settings_ast=ast.parse((CP/'backend/src/core/config.py').read_text())
+for node in ast.walk(settings_ast):
+    if not isinstance(node,ast.AnnAssign) or not isinstance(node.target,ast.Name): continue
+    key=node.target.id
+    if not key.endswith('_TABLE_NAME'):continue
+    default=''
+    if isinstance(node.value,ast.Call):
+        for kw in node.value.keywords:
+            if kw.arg=='default' and isinstance(kw.value,ast.Constant):default=kw.value.value
+    suffix=default.removeprefix('fsi-control-plane-') if default.startswith('fsi-control-plane-') else key.removesuffix('_TABLE_NAME').lower().replace('_','-')
+    if suffix not in table_keys:
+        logical='Table'+''.join(p.title() for p in suffix.split('-'))
+        r[logical]=retain(resource('DynamoDB::Table',TableName=PREFIX+'-'+suffix,BillingMode='PAY_PER_REQUEST',AttributeDefinitions=[{'AttributeName':k,'AttributeType':'S'} for k in ['pk','sk']],KeySchema=[{'AttributeName':'pk','KeyType':'HASH'},{'AttributeName':'sk','KeyType':'RANGE'}],SSESpecification={'SSEEnabled':True},PointInTimeRecoverySpecification={'PointInTimeRecoveryEnabled':True}))
+        table_keys[suffix]=logical
+    env_tables[key]=PREFIX+'-'+suffix
+# A small process-level store lives outside Settings.
+r['TableHarnessKillswitch']=retain(resource('DynamoDB::Table',TableName=PREFIX+'-harness-killswitch',BillingMode='PAY_PER_REQUEST',AttributeDefinitions=[{'AttributeName':k,'AttributeType':'S'} for k in ['pk','sk']],KeySchema=[{'AttributeName':'pk','KeyType':'HASH'},{'AttributeName':'sk','KeyType':'RANGE'}],PointInTimeRecoverySpecification={'PointInTimeRecoveryEnabled':True},SSESpecification={'SSEEnabled':True}))
+env_tables['GOVERN_KILLSWITCH_TABLE_NAME']=PREFIX+'-harness-killswitch'
+# Reuse the repository's signup and login-audit trigger implementations.
+r['TriggerRole']=resource('IAM::Role',AssumeRolePolicyDocument=trust('lambda.amazonaws.com'),ManagedPolicyArns=['arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole'],Policies=[{'PolicyName':'PoolGroupsAndLoginEvents','PolicyDocument':policy([stmt(['cognito-idp:AdminAddUserToGroup'],sub('arn:${AWS::Partition}:cognito-idp:${AWS::Region}:${AWS::AccountId}:userpool/*')),stmt(['dynamodb:PutItem'],get('TableLoginEvents'))])}])
+triggers={}
+for key,folder in [('PreSignup','pre_signup_domain_check'),('PostConfirmation','post_confirmation_assign_viewer'),('PostAuthentication','post_auth_log_login')]:
+    r[key]=resource('Lambda::Function',Runtime='python3.12',Handler='index.handler',Role=get('TriggerRole'),Timeout=10,Code={'ZipFile':(CP/f'infrastructure/modules/cognito/lambda_src/{folder}/index.py').read_text()},Environment={'Variables':{'LOGIN_EVENTS_TABLE':ref('TableLoginEvents'),'DEFAULT_GROUP':'viewer'}})
+    r[key+'Permission']=resource('Lambda::Permission',Action='lambda:InvokeFunction',FunctionName=ref(key),Principal='cognito-idp.amazonaws.com',SourceAccount=ref('AWS::AccountId'))
+    triggers[{'PreSignup':'PreSignUp','PostConfirmation':'PostConfirmation','PostAuthentication':'PostAuthentication'}[key]]=get(key)
+r['UserPool']=retain(resource('Cognito::UserPool',UserPoolName=PREFIX,UsernameAttributes=['email'],UsernameConfiguration={'CaseSensitive':False},AutoVerifiedAttributes=['email'],Policies={'PasswordPolicy':{'MinimumLength':12,'RequireLowercase':True,'RequireUppercase':True,'RequireNumbers':True,'RequireSymbols':True,'TemporaryPasswordValidityDays':7}},AdminCreateUserConfig={'AllowAdminCreateUserOnly':False,'InviteMessageTemplate':{'EmailSubject':'CK Agentic Platform administrator account','EmailMessage':'Your CK Agentic Platform account is ready. Sign in at '+SITE+'/ with username {username} and temporary password {####}. You will be asked to set a new password.','SMSMessage':'Your username is {username} and temporary password is {####}.'}},AccountRecoverySetting={'RecoveryMechanisms':[{'Name':'verified_email','Priority':1}]},LambdaConfig=triggers,Schema=[{'Name':'email','AttributeDataType':'String','Required':True,'Mutable':True},{'Name':'name','AttributeDataType':'String','Required':False,'Mutable':True}]))
+r['UserPool']['DependsOn']=[key+'Permission' for key in ['PreSignup','PostConfirmation','PostAuthentication']]
+r['UserClient']=resource('Cognito::UserPoolClient',UserPoolId=ref('UserPool'),ClientName='web',GenerateSecret=False,ExplicitAuthFlows=['ALLOW_USER_SRP_AUTH','ALLOW_REFRESH_TOKEN_AUTH','ALLOW_USER_PASSWORD_AUTH'],PreventUserExistenceErrors='ENABLED',EnableTokenRevocation=True,AccessTokenValidity=1,IdTokenValidity=1,RefreshTokenValidity=30,SupportedIdentityProviders=['COGNITO'])
+for group in ['admin','operator','viewer']:r[group.title()+'Group']=resource('Cognito::UserPoolGroup',UserPoolId=ref('UserPool'),GroupName=group)
+outputs={name:output(value) for name,value in {'VpcId':ref('Vpc'),'PublicSubnets':{'Fn::Join':[',',[ref('PublicSubnet0'),ref('PublicSubnet1')]]},'PrivateSubnets':{'Fn::Join':[',',[ref('PrivateSubnet0'),ref('PrivateSubnet1')]]},'TaskSecurityGroup':ref('TaskSg'),'AlbSecurityGroup':ref('AlbSg'),'LinkSecurityGroup':ref('LinkSg'),'RepositoryUri':get('Repository','RepositoryUri'),'DatabaseHost':get('Database','Endpoint.Address'),'DatabaseSecretArn':ref('DatabaseSecret'),'SigningSecretArn':ref('SigningSecret'),'ArtifactsBucket':ref('Artifacts'),'UserPoolId':ref('UserPool'),'UserClientId':ref('UserClient')}.items()}
+write('core.json',{'AWSTemplateFormatVersion':'2010-09-09','Description':'CK Agentic Platform backend data, authentication, networking and image repository','Resources':r,'Outputs':outputs})
+write('table-environment.json',env_tables)
+print(f'Generated core stack: {len(r)} resources, {len(table_keys)+1} DynamoDB tables.')
+
+# Runtime stack is separate so durable data can be provisioned while the image builds.
+params={name:{'Type': 'String'} for name in ['VpcId','PublicSubnets','PrivateSubnets','TaskSecurityGroup','AlbSecurityGroup','LinkSecurityGroup','DatabaseHost','DatabaseSecretArn','SigningSecretArn','ArtifactsBucket','UserPoolId','UserClientId','ImageUri']}
+params['DeploymentStateMachineArn']={'Type':'String','Default':''}
+split=lambda n:{'Fn::Split':[',',ref(n)]}
+r={}
+r['Cluster']=resource('ECS::Cluster',ClusterName=PREFIX,ClusterSettings=[{'Name':'containerInsights','Value':'enabled'}])
+r['Logs']=resource('Logs::LogGroup',LogGroupName='/ecs/'+PREFIX,RetentionInDays=14)
+secret_arns=[ref('DatabaseSecretArn'),ref('SigningSecretArn')]
+r['ExecutionRole']=resource('IAM::Role',AssumeRolePolicyDocument=trust('ecs-tasks.amazonaws.com'),ManagedPolicyArns=['arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy'],Policies=[{'PolicyName':'RuntimeSecrets','PolicyDocument':policy([stmt(['secretsmanager:GetSecretValue'],secret_arns)])}])
+read_actions=['bedrock:List*','bedrock:Get*','bedrock:InvokeModel','bedrock:InvokeModelWithResponseStream','bedrock:ApplyGuardrail','bedrock-agentcore:List*','bedrock-agentcore:Get*','cloudwatch:Get*','cloudwatch:List*','cloudwatch:Describe*','logs:Describe*','logs:FilterLogEvents','logs:GetLogEvents','cloudtrail:LookupEvents','cloudtrail:List*','cloudtrail:Get*','ce:Get*','ce:List*','ec2:Describe*','ecs:List*','ecs:Describe*','sagemaker:List*','sagemaker:Describe*','servicequotas:List*','servicequotas:Get*','iam:List*','iam:Get*','config:Describe*','config:Get*','guardduty:List*','guardduty:Get*','securityhub:Describe*','securityhub:Get*','securityhub:List*','access-analyzer:List*','access-analyzer:Get*','sts:GetCallerIdentity','tag:GetResources','tag:GetTagKeys','backup:List*','backup:Describe*','macie2:List*','macie2:Get*','xray:Get*','xray:BatchGet*']
+r['TaskRole']=resource('IAM::Role',AssumeRolePolicyDocument=trust('ecs-tasks.amazonaws.com'),Policies=[{'PolicyName':'ControlPlaneStores','PolicyDocument':policy([stmt(['dynamodb:GetItem','dynamodb:PutItem','dynamodb:UpdateItem','dynamodb:DeleteItem','dynamodb:Query','dynamodb:Scan','dynamodb:BatchGetItem','dynamodb:BatchWriteItem','dynamodb:DescribeTable'],[sub('arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/ck-agentic-platform-*')]),stmt(['s3:ListBucket','s3:GetBucketLocation'],sub('arn:${AWS::Partition}:s3:::${ArtifactsBucket}')),stmt(['s3:GetObject','s3:PutObject','s3:DeleteObject'],sub('arn:${AWS::Partition}:s3:::${ArtifactsBucket}/*'))])},{'PolicyName':'GovernanceReadsAndInference','PolicyDocument':policy([stmt(read_actions),{**stmt(['cloudwatch:PutMetricData']),'Condition':{'StringLike':{'cloudwatch:namespace':'AVA/*'}}}])}])
+# Guardrail CRUD is exposed to authenticated operators by the backend. Creation
+# has no existing guardrail ARN; limit it to this stack's region. Subsequent
+# writes target guardrails in this account and region only.
+r['TaskRole']['Properties']['Policies'].append({'PolicyName':'BedrockGuardrailManagement','PolicyDocument':policy([
+    {**stmt(['bedrock:CreateGuardrail']), 'Condition':{'StringEquals':{'aws:RequestedRegion':ref('AWS::Region')}}},
+    stmt(['bedrock:UpdateGuardrail','bedrock:CreateGuardrailVersion','bedrock:DeleteGuardrail'], sub('arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:guardrail/*'))
+])})
+# The API can deliver only platform deployment archives and invoke this pipeline.
+r['TaskRole']['Properties']['Policies'].append({'PolicyName':'InfrastructureDeploymentPipeline','PolicyDocument':policy([
+    stmt(['s3:CreateBucket','s3:GetBucketLocation','s3:ListBucket','s3:PutBucketPublicAccessBlock','s3:PutEncryptionConfiguration','s3:PutBucketVersioning','s3:DeleteBucket'], 'arn:aws:s3:::fsi-*'),
+    stmt(['s3:GetObject','s3:PutObject','s3:DeleteObject'], 'arn:aws:s3:::fsi-*/*'),
+    stmt(['states:StartExecution'], sub('arn:${AWS::Partition}:states:${AWS::Region}:${AWS::AccountId}:stateMachine:ck-agentic-platform-deployment')),
+    stmt(['states:DescribeExecution','states:GetExecutionHistory','states:StopExecution'], sub('arn:${AWS::Partition}:states:${AWS::Region}:${AWS::AccountId}:execution:ck-agentic-platform-deployment:*')),
+    stmt(['codebuild:BatchGetBuilds'], sub('arn:${AWS::Partition}:codebuild:${AWS::Region}:${AWS::AccountId}:build/ck-agentic-platform-deployment:*')),
+    stmt(['logs:GetLogEvents','logs:FilterLogEvents','logs:DescribeLogStreams'], sub('arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/codebuild/ck-agentic-platform-deployment:*')),
+    stmt(['secretsmanager:GetSecretValue','secretsmanager:DescribeSecret'], sub('arn:${AWS::Partition}:secretsmanager:*:${AWS::AccountId}:secret:fdn-*-langfuse*')),
+    stmt(['secretsmanager:GetSecretValue','secretsmanager:DescribeSecret'], sub('arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:ck-gw-litellm-*-secrets-*')),
+    stmt(['ssm:GetParameter','ssm:PutParameter'], sub('arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/ck-gw/dev/litellm/config.yaml')),
+    stmt(['ecs:UpdateService'], sub('arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:service/ck-gw-litellm-*/ck-gw-litellm-*-litellm'))
+])})
+env={**env_tables,'ENVIRONMENT':'production','USE_DEV_AUTH':'false','DEBUG':'false','EXPOSE_FASTAPI_DOCS':'false','AWS_REGION':'us-east-1','AWS_DEFAULT_REGION':'us-east-1','GOVERN_AWS_REGION':'us-east-1','CONTROL_PLANE_TABLE_REGION':'us-east-1','REGION_TIERS_EXPECTED':'control=us-east-1,governed=us-east-1','COGNITO_REGION':'us-east-1','COGNITO_USER_POOL_ID':ref('UserPoolId'),'COGNITO_CLIENT_ID':ref('UserClientId'),'DB_HOST':ref('DatabaseHost'),'CORS_ORIGINS':json.dumps([SITE]),'S3_BUCKET_NAME':ref('ArtifactsBucket'),'PROJECT_ARCHIVES_BUCKET':ref('ArtifactsBucket'),'S3_DELIVERY_BUCKET':ref('ArtifactsBucket'),'ADVPO_BUCKET':ref('ArtifactsBucket'),'SERVICE_APPROVAL_BUCKET':ref('ArtifactsBucket'),'HARNESS_AUDIT_BUCKET':ref('ArtifactsBucket'),'STATE_MACHINE_ARN':ref('DeploymentStateMachineArn'),'CONTROL_PLANE_VPC_ID':''}
+r['Task']=resource('ECS::TaskDefinition',Family=PREFIX,RequiresCompatibilities=['FARGATE'],NetworkMode='awsvpc',Cpu='1024',Memory='3072',ExecutionRoleArn=get('ExecutionRole'),TaskRoleArn=get('TaskRole'),RuntimePlatform={'CpuArchitecture':'X86_64','OperatingSystemFamily':'LINUX'},ContainerDefinitions=[{'Name':'backend','Image':ref('ImageUri'),'Essential':True,'PortMappings':[{'ContainerPort':8000,'Protocol':'tcp'}],'Command':['python','/app/src/deployment_start.py'],'Environment':[{'Name':k,'Value':v} for k,v in env.items()],'Secrets':[{'Name':'DB_USERNAME','ValueFrom':{'Fn::Join':['',[ref('DatabaseSecretArn'),':username::']]}},{'Name':'DB_PASSWORD','ValueFrom':{'Fn::Join':['',[ref('DatabaseSecretArn'),':password::']]}},{'Name':'FSI_APP_SIGNING_SECRET','ValueFrom':ref('SigningSecretArn')}],'LogConfiguration':{'LogDriver':'awslogs','Options':{'awslogs-group':ref('Logs'),'awslogs-region':ref('AWS::Region'),'awslogs-stream-prefix':'backend'}},'HealthCheck':{'Command':['CMD-SHELL','curl -fsS http://localhost:8000/ping || exit 1'],'Interval':30,'Timeout':5,'Retries':3,'StartPeriod':120}}])
+r['Alb']=resource('ElasticLoadBalancingV2::LoadBalancer',Scheme='internal',Subnets=split('PrivateSubnets'),SecurityGroups=[ref('AlbSecurityGroup')],Type='application')
+r['TargetGroup']=resource('ElasticLoadBalancingV2::TargetGroup',VpcId=ref('VpcId'),Port=8000,Protocol='HTTP',TargetType='ip',HealthCheckPath='/ping',HealthCheckIntervalSeconds=30,HealthyThresholdCount=2,UnhealthyThresholdCount=3,TargetGroupAttributes=[{'Key':'deregistration_delay.timeout_seconds','Value':'30'}])
+r['Listener']=resource('ElasticLoadBalancingV2::Listener',LoadBalancerArn=ref('Alb'),Port=80,Protocol='HTTP',DefaultActions=[{'Type':'forward','TargetGroupArn':ref('TargetGroup')}])
+r['Service']={**resource('ECS::Service',Cluster=ref('Cluster'),ServiceName='backend',TaskDefinition=ref('Task'),DesiredCount=1,LaunchType='FARGATE',EnableExecuteCommand=True,HealthCheckGracePeriodSeconds=180,DeploymentConfiguration={'DeploymentCircuitBreaker':{'Enable':True,'Rollback':True},'MinimumHealthyPercent':100,'MaximumPercent':200},NetworkConfiguration={'AwsvpcConfiguration':{'AssignPublicIp':'ENABLED','Subnets':split('PublicSubnets'),'SecurityGroups':[ref('TaskSecurityGroup')]}},LoadBalancers=[{'TargetGroupArn':ref('TargetGroup'),'ContainerName':'backend','ContainerPort':8000}]),'DependsOn':'Listener'}
+r['HttpApi']=resource('ApiGatewayV2::Api',Name=PREFIX,ProtocolType='HTTP')
+r['ApiLink']=resource('ApiGatewayV2::VpcLink',Name=PREFIX,SubnetIds=split('PrivateSubnets'),SecurityGroupIds=[ref('LinkSecurityGroup')])
+r['ApiIntegration']=resource('ApiGatewayV2::Integration',ApiId=ref('HttpApi'),IntegrationType='HTTP_PROXY',IntegrationMethod='ANY',IntegrationUri=ref('Listener'),ConnectionType='VPC_LINK',ConnectionId=ref('ApiLink'),PayloadFormatVersion='1.0',RequestParameters={'overwrite:path':'$request.path'},TimeoutInMillis=30000)
+r['JwtAuthorizer']=resource('ApiGatewayV2::Authorizer',ApiId=ref('HttpApi'),Name='Cognito',AuthorizerType='JWT',IdentitySource=['$request.header.Authorization'],JwtConfiguration={'Audience':[ref('UserClientId')],'Issuer':sub('https://cognito-idp.${AWS::Region}.amazonaws.com/${UserPoolId}')})
+r['ProtectedApiRoute']=resource('ApiGatewayV2::Route',ApiId=ref('HttpApi'),RouteKey='ANY /api/{proxy+}',AuthorizationType='JWT',AuthorizerId=ref('JwtAuthorizer'),Target={'Fn::Join':['/',['integrations',ref('ApiIntegration')]]})
+r['PublicPingRoute']=resource('ApiGatewayV2::Route',ApiId=ref('HttpApi'),RouteKey='GET /api/v1/ping',AuthorizationType='NONE',Target={'Fn::Join':['/',['integrations',ref('ApiIntegration')]]})
+r['Stage']=resource('ApiGatewayV2::Stage',ApiId=ref('HttpApi'),StageName='$default',AutoDeploy=True,DefaultRouteSettings={'ThrottlingBurstLimit':100,'ThrottlingRateLimit':50})
+write('service.json',{'AWSTemplateFormatVersion':'2010-09-09','Description':'Authenticated CK control-plane backend on ECS Fargate behind HTTPS API Gateway and private ALB','Parameters':params,'Resources':r,'Outputs':{'ApiUrl':output(get('HttpApi','ApiEndpoint')),'ClusterName':output(ref('Cluster')),'ServiceName':output(get('Service','Name')),'TaskRoleArn':output(get('TaskRole'))}})
+print(f'Generated runtime stack: {len(r)} resources.')

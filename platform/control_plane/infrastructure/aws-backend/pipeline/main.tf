@@ -1,0 +1,86 @@
+terraform {
+  required_version = ">= 1.10"
+  backend "s3" {}
+  required_providers {
+    aws = { source = "hashicorp/aws", version = "~> 6.0" }
+  }
+}
+provider "aws" {
+  region  = "us-east-1"
+  profile = "default"
+}
+variable "frontend_url" {
+  description = "HTTPS frontend URL used for deployment SSO redirects"
+  type        = string
+  validation {
+    condition     = can(regex("^https://[A-Za-z0-9.-]+(:[0-9]+)?/?$", var.frontend_url))
+    error_message = "frontend_url must be an HTTPS origin."
+  }
+}
+data "aws_caller_identity" "current" {}
+data "aws_cloudformation_stack" "core" { name = "ck-agentic-platform-backend-core" }
+data "aws_ecs_task_definition" "backend" { task_definition = "ck-agentic-platform" }
+locals {
+  name         = "ck-agentic-platform"
+  account      = data.aws_caller_identity.current.account_id
+  outputs      = data.aws_cloudformation_stack.core.outputs
+  archive_arn  = "arn:aws:s3:::${local.outputs.ArtifactsBucket}"
+  table_prefix = "arn:aws:dynamodb:us-east-1:${local.account}:table/${local.name}"
+  tags         = { Project = local.name, Environment = "production", ManagedBy = "terraform" }
+}
+module "state_backend" {
+  source             = "../../modules/state_backend"
+  name_prefix        = local.name
+  bucket_name_prefix = "${local.name}-tf-state-${local.account}"
+  environment        = "production"
+  tags               = local.tags
+}
+module "codebuild" {
+  source                        = "../../modules/codebuild"
+  name_prefix                   = local.name
+  environment                   = "production"
+  image                         = "aws/codebuild/amazonlinux2-aarch64-standard:3.0"
+  compute_type                  = "BUILD_GENERAL1_MEDIUM"
+  project_archives_bucket_arn   = local.archive_arn
+  state_backend_bucket_arn      = module.state_backend.bucket_arn
+  deployment_metadata_table_arn = "${local.table_prefix}-deployment-metadata"
+  deployments_table_arn         = "${local.table_prefix}-deployments"
+  lock_table_arn                = module.state_backend.lock_table_arn
+  fsi_app_signing_secret_arn    = local.outputs.SigningSecretArn
+  ava_ui_login_url              = "${trimsuffix(var.frontend_url, "/")}/"
+  tags                          = local.tags
+}
+module "pipeline" {
+  source                         = "../../modules/step_functions"
+  name_prefix                    = local.name
+  environment                    = "production"
+  application_catalog_table_name = "${local.name}-application-catalog"
+  application_catalog_table_arn  = "${local.table_prefix}-application-catalog"
+  deployment_metadata_table_name = "${local.name}-deployment-metadata"
+  deployment_metadata_table_arn  = "${local.table_prefix}-deployment-metadata"
+  deployments_table_name         = "${local.name}-deployments"
+  deployments_table_arn          = "${local.table_prefix}-deployments"
+  project_archives_bucket_name   = local.outputs.ArtifactsBucket
+  project_archives_bucket_arn    = local.archive_arn
+  ecs_cluster_arn                = "arn:aws:ecs:us-east-1:${local.account}:cluster/${local.name}"
+  ecs_task_definition_arn        = data.aws_ecs_task_definition.backend.arn
+  ecs_subnet_ids                 = split(",", local.outputs.PublicSubnets)
+  ecs_security_group_id          = local.outputs.TaskSecurityGroup
+  enable_pipeline                = true
+  codebuild_project_arn          = module.codebuild.project_arn
+  codebuild_project_name         = module.codebuild.project_name
+  eventbridge_bus_arn            = module.events.event_bus_arn
+  eventbridge_bus_name           = module.events.event_bus_name
+  state_backend_bucket_arn       = module.state_backend.bucket_arn
+  state_backend_bucket_name      = module.state_backend.bucket_name
+  tags                           = local.tags
+}
+module "events" {
+  source             = "../../modules/eventbridge"
+  name_prefix        = local.name
+  step_functions_arn = module.pipeline.state_machine_arn
+  tags               = local.tags
+}
+output "state_machine_arn" { value = module.pipeline.state_machine_arn }
+output "state_bucket" { value = module.state_backend.bucket_name }
+output "codebuild_project" { value = module.codebuild.project_name }

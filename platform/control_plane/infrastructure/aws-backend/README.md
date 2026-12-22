@@ -1,0 +1,180 @@
+# AWS backend deployment
+
+Endpoints, account IDs, administrator addresses and resource suffixes below are
+examples. Actual operator receipts remain in ignored `deployment.json`. Generate
+the templates with the real frontend origin before deploying; the checked-in JSON
+uses `https://frontend.example.com` for invitation links and CORS.
+
+This deployment extends the CloudFront site at https://frontend.example.com/
+with the repository's real FastAPI backend. AWS profile: `default`; account:
+`123456789012`; region: `us-east-1`.
+
+## Managed stacks
+
+- `ck-agentic-platform-backend-core`: VPC, two public and two isolated subnets,
+  security groups, ECR, private PostgreSQL 16 on RDS, Secrets Manager credentials,
+  encrypted artifact storage, 33 DynamoDB stores, and Cognito authentication.
+- `ck-agentic-platform-backend-service`: one Fargate task (1 vCPU, 3 GiB), an
+  internal ALB, API Gateway VPC Link, and a JWT-protected HTTP API.
+- `ck-agentic-platform-web`: the existing private S3/CloudFront stack. Its
+  `BackendApiDomain` parameter routes `/api/*` to API Gateway over HTTPS with
+  caching disabled and authorization/query parameters forwarded.
+
+The task has a public address for outbound AWS access but accepts inbound traffic
+only from the private load balancer. PostgreSQL accepts connections only from the
+task security group. No NAT gateway is required. The API Gateway authorizer and
+backend both validate Cognito tokens. Development authentication and API docs are
+disabled. `/api/v1/ping` is the only unauthenticated API route.
+
+The initial administrator is `admin@example.com`. Cognito sends its
+initial password invitation and requires a new password on first sign-in. Ordinary
+corporate-email signups use the repository's domain check, become viewers, and
+produce login audit events in DynamoDB.
+
+## Rebuilding infrastructure and code
+
+`generate.py` derives the standard table schemas from the existing DynamoDB
+Terraform module, adds the runtime Settings stores, and embeds the existing Cognito
+trigger implementations. The resulting JSON templates are checked in so deployment
+does not depend on Python packages.
+
+```sh
+uv run --with python-hcl2 python platform/control_plane/infrastructure/aws-backend/generate.py \
+  --site-url https://frontend.example.com
+uvx cfn-lint -t platform/control_plane/infrastructure/aws-backend/core.json \
+  platform/control_plane/infrastructure/aws-backend/service.json \
+  platform/control_plane/infrastructure/frontend-preview/cloudformation.json
+```
+
+`core.json` is larger than CloudFormation's inline template limit when indented.
+Minify it before passing `--template-body`, or upload it to a private deployment
+bucket and use `--template-url`. Deploy with `CAPABILITY_IAM`. Runtime stack
+parameters correspond to the core stack outputs of the same name, plus an immutable
+ECR `ImageUri`; use the image digest returned by ECR for reproducibility.
+
+Build from the repository root using
+`platform/control_plane/backend/Dockerfile` with `--platform linux/amd64`. The image
+requires `psycopg2-binary`; the task runs `src/deployment_start.py` to assemble its
+PostgreSQL URL from ECS-injected Secrets Manager values without embedding database
+credentials in an image or CloudFormation template. SQLAlchemy initializes the schema
+and imports the existing reference catalog on first startup.
+
+Build the frontend with `VITE_COGNITO_USER_POOL_ID`, `VITE_COGNITO_CLIENT_ID`, and
+`VITE_COGNITO_REGION` from the core outputs, leaving `VITE_API_URL` empty for same-origin
+routing. Upload hashed assets before `index.html`, keep previous assets, and invalidate
+`/`, `/index.html`, and `/build-info.json`. The deployment stamp must describe the dirty
+working tree and exact image digest rather than claim a clean Git commit.
+
+## Verification and recovery
+
+Verify public ping, rejection of anonymous protected requests, authenticated
+`/api/v1/users/me`, database health, template listing, and catalog write/read/delete.
+Verify sign-in and dark-mode persistence in the deployed frontend. Use a temporary,
+suppressed-invitation Cognito account for smoke tests and delete it afterward.
+
+RDS has seven-day automated backups, encrypted storage, and snapshot-on-stack-delete.
+DynamoDB has point-in-time recovery. Tables, buckets, secrets, the user pool, and ECR
+are retained on stack deletion. This is a single-task, single-AZ database deployment;
+scale and enable Multi-AZ before relying on it for high availability. Ongoing AWS
+charges continue until resources are removed. Revert the ECS task definition to the
+previous immutable image and republish the previous versioned S3 index for rollback.
+
+The backend role also needs guardrail management permissions for the operator UI.
+`BedrockGuardrailManagement` permits `CreateGuardrail` only in the stack's region;
+`UpdateGuardrail`, `CreateGuardrailVersion`, and `DeleteGuardrail` are scoped to
+guardrail ARNs in the stack's account and region. Read and ApplyGuardrail permissions
+alone cannot create a guardrail: the measured failure was HTTP 502 wrapping Bedrock
+`AccessDeniedException` for `CreateGuardrail`. Keep this policy in `generate.py` and
+the generated service template so the fix survives stack updates.
+
+A failed update retains a real Bedrock guardrail. Saving that template again now
+retries Bedrock and records the new result, allowing recovery after IAM or configuration
+is corrected. Regression coverage uses botocore Stubber to require the AWS update call
+for both active and failed templates; a leftover queued response fails the test if
+the service silently skips the retry.
+
+Verified on 2026-12-22: all 31 guardrail contract/regression tests passed in the
+release image. The production browser form returned HTTP 201 and displayed the
+created guardrail. A failed template recovered to active through the update API,
+published version 1, and deleted successfully. ApplyGuardrail blocked the test
+marker and passed benign text. Both temporary guardrails, their store rows, and
+the suppressed-invitation Cognito test account were removed afterward.
+
+Provisioning the application backend does not create a customer's agent fleet,
+third-party connectors, or third-party agent integrations. Those features report
+missing integrations until configured. The LiteLLM gateway pilot below is a
+separate deployment.
+
+## Infrastructure deployment pipeline
+
+The `pipeline/` Terraform root now provisions the existing CodeBuild, Step Functions,
+EventBridge, and Terraform state-backend modules. Its own Terraform state is stored
+under `infrastructure/deployment-pipeline.tfstate` in the core stack's artifact bucket.
+It manages only pipeline resources; the core and service CloudFormation stacks remain
+managed by CloudFormation. Use the default profile and region `us-east-1`.
+
+Pass the actual frontend origin as `-var="frontend_url=https://your-site.example.com"`
+when planning/applying `pipeline/`. Pass its `state_machine_arn` output as the service stack's
+`DeploymentStateMachineArn` parameter. The API task has archive access limited to
+`fsi-*` deployment buckets and invocation access to this pipeline. The CodeBuild role
+owns IaC provisioning permissions separately. Runtime signing material is injected
+from Secrets Manager rather than copied into a plaintext build environment variable.
+
+`CONTROL_PLANE_REGION` keeps Terraform state/locking and result writes in `us-east-1`
+when a workload targets another region. Foundation deployments create their own VPC:
+the control plane's isolated private subnets do not provide the outbound connectivity
+Langfuse requires. `CONTROL_PLANE_VPC_ID` is intentionally empty on the API task.
+
+Verification completed on 2026-12-22: 11 targeted backend regression tests, Langfuse
+Terraform validation and plan, an authenticated archive-submission API test, and a
+successful end-to-end Step Functions/CodeBuild Terraform job targeting
+`ap-southeast-1` with its results persisted in the control-plane region. That job used
+no workload resources. It verifies the runner; it does not assert that a user's
+Langfuse instance has already been provisioned.
+
+## Bedrock gateway pilot
+
+Deployed on 2026-12-22 using the existing Step Functions/CodeBuild pipeline and
+the repository's `templates/llm-gateway/iac/terraform` template:
+
+- Dashboard: https://frontend.example.com/secure/llm-gateway
+- OpenAI-compatible base URL: https://pilot-gateway.example.com/v1
+- Model: `amazon.nova-micro-v1:0`, invoked through the ECS task role in `us-east-1`.
+- Deployment ID: `PILOT_DEPLOYMENT_ID`.
+- ECS cluster/service: `ck-gw-litellm-SUFFIX` / `ck-gw-litellm-SUFFIX-litellm`.
+- CloudFront distribution: `GATEWAY_DISTRIBUTION_ID`.
+- State: `s3://ck-agentic-platform-tf-state-123456789012/deployments/PILOT_DEPLOYMENT_ID/terraform.tfstate`.
+- Source archive: core artifact bucket, key
+  `gateway-pilot/PILOT_DEPLOYMENT_ID.zip`.
+
+The pilot sets `litellm_desired_count=1` and `postgres_instance_count=1`.
+Production template defaults remain two tasks and two Aurora instances. This pilot
+has one Aurora Serverless v2 instance, Valkey, ALB, NAT, and Bedrock VPC endpoints
+in its own VPC. Infrastructure incurs ongoing charges independently of model use;
+the virtual-key budget does not cap those charges. No automatic teardown is set.
+
+The client virtual key allows only Nova Micro, expires on 2026-12-29 at 12:18 UTC,
+and has a USD 1 / 7-day budget, 10 requests/minute, and 20,000 tokens/minute.
+It is stored in Secrets Manager at `ck-agentic-platform/bedrock-pilot/client` and
+in the owner's local `~/.config/ck-agentic-platform/bedrock-pilot.env` (mode 0600).
+The client file contains no AWS credentials or gateway master key. Never commit it.
+
+Run from the repository root to verify model discovery, chat, and streaming:
+
+```sh
+source ~/.config/ck-agentic-platform/bedrock-pilot.env
+python platform/control_plane/infrastructure/aws-backend/bedrock-gateway-smoke.py
+```
+
+Verified: direct Bedrock invocation, HTTPS gateway chat and streaming with a scoped
+virtual key, HTTP 401 for anonymous requests, rejection of an unapproved model,
+authenticated platform instance/model/config endpoints, and dashboard SSO handoff
+to the LiteLLM admin HTML. This does not assert Claude Code, Codex, or Kiro protocol
+compatibility. Langfuse and Bedrock Guardrails are not attached to this pilot.
+
+The API task role can read this pilot's gateway secret and config, update its
+config parameter, and redeploy its ECS service. These permissions are scoped to
+the `ck-gw` resource names; other gateway deployments need their own scoped grants.
+To tear down, submit a destroy action through the existing pipeline for this same
+deployment and archive, retaining the same state key. Disabling the virtual key
+alone does not remove infrastructure or stop infrastructure charges.

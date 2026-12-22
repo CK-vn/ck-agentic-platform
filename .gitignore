@@ -316,6 +316,11 @@ platform/control_plane/AI_Governance_Assessment_Overview.html
 **/test-screenshots/
 **/test-results/
 **/screenshots/
+
+# Deployment receipts contain account-specific endpoints and resource identifiers.
+# Keep the reusable example in source, with actual receipts local to the operator.
+platform/control_plane/infrastructure/aws-backend/deployment.json
+platform/control_plane/infrastructure/aws-backend/review-inventory.local.json
 govern-model-screenshots/
 # Directory-scoped on purpose: platform/docs/imgs/home/govern-modules*.png are
 # real product images, and an unanchored `govern-*.png` matches at any depth.
