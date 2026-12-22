@@ -126,11 +126,14 @@ export default function ApprovalPoliciesLanding() {
           <path strokeLinecap="round" strokeLinejoin="round" d="M9 12.75L11.25 15 15 9.75M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
         </svg>
         <div>
-          <strong>Live enforcement</strong> for MCP Servers, A2A Agents, and Identity Providers — registration
-          matching an active policy routes through Operate → Approval Queue.
+          <strong>Enforced before side effects</strong> for application deploy, redeploy and destroy: nothing is
+          packaged, provisioned or started until the request is approved by the policy&apos;s quorum of distinct
+          approvers (never the requester), and an approved request runs once. Registrations for MCP Servers,
+          A2A Agents, Skills, Agents, Custom resources and Identity Providers route through Operate → Approval Queue.
           <span className="text-emerald-800/80">
-            {' '}Harness, Memory, and Application actions aren&apos;t consulting the engine yet — coming as more
-            routes wire in. Use the queue&apos;s <em>Simulate request</em> button to see the end-to-end flow.
+            {' '}Not yet gated here: LLM Gateway keys/config, guardrail binding/publish, Policy mode, IdP activation,
+            Foundry/App Factory/Frontier deploys, Harness and Memory. A deny or an unreadable policy store blocks
+            gated actions. Use the queue&apos;s <em>Preview policy</em> to check a rule without writing anything.
           </span>
         </div>
       </div>

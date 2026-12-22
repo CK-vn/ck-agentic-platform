@@ -167,10 +167,17 @@ def _engine_call_site_kinds() -> Dict[str, List[str]]:
     found: Dict[str, List[str]] = {}
     for path in sorted(_ROUTES_DIR.glob("*.py")):
         src = _read(path)
-        if "approval_policy_engine" not in src:
+        gated = "from secure import commands" in src
+        if "approval_policy_engine" not in src and not gated:
             continue
         kinds = set()
         for node in ast.walk(ast.parse(src)):
+            # Secure T04: a route behind `secure.commands` declares its protected actions
+            # as `_<NAME>_ACTION = "<kind>:<verb>"` constants; the gate evaluates them.
+            if gated and isinstance(node, ast.Assign) and isinstance(node.value, ast.Constant) \
+                    and isinstance(node.value.value, str) and ":" in node.value.value \
+                    and any(isinstance(t, ast.Name) and t.id.endswith("_ACTION") for t in node.targets):
+                kinds.add(node.value.value.rpartition(":")[0])
             if not isinstance(node, ast.Call):
                 continue
             fn = node.func

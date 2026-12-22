@@ -45,6 +45,18 @@ from models.deployment import (
 )
 from models.template import DeploymentPattern, Job, Template, TemplateMetadata
 
+
+@pytest.fixture(autouse=True)
+def _secure_gate_auto_approves(monkeypatch):
+    """Secure T04: deploy/destroy go through secure.commands. These tests are about what
+    happens AFTER the gate, so it is wired with the seeded auto-approve shape."""
+    from secure_gate_fakes import install_gate, policy
+
+    install_gate(monkeypatch, [
+        policy(mode="auto_approve", required_role="OPERATOR"),
+        policy(policy_id="p-app-delete", action_pattern="delete", mode="auto_approve", required_role="OPERATOR"),
+    ], principal="operator@example.com")
+
 # A server-minted deployment id has this shape; the route interpolates it into the 409.
 DEPLOYMENT_ID = "11111111-2222-3333-4444-555555555555"
 

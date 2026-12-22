@@ -5,9 +5,14 @@ via the demo POST here) and moves through:
     pending → approved | denied | expired | cancelled
 
 Each request carries the policy that matched, the requester, the target
-resource, and — when quorum > 1 — the running vote count. v1 does not
-enforce quorum across multiple approvers; approving once flips the state.
-Cross-quorum voting is a v2 follow-up.
+resource, and — when quorum > 1 — the running vote count.
+
+Secure T04: every decision goes through `secure.commands.cast_vote`, which enforces a
+verified voter, no self-approval, the row's required role, one vote per principal,
+quorum of DISTINCT approvers and expiry, with a version compare-and-swap so concurrent
+approve/deny/expire land exactly one final state. Policy terms (role, quorum, SLA) are
+derived server-side; client-supplied terms on create are ignored. When the final vote
+approves an executable command intent (e.g. a gated deploy), it is dispatched once.
 """
 
 from __future__ import annotations
@@ -30,6 +35,7 @@ from core.model_decision_store import (
     row_scope_use_case_id,
 )
 from core.use_case_scope import scope_item_attrs
+from secure import commands
 
 # IMPORTED, NOT REDECLARED, and NOT from `core.use_case_scope` - it is not there.
 # `models/govern_use_case_lifecycle.py:52-59` and `models/evaluations.py:14-27` both record
@@ -193,11 +199,14 @@ class RequestCreate(BaseModel):
     resource_label: Optional[str] = None
     action: str = Field(..., description="deploy | delete | invoke | update | register")
     justification: Optional[str] = None
-    policy_id: Optional[str] = Field(default=None, description="If known — the policy that gated this")
-    policy_name: Optional[str] = None
-    required_role: str = Field(default="ADMIN")
-    quorum: int = Field(default=1, ge=1, le=5)
-    sla_hours: int = Field(default=24, ge=1, le=168)
+    # IGNORED (Secure T04). Accepted only so existing clients keep working; the policy,
+    # approver role, quorum and SLA are derived server-side from the policy engine. A
+    # client that could set these could approve its own request with quorum=1.
+    policy_id: Optional[str] = Field(default=None, description="Ignored: derived server-side")
+    policy_name: Optional[str] = Field(default=None, description="Ignored: derived server-side")
+    required_role: Optional[str] = Field(default=None, description="Ignored: derived server-side")
+    quorum: Optional[int] = Field(default=None, description="Ignored: derived server-side")
+    sla_hours: Optional[int] = Field(default=None, description="Ignored: derived server-side")
     # THE JOIN THAT DID NOT EXIST. `models/govern_use_case_gates.py` records the blocker on
     # REQ-17 and REQ-20 verbatim: "No approval record joins to a use case.
     # `/api/v1/approval-requests` and `services/approval_policy_engine.py` carry no
@@ -349,7 +358,7 @@ def list_requests(
             rows = [r for r in rows if r.get("status") == status]
         # Newest first — DDB scans are unordered.
         rows.sort(key=lambda r: r.get("created_at", ""), reverse=True)
-        return {"requests": rows}
+        return {"requests": [commands.public_row(r) for r in rows]}
     except ClientError as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -361,7 +370,7 @@ def get_request(request_id: str, _=RBACDepends(require_role(Role.VIEWER))):
         item = resp.get("Item")
         if not item:
             raise HTTPException(status_code=404, detail=f"Approval request {request_id} not found")
-        return item
+        return commands.public_row(item)
     except ClientError as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -371,201 +380,143 @@ def create_request(
     req: RequestCreate,
     request: Request,
     x_user_email: Optional[str] = Header(default=None, alias="x-user-email"),
-    _=RBACDepends(require_role(Role.OPERATOR)),
+    role=RBACDepends(require_role(Role.OPERATOR)),
+    idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
 ):
-    """Open a new pending request.
+    """Open a real approval request (e.g. the model Approval Pipeline).
 
-    Anyone with OPERATOR+ can open a request. The actual gated action
-    handler (deploy, delete) would call this from its own path — for now
-    v1 exposes the endpoint so the demo flow (a UI "Request approval to
-    delete X" button) can create rows without a backend integration.
+    The requester is the verified principal. Policy, required role, quorum and SLA come
+    from `approval_policy_engine` for (resource_kind, resource_id, action): a deny is a
+    403 and an unreadable policy store a 503, and nothing is written in either case. Any
+    client-supplied policy/role/quorum/SLA field is ignored. A no-write preview of the
+    same verdict is `POST /approval-policies/preview`.
     """
     if not settings.APPROVAL_REQUESTS_TABLE_NAME:
         raise HTTPException(status_code=503, detail="APPROVAL_REQUESTS_TABLE_NAME not configured")
-    now = datetime.now(timezone.utc)
-    item: Dict[str, Any] = {
-        "request_id": str(uuid.uuid4()),
-        "resource_kind": req.resource_kind,
-        "resource_id": req.resource_id,
-        "resource_label": (req.resource_label or req.resource_id).strip(),
-        "action": req.action,
-        "justification": (req.justification or "").strip(),
-        "policy_id": req.policy_id or "",
-        "policy_name": (req.policy_name or "").strip(),
-        "required_role": req.required_role,
-        "quorum": req.quorum,
-        "sla_hours": req.sla_hours,
-        "requested_by": audit_actor(request, x_user_email),
-        "status": "pending",
-        "decisions": [],
-        "created_at": now.isoformat(),
-        "updated_at": now.isoformat(),
-        "expires_at": _sla_expiry(now, req.sla_hours),
-        # SPARSE, via the ONE definition of the rule (core.use_case_scope.scope_item_attrs).
-        # An unattributed request contributes NO `scope_use_case_id` key at all - not "",
-        # not NULL - so `row_scope_use_case_id` can never hand an unattributed decision to
-        # whichever use case asked first. Splatted rather than assigned for exactly that
-        # reason: an assignment cannot express "omit".
-        **scope_item_attrs(req.scope_use_case_id),
-        **_review_body_attrs(req.review_body),
-    }
+    action = f"{req.resource_kind.strip()}:{req.action.strip()}"
     try:
-        _table().put_item(Item=item)
-        # A PENDING row changes no PUBLISHED field of the spine today, and that was
-        # verified rather than assumed: `scan_model_decisions` admits this row via
-        # `is_queue_row` and sets `approvals[cid] = approvals.get(cid, False) or False`,
-        # while the population union draws on tombstones only. So the published `approved`
-        # is False either way.
-        #
-        # It is invalidated anyway because the ROW SET the spine reads has changed, and the
-        # alternative is a per-field dependency analysis that every future writer of a
-        # `decision_type` would have to redo correctly from scratch. The cost is one cold
-        # spine read, and only for `resource_kind="model"`.
-        _invalidate_model_spine(item, "approval request")
-        return item
-    except ClientError as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        intent = commands.prepare_command(
+            commands.actor_from_request(request, role),
+            action,
+            req.resource_id.strip(),
+            commands.revision_of({"manual_request": [action, req.resource_id.strip()]}),
+            (idempotency_key or "").strip() or f"manual-{uuid.uuid4().hex}",
+            label=req.resource_label,
+            justification=req.justification or "",
+            scope_use_case_id=req.scope_use_case_id,
+            review_body=req.review_body,
+        )
+    except commands.CommandError as e:
+        raise HTTPException(status_code=e.status_code, detail=e.to_detail())
+    # A PENDING row changes no PUBLISHED field of the spine today; it is invalidated
+    # anyway because the ROW SET the spine reads has changed (see _invalidate_model_spine).
+    _invalidate_model_spine(intent.row, "approval request")
+    return commands.public_row(intent.row)
+
+
+def _run_decision_hooks(row: Dict[str, Any], outcome: str, approver: str, comment: str) -> List[str]:
+    """Propagate a FINAL decision to the resource it governs. Returns error strings.
+
+    Runs only after `cast_vote`/`cancel_command` has made the decision final, so a partial
+    quorum never flips a registry record. Failures are RETURNED so the route can surface
+    them instead of answering 200 over a divergent registry.
+    """
+    errors: List[str] = []
+    # Registry-record hook — when a queue row was created by the MCP or
+    # A2A publish flow (resource_kind='registry_record:mcp|a2a'), the
+    # approve/deny decision must also flip the AWS Agent Registry
+    # record's status. Otherwise the record stays PENDING_APPROVAL
+    # in AWS while the queue row says approved/denied — divergent.
+    resource_kind = (row.get("resource_kind") or "").strip()
+    target_id = (row.get("registry_record_id") or row.get("resource_id") or "").strip()
+    if resource_kind.startswith("registry_record:") and target_id:
+        sub_kind = resource_kind.split(":", 1)[1] if ":" in resource_kind else ""
+        if sub_kind == "identity":
+            # Identity providers live in DDB, not the AWS registry.
+            try:
+                ddb_status = {"approved": "active", "denied": "rejected", "cancelled": "cancelled"}[outcome]
+                aws_clients.resource("dynamodb", settings.AWS_REGION).Table(
+                    settings.IDENTITY_PROVIDERS_TABLE_NAME
+                ).update_item(
+                    Key={"provider_id": target_id},
+                    UpdateExpression="SET #st = :st, #u = :u",
+                    ExpressionAttributeNames={"#st": "status", "#u": "updated_at"},
+                    ExpressionAttributeValues={
+                        ":st": ddb_status,
+                        ":u": datetime.now(timezone.utc).isoformat(),
+                    },
+                )
+            except Exception as e:  # noqa: BLE001 - reported to the caller below
+                logger.warning("Identity provider status flip failed for %s (target=%s): %s", target_id, outcome, type(e).__name__)
+                errors.append(f"identity provider status update failed ({type(e).__name__})")
+        else:
+            try:
+                from services import agent_registry_client as reg
+                target = {"approved": "APPROVED", "denied": "REJECTED", "cancelled": "DEPRECATED"}[outcome]
+                reg.set_status(
+                    target_id,
+                    status=target,
+                    reason=comment or f"{outcome.title()} via AVA Approval Queue by {approver}",
+                )
+            except Exception as e:  # noqa: BLE001 - reported to the caller below
+                logger.warning("Registry record status update failed for %s (%s, target=%s): %s",
+                               target_id, resource_kind, outcome, type(e).__name__)
+                errors.append(f"registry record status update failed ({type(e).__name__})")
+
+    # THE DECISION IS NOW VISIBLE TO THE LOOP THAT ENFORCES IT (see _invalidate_model_spine).
+    _invalidate_model_spine(row, f"decision ({outcome})")
+    # MODEL APPROVAL -> MODEL CHANGE LOG, after the status flip landed.
+    if outcome == "approved":
+        _record_model_approval_change(row, row["request_id"], approver, comment, row.get("updated_at", ""))
+    return errors
 
 
 def _record_decision(
     request_id: str,
     outcome: str,
-    approver: str,
+    actor: Any,
     comment: str,
 ) -> Dict[str, Any]:
-    """Mutate a pending request to approved/denied/cancelled.
+    """Vote / cancel through the durable gate, then propagate and dispatch.
 
-    v1 flips status on a single vote — quorum is stored on the row but
-    not yet enforced. When a second approver would push it over quorum,
-    we'll switch this to append to `decisions` and only flip on quorum met.
+    Raises HTTPException with the gate's own status (403 self-approval or role, 409
+    duplicate/not-pending/expired, 503 store) so no refusal is reported as success.
+    A propagation or execution failure after the decision landed is a 502 whose detail
+    carries the recorded decision.
     """
     if outcome not in ("approved", "denied", "cancelled"):
         raise HTTPException(status_code=400, detail=f"Invalid outcome '{outcome}'")
     try:
-        cur = _table().get_item(Key={"request_id": request_id}).get("Item")
-        if not cur:
-            raise HTTPException(status_code=404, detail=f"Approval request {request_id} not found")
-        if cur.get("status") != "pending":
-            raise HTTPException(
-                status_code=409,
-                detail=f"Request is already {cur.get('status')} — cannot record a new decision",
-            )
-        now = datetime.now(timezone.utc).isoformat()
-        decision = {
-            "by": approver,
-            "outcome": outcome,
-            "comment": comment,
-            "at": now,
-            # STAMPED, so a reader can tell THIS from the synthetic entry
-            # `enqueue_approval` writes on an audit-only auto-approved row. Those two were
-            # indistinguishable by shape - same keys, same `outcome`, a real address in
-            # `by` - so anything counting "approval decisions recorded" counted a row whose
-            # own stored comment can read "AUTO-APPROVED WITHOUT CONSULTING THE APPROVAL
-            # POLICY ENGINE". See `core/model_decision_store.py` for why this is stored
-            # rather than inferred from the surrounding fields.
-            "provenance": DECISION_PROVENANCE_RECORDED,
-        }
-        prior = cur.get("decisions") or []
-        new_decisions = list(prior) + [decision]
+        if outcome == "cancelled":
+            state = commands.cancel_command(actor, request_id, comment=comment)
+        else:
+            state = commands.cast_vote(actor, request_id, "approve" if outcome == "approved" else "deny", comment=comment)
+    except commands.CommandError as e:
+        raise HTTPException(status_code=e.status_code, detail=e.to_detail())
 
-        # Registry-record hook — when a queue row was created by the MCP or
-        # A2A publish flow (resource_kind='registry_record:mcp|a2a'), the
-        # approve/deny decision must also flip the AWS Agent Registry
-        # record's status. Otherwise the record stays PENDING_APPROVAL
-        # in AWS while the queue row says approved/denied — divergent.
-        resource_kind = (cur.get("resource_kind") or "").strip()
-        target_id = (cur.get("registry_record_id") or cur.get("resource_id") or "").strip()
-        if resource_kind.startswith("registry_record:") and target_id:
-            sub_kind = resource_kind.split(":", 1)[1] if ":" in resource_kind else ""
-            # Identity providers live in DDB, not the AWS registry — the
-            # queue row uses `resource_kind='registry_record:identity'`
-            # for uniformity but flipping status means an UpdateItem, not
-            # a UpdateRegistryRecordStatus call.
-            if sub_kind == "identity":
-                try:
-                    from core.config import settings as _s
-                    ddb_status = {"approved": "active", "denied": "rejected", "cancelled": "cancelled"}[outcome]
-                    aws_clients.resource("dynamodb", _s.AWS_REGION).Table(
-                        _s.IDENTITY_PROVIDERS_TABLE_NAME
-                    ).update_item(
-                        Key={"provider_id": target_id},
-                        UpdateExpression="SET #st = :st, #u = :u",
-                        ExpressionAttributeNames={"#st": "status", "#u": "updated_at"},
-                        ExpressionAttributeValues={
-                            ":st": ddb_status,
-                            ":u": datetime.now(timezone.utc).isoformat(),
-                        },
-                    )
-                except Exception as e:
-                    logger.warning(
-                        f"Identity provider status flip failed for {target_id} (target={outcome}): {e}"
-                    )
-            else:
-                # MCP / A2A / Skill / Custom — real AWS Agent Registry records.
-                try:
-                    from services import agent_registry_client as reg
-                    target = {"approved": "APPROVED", "denied": "REJECTED", "cancelled": "DEPRECATED"}[outcome]
-                    reg.set_status(
-                        target_id,
-                        status=target,
-                        reason=comment or f"{outcome.title()} via AVA Approval Queue by {approver}",
-                    )
-                except Exception as e:
-                    # Log and continue — flipping the queue row is still valuable
-                    # even if the registry update fails; the operator can retry
-                    # via the Registry UI or re-approve later.
-                    logger.warning(
-                        f"Registry record status update failed for {target_id} "
-                        f"({resource_kind}, target={outcome}): {e}"
-                    )
-
-        resp = _table().update_item(
-            Key={"request_id": request_id},
-            UpdateExpression="SET #st = :st, #d = :d, #u = :u",
-            ExpressionAttributeNames={"#st": "status", "#d": "decisions", "#u": "updated_at"},
-            ExpressionAttributeValues={":st": outcome, ":d": new_decisions, ":u": now},
-            ReturnValues="ALL_NEW",
-        )
-        attrs = resp.get("Attributes") or {}
-
-        # THE DECISION IS NOW VISIBLE TO THE LOOP THAT ENFORCES IT. See
-        # `_invalidate_model_spine` for the measured defect; this is the call site behind
-        # it, and it covers approve, deny AND cancel -- plus both batch endpoints, which
-        # route through this function -- because all three change the `status` that
-        # `scan_model_decisions` reads.
-        #
-        # AFTER the status flip, like the change-log hook below, and for the same reason:
-        # clearing the cache before the write would make the next read expensive and still
-        # leave it serving the pre-write answer if the update then failed.
-        #
-        # `cur` -- the row READ before the update -- not `attrs`: `cur` is guaranteed
-        # non-empty because this function 404s without it, whereas `attrs` depends on
-        # DynamoDB honouring `ReturnValues="ALL_NEW"`, and a hook fed an empty dict would
-        # skip on a missing `resource_kind` and silently invalidate nothing.
-        _invalidate_model_spine(cur, f"decision ({outcome})")
-
-        # MODEL APPROVAL -> MODEL CHANGE LOG. The second of the two auto-writes (the first
-        # is on the decommission apply). An approval is the decision that makes a model
-        # ALLOWED, and until 2026-11-04 nothing recorded WHEN that happened: the onboarding
-        # spine reports `approved` as a present-tense boolean, so the instant and the actor
-        # were unrecoverable the moment the row was read.
-        #
-        # AFTER the status flip, not before, and for the same reason the decommission writer
-        # puts its DynamoDB write before its audit append: a change-log entry claiming an
-        # approval that did not land would be a forged record, and a forged record is worse
-        # than a missing one.
-        #
-        # `cur` -- the row READ before the update -- not `attrs`. The three fields the hook
-        # needs (`resource_kind`, `resource_id`, `resource_label`) are not touched by the
-        # update, and `cur` is guaranteed non-empty because this function 404s without it,
-        # whereas `attrs` depends on DynamoDB honouring `ReturnValues="ALL_NEW"`. A hook fed
-        # an empty dict would skip on a missing `resource_kind` and write nothing, silently.
-        if outcome == "approved":
-            _record_model_approval_change(cur, request_id, approver, comment, now)
-
-        return attrs
-    except ClientError as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    out = commands.public_row(state.row)
+    if not state.transitioned:
+        # Partial quorum: recorded, nothing propagated or executed.
+        return out
+    errors = _run_decision_hooks(state.row, state.status, commands.normalize_principal(actor.principal), comment)
+    if state.status == commands.APPROVED and commands.has_executor(state.row.get("command_action", "")):
+        try:
+            result = commands.dispatch(request_id)
+            out["execution_state"] = commands.EXEC_SUCCEEDED
+            out["execution_result"] = {k: str(v) for k, v in result.items() if not k.startswith("_")}
+        except commands.CommandError as e:
+            errors.append(f"execution not started: {e.message}")
+        except HTTPException as e:
+            errors.append(f"execution failed ({e.status_code}): {e.detail}")
+        except Exception as e:  # noqa: BLE001 - reported, and recorded as unknown by dispatch
+            errors.append(f"execution failed ({type(e).__name__})")
+    if errors:
+        raise HTTPException(status_code=502, detail={
+            "code": "decision_recorded_side_effect_failed",
+            "message": f"The {state.status} decision was recorded, but: " + "; ".join(errors),
+            "request": commands.public_row(commands.get_intent(request_id).row) if state.row.get("command_action") else out,
+        })
+    return out
 
 
 def _record_model_approval_change(
@@ -652,10 +603,10 @@ def approve_request(
     body: RequestDecision,
     request: Request,
     x_user_email: Optional[str] = Header(default=None, alias="x-user-email"),
-    _=RBACDepends(require_role(Role.ADMIN)),
+    role=RBACDepends(require_role(Role.ADMIN)),
 ):
     return _record_decision(
-        request_id, "approved", audit_actor(request, x_user_email), (body.comment or "").strip()
+        request_id, "approved", _actor(request, role), (body.comment or "").strip()
     )
 
 
@@ -665,11 +616,18 @@ def deny_request(
     body: RequestDecision,
     request: Request,
     x_user_email: Optional[str] = Header(default=None, alias="x-user-email"),
-    _=RBACDepends(require_role(Role.ADMIN)),
+    role=RBACDepends(require_role(Role.ADMIN)),
 ):
     return _record_decision(
-        request_id, "denied", audit_actor(request, x_user_email), (body.comment or "").strip()
+        request_id, "denied", _actor(request, role), (body.comment or "").strip()
     )
+
+
+def _actor(request: Request, role: Any) -> "commands.Actor":
+    try:
+        return commands.actor_from_request(request, role)
+    except commands.CommandError as e:
+        raise HTTPException(status_code=e.status_code, detail=e.to_detail())
 
 
 # ─── Batch decision endpoints ─────────────────────────────────────────
@@ -684,9 +642,9 @@ def deny_request(
 def _batch_decide(
     outcome: str,
     request_ids: List[str],
-    approver: str,
+    approver: Any,
     comment: str,
-) -> Dict[str, Any]:
+):
     """Run `_record_decision` for each id, collecting per-row results.
 
     Returns:
@@ -697,9 +655,8 @@ def _batch_decide(
         "failed": [{request_id, error}, ...],
       }
 
-    We never raise on partial failure — the client gets a 200 with
-    per-row detail. A whole-batch failure (auth, malformed body) still
-    returns HTTP error via FastAPI's normal path.
+    Partial failure is NOT a 200: the routes answer 207 when any row failed so a client
+    checking only the status cannot read a refused vote as applied.
     """
     succeeded: List[str] = []
     failed: List[Dict[str, str]] = []
@@ -716,15 +673,18 @@ def _batch_decide(
             _record_decision(rid, outcome, approver, comment)
             succeeded.append(rid)
         except HTTPException as e:
-            failed.append({"request_id": rid, "error": f"{e.status_code}: {e.detail}"})
-        except Exception as e:
-            failed.append({"request_id": rid, "error": f"{type(e).__name__}: {e}"})
-    return {
+            detail = e.detail.get("message", e.detail) if isinstance(e.detail, dict) else e.detail
+            failed.append({"request_id": rid, "error": f"{e.status_code}: {detail}"})
+        except Exception as e:  # noqa: BLE001 - per-row, surfaced via 207
+            failed.append({"request_id": rid, "error": f"{type(e).__name__}"})
+    from fastapi.responses import JSONResponse
+
+    return JSONResponse(status_code=207 if failed else 200, content={
         "outcome": outcome,
         "attempted": len(unique_ids),
         "succeeded": succeeded,
         "failed": failed,
-    }
+    })
 
 
 @router.post("/batch-approve")
@@ -732,14 +692,14 @@ def batch_approve(
     body: BatchDecisionRequest,
     request: Request,
     x_user_email: Optional[str] = Header(default=None, alias="x-user-email"),
-    _=RBACDepends(require_role(Role.ADMIN)),
+    role=RBACDepends(require_role(Role.ADMIN)),
 ):
-    """Approve up to 200 queue rows in one call. Per-row failures are
-    reported in the response; the batch as a whole always returns 200."""
+    """Approve up to 200 queue rows in one call. 200 when every row landed, 207 with
+    per-row errors otherwise."""
     return _batch_decide(
         "approved",
         body.request_ids,
-        audit_actor(request, x_user_email),
+        _actor(request, role),
         (body.comment or "").strip(),
     )
 
@@ -749,13 +709,13 @@ def batch_deny(
     body: BatchDecisionRequest,
     request: Request,
     x_user_email: Optional[str] = Header(default=None, alias="x-user-email"),
-    _=RBACDepends(require_role(Role.ADMIN)),
+    role=RBACDepends(require_role(Role.ADMIN)),
 ):
     """Deny up to 200 queue rows in one call. Same response shape as batch-approve."""
     return _batch_decide(
         "denied",
         body.request_ids,
-        audit_actor(request, x_user_email),
+        _actor(request, role),
         (body.comment or "").strip(),
     )
 
@@ -766,20 +726,63 @@ def cancel_request(
     body: RequestDecision,
     request: Request,
     x_user_email: Optional[str] = Header(default=None, alias="x-user-email"),
-    _=RBACDepends(require_role(Role.OPERATOR)),
+    role=RBACDepends(require_role(Role.OPERATOR)),
 ):
-    """Requesters can cancel their own pending request.
-
-    v1 still doesn't validate that the caller == requested_by, so any OPERATOR+ can
-    cancel anyone's row; that check is trivial to add once we start enforcing the queue
-    against real actions. What changed: the recorded actor is now the verified token's
-    `email` claim where one is present, so the cancellation is attributed to the caller
-    rather than to whatever `x-user-email` they chose to send. The header is still the
-    fallback, which is the dev-auth path.
-    """
+    """The requester (or an ADMIN) cancels a pending request. Verified principal only."""
     return _record_decision(
-        request_id, "cancelled", audit_actor(request, x_user_email), (body.comment or "").strip()
+        request_id, "cancelled", _actor(request, role), (body.comment or "").strip()
     )
+
+
+class ReconcileBody(BaseModel):
+    outcome: str = Field(..., description="succeeded | failed — what the operator OBSERVED at the provider")
+    detail: str = Field(..., min_length=8, max_length=1000, description="What was checked, e.g. the SFN execution state")
+
+
+@router.post("/{request_id}/execute")
+def execute_request(
+    request_id: str,
+    request: Request,
+    role=RBACDepends(require_role(Role.OPERATOR)),
+):
+    """Dispatch an approved command whose execution has not started (e.g. the dispatch
+    after the final vote could not claim). Exactly-once: a claimed, unknown or finished
+    execution is a 409, never a second run."""
+    _actor(request, role)
+    try:
+        result = commands.dispatch(request_id)
+    except commands.CommandError as e:
+        raise HTTPException(status_code=e.status_code, detail=e.to_detail())
+    except commands.DefinitiveFailure as e:
+        raise HTTPException(status_code=e.status_code, detail=str(e))
+    return {"request_id": request_id, "execution_state": commands.EXEC_SUCCEEDED,
+            "execution_result": {k: str(v) for k, v in result.items() if not k.startswith("_")}}
+
+
+@router.post("/{request_id}/reconcile")
+def reconcile_request(
+    request_id: str,
+    body: ReconcileBody,
+    request: Request,
+    role=RBACDepends(require_role(Role.ADMIN)),
+):
+    """Resolve an `unknown` execution from observed provider state. Never re-executes."""
+    try:
+        row = commands.reconcile_execution(_actor(request, role), request_id, body.outcome, detail=body.detail)
+    except commands.CommandError as e:
+        raise HTTPException(status_code=e.status_code, detail=e.to_detail())
+    return commands.public_row(row)
+
+
+@router.post("/{request_id}/expire")
+def expire_request(request_id: str, request: Request, role=RBACDepends(require_role(Role.OPERATOR))):
+    """Persist expiry for a pending request past its SLA (no-op otherwise)."""
+    _actor(request, role)
+    try:
+        state = commands.expire_if_due(request_id)
+    except commands.CommandError as e:
+        raise HTTPException(status_code=e.status_code, detail=e.to_detail())
+    return commands.public_row(state.row)
 
 
 @router.post("/{request_id}/attribute")
@@ -854,13 +857,18 @@ def attribute_request(
             # survivable. Said out loud in the response instead of quietly applied.
             history = history[-_MAX_ATTRIBUTE_HISTORY:]
 
-        names = {"#s": "scope_use_case_id", "#u": "updated_at", "#h": "attribute_history"}
+        # Bumps `version` so it serialises with the gate's compare-and-swap writes: a vote
+        # that read the row before this update re-reads instead of overwriting it.
+        cur_version = int(cur.get("version") or 0)
+        names = {"#s": "scope_use_case_id", "#u": "updated_at", "#h": "attribute_history", "#ver": "version"}
         values: Dict[str, Any] = {
             ":s": body.scope_use_case_id,
             ":u": now,
             ":h": history,
+            ":ver_next": cur_version + 1,
+            ":ver": cur_version,
         }
-        expr = "SET #s = :s, #u = :u, #h = :h"
+        expr = "SET #s = :s, #u = :u, #h = :h, #ver = :ver_next"
         if review:
             names["#r"] = "review_body"
             values[":r"] = review["review_body"]
@@ -869,6 +877,9 @@ def attribute_request(
         resp = _table().update_item(
             Key={"request_id": request_id},
             UpdateExpression=expr,
+            ConditionExpression=(
+                "attribute_not_exists(#ver) OR #ver = :ver" if cur_version == 0 else "#ver = :ver"
+            ),
             ExpressionAttributeNames=names,
             ExpressionAttributeValues=values,
             ReturnValues="ALL_NEW",
@@ -879,7 +890,7 @@ def attribute_request(
         # guaranteed non-empty (this handler 404s without it) while `attrs` depends on
         # DynamoDB honouring ReturnValues, and a hook fed an empty dict skips silently.
         _invalidate_model_spine(cur, "attribution")
-        out = dict(attrs)
+        out = commands.public_row(attrs)
         if truncated:
             out["attribute_history_truncated"] = True
             out["attribute_history_note"] = (
@@ -889,6 +900,8 @@ def attribute_request(
             )
         return out
     except ClientError as e:
+        if (e.response or {}).get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+            raise HTTPException(status_code=409, detail="the request changed concurrently; retry the attribution")
         raise HTTPException(status_code=500, detail=str(e))
 
 
@@ -902,7 +915,8 @@ def summary_counts(_=RBACDepends(require_role(Role.VIEWER))):
         rows: List[Dict[str, Any]] = _queue_rows(resp.get("Items", []) or [])
         counts = {s: 0 for s in STATUSES}
         for r in rows:
-            counts[r.get("status", "pending")] = counts.get(r.get("status", "pending"), 0) + 1
+            st = commands.public_row(r).get("effective_status") or r.get("status", "pending")
+            counts[st] = counts.get(st, 0) + 1
         return {**counts, "total": len(rows)}
     except ClientError as e:
         raise HTTPException(status_code=500, detail=str(e))

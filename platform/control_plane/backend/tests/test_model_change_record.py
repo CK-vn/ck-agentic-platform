@@ -40,6 +40,8 @@ from __future__ import annotations
 from typing import Any, Dict, List, Optional
 
 import pytest
+
+from secure_gate_fakes import route_gate
 from botocore.exceptions import ClientError
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -1414,6 +1416,7 @@ def approval_client(monkeypatch):
         monkeypatch.setattr(rbac, "_extract_role", lambda _request: role)
         monkeypatch.setattr(ar.settings, "APPROVAL_REQUESTS_TABLE_NAME", "fake-approvals")
         monkeypatch.setattr(ar, "_table", lambda: table)
+        route_gate(monkeypatch, table)  # Secure T04: decisions go through secure.commands
         monkeypatch.setattr(
             GovernModelChangeService,
             "table_name",

@@ -55,6 +55,18 @@ from models.deployment import (
 from models.template import DeploymentPattern, Job, Template, TemplateMetadata
 from services.pipeline_service import PipelineService
 
+
+@pytest.fixture(autouse=True)
+def _secure_gate_auto_approves(monkeypatch):
+    """Secure T04: deploy/destroy go through secure.commands. These tests are about what
+    happens AFTER the gate, so it is wired with the seeded auto-approve shape."""
+    from secure_gate_fakes import install_gate, policy
+
+    install_gate(monkeypatch, [
+        policy(mode="auto_approve", required_role="OPERATOR"),
+        policy(policy_id="p-app-delete", action_pattern="delete", mode="auto_approve", required_role="OPERATOR"),
+    ], principal="operator@example.com")
+
 # Documentation-shaped account ids. Never a real one.
 #
 # 123456789012 is the one twelve-digit literal this repo's secret scanner accepts as a

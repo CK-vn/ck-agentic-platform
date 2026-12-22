@@ -21,6 +21,7 @@ from botocore.exceptions import ClientError
 
 from datetime import datetime
 from models.deployment import (
+    Deployment,
     DeploymentCreate,
     DeploymentResponse,
     DeploymentStatus,
@@ -40,6 +41,7 @@ from core.rbac import Role, audit_actor, require_role
 from core import aws_clients
 from core.security_utils import mask_aws_error
 from core.deployment_outputs import mask_outputs
+from secure import commands
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/deployments", tags=["deployments"])
@@ -293,7 +295,21 @@ def create_deployment(
     request: Request,
     x_user_email: Optional[str] = Header(default=None, alias="x-user-email"),
     _=RBACDepends(require_role(Role.OPERATOR)),
+    idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
 ):
+    """Gate, then deploy. Secure T04.
+
+    Read-only validation runs first. Then a durable intent (server-derived policy terms,
+    actor, request revision, idempotency key) is persisted through `secure.commands`
+    BEFORE any side effect: no bucket, Langfuse project, S3 archive or Step Functions
+    execution exists until the intent is approved and claimed exactly once.
+
+    * policy deny -> 403; policy unreadable/raising -> 503; nothing written.
+    * policy auto_approve (the seeded `application/deploy` default) -> intent recorded
+      `approved` by policy, executed immediately, 201 as before.
+    * approval required -> 202 with the approval request id; the deploy runs when the
+      final approving vote lands (POST /approval-requests/{id}/approve).
+    """
     catalog = get_catalog()
     template = catalog.get_template(req.template_id)
     if not template:
@@ -312,34 +328,125 @@ def create_deployment(
         if param.required and param.name not in req.parameters:
             raise HTTPException(status_code=400, detail=f"Required parameter missing: {param.name}")
 
-    # Consult the Approval Policy engine BEFORE any state change so a
-    # `deny` verdict blocks the deploy cleanly and an `auto_approve`
-    # verdict creates an audit-only queue row. Failing this call is
-    # non-fatal — a broken policy engine shouldn't take down deploys
-    # (the resource_kind='application' + action='deploy' matches the
-    # `AVA Default: Application deploy auto-approves` seed).
+    payload = {"op": "create", "request": req.model_dump(mode="json")}
     try:
-        from services import approval_policy_engine as _policy
-        _deploy_verdict = _policy.evaluate(
-            kind="application",
-            resource_id=req.template_id,
-            action="deploy",
+        intent = commands.prepare_command(
+            commands.actor_from_request(request, _),
+            _DEPLOY_ACTION,
+            req.template_id,
+            _create_revision(payload),
+            _idempotency_key(idempotency_key),
+            payload=payload,
+            label=req.deployment_name,
+            justification=f"Deploy '{req.template_id}' as '{req.deployment_name}'",
+            scope_use_case_id=req.scope_use_case_id,
         )
-        if _deploy_verdict.mode == _policy.MODE_DENY:
-            raise HTTPException(
-                status_code=403,
-                detail=(
-                    f"Approval Policy denies deploying '{req.template_id}': "
-                    f"{_deploy_verdict.reason or 'no reason given'}"
-                ),
-            )
-    except HTTPException:
-        raise
-    except Exception as e:
-        # Log and continue — deploy proceeds without a queue row rather
-        # than fail on a policy-engine outage.
-        logger.warning(f"Policy evaluate for deploy failed (continuing): {e}")
-        _deploy_verdict = None
+    except commands.CommandError as e:
+        raise _gate_http(e)
+    outcome = _run_intent(intent)
+    if not isinstance(outcome, Deployment):
+        return outcome  # 202 pending: no deployment exists yet
+    return DeploymentResponse(**outcome.dict())
+
+
+# ─── Approval gate plumbing (Secure T04) ─────────────────────────────────────────────
+
+_DEPLOY_ACTION = "application:deploy"
+_DELETE_ACTION = "application:delete"
+
+
+def _gate_http(e: "commands.CommandError") -> HTTPException:
+    return HTTPException(status_code=e.status_code, detail=e.to_detail())
+
+
+def _idempotency_key(header: Optional[str]) -> str:
+    """Caller's Idempotency-Key, else a fresh one (no dedupe: identical deploys stay legal)."""
+    return (header.strip() if isinstance(header, str) else "") or f"auto-{uuid.uuid4().hex}"
+
+
+def _create_revision(payload: Dict[str, Any]) -> str:
+    template = get_catalog().get_template(payload["request"]["template_id"])
+    if not template:
+        raise commands.RevisionMismatch("template no longer exists in the catalog")
+    return commands.revision_of({
+        "payload": payload,
+        "template": [template.metadata.id, getattr(template.metadata, "version", "")],
+    })
+
+
+def _deployment_revision(payload: Dict[str, Any]) -> str:
+    """Revision of an EXISTING deployment: any status/bundle/execution change invalidates."""
+    deployment = get_deploy_svc().get_deployment(payload["deployment_id"])
+    if not deployment:
+        raise commands.RevisionMismatch("deployment no longer exists")
+    return commands.revision_of({
+        "op": payload["op"],
+        "deployment_id": deployment.deployment_id,
+        "template_id": deployment.template_id,
+        "status": getattr(deployment.status, "value", deployment.status),
+        "execution_arn": deployment.execution_arn,
+        "s3_key": deployment.s3_key,
+        "history": len(deployment.status_history or []),
+    })
+
+
+def _pending_response(intent: "commands.CommandIntent"):
+    from fastapi.responses import JSONResponse
+
+    row = intent.row
+    return JSONResponse(status_code=202, content={
+        "status": "pending_approval",
+        "approval_request_id": intent.intent_id,
+        "action": intent.action,
+        "target": intent.target,
+        "required_role": intent.required_role,
+        "quorum": intent.quorum,
+        "expires_at": intent.expires_at,
+        "policy_id": intent.policy_id,
+        "policy_name": row.get("policy_name", ""),
+        "governed": intent.governed,
+        "message": "Approval required before this operation runs. Nothing has been provisioned.",
+    })
+
+
+def _run_intent(intent: "commands.CommandIntent"):
+    """Execute an approved intent once, report a pending one, replay a finished one.
+
+    Returns the 202 JSONResponse for a pending intent, else the `Deployment` the caller
+    must wrap in `DeploymentResponse` (the account-masking response model)."""
+    if intent.status == commands.PENDING:
+        return _pending_response(intent)
+    if intent.status == commands.APPROVED and intent.execution_state == commands.EXEC_NONE:
+        try:
+            result = commands.dispatch(intent.intent_id)
+        except commands.CommandError as e:
+            raise _gate_http(e)
+        except commands.DefinitiveFailure as e:
+            raise HTTPException(status_code=e.status_code, detail=str(e))
+        return result["_deployment"]
+    if intent.execution_state == commands.EXEC_SUCCEEDED:
+        dep_id = (intent.row.get("execution_result") or {}).get("deployment_id")
+        deployment = get_deploy_svc().get_deployment(dep_id) if dep_id else None
+        if deployment:
+            return deployment
+    raise HTTPException(status_code=409, detail={
+        "code": "intent_not_executable",
+        "message": f"approval request is {intent.status} with execution {intent.execution_state}",
+        "approval_request_id": intent.intent_id,
+    })
+
+
+def _with_result(exc: BaseException, deployment_id: str) -> BaseException:
+    """Attach the deployment id so an ambiguous outcome can be reconciled later."""
+    exc.result = {"deployment_id": deployment_id}  # type: ignore[attr-defined]
+    return exc
+
+
+def _execute_create(lease: "commands.ExecutionLease") -> Dict[str, Any]:
+    req = DeploymentCreate(**lease.payload["request"])
+    template = get_catalog().get_template(req.template_id)
+    if not template:
+        raise commands.DefinitiveFailure(f"Template not found: {req.template_id}")
 
     # Auto-inject control plane VPC for foundation stack
     if template.metadata.type == "foundation" and settings.CONTROL_PLANE_VPC_ID:
@@ -465,7 +572,7 @@ def create_deployment(
             dep_outputs = svc_check.resolve_dependencies(template.metadata.dependencies)
             req.parameters.update(dep_outputs)
         except ValueError as e:
-            raise HTTPException(status_code=400, detail=str(e))
+            raise commands.DefinitiveFailure(str(e), status_code=400)
 
         # Provision per-use-case Langfuse project if foundation stack provides it
         langfuse_host = dep_outputs.get("langfuse_host")
@@ -514,7 +621,7 @@ def create_deployment(
         deployment = svc.update_status(deployment.deployment_id, DeploymentStatus.DELIVERED, "Delivered to S3", s3_key=s3_key)
     except Exception:
         detail = _fail_deployment(svc, deployment.deployment_id, "Delivery failed")
-        raise HTTPException(status_code=500, detail=detail)
+        raise _with_result(HTTPException(status_code=500, detail=detail), deployment.deployment_id)
 
     # Start the deployment pipeline (Step Functions) — only for templates that
     # declare lifecycle jobs.
@@ -537,7 +644,7 @@ def create_deployment(
             # The "never let a bookkeeping failure hide the real cause" nested try that used to
             # be here now lives in _fail_deployment, so all four failure sites get it.
             detail = _fail_deployment(svc, deployment.deployment_id, "Pipeline start failed")
-            raise HTTPException(status_code=500, detail=detail)
+            raise _with_result(HTTPException(status_code=500, detail=detail), deployment.deployment_id)
     else:
         logger.info(
             "Deployment %s: template '%s' declares no lifecycle jobs; "
@@ -546,57 +653,15 @@ def create_deployment(
             req.template_id,
         )
 
-    # Create an Approval Queue row for the deploy (audit trail).
-    # * If policy said auto_approve → row starts APPROVED (no human
-    #   blocking). The Queue's Approved tab gains an entry.
-    # * If policy said require_approval → row starts pending (v2:
-    #   deploy would block until an operator flips it; today we still
-    #   let CodeBuild run because gating the pipeline mid-flight
-    #   requires the Step Functions to consult the queue, which is a
-    #   larger refactor). Flag: v2 gap.
-    if _deploy_verdict is not None:
-        try:
-            from services import agent_registry_client as _reg
-            # ONE DERIVATION. This compared the STRING LITERAL "auto_approve" rather than
-            # `policy.MODE_AUTO_APPROVE`, so renaming the constant would have silently
-            # matched nothing and landed every deploy `pending` with no error anywhere --
-            # a fourth spelling of one decision across seven routes. See
-            # `statuses_for_mode` in agent_registry_client.py for the whole story.
-            _, _initial = _reg.statuses_for_mode(_deploy_verdict.mode)
-            _reg.enqueue_approval(
-                # We don't have a registry record for the deploy — pass a
-                # synthetic dict so the queue row still carries useful
-                # display info. The registry_record_id stays empty; the
-                # queue's registry-status-flip hook will noop on it.
-                record={
-                    "recordId":    "",
-                    "recordArn":   "",
-                    "displayName": req.deployment_name,
-                    "name":        req.template_id,
-                },
-                kind="application",
-                requested_by=audit_actor(request, x_user_email),
-                justification=(
-                    f"Deploy '{req.template_id}' → deployment_id={deployment.deployment_id}"
-                ),
-                verdict=_deploy_verdict,
-                initial_status=_initial,
-                action="deploy",
-                # THE ONE `enqueue_approval` CALL SITE THAT HAS A USE CASE. `DeploymentCreate`
-                # already declares and validates `scope_use_case_id`, so the deploy decision
-                # can be attributed without asking the operator a second time. Read off the
-                # stored `deployment` rather than off `req`, so it is the value that was
-                # actually persisted (both go through the same coercion; reading the record
-                # means a future server-side default or correction travels here for free).
-                # The other seven call sites pass nothing, deliberately: a registry record is
-                # not a use case. Sparse at the far end - an unattributed deploy writes no
-                # attribute at all.
-                scope_use_case_id=deployment.scope_use_case_id,
-            )
-        except Exception as e:
-            logger.warning(f"Approval queue row for deploy {deployment.deployment_id} failed: {e}")
+    return {
+        "deployment_id": deployment.deployment_id,
+        "execution_arn": deployment.execution_arn or "",
+        "_deployment": deployment,
+    }
 
-    return DeploymentResponse(**deployment.dict())
+
+commands.register_executor(_DEPLOY_ACTION, lambda lease: _EXECUTORS_BY_OP[lease.payload["op"]](lease),
+                           lambda payload: _REVISIONS_BY_OP[payload["op"]](payload))
 
 
 @router.get("", response_model=List[DeploymentResponse])
@@ -757,7 +822,12 @@ def get_runtime_logs(deployment_id: str, _=RBACDepends(require_role(Role.VIEWER)
 
 
 @router.post("/{deployment_id}/destroy", status_code=200)
-def destroy_deployment(deployment_id: str, _=RBACDepends(require_role(Role.OPERATOR))):
+def destroy_deployment(
+    deployment_id: str,
+    request: Request = None,
+    _=RBACDepends(require_role(Role.OPERATOR)),
+    idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
+):
     """Initiate the offboarding/destroy pipeline for a DEPLOYED or FAILED deployment.
 
     Returns 409 Conflict in two cases, both of which leave the record untouched:
@@ -767,7 +837,41 @@ def destroy_deployment(deployment_id: str, _=RBACDepends(require_role(Role.OPERA
       body then distinguishes "infrastructure was provisioned and must be removed another
       way", "nothing was ever provisioned" and "the record cannot say which" — see
       `_no_destroy_path_refusal`.
+
+    Secure T04: after those read-only checks the destroy is an `application:delete`
+    command. The seeded policy requires approval, so this normally returns 202 and the
+    teardown runs when quorum is reached; nothing is repackaged or started before that.
     """
+    deployment = _destroy_preflight(deployment_id)
+    payload = {"op": "destroy", "deployment_id": deployment.deployment_id}
+    outcome = _gate_existing(request, _, idempotency_key, _DELETE_ACTION, deployment, payload)
+    if not isinstance(outcome, Deployment):
+        return outcome
+    return DeploymentResponse(**outcome.dict())
+
+
+def _gate_existing(request, role, idempotency_key, action, deployment, payload):
+    try:
+        intent = commands.prepare_command(
+            commands.actor_from_request(request, role),
+            action,
+            deployment.template_id or "unknown",
+            _deployment_revision(payload),
+            _idempotency_key(idempotency_key),
+            payload=payload,
+            label=deployment.deployment_name,
+            justification=f"{payload['op'].title()} deployment {deployment.deployment_id}",
+            # Off the STORED record, so a redeploy/destroy decision carries the
+            # attribution that was actually persisted.
+            scope_use_case_id=deployment.scope_use_case_id,
+        )
+    except commands.CommandError as e:
+        raise _gate_http(e)
+    return _run_intent(intent)
+
+
+def _destroy_preflight(deployment_id: str):
+    """Read-only checks shared by the gate and the executor. Raises HTTPException."""
     svc = get_deploy_svc()
     deployment = svc.get_deployment(deployment_id)
     if not deployment:
@@ -779,6 +883,40 @@ def destroy_deployment(deployment_id: str, _=RBACDepends(require_role(Role.OPERA
             status_code=409,
             detail=f"Cannot destroy deployment in '{current_status.value}' status. Only DEPLOYED or FAILED deployments can be destroyed.",
         )
+    if not (deployment.template_id and deployment.template_id.startswith("foundry-")):
+        template = get_catalog().get_template(deployment.template_id)
+        if not template:
+            raise HTTPException(status_code=404, detail=f"Template not found: {deployment.template_id}")
+        if not has_pipeline_jobs(template):
+            verdict, detail = _no_destroy_path_refusal(deployment, template)
+            logger.warning(
+                "Refusing destroy of deployment %s: template %s declares no pipeline jobs "
+                "(provisioning evidence: %s)",
+                deployment.deployment_id,
+                template.metadata.id,
+                verdict.value,
+            )
+            raise HTTPException(status_code=409, detail=detail)
+    return deployment
+
+
+def _execute_destroy(lease: "commands.ExecutionLease") -> Dict[str, Any]:
+    deployment_id = lease.payload["deployment_id"]
+    try:
+        _destroy_preflight(deployment_id)
+    except HTTPException as e:
+        raise commands.DefinitiveFailure(str(e.detail), status_code=e.status_code)
+    deployment = _destroy_now(deployment_id)
+    return {"deployment_id": deployment_id, "execution_arn": deployment.execution_arn or "", "_deployment": deployment}
+
+
+def _destroy_now(deployment_id: str) -> Deployment:
+    """The teardown itself. Only reachable through a claimed `application:delete` lease,
+    after `_destroy_preflight` re-ran its read-only checks."""
+    svc = get_deploy_svc()
+    deployment = svc.get_deployment(deployment_id)
+    if not deployment:
+        raise HTTPException(status_code=404, detail="Deployment not found")
 
     # Foundry use cases use a synthetic template_id (foundry-<use_case>) that
     # doesn't resolve via the standard template catalog. Their deploys also
@@ -831,27 +969,10 @@ def destroy_deployment(deployment_id: str, _=RBACDepends(require_role(Role.OPERA
     else:
         # Standard template — look up via catalog, repackage, then run the
         # offboarding job via PipelineService.
-        catalog = get_catalog()
-        template = catalog.get_template(deployment.template_id)
-        if not template:
-            raise HTTPException(status_code=404, detail=f"Template not found: {deployment.template_id}")
-
-        # No offboarding job means no destroy path at all. Checked HERE — before the
-        # repackage below, which overwrites the deployment's bundle in S3 — so the
-        # request fails cleanly instead of part-way through a teardown it cannot finish.
-        # 22 of the 32 shipped templates declare no jobs; see _no_destroy_path_refusal for
-        # why this refuses rather than mirroring create_deployment's skip-the-pipeline
-        # gate, and for the three outcomes it distinguishes.
-        if not has_pipeline_jobs(template):
-            verdict, detail = _no_destroy_path_refusal(deployment, template)
-            logger.warning(
-                "Refusing destroy of deployment %s: template %s declares no pipeline jobs "
-                "(provisioning evidence: %s)",
-                deployment.deployment_id,
-                template.metadata.id,
-                verdict.value,
-            )
-            raise HTTPException(status_code=409, detail=detail)
+        # Template existence and the no-offboarding-job refusal were checked in
+        # `_destroy_preflight` (before approval AND again before this teardown), i.e.
+        # before the repackage below, which overwrites the deployment's bundle in S3.
+        template = get_catalog().get_template(deployment.template_id)
 
         # Re-package template so destroy.sh is included in the zip
         try:
@@ -904,12 +1025,28 @@ def destroy_deployment(deployment_id: str, _=RBACDepends(require_role(Role.OPERA
         except Exception as exc:
             logger.warning(f"LLM Gateway revoke failed (non-fatal): {exc}")
 
-    return DeploymentResponse(**deployment.dict())
+    return deployment
 
 
 @router.post("/{deployment_id}/redeploy", status_code=200)
-def redeploy_deployment(deployment_id: str, _=RBACDepends(require_role(Role.OPERATOR))):
-    """Re-trigger the deployment pipeline for a DEPLOYED or FAILED deployment."""
+def redeploy_deployment(
+    deployment_id: str,
+    request: Request = None,
+    _=RBACDepends(require_role(Role.OPERATOR)),
+    idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
+):
+    """Re-trigger the deployment pipeline for a DEPLOYED or FAILED deployment.
+
+    Secure T04: gated as `application:deploy` (op=redeploy) before repackaging."""
+    deployment, _template = _redeploy_preflight(deployment_id)
+    payload = {"op": "redeploy", "deployment_id": deployment.deployment_id}
+    outcome = _gate_existing(request, _, idempotency_key, _DEPLOY_ACTION, deployment, payload)
+    if not isinstance(outcome, Deployment):
+        return outcome
+    return DeploymentResponse(**outcome.dict())
+
+
+def _redeploy_preflight(deployment_id: str):
     svc = get_deploy_svc()
     deployment = svc.get_deployment(deployment_id)
     if not deployment:
@@ -922,10 +1059,19 @@ def redeploy_deployment(deployment_id: str, _=RBACDepends(require_role(Role.OPER
             detail=f"Cannot redeploy from '{current_status.value}' status. Only DEPLOYED or FAILED deployments can be redeployed.",
         )
 
-    catalog = get_catalog()
-    template = catalog.get_template(deployment.template_id)
+    template = get_catalog().get_template(deployment.template_id)
     if not template:
         raise HTTPException(status_code=404, detail=f"Template not found: {deployment.template_id}")
+    return deployment, template
+
+
+def _execute_redeploy(lease: "commands.ExecutionLease") -> Dict[str, Any]:
+    deployment_id = lease.payload["deployment_id"]
+    try:
+        deployment, template = _redeploy_preflight(deployment_id)
+    except HTTPException as e:
+        raise commands.DefinitiveFailure(str(e.detail), status_code=e.status_code)
+    svc = get_deploy_svc()
 
     # Re-package template to S3
     try:
@@ -942,7 +1088,7 @@ def redeploy_deployment(deployment_id: str, _=RBACDepends(require_role(Role.OPER
         deployment.s3_key = s3_key
     except Exception:
         detail = _client_safe_error("Redeploy packaging failed", deployment_id)
-        raise HTTPException(status_code=500, detail=detail)
+        raise _with_result(HTTPException(status_code=500, detail=detail), deployment_id)
 
     # Reset status to PENDING then advance through pipeline
     deployment.status = DeploymentStatus.PENDING
@@ -965,9 +1111,14 @@ def redeploy_deployment(deployment_id: str, _=RBACDepends(require_role(Role.OPER
         svc.table.put_item(Item=svc._to_item(deployment))
     except Exception:
         detail = _client_safe_error("Redeploy pipeline start failed", deployment_id)
-        raise HTTPException(status_code=500, detail=detail)
+        raise _with_result(HTTPException(status_code=500, detail=detail), deployment_id)
 
-    return DeploymentResponse(**deployment.dict())
+    return {"deployment_id": deployment_id, "execution_arn": deployment.execution_arn or "", "_deployment": deployment}
+
+
+_EXECUTORS_BY_OP = {"create": _execute_create, "redeploy": _execute_redeploy}
+_REVISIONS_BY_OP = {"create": _create_revision, "redeploy": _deployment_revision}
+commands.register_executor(_DELETE_ACTION, _execute_destroy, _deployment_revision)
 
 
 class TestDeploymentRequest(BaseModel):

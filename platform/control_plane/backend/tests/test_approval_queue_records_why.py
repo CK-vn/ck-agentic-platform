@@ -255,7 +255,16 @@ def test_every_route_that_consults_the_policy_engine_also_writes_a_queue_row():
         f for f in _routes_calling("evaluate")
         if "approval_policy_engine" in (ROUTES / f).read_text(encoding="utf-8")
     }
-    enqueuers = _routes_calling("enqueue_approval")
+    # Secure T04: `secure.commands.prepare_command` evaluates the policy AND persists the
+    # queue row (the durable intent) in one call, approved or pending, so a gated route is
+    # in both populations by construction.
+    gated = _routes_calling("prepare_command")
+    # The ONE deliberate non-writer: `POST /approval-policies/preview` is the no-write
+    # replacement for the production "Simulate request" that used to create real queue
+    # rows. A preview that wrote a row would be the defect it replaced.
+    read_only_previews = {"approval_policies.py"}
+    evaluators = (evaluators - read_only_previews) | gated
+    enqueuers = _routes_calling("enqueue_approval") | gated
 
     # Vacuity guard: if either population is empty the identity below proves nothing.
     assert len(evaluators) >= 7, f"evaluator population looks truncated: {sorted(evaluators)}"
@@ -431,7 +440,9 @@ def test_no_route_passes_a_LITERAL_initial_status():
                     kw.arg == "initial_status" for kw in node.keywords
                 ):
                     derived += 1
-    assert derived >= 7, f"only {derived} call sites pass initial_status at all; expected 7"
+    # 6 since Secure T04: deployments.py moved from enqueue_approval to the durable gate,
+    # whose initial status comes from the engine inside secure.commands.
+    assert derived >= 6, f"only {derived} call sites pass initial_status at all; expected 6"
 
 
 def test_all_four_audit_fields_are_actually_written_to_the_row():

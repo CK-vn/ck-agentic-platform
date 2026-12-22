@@ -124,6 +124,7 @@ VIEWER_MUTATING_WRITES_OUTSIDE_GOVERN = {
 READ_ONLY_POSTS_OUTSIDE_GOVERN = {
     "/a2a/fetch-card",                       # fetches and returns a remote agent card
     "/approval-policies/match",              # returns which policies match
+    "/approval-policies/preview",            # Secure T04: no-write gate verdict preview
     "/identity-providers/test-discovery",    # probes an OIDC discovery document
     "/policies/{policy_id}/evaluate",        # returns an allow/deny decision
 }

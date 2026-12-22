@@ -28,7 +28,12 @@ async function req<T>(method: 'get' | 'post' | 'patch' | 'delete', path: string,
     return r.data;
   } catch (e) {
     const err = e as { response?: { status?: number; data?: unknown }; message?: string };
-    const detail = (err.response?.data as { detail?: string })?.detail || err.message || 'Request failed';
+    // Secure T04 gate errors carry a structured detail ({code, message, ...}); render its
+    // message rather than "[object Object]".
+    const raw = (err.response?.data as { detail?: unknown })?.detail;
+    const detail = (typeof raw === 'string' ? raw
+      : raw && typeof raw === 'object' && 'message' in raw ? String((raw as { message: unknown }).message)
+      : raw ? JSON.stringify(raw) : '') || err.message || 'Request failed';
     throw new Error(`${err.response?.status ?? '?'}: ${detail}`);
   }
 }
@@ -108,7 +113,23 @@ export const approvalPoliciesApi = {
   remove: (id: string) => req<void>('delete', `${P}/${id}`),
   match: (resource_kind: string, resource_id: string, action: string) =>
     req<{ matches: ApprovalPolicy[] }>('post', `${P}/match`, { resource_kind, resource_id, action }),
+  /** No-write verdict from the same evaluator the protected routes use (Secure T04). */
+  preview: (resource_kind: string, resource_id: string, action: string) =>
+    req<ApprovalPolicyPreview>('post', `${P}/preview`, { resource_kind, resource_id, action }),
 };
+
+export interface ApprovalPolicyPreview {
+  writes: false;
+  mode: 'auto_approve' | 'require_approval' | 'deny' | string;
+  governed: boolean;
+  policy_id: string;
+  policy_name: string;
+  required_role: string;
+  quorum: number;
+  sla_hours: number;
+  reason: string;
+  self_approval_allowed: false;
+}
 
 // ─── Approval Requests (Operate) ─────────────────────────────────────────
 
@@ -133,6 +154,15 @@ export interface ApprovalRequest {
   sla_hours: number;
   requested_by: string;
   status: 'pending' | 'approved' | 'denied' | 'expired' | 'cancelled';
+  /** Server-computed: a pending row past its SLA reads as expired (GET never writes). */
+  effective_status?: 'expired';
+  /** Distinct approving principals so far, and their count (quorum progress). */
+  approvers?: string[];
+  approvals_count?: number;
+  /** Set on durable command intents (e.g. a gated deploy): "<kind>:<verb>". */
+  command_action?: string;
+  /** none | claimed | succeeded | failed | unknown — exactly-once execution state. */
+  execution_state?: string;
   decisions: ApprovalDecision[];
   created_at: string;
   updated_at: string;
@@ -352,10 +382,15 @@ export interface ApprovalRequestCreate {
   resource_label?: string;
   action: string;
   justification?: string;
+  /** @deprecated Ignored by the server since Secure T04: policy terms are derived server-side. */
   policy_id?: string;
+  /** @deprecated Ignored by the server. */
   policy_name?: string;
+  /** @deprecated Ignored by the server. */
   required_role?: string;
+  /** @deprecated Ignored by the server. */
   quorum?: number;
+  /** @deprecated Ignored by the server. */
   sla_hours?: number;
   /**
    * The use case this request is about. OPTIONAL, and omitted entirely when there is none.

@@ -8,7 +8,7 @@ import {
   ROW_PROVENANCE_META,
   rowProvenance,
   type ApprovalAttributionResult,
-  type ApprovalPolicy,
+  type ApprovalPolicyPreview,
   type ApprovalRequest,
   type ApprovalSummary,
   type ApprovalRequestCreate,
@@ -29,7 +29,9 @@ export default function ApprovalQueueLanding() {
   const [loading, setLoading] = useState(true);
   const [err, setErr] = useState('');
   const [decidingId, setDecidingId] = useState<string | null>(null);
-  const [showSim, setShowSim] = useState(false);
+  // Secure T04: the old "Simulate request" wrote a REAL pending row. The default panel is
+  // now a no-write policy preview; opening a real request is a separate, labelled action.
+  const [panel, setPanel] = useState<'none' | 'preview' | 'open'>('none');
   // Bulk-decision state — checkbox column + action bar. Reset on filter
   // change so a stale selection doesn't survive a tab switch and cause
   // an operator to bulk-approve rows they can no longer see.
@@ -90,7 +92,7 @@ export default function ApprovalQueueLanding() {
   // set updates immutable so React re-renders. Selection is restricted
   // to pending rows — approved/denied rows can't be re-decided, and
   // including them in a bulk call would just add to the `failed` array.
-  const pendingRows = rows.filter((r) => r.status === 'pending');
+  const pendingRows = rows.filter((r) => (r.effective_status ?? r.status) === 'pending');
   const allPendingSelected = pendingRows.length > 0 && pendingRows.every((r) => selected.has(r.request_id));
   const toggleRow = (id: string) =>
     setSelected((prev) => {
@@ -170,11 +172,17 @@ export default function ApprovalQueueLanding() {
               </div>
             )}
           </div>
-          <button onClick={() => setShowSim(true)}
-            className="inline-flex items-center gap-2 bg-white text-emerald-700 hover:bg-white/95 px-5 py-2.5 rounded-lg font-medium text-sm shadow-md shrink-0">
-            <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}><path strokeLinecap="round" strokeLinejoin="round" d="M12 4.5v15m7.5-7.5h-15" /></svg>
-            Simulate request
-          </button>
+          <div className="flex flex-col gap-2 shrink-0">
+            <button onClick={() => setPanel('preview')}
+              className="inline-flex items-center gap-2 bg-white text-emerald-700 hover:bg-white/95 px-5 py-2.5 rounded-lg font-medium text-sm shadow-md">
+              Preview policy (no write)
+            </button>
+            <button onClick={() => setPanel('open')}
+              className="inline-flex items-center gap-2 bg-white/15 text-white hover:bg-white/25 px-5 py-2 rounded-lg font-medium text-xs border border-white/40">
+              <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}><path strokeLinecap="round" strokeLinejoin="round" d="M12 4.5v15m7.5-7.5h-15" /></svg>
+              Open a real request
+            </button>
+          </div>
         </div>
       </div>
 
@@ -193,8 +201,9 @@ export default function ApprovalQueueLanding() {
         ))}
       </div>
 
-      {showSim && (
-        <SimulateForm onCancel={() => setShowSim(false)} onCreated={() => { setShowSim(false); load(); }} setErr={setErr} />
+      {panel === 'preview' && <PolicyPreview onClose={() => setPanel('none')} />}
+      {panel === 'open' && (
+        <OpenRequestForm onCancel={() => setPanel('none')} onCreated={() => { setPanel('none'); load(); }} setErr={setErr} />
       )}
 
       {loading && <div className="text-sm text-slate-400 py-8 text-center">Loading…</div>}
@@ -314,13 +323,18 @@ function RequestRow({
   const busy = decidingId === r.request_id;
   // Only pending rows are selectable — approved/denied/expired rows
   // can't be re-decided, so surfacing a checkbox there would confuse.
-  const canSelect = r.status === 'pending';
+  // A pending row past its SLA is reported by the server as effective_status 'expired':
+  // it can no longer be approved, so it is neither selectable nor offered Approve/Deny.
+  const status = r.effective_status ?? r.status;
+  const canSelect = status === 'pending';
   const statusColor =
-    r.status === 'pending'  ? 'text-amber-700 bg-amber-50'
-    : r.status === 'approved' ? 'text-emerald-700 bg-emerald-50'
-    : r.status === 'denied'   ? 'text-red-700 bg-red-50'
-    : r.status === 'expired'  ? 'text-slate-600 bg-slate-100'
+    status === 'pending'  ? 'text-amber-700 bg-amber-50'
+    : status === 'approved' ? 'text-emerald-700 bg-emerald-50'
+    : status === 'denied'   ? 'text-red-700 bg-red-50'
+    : status === 'expired'  ? 'text-slate-600 bg-slate-100'
     : 'text-slate-600 bg-slate-100';
+  const approvals = r.approvals_count ?? r.approvers?.length ?? 0;
+  const quorum = Number(r.quorum) || 1;
 
   // SLA color: red if already past expires_at, amber if <1h remaining, else slate.
   const now = Date.now();
@@ -395,12 +409,20 @@ function RequestRow({
       </td>
       <td className="px-4 py-2.5 text-xs text-slate-700 truncate max-w-[12rem]">{r.requested_by}</td>
       <td className="px-4 py-2.5">
-        <span className={`text-[10px] font-semibold px-2 py-0.5 rounded-full uppercase tracking-wider ${statusColor}`}>{r.status}</span>
+        <span className={`text-[10px] font-semibold px-2 py-0.5 rounded-full uppercase tracking-wider ${statusColor}`}>{status}</span>
+        <div className="text-[10px] text-slate-500 mt-0.5" title={`Needs ${quorum} distinct ${r.required_role || 'ADMIN'} approver(s); the requester cannot approve.`}>
+          {approvals}/{quorum} approvals · {r.required_role || 'ADMIN'}
+        </div>
+        {r.command_action && r.execution_state && r.execution_state !== 'none' && (
+          <div className={`text-[10px] mt-0.5 ${r.execution_state === 'succeeded' ? 'text-emerald-700' : r.execution_state === 'unknown' || r.execution_state === 'claimed' ? 'text-red-700 font-semibold' : 'text-slate-500'}`}>
+            run: {r.execution_state}{r.execution_state === 'unknown' ? ' — reconcile before retry' : ''}
+          </div>
+        )}
       </td>
       <td className="px-4 py-2.5 text-xs text-slate-500">{(r.created_at || '').replace('T', ' ').slice(0, 16)}</td>
       <td className={`px-4 py-2.5 text-xs ${slaTone}`}>{remaining}</td>
       <td className="px-4 py-2.5 text-right">
-        {r.status === 'pending' ? (
+        {canSelect ? (
           <div className="inline-flex items-center gap-2 justify-end">
             <button onClick={() => onDecide(r, 'approve')} disabled={busy}
               className="text-xs bg-emerald-600 hover:bg-emerald-700 disabled:bg-slate-300 text-white px-2.5 py-1 rounded font-medium">
@@ -668,22 +690,80 @@ export function AttributionForm({
   );
 }
 
-// ─── Simulate — creates a request end-to-end, showing what a gated caller
-// would produce. Prefills against an existing policy when possible.
+// ─── Policy preview — NO WRITE. Same evaluator as the protected routes. ─────────
 
-function SimulateForm({
+function PolicyPreview({ onClose }: { onClose: () => void }) {
+  const [resourceKind, setResourceKind] = useState('application');
+  const [resourceId, setResourceId] = useState('agent-safety');
+  const [action, setAction] = useState('deploy');
+  const [verdict, setVerdict] = useState<ApprovalPolicyPreview | null>(null);
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+
+  const run = async () => {
+    setBusy(true);
+    setError('');
+    setVerdict(null);
+    try {
+      setVerdict(await approvalPoliciesApi.preview(resourceKind, resourceId.trim() || resourceKind, action.trim() || 'deploy'));
+    } catch (e) {
+      // An unreadable policy store is an error, never "no policy applies".
+      setError(String(e));
+    } finally { setBusy(false); }
+  };
+
+  return (
+    <div className="rounded-2xl border border-slate-200 bg-white/80 p-6 shadow-sm space-y-4 mb-6">
+      <div className="flex items-center justify-between">
+        <h2 className="text-lg font-semibold text-slate-900">Preview what the approval gate would decide</h2>
+        <button onClick={onClose} className="text-xs text-slate-500 hover:text-slate-800">Close</button>
+      </div>
+      <p className="text-xs text-slate-500">
+        Read-only: nothing is written to the queue. Approver role, quorum and SLA come from the server-side policy,
+        never from this form.
+      </p>
+      <div className="grid grid-cols-3 gap-4">
+        <select aria-label="Resource kind" value={resourceKind} onChange={(e) => setResourceKind(e.target.value)}
+          className="border border-slate-300 rounded-lg px-3 py-2 text-sm bg-white">
+          {REQUEST_RESOURCE_KINDS.map((k) => <option key={k} value={k}>{k}</option>)}
+        </select>
+        <input aria-label="Resource ID" value={resourceId} onChange={(e) => setResourceId(e.target.value)}
+          className="border border-slate-300 rounded-lg px-3 py-2 text-sm font-mono" />
+        <input aria-label="Action verb" value={action} onChange={(e) => setAction(e.target.value)}
+          className="border border-slate-300 rounded-lg px-3 py-2 text-sm font-mono" />
+      </div>
+      <div className="flex justify-end">
+        <button onClick={run} disabled={busy}
+          className="bg-emerald-600 hover:bg-emerald-700 disabled:bg-slate-300 text-white text-sm font-medium px-5 py-2 rounded-lg">
+          {busy ? 'Evaluating…' : 'Preview'}
+        </button>
+      </div>
+      {error && <div role="alert" className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700">{error}</div>}
+      {verdict && (
+        <div className="rounded-lg border border-slate-200 bg-slate-50 px-4 py-3 text-xs text-slate-700 space-y-1">
+          <div><strong>Decision:</strong> <span className="font-mono">{verdict.mode}</span>{verdict.governed ? '' : ' (no rule matched — governance gap)'}</div>
+          <div><strong>Policy:</strong> {verdict.policy_name || verdict.policy_id || '—'}</div>
+          <div><strong>Approvers:</strong> {verdict.quorum} distinct {verdict.required_role}, not the requester · SLA {verdict.sla_hours}h</div>
+          {verdict.reason && <div className="text-slate-500">{verdict.reason}</div>}
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ─── Open a REAL approval request. The server derives policy, role, quorum and SLA.
+
+function OpenRequestForm({
   onCancel, onCreated, setErr,
 }: {
   onCancel: () => void;
   onCreated: () => void;
   setErr: (v: string) => void;
 }) {
-  const [policies, setPolicies] = useState<ApprovalPolicy[]>([]);
-  const [policyId, setPolicyId] = useState('');
   const [resourceKind, setResourceKind] = useState('application');
   const [resourceId, setResourceId] = useState('agent-safety');
   const [action, setAction] = useState('deploy');
-  const [justification, setJustification] = useState('Simulated request from the Approval Queue landing.');
+  const [justification, setJustification] = useState('');
   // ── scope attribution on the CREATE path ──────────────────────────────────
   // BLANK IS THE DEFAULT AND IT IS A LEGITIMATE ANSWER. An unattributed request is a fact,
   // not an error, so an empty field must never block the submit; a pre-filled anchor would
@@ -704,26 +784,16 @@ function SimulateForm({
       + 'request — that is a legitimate state, and most rows in this queue are in it.'
     : null;
 
-  useEffect(() => {
-    approvalPoliciesApi.list().then((r) => setPolicies((r.policies || []).filter((p) => p.status === 'active'))).catch(() => setPolicies([]));
-  }, []);
-
   const submit = async () => {
     setSubmitting(true);
     setErr('');
     try {
-      const policy = policies.find((p) => p.policy_id === policyId);
       const payload: ApprovalRequestCreate = {
         resource_kind: resourceKind,
         resource_id: resourceId.trim() || resourceKind,
         resource_label: resourceId.trim(),
         action: action.trim() || 'deploy',
         justification: justification.trim() || undefined,
-        policy_id: policy?.policy_id || undefined,
-        policy_name: policy?.name || undefined,
-        required_role: policy?.required_role || 'ADMIN',
-        quorum: policy?.quorum || 1,
-        sla_hours: policy?.sla_hours || 24,
         // CONDITIONAL SPREAD, following this file's "only send what you have" convention —
         // and here it is not just convention. Both attributes are stored SPARSELY: the
         // backend omits the key rather than writing a sentinel, because "a sentinel in a
@@ -742,23 +812,16 @@ function SimulateForm({
   return (
     <div className="rounded-2xl border border-slate-200 bg-white/80 p-6 shadow-sm space-y-4 mb-6">
       <div className="flex items-center justify-between">
-        <h2 className="text-lg font-semibold text-slate-900">Simulate an approval request</h2>
+        <h2 className="text-lg font-semibold text-slate-900">Open an approval request</h2>
         <button onClick={onCancel} className="text-xs text-slate-500 hover:text-slate-800">Cancel</button>
       </div>
       <p className="text-xs text-slate-500">
-        For demo / testing. Real gated actions (deploy, delete, invoke) will create requests automatically once
-        enforcement is wired.
+        Creates a REAL pending request in this queue. The matching policy, approver role, quorum and SLA are
+        decided by the server; you cannot approve your own request. Gated actions such as application deploy
+        create their own requests — use <em>Preview policy</em> to check a rule without writing anything.
       </p>
 
       <div className="grid grid-cols-2 gap-4">
-        <div>
-          <label className="text-xs font-semibold text-slate-700 mb-1 block">Bind to policy (optional)</label>
-          <select value={policyId} onChange={(e) => setPolicyId(e.target.value)}
-            className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm bg-white focus:outline-none focus:ring-2 focus:ring-emerald-400/40">
-            <option value="">— none —</option>
-            {policies.map((p) => <option key={p.policy_id} value={p.policy_id}>{p.name}</option>)}
-          </select>
-        </div>
         <div>
           <label className="text-xs font-semibold text-slate-700 mb-1 block">Action verb</label>
           <input value={action} onChange={(e) => setAction(e.target.value)}

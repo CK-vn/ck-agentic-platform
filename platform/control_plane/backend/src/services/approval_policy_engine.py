@@ -238,13 +238,28 @@ def _load_active_policies() -> Tuple[List[Dict[str, Any]], bool, str]:
             "policy could be evaluated"
         )
     try:
-        resp = tbl.scan()
-        return [p for p in (resp.get("Items") or []) if p.get("status") == "active"], True, ""
+        items: List[Dict[str, Any]] = []
+        kwargs: Dict[str, Any] = {}
+        while True:
+            resp = tbl.scan(**kwargs)
+            items.extend(resp.get("Items") or [])
+            # A partial read is not a read: a policy on page 2 could be the deny that wins.
+            if not resp.get("LastEvaluatedKey"):
+                break
+            kwargs["ExclusiveStartKey"] = resp["LastEvaluatedKey"]
+        return [p for p in items if p.get("status") == "active"], True, ""
     except ClientError as e:
         # `%s` on the code only: a botocore message can carry the table ARN and account id.
         code = (e.response or {}).get("Error", {}).get("Code", "ClientError")
         logger.warning("approval_policies scan failed (%s) — verdict is UNDETERMINED", code)
         return [], False, f"the approval-policies table could not be read ({code})"
+    except Exception as e:  # noqa: BLE001 - credentials/endpoint/parse errors are unreadable too
+        # Secure T04: only ClientError used to be caught, so a BotoCoreError (no
+        # credentials, endpoint timeout) escaped to callers, and deployments.py treated an
+        # escaped exception as "continue without policy". Any failure to read is a failure
+        # to read.
+        logger.warning("approval_policies scan failed (%s) — verdict is UNDETERMINED", type(e).__name__)
+        return [], False, f"the approval-policies table could not be read ({type(e).__name__})"
 
 
 # ─── Priority resolution ────────────────────────────────────────────────

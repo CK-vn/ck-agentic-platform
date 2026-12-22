@@ -9,8 +9,10 @@ v1 scope:
   * DDB-backed CRUD (single-table, pk=policy_id).
   * Simple glob-style matcher (`*` wildcards) — not Cedar. Reserved for
     future when we integrate with Cedar Policy.
-  * No enforcement wiring yet: existing routes (deploy, delete) do NOT
-    consult these policies. UI carries an explicit "demo-only" banner.
+  * Enforcement: `secure.commands` evaluates these policies before protected
+    operations (today: application deploy/redeploy/destroy and manual approval
+    requests; registry routes via enqueue_approval). Other Secure mutating routes
+    adopt the same gate separately. `POST /preview` is the no-write verdict.
 """
 
 from __future__ import annotations
@@ -240,7 +242,9 @@ def match_policies(req: PolicyMatchRequest, _=RBACDepends(require_role(Role.VIEW
     actions that consume it. NOT WIRED YET into deploy/delete handlers.
     """
     if not settings.APPROVAL_POLICIES_TABLE_NAME:
-        return {"matches": []}
+        # Not "no matches": nothing was read. An empty list here rendered as "no policy
+        # applies" in the Simulate preview while the gate itself refuses (503).
+        raise HTTPException(status_code=503, detail="APPROVAL_POLICIES_TABLE_NAME not configured; no policy could be read")
     try:
         resp = _table().scan()
         matches: List[Dict[str, Any]] = []
@@ -258,3 +262,35 @@ def match_policies(req: PolicyMatchRequest, _=RBACDepends(require_role(Role.VIEW
         return {"matches": matches}
     except ClientError as e:
         raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.post("/preview")
+def preview_verdict(req: PolicyMatchRequest, _=RBACDepends(require_role(Role.VIEWER))):
+    """NO-WRITE preview of what the gate would decide for (kind, resource_id, action).
+
+    Replaces the production "Simulate request" that wrote a real queue row. Runs the SAME
+    evaluator the protected routes use (`approval_policy_engine.evaluate`), so the answer
+    includes priority resolution, the unmatched-gap rule and the server-derived approver
+    role/quorum/SLA. The client supplies only the three match inputs. An unreadable store
+    is a 503, never an empty preview.
+    """
+    from services import approval_policy_engine as engine
+
+    try:
+        verdict = engine.evaluate(kind=req.resource_kind, resource_id=req.resource_id, action=req.action)
+    except Exception as e:  # noqa: BLE001 - a preview of an unevaluable gate is an error
+        raise HTTPException(status_code=503, detail=f"approval policy could not be evaluated ({type(e).__name__})")
+    if not verdict.policy_read_ok:
+        raise HTTPException(status_code=503, detail=verdict.reason or "approval policy store unreadable")
+    return {
+        "writes": False,
+        "mode": verdict.mode,
+        "governed": verdict.governed,
+        "policy_id": verdict.policy_id,
+        "policy_name": verdict.policy_name,
+        "required_role": verdict.required_role,
+        "quorum": verdict.quorum,
+        "sla_hours": verdict.sla_hours,
+        "reason": verdict.reason,
+        "self_approval_allowed": False,
+    }

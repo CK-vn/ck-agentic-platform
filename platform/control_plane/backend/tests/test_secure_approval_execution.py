@@ -1,0 +1,402 @@
+"""Secure T04: no protected side effect before a valid approval.
+
+Drives the REAL route handlers (`POST /deployments`, `/redeploy`, `/destroy`, the
+approval queue) with every provider replaced by a mock, and asserts on the mocks: a
+deny, an unreadable or raising policy, a pending approval or an expired one leaves ZERO
+bucket-creation / S3 archive / Step Functions calls. The engine's own fail-closed unit
+tests live in test_approval_policy_fails_closed.py; these verify its CALLERS.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+import pytest
+from botocore.exceptions import EndpointConnectionError
+from fastapi import FastAPI, HTTPException
+from fastapi.testclient import TestClient
+
+from secure_gate_fakes import fake_request, install_gate, policy
+
+from api.routes import approval_requests, approval_policies, deployments
+from core.rbac import Role
+from models.deployment import Deployment, DeploymentCreate, DeploymentStatus, StatusHistoryEntry
+
+REQUESTER = "alice@example.com"
+APPROVER_1 = "bob@example.com"
+APPROVER_2 = "carol@example.com"
+
+
+def _template():
+    return SimpleNamespace(
+        metadata=SimpleNamespace(id="agent-x", version="1.2.0", type="application",
+                                 parameters=[], dependencies=None),
+        path="/tmp/agent-x",
+        get_deployment_pattern=lambda iac: SimpleNamespace(path="iac/terraform"),
+    )
+
+
+class _Svc:
+    def __init__(self):
+        self.created = []
+        self.table = MagicMock()
+        self.records = {}
+
+    def create_deployment(self, req):  # creates the S3 bucket in the real service
+        d = Deployment(deployment_name=req.deployment_name, template_id=req.template_id,
+                       iac_type=req.iac_type, parameters=dict(req.parameters), s3_bucket="b",
+                       status_history=[StatusHistoryEntry(status="pending", timestamp="t")])
+        self.created.append(d)
+        self.records[d.deployment_id] = d
+        return d
+
+    def update_status(self, deployment_id, status, message=None, **kw):
+        d = self.records[deployment_id]
+        d.status = status
+        if kw.get("s3_key"):
+            d.s3_key = kw["s3_key"]
+        return d
+
+    def get_deployment(self, deployment_id):
+        return self.records.get(deployment_id)
+
+    def _to_item(self, d):
+        return {"pk": d.deployment_id}
+
+
+@pytest.fixture
+def env(monkeypatch):
+    gate = install_gate(monkeypatch, [
+        policy(),
+        policy(policy_id="p-app-delete", action_pattern="delete", quorum=1),
+    ])
+    svc = _Svc()
+    s3 = MagicMock()
+    s3.deliver_template.return_value = "bundles/agent-x.zip"
+    sfn = MagicMock()
+    sfn.start_pipeline.return_value = "arn:aws:states:us-east-1:000000000000:execution:x:1"
+    sfn.start_destroy_pipeline.return_value = "arn:aws:states:us-east-1:000000000000:execution:x:d"
+    catalog = SimpleNamespace(get_template=lambda _id: _template())
+    monkeypatch.setattr(deployments, "get_catalog", lambda: catalog)
+    monkeypatch.setattr(deployments, "get_deploy_svc", lambda: svc)
+    monkeypatch.setattr(deployments, "get_s3_svc", lambda: s3)
+    monkeypatch.setattr(deployments, "get_pipeline_svc", lambda: sfn)
+    monkeypatch.setattr(deployments, "has_pipeline_jobs", lambda _t: True)
+    monkeypatch.setattr(deployments.settings, "STATE_MACHINE_ARN", "arn:aws:states:us-east-1:000000000000:stateMachine:x")
+    monkeypatch.setattr(approval_requests, "_table", lambda: gate.table)
+    monkeypatch.setattr(approval_requests, "_invalidate_model_spine", lambda *a, **k: None)
+    monkeypatch.setattr(approval_requests.settings, "APPROVAL_REQUESTS_TABLE_NAME", "test-approval-requests", raising=False)
+    return SimpleNamespace(gate=gate, svc=svc, s3=s3, sfn=sfn)
+
+
+def _no_side_effects(env):
+    assert env.svc.created == [], "a deployment record + S3 bucket was created"
+    env.s3.deliver_template.assert_not_called()
+    env.sfn.start_pipeline.assert_not_called()
+    env.sfn.start_destroy_pipeline.assert_not_called()
+    env.sfn.sfn_client.start_execution.assert_not_called()
+
+
+def _call(fn, *args, **kw):
+    """Pass only the keywords `fn` declares (so the same test runs against older handlers)."""
+    import inspect
+
+    params = inspect.signature(fn).parameters
+    return fn(*args, **{k: v for k, v in kw.items() if k in params})
+
+
+def _deploy(principal=REQUESTER, key="idem-0001", **params):
+    req = DeploymentCreate(deployment_name="demo", template_id="agent-x", iac_type="terraform",
+                           parameters=params)
+    return _call(deployments.create_deployment, req, fake_request(principal),
+                 x_user_email=None, _=Role.OPERATOR, idempotency_key=key)
+
+
+def _client(role="ADMIN"):
+    from core import rbac
+
+    app = FastAPI()
+    app.include_router(approval_requests.router)
+    app.include_router(approval_policies.router)
+    rbac._extract_role = lambda _r: getattr(Role, role)  # restored by the fixture below
+    return TestClient(app)
+
+
+@pytest.fixture(autouse=True)
+def _restore_extract_role():
+    from core import rbac
+
+    real = rbac._extract_role
+    yield
+    rbac._extract_role = real
+
+
+# ─── deny / unreadable / raising / pending: zero side effects ─────────────────────────
+
+
+def test_policy_deny_blocks_before_any_side_effect(env):
+    env.gate.policies.policies = [policy(mode="deny", description="frozen")]
+    with pytest.raises(HTTPException) as ei:
+        _deploy()
+    assert ei.value.status_code == 403
+    _no_side_effects(env)
+    assert env.gate.table.rows == {}
+
+
+def test_unreadable_policy_is_503_and_no_side_effect(env):
+    env.gate.policies.read_ok = False
+    with pytest.raises(HTTPException) as ei:
+        _deploy()
+    assert ei.value.status_code == 503
+    _no_side_effects(env)
+    assert env.gate.table.rows == {}
+
+
+def test_evaluator_exception_does_not_fail_open(env):
+    env.gate.policies.raise_exc = EndpointConnectionError(endpoint_url="https://dynamodb")
+    with pytest.raises(HTTPException) as ei:
+        _deploy()
+    assert ei.value.status_code == 503
+    _no_side_effects(env)
+
+
+def test_malformed_policy_row_does_not_fail_open(env):
+    env.gate.policies.policies = [policy(quorum="two")]
+    with pytest.raises(HTTPException) as ei:
+        _deploy()
+    assert ei.value.status_code == 503
+    _no_side_effects(env)
+
+
+def test_pending_approval_persists_intent_and_does_not_deploy(env):
+    resp = _deploy(secret_ref="arn:aws:secretsmanager:us-east-1:000000000000:secret:x")
+    assert resp.status_code == 202
+    _no_side_effects(env)
+    (row,) = env.gate.table.rows.values()
+    assert row["status"] == "pending"
+    assert row["requested_by"] == REQUESTER
+    assert row["command_action"] == "application:deploy"
+    assert row["resource_id"] == "agent-x"
+    assert row["idempotency_key"] == "idem-0001"
+    assert row["command_revision"]
+    assert (row["policy_id"], row["required_role"], int(row["quorum"])) == ("p-app-deploy", "ADMIN", 1)
+    assert row["execution_state"] == "none"
+
+
+def test_queue_reads_do_not_expose_the_command_payload(env):
+    _deploy(secret_ref="arn:aws:secretsmanager:us-east-1:000000000000:secret:x")
+    rows = _client(role="VIEWER").get("/approval-requests/list").json()["requests"]
+    assert rows and all("command_payload" not in r for r in rows)
+
+
+def test_auto_approve_policy_keeps_deploying_with_an_auditable_intent(env):
+    env.gate.policies.policies = [policy(mode="auto_approve", required_role="OPERATOR")]
+    resp = _deploy()
+    assert resp.status == DeploymentStatus.DEPLOYING or resp.deployment_id
+    assert env.s3.deliver_template.call_count == 1
+    assert env.sfn.start_pipeline.call_count == 1
+    (row,) = env.gate.table.rows.values()
+    assert row["status"] == "approved" and row["execution_state"] == "succeeded"
+    assert row["decisions"][0]["provenance"] == "auto"
+    assert row["execution_result"]["deployment_id"] == resp.deployment_id
+
+
+def test_replaying_a_finished_idempotency_key_does_not_deploy_twice(env):
+    env.gate.policies.policies = [policy(mode="auto_approve")]
+    first = _deploy(key="idem-replay-1")
+    second = _deploy(key="idem-replay-1")
+    assert second.deployment_id == first.deployment_id
+    assert env.sfn.start_pipeline.call_count == 1
+
+
+# ─── approval → single execution ──────────────────────────────────────────────────────
+
+
+def _vote(client, rid, principal, verb="approve"):
+    return client.post(f"/approval-requests/{rid}/{verb}", json={"comment": "ok"},
+                       headers={"x-test-principal": principal})
+
+
+def test_quorum_two_distinct_approvers_then_exactly_one_execution(env):
+    env.gate.policies.policies = [policy(quorum=2)]
+    _deploy()
+    rid = next(iter(env.gate.table.rows))
+    client = _client()
+
+    assert _vote(client, rid, REQUESTER).status_code == 403  # self-approval
+    r1 = _vote(client, rid, APPROVER_1)
+    assert r1.status_code == 200 and r1.json()["status"] == "pending"
+    _no_side_effects(env)
+    assert _vote(client, rid, APPROVER_1).status_code == 409  # duplicate vote not counted
+    assert env.gate.table.rows[rid]["approvals_count"] == 1
+    r2 = _vote(client, rid, APPROVER_2)
+    assert r2.status_code == 200, r2.text
+    assert r2.json()["execution_state"] == "succeeded"
+    assert env.sfn.start_pipeline.call_count == 1
+
+    # Retrying execution or a late vote never runs it again.
+    assert client.post(f"/approval-requests/{rid}/execute", headers={"x-test-principal": APPROVER_1}).status_code == 409
+    assert _vote(client, rid, "dave@example.com").status_code == 409
+    assert env.sfn.start_pipeline.call_count == 1
+    assert env.s3.deliver_template.call_count == 1
+
+
+def test_deny_vote_is_final_and_nothing_runs(env):
+    _deploy()
+    rid = next(iter(env.gate.table.rows))
+    client = _client()
+    assert _vote(client, rid, APPROVER_1, "deny").json()["status"] == "denied"
+    assert _vote(client, rid, APPROVER_2).status_code == 409
+    assert client.post(f"/approval-requests/{rid}/execute", headers={"x-test-principal": APPROVER_1}).status_code == 409
+    _no_side_effects(env)
+
+
+def test_expired_approval_cannot_be_approved_or_executed(env):
+    _deploy()
+    rid = next(iter(env.gate.table.rows))
+    env.gate.table.rows[rid]["expires_at"] = (datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat()
+    client = _client()
+    r = _vote(client, rid, APPROVER_1)
+    assert r.status_code == 409 and r.json()["detail"]["code"] == "expired"
+    assert env.gate.table.rows[rid]["status"] == "expired"
+    _no_side_effects(env)
+
+
+def test_target_changed_after_request_requires_new_approval(env, monkeypatch):
+    _deploy()
+    rid = next(iter(env.gate.table.rows))
+    # The template advanced a version between request and approval.
+    bumped = _template()
+    bumped.metadata.version = "1.3.0"
+    monkeypatch.setattr(deployments, "get_catalog", lambda: SimpleNamespace(get_template=lambda _id: bumped))
+    r = _vote(_client(), rid, APPROVER_1)
+    assert r.status_code == 502
+    assert "target changed" in r.json()["detail"]["message"]
+    _no_side_effects(env)
+
+
+def test_ambiguous_pipeline_failure_is_never_retried_blindly(env):
+    env.gate.policies.policies = [policy(mode="auto_approve")]
+    env.sfn.start_pipeline.side_effect = TimeoutError("read timeout")
+    with pytest.raises(HTTPException) as ei:
+        _deploy(key="idem-ambiguous")
+    assert ei.value.status_code == 500
+    (row,) = env.gate.table.rows.values()
+    assert row["execution_state"] == "unknown"
+    assert row["execution_result"]["deployment_id"]
+
+    env.sfn.start_pipeline.side_effect = None
+    with pytest.raises(HTTPException) as ei:
+        _deploy(key="idem-ambiguous")  # same request retried by the client
+    assert ei.value.status_code == 409
+    client = _client()
+    rid = row["request_id"]
+    assert client.post(f"/approval-requests/{rid}/execute", headers={"x-test-principal": APPROVER_1}).status_code == 409
+    assert env.sfn.start_pipeline.call_count == 1
+
+    rec = client.post(f"/approval-requests/{rid}/reconcile", headers={"x-test-principal": APPROVER_1},
+                      json={"outcome": "failed", "detail": "no SFN execution named for deployment"})
+    assert rec.status_code == 200 and rec.json()["execution_state"] == "failed"
+    assert env.sfn.start_pipeline.call_count == 1
+
+
+# ─── existing deployments: redeploy / destroy ─────────────────────────────────────────
+
+
+def _existing(env, status=DeploymentStatus.DEPLOYED):
+    d = Deployment(deployment_name="demo", template_id="agent-x", status=status, s3_bucket="b",
+                   status_history=[StatusHistoryEntry(status="deployed", timestamp="t")])
+    env.svc.records[d.deployment_id] = d
+    return d
+
+
+def test_destroy_waits_for_approval_and_runs_once_after_it(env):
+    d = _existing(env)
+    resp = _call(deployments.destroy_deployment, d.deployment_id, request=fake_request(REQUESTER),
+                 _=Role.OPERATOR, idempotency_key="idem-destroy-1")
+    assert resp.status_code == 202
+    _no_side_effects(env)
+    rid = next(iter(env.gate.table.rows))
+    r = _vote(_client(), rid, APPROVER_1)
+    assert r.status_code == 200, r.text
+    assert env.sfn.start_destroy_pipeline.call_count == 1
+
+
+def test_redeploy_pending_does_not_repackage(env):
+    d = _existing(env)
+    resp = _call(deployments.redeploy_deployment, d.deployment_id, request=fake_request(REQUESTER),
+                 _=Role.OPERATOR, idempotency_key="idem-redeploy-1")
+    assert resp.status_code == 202
+    _no_side_effects(env)
+
+
+def test_destroy_after_record_changed_is_refused(env):
+    d = _existing(env)
+    _call(deployments.destroy_deployment, d.deployment_id, request=fake_request(REQUESTER),
+          _=Role.OPERATOR, idempotency_key="idem-destroy-2")
+    rid = next(iter(env.gate.table.rows))
+    d.status_history.append(StatusHistoryEntry(status="deployed", timestamp="t2"))  # someone redeployed
+    r = _vote(_client(), rid, APPROVER_1)
+    assert r.status_code == 502
+    _no_side_effects(env)
+
+
+# ─── approval API: no client-supplied authority, no-write preview ─────────────────────
+
+
+def test_client_supplied_role_quorum_and_policy_are_ignored(env):
+    env.gate.policies.policies = [policy(resource_kind="model", action_pattern="*", quorum=2)]
+    r = _client(role="OPERATOR").post("/approval-requests", headers={"x-test-principal": REQUESTER}, json={
+        "resource_kind": "model", "resource_id": "amazon.nova-micro-v1:0", "action": "deploy",
+        "required_role": "OPERATOR", "quorum": 1, "policy_id": "forged", "sla_hours": 168,
+    })
+    assert r.status_code == 201, r.text
+    body = r.json()
+    assert (body["required_role"], body["quorum"], body["policy_id"], body["sla_hours"]) == ("ADMIN", 2, "p-app-deploy", 4)
+    assert body["requested_by"] == REQUESTER
+
+
+def test_manual_request_on_unreadable_policy_writes_nothing(env):
+    env.gate.policies.read_ok = False
+    r = _client(role="OPERATOR").post("/approval-requests", headers={"x-test-principal": REQUESTER},
+                                      json={"resource_kind": "model", "resource_id": "m", "action": "deploy"})
+    assert r.status_code == 503
+    assert env.gate.table.rows == {}
+
+
+def test_unverified_caller_cannot_vote(env):
+    _deploy()
+    rid = next(iter(env.gate.table.rows))
+    r = _client().post(f"/approval-requests/{rid}/approve", json={})
+    assert r.status_code == 401
+    assert env.gate.table.rows[rid]["status"] == "pending"
+
+
+def test_preview_writes_nothing_and_takes_no_role_or_quorum(env, monkeypatch):
+    monkeypatch.setattr(approval_policies.settings, "APPROVAL_POLICIES_TABLE_NAME", "p", raising=False)
+    env.gate.policies.policies = [policy(quorum=3)]
+    before = env.gate.table.writes
+    r = _client(role="VIEWER").post("/approval-policies/preview",
+                                    json={"resource_kind": "application", "resource_id": "agent-x", "action": "deploy"})
+    assert r.status_code == 200
+    assert r.json()["writes"] is False and r.json()["quorum"] == 3 and r.json()["mode"] == "require_approval"
+    assert env.gate.table.writes == before
+
+
+def test_preview_on_unreadable_store_is_503_not_empty(env):
+    env.gate.policies.read_ok = False
+    r = _client(role="VIEWER").post("/approval-policies/preview",
+                                    json={"resource_kind": "application", "resource_id": "x", "action": "deploy"})
+    assert r.status_code == 503
+
+
+def test_batch_with_any_failure_is_not_a_200(env):
+    _deploy(key="idem-batch-1")
+    rid = next(iter(env.gate.table.rows))
+    r = _client().post("/approval-requests/batch-approve", headers={"x-test-principal": REQUESTER},
+                       json={"request_ids": [rid]})
+    assert r.status_code == 207
+    assert r.json()["failed"][0]["request_id"] == rid
+    _no_side_effects(env)

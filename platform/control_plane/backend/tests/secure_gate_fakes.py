@@ -1,0 +1,193 @@
+"""Shared fakes for the Secure T04 approval-gate tests (not a test module).
+
+`CasTable` is an in-memory approval-requests table that honours the three condition
+expressions `secure.commands` issues, atomically under a lock, so threaded race tests
+exercise real compare-and-swap semantics. `install_gate` wires it, a policy set and a
+principal resolver into the gate.
+"""
+
+from __future__ import annotations
+
+import copy
+import threading
+from types import SimpleNamespace
+from typing import Any, Dict, List, Optional
+
+from botocore.exceptions import ClientError
+
+
+def _ccf() -> ClientError:
+    return ClientError({"Error": {"Code": "ConditionalCheckFailedException", "Message": "x"}}, "PutItem")
+
+
+class CasTable:
+    def __init__(self, rows: Optional[List[dict]] = None) -> None:
+        self.rows: Dict[str, dict] = {r["request_id"]: copy.deepcopy(r) for r in (rows or [])}
+        self.lock = threading.Lock()
+        self.writes = 0
+
+    def _check(self, current: Optional[dict], kw: Dict[str, Any]) -> None:
+        cond = kw.get("ConditionExpression")
+        if not cond:
+            return
+        values = kw.get("ExpressionAttributeValues") or {}
+        if cond == "attribute_not_exists(request_id)":
+            if current is not None:
+                raise _ccf()
+            return
+        ver = int((current or {}).get("version") or 0) if current and "version" in current else None
+        if cond == "attribute_not_exists(#ver) OR #ver = :ver":
+            if current is None or (ver is not None and ver != int(values[":ver"])):
+                raise _ccf()
+            return
+        if cond == "#ver = :ver":
+            if current is None or ver is None or ver != int(values[":ver"]):
+                raise _ccf()
+            return
+        raise AssertionError(f"CasTable does not understand condition {cond!r}")
+
+    def put_item(self, Item: dict, **kw):  # noqa: N803 - boto3 casing
+        with self.lock:
+            self._check(self.rows.get(Item["request_id"]), kw)
+            self.rows[Item["request_id"]] = copy.deepcopy(Item)
+            self.writes += 1
+        return {}
+
+    def get_item(self, Key: dict, **kw):  # noqa: N803
+        with self.lock:
+            row = self.rows.get(Key["request_id"])
+            return {"Item": copy.deepcopy(row)} if row else {}
+
+    def update_item(self, **kw):
+        with self.lock:
+            rid = kw["Key"]["request_id"]
+            target = self.rows.get(rid)
+            if target is None:
+                raise AssertionError("update_item on a missing row")
+            self._check(target, kw)
+            names = kw.get("ExpressionAttributeNames") or {}
+            values = kw.get("ExpressionAttributeValues") or {}
+            for piece in kw["UpdateExpression"].split("SET", 1)[1].split(","):
+                left, right = (p.strip() for p in piece.split("=", 1))
+                target[names.get(left, left)] = values[right]
+            self.writes += 1
+            return {"Attributes": copy.deepcopy(target)}
+
+    def scan(self, **kw):
+        with self.lock:
+            return {"Items": [copy.deepcopy(r) for r in self.rows.values()]}
+
+
+def policy(**over) -> dict:
+    p = {
+        "policy_id": "p-app-deploy",
+        "name": "App deploy",
+        "resource_kind": "application",
+        "resource_pattern": "*",
+        "action_pattern": "deploy",
+        "mode": "require_approval",
+        "required_role": "ADMIN",
+        "quorum": 1,
+        "sla_hours": 4,
+        "status": "active",
+        "updated_at": "2026-12-01T00:00:00+00:00",
+    }
+    p.update(over)
+    return p
+
+
+class PolicyStore:
+    """Mutable stand-in for `_load_active_policies` (read_ok / raise switchable)."""
+
+    def __init__(self, policies: List[dict]) -> None:
+        self.policies = policies
+        self.read_ok = True
+        self.raise_exc: Optional[BaseException] = None
+
+    def __call__(self):
+        if self.raise_exc is not None:
+            raise self.raise_exc
+        if not self.read_ok:
+            return [], False, "the approval-policies table could not be read (ThrottlingException)"
+        return list(self.policies), True, ""
+
+
+def install_gate(monkeypatch, policies: List[dict], table: Optional[CasTable] = None,
+                 principal: Optional[str] = None):
+    """`principal` fixes the verified identity for every request (for tests that call
+    route functions with a MagicMock request); otherwise it is read from the
+    `x-test-principal` header of the request."""
+    from core import rbac
+    from core.config import settings
+    from services import approval_policy_engine as engine
+
+    table = table or CasTable()
+    store = PolicyStore(policies)
+    try:
+        from secure import commands
+    except ImportError:  # pre-T04 baseline: lets the RED run reach the real handlers
+        commands = None
+    if commands is not None:
+        monkeypatch.setattr(commands, "_table", lambda: table)
+    monkeypatch.setattr(engine, "_load_active_policies", store)
+    monkeypatch.setattr(settings, "APPROVAL_REQUESTS_TABLE_NAME", "test-approval-requests", raising=False)
+    monkeypatch.setattr(
+        rbac, "authenticated_principal",
+        (lambda request: principal) if principal else (lambda request: request.headers.get("x-test-principal")),
+    )
+    return SimpleNamespace(table=table, policies=store)
+
+
+def fake_request(principal: Optional[str]):
+    return SimpleNamespace(headers={"x-test-principal": principal} if principal else {})
+
+
+class _LegacyCas(CasTable):
+    """CAS semantics over an existing test fake that only knows get_item/put_item(Item)."""
+
+    def __init__(self, inner) -> None:
+        self.inner = inner
+        self.lock = threading.Lock()
+        self.writes = 0
+
+    def get_item(self, Key: dict, **kw):  # noqa: N803
+        return self.inner.get_item(Key=Key)
+
+    def put_item(self, Item: dict, **kw):  # noqa: N803
+        self._check(self.inner.get_item(Key={"request_id": Item["request_id"]}).get("Item"), kw)
+        self.writes += 1
+        # Older fakes model put as insert-only/append; a CAS put is a full replace.
+        for attr in ("items", "rows"):
+            store = getattr(self.inner, attr, None)
+            if isinstance(store, list):
+                for i, r in enumerate(store):
+                    if r.get("request_id") == Item["request_id"]:
+                        store[i] = copy.deepcopy(Item)
+                        getattr(self.inner, "puts", []).append(dict(Item))
+                        return {}
+        return self.inner.put_item(Item=Item)
+
+    def update_item(self, **kw):
+        return self.inner.update_item(**kw)
+
+    def scan(self, **kw):
+        return self.inner.scan(**kw)
+
+
+def route_gate(monkeypatch, table, principal: str = "approver@example.com",
+               policies: Optional[List[dict]] = None):
+    """For pre-T04 route tests: run the gate over THEIR fake table, as `principal`.
+
+    Default policies make a manual request pending with ADMIN quorum 1, the shape those
+    tests assumed when they passed role/quorum in the body.
+    """
+    gate = install_gate(
+        monkeypatch,
+        policies if policies is not None else [policy(policy_id="p-any", resource_kind="*", action_pattern="*")],
+        principal=principal,
+    )
+    from secure import commands
+
+    wrapped = _LegacyCas(table)
+    monkeypatch.setattr(commands, "_table", lambda: wrapped)
+    return gate
