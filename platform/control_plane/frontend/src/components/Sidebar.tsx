@@ -252,9 +252,7 @@ export default function Sidebar() {
           className={`absolute z-20 h-10 flex items-center justify-center group border-l border-slate-200/40 transition-all duration-300 ${isCollapsed ? 'top-20 -right-6 rounded-r-lg shadow-md' : 'top-5 right-0'}`}
           style={{
             width: '32px',
-            background: isCollapsed
-              ? '#ffffff'
-              : '#ffffff',
+            background: 'var(--sidebar)',
             borderTopLeftRadius: isCollapsed ? '0' : '8px',
             borderBottomLeftRadius: isCollapsed ? '0' : '8px',
           }}
@@ -474,13 +472,13 @@ export default function Sidebar() {
       </aside>
 
       {/* Flyout for collapsed sidebar */}
-      {isCollapsed && flyout && (
+      {isCollapsed && flyout && visiblePhases.includes(SECTION_PHASE[flyout]) && (
         <div
           ref={flyoutRef}
           className="fixed left-16 z-30 rounded-r-xl border border-slate-200/40 shadow-lg transition-all duration-300 animate-slide-in-right"
           style={{
             top: `${flyoutTop}px`,
-            background: '#ffffff',
+            background: 'var(--sidebar)',
             backdropFilter: 'blur(10px)',
           }}
         >

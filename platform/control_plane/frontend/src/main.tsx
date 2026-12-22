@@ -1,6 +1,7 @@
 import { StrictMode } from 'react'
 import { createRoot } from 'react-dom/client'
 import './index.css'
+import './lib/theme'
 import App from './App.tsx'
 
 // Self-heal stale-chunk-after-deploy: when a lazily-imported chunk 404s because a
