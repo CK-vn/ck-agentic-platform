@@ -523,20 +523,22 @@ def cmd_smoke(args, cfg: dict) -> None:
 def cmd_rollback(args, cfg: dict) -> None:
     state = load_state(args.state)
     previous, deployed = state["previous"], state["deployed"]
-    target, digest = previous["taskDefinition"], previous["imageDigest"]
-    definition, tags = describe_task_definition(target)
-    # A definition that names a tag starts whatever the tag points to today, so returning to
-    # it may run a different image. Return to the recorded digest through a new revision.
-    pinned = "@" in backend_container(definition)["image"]
+    old, digest = previous["taskDefinition"], previous["imageDigest"]
 
-    # Check everything before changing anything. If something newer is live, that release's
-    # run is the one to undo; restoring this one would silently discard it.
+    # Check everything before changing anything. ECS still describes a deregistered revision
+    # but not a deleted one, so a deleted one stops here. Its settings are not kept in the
+    # state file, which is public, because they include environment values.
+    definition, tags = describe_task_definition(old)
+    # A tag starts whatever it points to today, and ECS refuses to start a deregistered revision.
+    reusable = definition["status"] == "ACTIVE" and "@" in backend_container(definition)["image"]
     live = short(describe_service(cfg)["taskDefinition"])
-    if not pinned:
-        now, _ = describe_task_definition(live)
-        if backend_container(now)["image"] == image_uri(cfg, digest) and same_settings(now, definition):
-            target, pinned = live, True  # an earlier attempt at this rollback got this far
-    if live not in (target, previous["taskDefinition"], deployed.get("taskDefinition")):
+    now, _ = describe_task_definition(live)
+    # If not, an earlier attempt at this rollback may have switched to the copy it registered.
+    restored = (not reusable and backend_container(now)["image"] == image_uri(cfg, digest)
+                and same_settings(now, definition))
+    # If something newer is live, that release's run is the one to undo; restoring this one
+    # would silently discard it.
+    if live not in (old, deployed.get("taskDefinition")) and not restored:
         raise ReleaseError(f"{live} is live, which this run did not deploy; roll back the newer run")
     before = previous["objects"]["index.html"]
     if current_objects(cfg).get("index.html") != before:
@@ -547,9 +549,14 @@ def cmd_rollback(args, cfg: dict) -> None:
             raise ReleaseError("a newer frontend is live, which this run did not deploy; roll back the newer run")
     require_image(cfg, digest)
 
-    if not pinned:
+    # Settle the target now, while a failure still leaves the site as it is.
+    if reusable:
+        target = old
+    elif restored and now["status"] == "ACTIVE":
+        target = live
+    else:
         target = register(with_image(definition, tags, image_uri(cfg, digest)))
-        print(f"Registered {target}: {previous['taskDefinition']} with its image pinned to {digest}")
+        print(f"Registered {target}: {old} with its image pinned to {digest}")
     # Frontend first: the old backend must not have to serve the new frontend.
     print("Restoring the previous frontend", flush=True)
     changed = restore_objects(cfg, previous["objects"])

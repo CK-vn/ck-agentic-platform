@@ -82,6 +82,8 @@ class FakeAws:
 
     def describe_task_definition(self, opts):
         name = release.short(opts["--task-definition"])
+        if name not in self.definitions:
+            raise release.ReleaseError("Unable to describe task definition.")
         return {"taskDefinition": copy.deepcopy(self.definitions[name]),
                 "tags": [{"key": "team", "value": "cp"}, {"key": "aws:cloudformation:stack-name", "value": "s"}]}
 
@@ -90,12 +92,15 @@ class FakeAws:
         self.registered = request
         name = f"cp:{max(int(n.split(':')[1]) for n in self.definitions) + 1}"
         self.definitions[name] = {k: v for k, v in copy.deepcopy(request).items() if k != "tags"}
+        self.definitions[name]["status"] = "ACTIVE"
         self.log.append("register")
         return f"arn:aws:ecs:us-east-1:111122223333:task-definition/{name}"
 
     def update_service(self, opts):
         arn = opts["--task-definition"]
         assert arn.startswith("arn:aws:ecs:us-east-1:111122223333:task-definition/"), arn
+        if self.definitions[release.short(arn)]["status"] != "ACTIVE":
+            raise release.ReleaseError("TaskDefinition is inactive")
         self.log.append(f"update {release.short(arn)}")
         if not self.circuit_breaker:
             self.live = release.short(arn)
@@ -339,6 +344,49 @@ class Rollback(ReleaseCase):
         self.deploy()
         self.cloud.images.discard(OLD)
         self.assertEqual(self.fails("rollback", "ImageNotFound"), [])
+
+    def test_a_deregistered_old_revision_is_replaced_by_a_fresh_copy(self):
+        self.deploy()
+        old = self.cloud.definitions["cp:7"]
+        old["status"] = "INACTIVE"
+        self.cloud.log.clear()
+        self.step("rollback")
+        self.assertEqual((self.cloud.live, self.cloud.running), ("cp:9", [OLD]))
+        self.assertEqual(self.cloud.current("index.html")[1], OLD_INDEX)
+        got = self.cloud.registered
+        self.assertEqual(got.pop("tags"), [{"key": "team", "value": "cp"}])
+        self.assertEqual(got, {k: v for k, v in old.items() if k not in release.READ_ONLY})
+        self.assertEqual((self.cloud.log[0], self.cloud.log[-1]), ("register", "update cp:9"))
+        # Running it again keeps that copy, and a copy deregistered since is replaced.
+        self.cloud.log.clear()
+        self.step("rollback")
+        self.assertFalse([e for e in self.cloud.log if e.startswith(("register", "update"))])
+        self.cloud.definitions["cp:9"]["status"] = "INACTIVE"
+        self.step("rollback")
+        self.assertEqual((self.cloud.live, self.cloud.running), ("cp:10", [OLD]))
+
+    def test_nothing_changes_if_the_old_revision_was_deleted(self):
+        self.deploy()
+        del self.cloud.definitions["cp:7"]
+        self.assertEqual(self.fails("rollback", "Unable to describe task definition"), [])
+        self.assertEqual(self.cloud.current("index.html")[1], INDEX)
+
+    def test_the_frontend_is_untouched_if_no_copy_can_be_registered(self):
+        self.deploy()
+        self.cloud.definitions["cp:7"]["status"] = "INACTIVE"
+        with mock.patch.object(self.cloud, "register_task_definition", side_effect=release.ReleaseError("denied")):
+            self.assertEqual(self.fails("rollback", "denied"), [])
+        self.assertEqual(self.cloud.current("index.html")[1], INDEX)
+
+    def test_a_deregistered_old_revision_does_not_excuse_discarding_a_newer_release(self):
+        self.deploy()
+        self.cloud.definitions["cp:7"]["status"] = "INACTIVE"
+        self.cloud.definitions["cp:9"] = task_definition(9, MOVED)
+        self.cloud.live = "cp:9"
+        self.assertEqual(self.fails("rollback", "cp:9 is live"), [])
+        self.cloud.live = "cp:8"
+        self.cloud.put("index.html", b"newer", {"commit": "c" * 40})
+        self.assertEqual(self.fails("rollback", "newer frontend"), [])
 
     def test_a_restored_task_running_another_image_is_a_failure(self):
         self.deploy()

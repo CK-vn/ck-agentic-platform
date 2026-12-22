@@ -81,9 +81,10 @@ deployment, then smoke tests them. It needs the same approval. It refuses to sta
 something newer is live, so undo deployments newest first. If a deployment was re-run, pass
 `-f attempt=N`, again newest first. A rollback that stopped part-way can be run again.
 
-If the old task definition names its image by tag, the tag may have moved since. The rollback
-then registers a copy of that definition with the image pinned to the recorded digest. Either
-way it fails unless every running task reports that digest.
+The old task definition is reused only if it is still active and names its image by digest.
+Otherwise (a tag may have moved, or the revision was deregistered) the rollback registers a
+copy with the image pinned to the recorded digest. It does this before touching the frontend.
+Either way it fails unless every running task reports that digest.
 
 After a failed deployment, roll back **before** deploying again. Otherwise the next run
 records the half-released state as its starting point.
@@ -93,6 +94,9 @@ Limits:
 - The database is not rolled back.
 - ECR keeps the newest ten images. The rollback stops before changing anything if the old
   image is gone.
+- If the old task definition was **deleted**, not just deregistered, the rollback stops before
+  changing anything. Its settings are not in the recorded state, which is public, because they
+  can contain secrets.
 - The recorded state is kept for 90 days. After that, or if GitHub is unavailable, use the
   AWS CLI:
 
