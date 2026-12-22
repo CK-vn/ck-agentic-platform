@@ -3,6 +3,16 @@ output "gateway_endpoint" {
   value       = module.litellm.gateway_endpoint
 }
 
+output "cluster_name" {
+  description = "ECS cluster used for gateway operations"
+  value       = module.litellm.cluster_name
+}
+
+output "service_name" {
+  description = "ECS service used for gateway operations"
+  value       = module.litellm.service_name
+}
+
 output "admin_ui_url" {
   description = "LiteLLM admin UI URL via CloudFront (Cognito-protected when SSO enabled)"
   value       = module.litellm.admin_ui_url

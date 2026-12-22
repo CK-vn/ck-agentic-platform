@@ -135,7 +135,7 @@ export default function PlanLanding() {
   return (
     <div className="relative min-h-[calc(100dvh-4rem)]">
       {/* Ambient gradient — indigo/violet to differentiate from Build's blue */}
-      <div className="absolute inset-0 pointer-events-none" style={{
+      <div className="absolute inset-0 pointer-events-none dark:opacity-15" style={{
         background: 'radial-gradient(ellipse 80% 70% at 20% 50%, rgba(221,214,254,0.7) 0%, transparent 60%), radial-gradient(ellipse 60% 80% at 80% 40%, rgba(245,208,254,0.55) 0%, transparent 55%), radial-gradient(ellipse 50% 60% at 50% 80%, rgba(251,207,232,0.55) 0%, transparent 50%)',
         animation: 'gradientDrift 20s ease-in-out infinite',
       }} />
@@ -147,7 +147,7 @@ export default function PlanLanding() {
 
         {/* Hero */}
         <div className="mb-6 animate-fade-in stagger-1">
-          <h1 className="text-5xl font-semibold tracking-tight leading-tight" style={{ backgroundImage: 'linear-gradient(135deg, #4338ca 0%, #8b5cf6 50%, #ec4899 100%)', WebkitBackgroundClip: 'text', WebkitTextFillColor: 'transparent', backgroundClip: 'text', color: 'transparent' }}>
+          <h1 className="text-5xl font-semibold tracking-tight leading-tight dark:brightness-150" style={{ backgroundImage: 'linear-gradient(135deg, #4338ca 0%, #8b5cf6 50%, #ec4899 100%)', WebkitBackgroundClip: 'text', WebkitTextFillColor: 'transparent', backgroundClip: 'text', color: 'transparent' }}>
             From idea to investable. Before you build.
           </h1>
           <p className="text-slate-500 mt-4 max-w-3xl">

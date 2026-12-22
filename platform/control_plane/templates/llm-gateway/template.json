@@ -76,6 +76,20 @@
       "description": "Deployment environment (dev/staging/prod)"
     },
     {
+      "name": "litellm_desired_count",
+      "type": "number",
+      "required": false,
+      "default": 2,
+      "description": "Number of gateway tasks. Use 1 for a pilot or 2 for production availability."
+    },
+    {
+      "name": "postgres_instance_count",
+      "type": "number",
+      "required": false,
+      "default": 2,
+      "description": "Aurora instances: 1 for a pilot or 2 for production failover."
+    },
+    {
       "name": "master_key",
       "type": "string",
       "required": true,

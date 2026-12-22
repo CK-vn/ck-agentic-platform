@@ -1,0 +1,1001 @@
+{
+  "AWSTemplateFormatVersion": "2010-09-09",
+  "Description": "Authenticated CK control-plane backend on ECS Fargate behind HTTPS API Gateway and private ALB",
+  "Parameters": {
+    "VpcId": {
+      "Type": "String"
+    },
+    "PublicSubnets": {
+      "Type": "String"
+    },
+    "PrivateSubnets": {
+      "Type": "String"
+    },
+    "TaskSecurityGroup": {
+      "Type": "String"
+    },
+    "AlbSecurityGroup": {
+      "Type": "String"
+    },
+    "LinkSecurityGroup": {
+      "Type": "String"
+    },
+    "DatabaseHost": {
+      "Type": "String"
+    },
+    "DatabaseSecretArn": {
+      "Type": "String"
+    },
+    "SigningSecretArn": {
+      "Type": "String"
+    },
+    "ArtifactsBucket": {
+      "Type": "String"
+    },
+    "UserPoolId": {
+      "Type": "String"
+    },
+    "UserClientId": {
+      "Type": "String"
+    },
+    "ImageUri": {
+      "Type": "String"
+    },
+    "DeploymentStateMachineArn": {
+      "Type": "String",
+      "Default": ""
+    }
+  },
+  "Resources": {
+    "Cluster": {
+      "Type": "AWS::ECS::Cluster",
+      "Properties": {
+        "ClusterName": "ck-agentic-platform",
+        "ClusterSettings": [
+          {
+            "Name": "containerInsights",
+            "Value": "enabled"
+          }
+        ]
+      }
+    },
+    "Logs": {
+      "Type": "AWS::Logs::LogGroup",
+      "Properties": {
+        "LogGroupName": "/ecs/ck-agentic-platform",
+        "RetentionInDays": 14
+      }
+    },
+    "ExecutionRole": {
+      "Type": "AWS::IAM::Role",
+      "Properties": {
+        "AssumeRolePolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Effect": "Allow",
+              "Action": "sts:AssumeRole",
+              "Principal": {
+                "Service": "ecs-tasks.amazonaws.com"
+              }
+            }
+          ]
+        },
+        "ManagedPolicyArns": [
+          "arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy"
+        ],
+        "Policies": [
+          {
+            "PolicyName": "RuntimeSecrets",
+            "PolicyDocument": {
+              "Version": "2012-10-17",
+              "Statement": [
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "secretsmanager:GetSecretValue"
+                  ],
+                  "Resource": [
+                    {
+                      "Ref": "DatabaseSecretArn"
+                    },
+                    {
+                      "Ref": "SigningSecretArn"
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "TaskRole": {
+      "Type": "AWS::IAM::Role",
+      "Properties": {
+        "AssumeRolePolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Effect": "Allow",
+              "Action": "sts:AssumeRole",
+              "Principal": {
+                "Service": "ecs-tasks.amazonaws.com"
+              }
+            }
+          ]
+        },
+        "Policies": [
+          {
+            "PolicyName": "ControlPlaneStores",
+            "PolicyDocument": {
+              "Version": "2012-10-17",
+              "Statement": [
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "dynamodb:GetItem",
+                    "dynamodb:PutItem",
+                    "dynamodb:UpdateItem",
+                    "dynamodb:DeleteItem",
+                    "dynamodb:Query",
+                    "dynamodb:Scan",
+                    "dynamodb:BatchGetItem",
+                    "dynamodb:BatchWriteItem",
+                    "dynamodb:DescribeTable"
+                  ],
+                  "Resource": [
+                    {
+                      "Fn::Sub": "arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/ck-agentic-platform-*"
+                    }
+                  ]
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "s3:ListBucket",
+                    "s3:GetBucketLocation"
+                  ],
+                  "Resource": {
+                    "Fn::Sub": "arn:${AWS::Partition}:s3:::${ArtifactsBucket}"
+                  }
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "s3:GetObject",
+                    "s3:PutObject",
+                    "s3:DeleteObject"
+                  ],
+                  "Resource": {
+                    "Fn::Sub": "arn:${AWS::Partition}:s3:::${ArtifactsBucket}/*"
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "PolicyName": "GovernanceReadsAndInference",
+            "PolicyDocument": {
+              "Version": "2012-10-17",
+              "Statement": [
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "bedrock:List*",
+                    "bedrock:Get*",
+                    "bedrock:InvokeModel",
+                    "bedrock:InvokeModelWithResponseStream",
+                    "bedrock:ApplyGuardrail",
+                    "bedrock-agentcore:List*",
+                    "bedrock-agentcore:Get*",
+                    "cloudwatch:Get*",
+                    "cloudwatch:List*",
+                    "cloudwatch:Describe*",
+                    "logs:Describe*",
+                    "logs:FilterLogEvents",
+                    "logs:GetLogEvents",
+                    "cloudtrail:LookupEvents",
+                    "cloudtrail:List*",
+                    "cloudtrail:Get*",
+                    "ce:Get*",
+                    "ce:List*",
+                    "ec2:Describe*",
+                    "ecs:List*",
+                    "ecs:Describe*",
+                    "sagemaker:List*",
+                    "sagemaker:Describe*",
+                    "servicequotas:List*",
+                    "servicequotas:Get*",
+                    "iam:List*",
+                    "iam:Get*",
+                    "config:Describe*",
+                    "config:Get*",
+                    "guardduty:List*",
+                    "guardduty:Get*",
+                    "securityhub:Describe*",
+                    "securityhub:Get*",
+                    "securityhub:List*",
+                    "access-analyzer:List*",
+                    "access-analyzer:Get*",
+                    "sts:GetCallerIdentity",
+                    "tag:GetResources",
+                    "tag:GetTagKeys",
+                    "backup:List*",
+                    "backup:Describe*",
+                    "macie2:List*",
+                    "macie2:Get*",
+                    "xray:Get*",
+                    "xray:BatchGet*"
+                  ],
+                  "Resource": "*"
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "cloudwatch:PutMetricData"
+                  ],
+                  "Resource": "*",
+                  "Condition": {
+                    "StringLike": {
+                      "cloudwatch:namespace": "AVA/*"
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "PolicyName": "BedrockGuardrailManagement",
+            "PolicyDocument": {
+              "Version": "2012-10-17",
+              "Statement": [
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "bedrock:CreateGuardrail"
+                  ],
+                  "Resource": "*",
+                  "Condition": {
+                    "StringEquals": {
+                      "aws:RequestedRegion": {
+                        "Ref": "AWS::Region"
+                      }
+                    }
+                  }
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "bedrock:UpdateGuardrail",
+                    "bedrock:CreateGuardrailVersion",
+                    "bedrock:DeleteGuardrail"
+                  ],
+                  "Resource": {
+                    "Fn::Sub": "arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:guardrail/*"
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "PolicyName": "InfrastructureDeploymentPipeline",
+            "PolicyDocument": {
+              "Version": "2012-10-17",
+              "Statement": [
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "s3:CreateBucket",
+                    "s3:GetBucketLocation",
+                    "s3:ListBucket",
+                    "s3:PutBucketPublicAccessBlock",
+                    "s3:PutEncryptionConfiguration",
+                    "s3:PutBucketVersioning",
+                    "s3:DeleteBucket"
+                  ],
+                  "Resource": "arn:aws:s3:::fsi-*"
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "s3:GetObject",
+                    "s3:PutObject",
+                    "s3:DeleteObject"
+                  ],
+                  "Resource": "arn:aws:s3:::fsi-*/*"
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "states:StartExecution"
+                  ],
+                  "Resource": {
+                    "Fn::Sub": "arn:${AWS::Partition}:states:${AWS::Region}:${AWS::AccountId}:stateMachine:ck-agentic-platform-deployment"
+                  }
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "states:DescribeExecution",
+                    "states:GetExecutionHistory",
+                    "states:StopExecution"
+                  ],
+                  "Resource": {
+                    "Fn::Sub": "arn:${AWS::Partition}:states:${AWS::Region}:${AWS::AccountId}:execution:ck-agentic-platform-deployment:*"
+                  }
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "codebuild:BatchGetBuilds"
+                  ],
+                  "Resource": {
+                    "Fn::Sub": "arn:${AWS::Partition}:codebuild:${AWS::Region}:${AWS::AccountId}:build/ck-agentic-platform-deployment:*"
+                  }
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "logs:GetLogEvents",
+                    "logs:FilterLogEvents",
+                    "logs:DescribeLogStreams"
+                  ],
+                  "Resource": {
+                    "Fn::Sub": "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/codebuild/ck-agentic-platform-deployment:*"
+                  }
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "secretsmanager:GetSecretValue",
+                    "secretsmanager:DescribeSecret"
+                  ],
+                  "Resource": {
+                    "Fn::Sub": "arn:${AWS::Partition}:secretsmanager:*:${AWS::AccountId}:secret:fdn-*-langfuse*"
+                  }
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "secretsmanager:GetSecretValue",
+                    "secretsmanager:DescribeSecret"
+                  ],
+                  "Resource": {
+                    "Fn::Sub": "arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:ck-gw-litellm-*-secrets-*"
+                  }
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "ssm:GetParameter",
+                    "ssm:PutParameter"
+                  ],
+                  "Resource": {
+                    "Fn::Sub": "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/ck-gw/dev/litellm/config.yaml"
+                  }
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "ecs:UpdateService"
+                  ],
+                  "Resource": {
+                    "Fn::Sub": "arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:service/ck-gw-litellm-*/ck-gw-litellm-*-litellm"
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "Task": {
+      "Type": "AWS::ECS::TaskDefinition",
+      "Properties": {
+        "Family": "ck-agentic-platform",
+        "RequiresCompatibilities": [
+          "FARGATE"
+        ],
+        "NetworkMode": "awsvpc",
+        "Cpu": "1024",
+        "Memory": "3072",
+        "ExecutionRoleArn": {
+          "Fn::GetAtt": [
+            "ExecutionRole",
+            "Arn"
+          ]
+        },
+        "TaskRoleArn": {
+          "Fn::GetAtt": [
+            "TaskRole",
+            "Arn"
+          ]
+        },
+        "RuntimePlatform": {
+          "CpuArchitecture": "X86_64",
+          "OperatingSystemFamily": "LINUX"
+        },
+        "ContainerDefinitions": [
+          {
+            "Name": "backend",
+            "Image": {
+              "Ref": "ImageUri"
+            },
+            "Essential": true,
+            "PortMappings": [
+              {
+                "ContainerPort": 8000,
+                "Protocol": "tcp"
+              }
+            ],
+            "Command": [
+              "python",
+              "/app/src/deployment_start.py"
+            ],
+            "Environment": [
+              {
+                "Name": "DEPLOYMENTS_TABLE_NAME",
+                "Value": "ck-agentic-platform-deployments"
+              },
+              {
+                "Name": "GUARDRAILS_TABLE_NAME",
+                "Value": "ck-agentic-platform-guardrails"
+              },
+              {
+                "Name": "EVALUATIONS_TABLE_NAME",
+                "Value": "ck-agentic-platform-evaluations"
+              },
+              {
+                "Name": "POLICIES_TABLE_NAME",
+                "Value": "ck-agentic-platform-policies"
+              },
+              {
+                "Name": "PRIORITIZATION_TABLE_NAME",
+                "Value": "ck-agentic-platform-prioritization"
+              },
+              {
+                "Name": "MATURITY_TABLE_NAME",
+                "Value": "ck-agentic-platform-maturity"
+              },
+              {
+                "Name": "BUSINESS_CASES_TABLE_NAME",
+                "Value": "ck-agentic-platform-business-cases"
+              },
+              {
+                "Name": "KNOWLEDGE_TABLE_NAME",
+                "Value": "ck-agentic-platform-knowledge"
+              },
+              {
+                "Name": "OPERATING_MODEL_TABLE_NAME",
+                "Value": "ck-agentic-platform-operating-model"
+              },
+              {
+                "Name": "ORGANIZATION_DESIGN_TABLE_NAME",
+                "Value": "ck-agentic-platform-organization-design"
+              },
+              {
+                "Name": "APP_FACTORY_TABLE_NAME",
+                "Value": "ck-agentic-platform-app-factory"
+              },
+              {
+                "Name": "GOVERN_AUDIT_TABLE_NAME",
+                "Value": "ck-agentic-platform-govern-audit"
+              },
+              {
+                "Name": "GOVERN_OPERATIONS_TABLE_NAME",
+                "Value": "ck-agentic-platform-govern-operations"
+              },
+              {
+                "Name": "GOVERN_COMPLIANCE_TABLE_NAME",
+                "Value": "ck-agentic-platform-govern-compliance"
+              },
+              {
+                "Name": "GOVERN_CONFORMANCE_TABLE_NAME",
+                "Value": "ck-agentic-platform-govern-conformance"
+              },
+              {
+                "Name": "GOVERN_GRADUATION_TABLE_NAME",
+                "Value": "ck-agentic-platform-govern-graduation"
+              },
+              {
+                "Name": "GOVERN_SR26_TABLE_NAME",
+                "Value": "ck-agentic-platform-govern-sr26"
+              },
+              {
+                "Name": "GOVERN_ENFORCEMENT_TABLE_NAME",
+                "Value": "ck-agentic-platform-govern-enforcement"
+              },
+              {
+                "Name": "GOVERN_A2A_TRUST_TABLE_NAME",
+                "Value": "ck-agentic-platform-govern-a2a-trust"
+              },
+              {
+                "Name": "GOVERN_VALIDATION_PANEL_TABLE_NAME",
+                "Value": "ck-agentic-platform-govern-validation-panel"
+              },
+              {
+                "Name": "GOVERN_CALLER_RULES_TABLE_NAME",
+                "Value": "ck-agentic-platform-govern-caller-rules"
+              },
+              {
+                "Name": "FINOPS_SPEND_TABLE_NAME",
+                "Value": "ck-agentic-platform-finops-spend"
+              },
+              {
+                "Name": "SERVICE_APPROVAL_TABLE_NAME",
+                "Value": "ck-agentic-platform-service-approval"
+              },
+              {
+                "Name": "MCP_SERVERS_TABLE_NAME",
+                "Value": "ck-agentic-platform-mcp-servers"
+              },
+              {
+                "Name": "A2A_AGENTS_TABLE_NAME",
+                "Value": "ck-agentic-platform-a2a-agents"
+              },
+              {
+                "Name": "IDENTITY_PROVIDERS_TABLE_NAME",
+                "Value": "ck-agentic-platform-identity-providers"
+              },
+              {
+                "Name": "APPROVAL_POLICIES_TABLE_NAME",
+                "Value": "ck-agentic-platform-approval-policies"
+              },
+              {
+                "Name": "APPROVAL_REQUESTS_TABLE_NAME",
+                "Value": "ck-agentic-platform-approval-requests"
+              },
+              {
+                "Name": "GOVERN_MARKETPLACE_TABLE_NAME",
+                "Value": "ck-agentic-platform-govern-marketplace"
+              },
+              {
+                "Name": "GOVERN_KILLSWITCH_TABLE_NAME",
+                "Value": "ck-agentic-platform-harness-killswitch"
+              },
+              {
+                "Name": "ENVIRONMENT",
+                "Value": "production"
+              },
+              {
+                "Name": "USE_DEV_AUTH",
+                "Value": "false"
+              },
+              {
+                "Name": "DEBUG",
+                "Value": "false"
+              },
+              {
+                "Name": "EXPOSE_FASTAPI_DOCS",
+                "Value": "false"
+              },
+              {
+                "Name": "AWS_REGION",
+                "Value": "us-east-1"
+              },
+              {
+                "Name": "AWS_DEFAULT_REGION",
+                "Value": "us-east-1"
+              },
+              {
+                "Name": "GOVERN_AWS_REGION",
+                "Value": "us-east-1"
+              },
+              {
+                "Name": "CONTROL_PLANE_TABLE_REGION",
+                "Value": "us-east-1"
+              },
+              {
+                "Name": "REGION_TIERS_EXPECTED",
+                "Value": "control=us-east-1,governed=us-east-1"
+              },
+              {
+                "Name": "COGNITO_REGION",
+                "Value": "us-east-1"
+              },
+              {
+                "Name": "COGNITO_USER_POOL_ID",
+                "Value": {
+                  "Ref": "UserPoolId"
+                }
+              },
+              {
+                "Name": "COGNITO_CLIENT_ID",
+                "Value": {
+                  "Ref": "UserClientId"
+                }
+              },
+              {
+                "Name": "DB_HOST",
+                "Value": {
+                  "Ref": "DatabaseHost"
+                }
+              },
+              {
+                "Name": "CORS_ORIGINS",
+                "Value": "[\"https://frontend.example.com\"]"
+              },
+              {
+                "Name": "S3_BUCKET_NAME",
+                "Value": {
+                  "Ref": "ArtifactsBucket"
+                }
+              },
+              {
+                "Name": "PROJECT_ARCHIVES_BUCKET",
+                "Value": {
+                  "Ref": "ArtifactsBucket"
+                }
+              },
+              {
+                "Name": "S3_DELIVERY_BUCKET",
+                "Value": {
+                  "Ref": "ArtifactsBucket"
+                }
+              },
+              {
+                "Name": "ADVPO_BUCKET",
+                "Value": {
+                  "Ref": "ArtifactsBucket"
+                }
+              },
+              {
+                "Name": "SERVICE_APPROVAL_BUCKET",
+                "Value": {
+                  "Ref": "ArtifactsBucket"
+                }
+              },
+              {
+                "Name": "HARNESS_AUDIT_BUCKET",
+                "Value": {
+                  "Ref": "ArtifactsBucket"
+                }
+              },
+              {
+                "Name": "STATE_MACHINE_ARN",
+                "Value": {
+                  "Ref": "DeploymentStateMachineArn"
+                }
+              },
+              {
+                "Name": "CONTROL_PLANE_VPC_ID",
+                "Value": ""
+              }
+            ],
+            "Secrets": [
+              {
+                "Name": "DB_USERNAME",
+                "ValueFrom": {
+                  "Fn::Join": [
+                    "",
+                    [
+                      {
+                        "Ref": "DatabaseSecretArn"
+                      },
+                      ":username::"
+                    ]
+                  ]
+                }
+              },
+              {
+                "Name": "DB_PASSWORD",
+                "ValueFrom": {
+                  "Fn::Join": [
+                    "",
+                    [
+                      {
+                        "Ref": "DatabaseSecretArn"
+                      },
+                      ":password::"
+                    ]
+                  ]
+                }
+              },
+              {
+                "Name": "FSI_APP_SIGNING_SECRET",
+                "ValueFrom": {
+                  "Ref": "SigningSecretArn"
+                }
+              }
+            ],
+            "LogConfiguration": {
+              "LogDriver": "awslogs",
+              "Options": {
+                "awslogs-group": {
+                  "Ref": "Logs"
+                },
+                "awslogs-region": {
+                  "Ref": "AWS::Region"
+                },
+                "awslogs-stream-prefix": "backend"
+              }
+            },
+            "HealthCheck": {
+              "Command": [
+                "CMD-SHELL",
+                "curl -fsS http://localhost:8000/ping || exit 1"
+              ],
+              "Interval": 30,
+              "Timeout": 5,
+              "Retries": 3,
+              "StartPeriod": 120
+            }
+          }
+        ]
+      }
+    },
+    "Alb": {
+      "Type": "AWS::ElasticLoadBalancingV2::LoadBalancer",
+      "Properties": {
+        "Scheme": "internal",
+        "Subnets": {
+          "Fn::Split": [
+            ",",
+            {
+              "Ref": "PrivateSubnets"
+            }
+          ]
+        },
+        "SecurityGroups": [
+          {
+            "Ref": "AlbSecurityGroup"
+          }
+        ],
+        "Type": "application"
+      }
+    },
+    "TargetGroup": {
+      "Type": "AWS::ElasticLoadBalancingV2::TargetGroup",
+      "Properties": {
+        "VpcId": {
+          "Ref": "VpcId"
+        },
+        "Port": 8000,
+        "Protocol": "HTTP",
+        "TargetType": "ip",
+        "HealthCheckPath": "/ping",
+        "HealthCheckIntervalSeconds": 30,
+        "HealthyThresholdCount": 2,
+        "UnhealthyThresholdCount": 3,
+        "TargetGroupAttributes": [
+          {
+            "Key": "deregistration_delay.timeout_seconds",
+            "Value": "30"
+          }
+        ]
+      }
+    },
+    "Listener": {
+      "Type": "AWS::ElasticLoadBalancingV2::Listener",
+      "Properties": {
+        "LoadBalancerArn": {
+          "Ref": "Alb"
+        },
+        "Port": 80,
+        "Protocol": "HTTP",
+        "DefaultActions": [
+          {
+            "Type": "forward",
+            "TargetGroupArn": {
+              "Ref": "TargetGroup"
+            }
+          }
+        ]
+      }
+    },
+    "Service": {
+      "Type": "AWS::ECS::Service",
+      "Properties": {
+        "Cluster": {
+          "Ref": "Cluster"
+        },
+        "ServiceName": "backend",
+        "TaskDefinition": {
+          "Ref": "Task"
+        },
+        "DesiredCount": 1,
+        "LaunchType": "FARGATE",
+        "EnableExecuteCommand": true,
+        "HealthCheckGracePeriodSeconds": 180,
+        "DeploymentConfiguration": {
+          "DeploymentCircuitBreaker": {
+            "Enable": true,
+            "Rollback": true
+          },
+          "MinimumHealthyPercent": 100,
+          "MaximumPercent": 200
+        },
+        "NetworkConfiguration": {
+          "AwsvpcConfiguration": {
+            "AssignPublicIp": "ENABLED",
+            "Subnets": {
+              "Fn::Split": [
+                ",",
+                {
+                  "Ref": "PublicSubnets"
+                }
+              ]
+            },
+            "SecurityGroups": [
+              {
+                "Ref": "TaskSecurityGroup"
+              }
+            ]
+          }
+        },
+        "LoadBalancers": [
+          {
+            "TargetGroupArn": {
+              "Ref": "TargetGroup"
+            },
+            "ContainerName": "backend",
+            "ContainerPort": 8000
+          }
+        ]
+      },
+      "DependsOn": "Listener"
+    },
+    "HttpApi": {
+      "Type": "AWS::ApiGatewayV2::Api",
+      "Properties": {
+        "Name": "ck-agentic-platform",
+        "ProtocolType": "HTTP"
+      }
+    },
+    "ApiLink": {
+      "Type": "AWS::ApiGatewayV2::VpcLink",
+      "Properties": {
+        "Name": "ck-agentic-platform",
+        "SubnetIds": {
+          "Fn::Split": [
+            ",",
+            {
+              "Ref": "PrivateSubnets"
+            }
+          ]
+        },
+        "SecurityGroupIds": [
+          {
+            "Ref": "LinkSecurityGroup"
+          }
+        ]
+      }
+    },
+    "ApiIntegration": {
+      "Type": "AWS::ApiGatewayV2::Integration",
+      "Properties": {
+        "ApiId": {
+          "Ref": "HttpApi"
+        },
+        "IntegrationType": "HTTP_PROXY",
+        "IntegrationMethod": "ANY",
+        "IntegrationUri": {
+          "Ref": "Listener"
+        },
+        "ConnectionType": "VPC_LINK",
+        "ConnectionId": {
+          "Ref": "ApiLink"
+        },
+        "PayloadFormatVersion": "1.0",
+        "RequestParameters": {
+          "overwrite:path": "$request.path"
+        },
+        "TimeoutInMillis": 30000
+      }
+    },
+    "JwtAuthorizer": {
+      "Type": "AWS::ApiGatewayV2::Authorizer",
+      "Properties": {
+        "ApiId": {
+          "Ref": "HttpApi"
+        },
+        "Name": "Cognito",
+        "AuthorizerType": "JWT",
+        "IdentitySource": [
+          "$request.header.Authorization"
+        ],
+        "JwtConfiguration": {
+          "Audience": [
+            {
+              "Ref": "UserClientId"
+            }
+          ],
+          "Issuer": {
+            "Fn::Sub": "https://cognito-idp.${AWS::Region}.amazonaws.com/${UserPoolId}"
+          }
+        }
+      }
+    },
+    "ProtectedApiRoute": {
+      "Type": "AWS::ApiGatewayV2::Route",
+      "Properties": {
+        "ApiId": {
+          "Ref": "HttpApi"
+        },
+        "RouteKey": "ANY /api/{proxy+}",
+        "AuthorizationType": "JWT",
+        "AuthorizerId": {
+          "Ref": "JwtAuthorizer"
+        },
+        "Target": {
+          "Fn::Join": [
+            "/",
+            [
+              "integrations",
+              {
+                "Ref": "ApiIntegration"
+              }
+            ]
+          ]
+        }
+      }
+    },
+    "PublicPingRoute": {
+      "Type": "AWS::ApiGatewayV2::Route",
+      "Properties": {
+        "ApiId": {
+          "Ref": "HttpApi"
+        },
+        "RouteKey": "GET /api/v1/ping",
+        "AuthorizationType": "NONE",
+        "Target": {
+          "Fn::Join": [
+            "/",
+            [
+              "integrations",
+              {
+                "Ref": "ApiIntegration"
+              }
+            ]
+          ]
+        }
+      }
+    },
+    "Stage": {
+      "Type": "AWS::ApiGatewayV2::Stage",
+      "Properties": {
+        "ApiId": {
+          "Ref": "HttpApi"
+        },
+        "StageName": "$default",
+        "AutoDeploy": true,
+        "DefaultRouteSettings": {
+          "ThrottlingBurstLimit": 100,
+          "ThrottlingRateLimit": 50
+        }
+      }
+    }
+  },
+  "Outputs": {
+    "ApiUrl": {
+      "Value": {
+        "Fn::GetAtt": [
+          "HttpApi",
+          "ApiEndpoint"
+        ]
+      }
+    },
+    "ClusterName": {
+      "Value": {
+        "Ref": "Cluster"
+      }
+    },
+    "ServiceName": {
+      "Value": {
+        "Fn::GetAtt": [
+          "Service",
+          "Name"
+        ]
+      }
+    },
+    "TaskRoleArn": {
+      "Value": {
+        "Fn::GetAtt": [
+          "TaskRole",
+          "Arn"
+        ]
+      }
+    }
+  }
+}

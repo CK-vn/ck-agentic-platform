@@ -393,6 +393,11 @@ resource "aws_codebuild_project" "deployment" {
     privileged_mode             = true
 
     environment_variable {
+      name  = "CONTROL_PLANE_REGION"
+      value = data.aws_region.current.name
+    }
+
+    environment_variable {
       name  = "ENVIRONMENT"
       value = var.environment
     }
@@ -411,7 +416,8 @@ resource "aws_codebuild_project" "deployment" {
     # Empty values keep JWT auth disabled for backward compatibility.
     environment_variable {
       name  = "AVA_FSI_APP_SIGNING_SECRET"
-      value = var.fsi_app_signing_secret
+      value = var.fsi_app_signing_secret_arn != "" ? var.fsi_app_signing_secret_arn : var.fsi_app_signing_secret
+      type  = var.fsi_app_signing_secret_arn != "" ? "SECRETS_MANAGER" : "PLAINTEXT"
     }
 
     environment_variable {
@@ -437,3 +443,4 @@ resource "aws_codebuild_project" "deployment" {
     Name = "${var.name_prefix}-deployment"
   })
 }
+data "aws_region" "current" {}

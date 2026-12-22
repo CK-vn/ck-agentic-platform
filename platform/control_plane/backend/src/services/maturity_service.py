@@ -112,7 +112,7 @@ class MaturityService:
     # --- CRUD --------------------------------------------------------------
 
     def create(self, req: AssessmentCreate, created_by: Optional[str] = None) -> Assessment:
-        a = Assessment(**req.model_dump(exclude_none=False), created_by=created_by)
+        a = Assessment(**req.model_dump(exclude_none=True), created_by=created_by)
         self._claim_name(a.name, a.assessment_id)
         try:
             a.computed = compute(a)

@@ -1,0 +1,29 @@
+{
+  "siteUrl": "https://frontend.example.com",
+  "region": "us-east-1",
+  "account": "123456789012",
+  "coreStack": "ck-agentic-platform-backend-core",
+  "serviceStack": "ck-agentic-platform-backend-service",
+  "frontendStack": "ck-agentic-platform-web",
+  "apiUrl": "https://API_ID.execute-api.us-east-1.amazonaws.com",
+  "userPoolId": "us-east-1_EXAMPLE",
+  "userClientId": "EXAMPLE_CLIENT_ID",
+  "backendImage": "123456789012.dkr.ecr.us-east-1.amazonaws.com/ck-agentic-platform-backend@sha256:REPLACE_WITH_RELEASE_DIGEST",
+  "deploymentPipelineArn": "arn:aws:states:us-east-1:123456789012:stateMachine:ck-agentic-platform-deployment",
+  "bedrockGateway": {
+    "deploymentId": "PILOT_DEPLOYMENT_ID",
+    "endpoint": "https://pilot-gateway.example.com",
+    "model": "amazon.nova-micro-v1:0",
+    "cluster": "ck-gw-litellm-SUFFIX",
+    "service": "ck-gw-litellm-SUFFIX-litellm",
+    "clientSecretName": "ck-agentic-platform/bedrock-pilot/client"
+  },
+  "guardrailFix": {
+    "deployedAt": "2026-12-22T12:36:53.862842+00:00",
+    "release": "release-20261222-guardrail-retry",
+    "managementPermissions": true,
+    "failedUpdateRetry": true,
+    "regressionTestsPassed": 31
+  },
+  "exampleOnly": true
+}

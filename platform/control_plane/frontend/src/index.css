@@ -222,12 +222,12 @@ body {
 
 /* ─── Buttons ─── */
 .btn-primary {
-  @apply inline-flex items-center justify-center px-4 py-2 text-white rounded-lg font-medium text-sm border-0 cursor-pointer transition-all duration-150;
+  @apply inline-flex items-center justify-center px-4 py-2 text-primary-foreground rounded-lg font-medium text-sm border-0 cursor-pointer transition-all duration-150;
   background: var(--primary);
 }
 
 .btn-primary:hover {
-  background: #17124a;
+  background: color-mix(in srgb, var(--primary), var(--foreground) 15%);
 }
 
 .btn-primary:active {
@@ -408,37 +408,37 @@ body {
 }
 
 .dark {
-  --background: oklch(0.145 0 0);
-  --foreground: oklch(0.985 0 0);
-  --card: oklch(0.205 0 0);
-  --card-foreground: oklch(0.985 0 0);
-  --popover: oklch(0.205 0 0);
-  --popover-foreground: oklch(0.985 0 0);
-  --primary: oklch(0.922 0 0);
-  --primary-foreground: oklch(0.205 0 0);
-  --secondary: oklch(0.269 0 0);
-  --secondary-foreground: oklch(0.985 0 0);
-  --muted: oklch(0.269 0 0);
-  --muted-foreground: oklch(0.708 0 0);
-  --accent: oklch(0.269 0 0);
-  --accent-foreground: oklch(0.985 0 0);
-  --destructive: oklch(0.704 0.191 22.216);
-  --border: oklch(1 0 0 / 10%);
-  --input: oklch(1 0 0 / 15%);
-  --ring: oklch(0.556 0 0);
-  --chart-1: oklch(0.87 0 0);
-  --chart-2: oklch(0.556 0 0);
-  --chart-3: oklch(0.439 0 0);
-  --chart-4: oklch(0.371 0 0);
-  --chart-5: oklch(0.269 0 0);
-  --sidebar: oklch(0.205 0 0);
-  --sidebar-foreground: oklch(0.985 0 0);
-  --sidebar-primary: oklch(0.488 0.243 264.376);
-  --sidebar-primary-foreground: oklch(0.985 0 0);
-  --sidebar-accent: oklch(0.269 0 0);
-  --sidebar-accent-foreground: oklch(0.985 0 0);
-  --sidebar-border: oklch(1 0 0 / 10%);
-  --sidebar-ring: oklch(0.556 0 0);
+  --background: #10121f;
+  --foreground: #eef0fa;
+  --card: #191c2e;
+  --card-foreground: #eef0fa;
+  --popover: #1f2338;
+  --popover-foreground: #eef0fa;
+  --primary: #67dfc0;
+  --primary-foreground: #09261f;
+  --secondary: #243b3b;
+  --secondary-foreground: #b1f3df;
+  --muted: #23273b;
+  --muted-foreground: #abb2ca;
+  --accent: #243b3b;
+  --accent-foreground: #b1f3df;
+  --destructive: #ff9099;
+  --border: #34394f;
+  --input: #454c66;
+  --ring: #67dfc0;
+  --chart-1: #9ca7ff;
+  --chart-2: #67dfc0;
+  --chart-3: #ff9099;
+  --chart-4: #c6a4ff;
+  --chart-5: #f5ce85;
+  --sidebar: #151827;
+  --sidebar-foreground: #eef0fa;
+  --sidebar-primary: #67dfc0;
+  --sidebar-primary-foreground: #09261f;
+  --sidebar-accent: #243b3b;
+  --sidebar-accent-foreground: #b1f3df;
+  --sidebar-border: #34394f;
+  --sidebar-ring: #67dfc0;
 }
 
 @layer base {
@@ -485,4 +485,172 @@ body {
 }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { scroll-behavior: auto !important; animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; }
+}
+
+/* Inherited pages use Tailwind palette utilities. Extend those utilities so
+   their hover/focus/responsive variants inherit the same dark palette, while
+   dark code panels and solid status badges keep their existing contrast. */
+@utility bg-slate-50 { &:is(.dark *) { background-color: var(--background); } }
+@utility bg-slate-100 { &:is(.dark *) { background-color: var(--muted); } }
+@utility bg-slate-200 { &:is(.dark *) { background-color: var(--border); } }
+@utility text-slate-400 { &:is(.dark *) { color: #969fb9; } }
+@utility text-slate-500 { &:is(.dark *) { color: #abb2ca; } }
+@utility text-slate-600 { &:is(.dark *) { color: #bec5da; } }
+@utility text-slate-700 { &:is(.dark *) { color: #d1d7e8; } }
+@utility text-slate-800 { &:is(.dark *) { color: #e1e5f2; } }
+@utility text-slate-900 { &:is(.dark *) { color: #eef0fa; } }
+@utility text-slate-950 { &:is(.dark *) { color: #f7f8ff; } }
+@utility border-slate-100 { &:is(.dark *) { border-color: var(--border); } }
+@utility border-slate-200 { &:is(.dark *) { border-color: var(--border); } }
+@utility border-slate-300 { &:is(.dark *) { border-color: var(--border); } }
+@utility bg-gray-50 { &:is(.dark *) { background-color: var(--background); } }
+@utility bg-gray-100 { &:is(.dark *) { background-color: var(--muted); } }
+@utility bg-gray-200 { &:is(.dark *) { background-color: var(--border); } }
+@utility text-gray-400 { &:is(.dark *) { color: #969fb9; } }
+@utility text-gray-500 { &:is(.dark *) { color: #abb2ca; } }
+@utility text-gray-600 { &:is(.dark *) { color: #bec5da; } }
+@utility text-gray-700 { &:is(.dark *) { color: #d1d7e8; } }
+@utility text-gray-800 { &:is(.dark *) { color: #e1e5f2; } }
+@utility text-gray-900 { &:is(.dark *) { color: #eef0fa; } }
+@utility text-gray-950 { &:is(.dark *) { color: #f7f8ff; } }
+@utility border-gray-100 { &:is(.dark *) { border-color: var(--border); } }
+@utility border-gray-200 { &:is(.dark *) { border-color: var(--border); } }
+@utility border-gray-300 { &:is(.dark *) { border-color: var(--border); } }
+@utility bg-zinc-50 { &:is(.dark *) { background-color: var(--background); } }
+@utility bg-zinc-100 { &:is(.dark *) { background-color: var(--muted); } }
+@utility bg-zinc-200 { &:is(.dark *) { background-color: var(--border); } }
+@utility text-zinc-400 { &:is(.dark *) { color: #969fb9; } }
+@utility text-zinc-500 { &:is(.dark *) { color: #abb2ca; } }
+@utility text-zinc-600 { &:is(.dark *) { color: #bec5da; } }
+@utility text-zinc-700 { &:is(.dark *) { color: #d1d7e8; } }
+@utility text-zinc-800 { &:is(.dark *) { color: #e1e5f2; } }
+@utility text-zinc-900 { &:is(.dark *) { color: #eef0fa; } }
+@utility text-zinc-950 { &:is(.dark *) { color: #f7f8ff; } }
+@utility border-zinc-100 { &:is(.dark *) { border-color: var(--border); } }
+@utility border-zinc-200 { &:is(.dark *) { border-color: var(--border); } }
+@utility border-zinc-300 { &:is(.dark *) { border-color: var(--border); } }
+@utility bg-neutral-50 { &:is(.dark *) { background-color: var(--background); } }
+@utility bg-neutral-100 { &:is(.dark *) { background-color: var(--muted); } }
+@utility bg-neutral-200 { &:is(.dark *) { background-color: var(--border); } }
+@utility text-neutral-400 { &:is(.dark *) { color: #969fb9; } }
+@utility text-neutral-500 { &:is(.dark *) { color: #abb2ca; } }
+@utility text-neutral-600 { &:is(.dark *) { color: #bec5da; } }
+@utility text-neutral-700 { &:is(.dark *) { color: #d1d7e8; } }
+@utility text-neutral-800 { &:is(.dark *) { color: #e1e5f2; } }
+@utility text-neutral-900 { &:is(.dark *) { color: #eef0fa; } }
+@utility text-neutral-950 { &:is(.dark *) { color: #f7f8ff; } }
+@utility border-neutral-100 { &:is(.dark *) { border-color: var(--border); } }
+@utility border-neutral-200 { &:is(.dark *) { border-color: var(--border); } }
+@utility border-neutral-300 { &:is(.dark *) { border-color: var(--border); } }
+@utility bg-white { &:is(.dark *) { background-color: var(--card); } }
+@utility bg-blue-50 { &:is(.dark *) { background-color: oklch(0.27 0.045 165); } }
+@utility bg-blue-100 { &:is(.dark *) { background-color: oklch(0.27 0.045 165); } }
+@utility text-blue-600 { &:is(.dark *) { color: oklch(0.84 0.10 165); } }
+@utility text-blue-700 { &:is(.dark *) { color: oklch(0.84 0.10 165); } }
+@utility text-blue-800 { &:is(.dark *) { color: oklch(0.84 0.10 165); } }
+@utility text-blue-900 { &:is(.dark *) { color: oklch(0.84 0.10 165); } }
+@utility bg-emerald-50 { &:is(.dark *) { background-color: oklch(0.27 0.045 160); } }
+@utility bg-emerald-100 { &:is(.dark *) { background-color: oklch(0.27 0.045 160); } }
+@utility text-emerald-600 { &:is(.dark *) { color: oklch(0.84 0.10 160); } }
+@utility text-emerald-700 { &:is(.dark *) { color: oklch(0.84 0.10 160); } }
+@utility text-emerald-800 { &:is(.dark *) { color: oklch(0.84 0.10 160); } }
+@utility text-emerald-900 { &:is(.dark *) { color: oklch(0.84 0.10 160); } }
+@utility bg-green-50 { &:is(.dark *) { background-color: oklch(0.27 0.045 145); } }
+@utility bg-green-100 { &:is(.dark *) { background-color: oklch(0.27 0.045 145); } }
+@utility text-green-600 { &:is(.dark *) { color: oklch(0.84 0.10 145); } }
+@utility text-green-700 { &:is(.dark *) { color: oklch(0.84 0.10 145); } }
+@utility text-green-800 { &:is(.dark *) { color: oklch(0.84 0.10 145); } }
+@utility text-green-900 { &:is(.dark *) { color: oklch(0.84 0.10 145); } }
+@utility bg-teal-50 { &:is(.dark *) { background-color: oklch(0.27 0.045 180); } }
+@utility bg-teal-100 { &:is(.dark *) { background-color: oklch(0.27 0.045 180); } }
+@utility text-teal-600 { &:is(.dark *) { color: oklch(0.84 0.10 180); } }
+@utility text-teal-700 { &:is(.dark *) { color: oklch(0.84 0.10 180); } }
+@utility text-teal-800 { &:is(.dark *) { color: oklch(0.84 0.10 180); } }
+@utility text-teal-900 { &:is(.dark *) { color: oklch(0.84 0.10 180); } }
+@utility bg-cyan-50 { &:is(.dark *) { background-color: oklch(0.27 0.045 200); } }
+@utility bg-cyan-100 { &:is(.dark *) { background-color: oklch(0.27 0.045 200); } }
+@utility text-cyan-600 { &:is(.dark *) { color: oklch(0.84 0.10 200); } }
+@utility text-cyan-700 { &:is(.dark *) { color: oklch(0.84 0.10 200); } }
+@utility text-cyan-800 { &:is(.dark *) { color: oklch(0.84 0.10 200); } }
+@utility text-cyan-900 { &:is(.dark *) { color: oklch(0.84 0.10 200); } }
+@utility bg-sky-50 { &:is(.dark *) { background-color: oklch(0.27 0.045 230); } }
+@utility bg-sky-100 { &:is(.dark *) { background-color: oklch(0.27 0.045 230); } }
+@utility text-sky-600 { &:is(.dark *) { color: oklch(0.84 0.10 230); } }
+@utility text-sky-700 { &:is(.dark *) { color: oklch(0.84 0.10 230); } }
+@utility text-sky-800 { &:is(.dark *) { color: oklch(0.84 0.10 230); } }
+@utility text-sky-900 { &:is(.dark *) { color: oklch(0.84 0.10 230); } }
+@utility bg-indigo-50 { &:is(.dark *) { background-color: oklch(0.27 0.045 275); } }
+@utility bg-indigo-100 { &:is(.dark *) { background-color: oklch(0.27 0.045 275); } }
+@utility text-indigo-600 { &:is(.dark *) { color: oklch(0.84 0.10 275); } }
+@utility text-indigo-700 { &:is(.dark *) { color: oklch(0.84 0.10 275); } }
+@utility text-indigo-800 { &:is(.dark *) { color: oklch(0.84 0.10 275); } }
+@utility text-indigo-900 { &:is(.dark *) { color: oklch(0.84 0.10 275); } }
+@utility bg-violet-50 { &:is(.dark *) { background-color: oklch(0.27 0.045 295); } }
+@utility bg-violet-100 { &:is(.dark *) { background-color: oklch(0.27 0.045 295); } }
+@utility text-violet-600 { &:is(.dark *) { color: oklch(0.84 0.10 295); } }
+@utility text-violet-700 { &:is(.dark *) { color: oklch(0.84 0.10 295); } }
+@utility text-violet-800 { &:is(.dark *) { color: oklch(0.84 0.10 295); } }
+@utility text-violet-900 { &:is(.dark *) { color: oklch(0.84 0.10 295); } }
+@utility bg-purple-50 { &:is(.dark *) { background-color: oklch(0.27 0.045 305); } }
+@utility bg-purple-100 { &:is(.dark *) { background-color: oklch(0.27 0.045 305); } }
+@utility text-purple-600 { &:is(.dark *) { color: oklch(0.84 0.10 305); } }
+@utility text-purple-700 { &:is(.dark *) { color: oklch(0.84 0.10 305); } }
+@utility text-purple-800 { &:is(.dark *) { color: oklch(0.84 0.10 305); } }
+@utility text-purple-900 { &:is(.dark *) { color: oklch(0.84 0.10 305); } }
+@utility bg-rose-50 { &:is(.dark *) { background-color: oklch(0.27 0.045 15); } }
+@utility bg-rose-100 { &:is(.dark *) { background-color: oklch(0.27 0.045 15); } }
+@utility text-rose-600 { &:is(.dark *) { color: oklch(0.84 0.10 15); } }
+@utility text-rose-700 { &:is(.dark *) { color: oklch(0.84 0.10 15); } }
+@utility text-rose-800 { &:is(.dark *) { color: oklch(0.84 0.10 15); } }
+@utility text-rose-900 { &:is(.dark *) { color: oklch(0.84 0.10 15); } }
+@utility bg-red-50 { &:is(.dark *) { background-color: oklch(0.27 0.045 25); } }
+@utility bg-red-100 { &:is(.dark *) { background-color: oklch(0.27 0.045 25); } }
+@utility text-red-600 { &:is(.dark *) { color: oklch(0.84 0.10 25); } }
+@utility text-red-700 { &:is(.dark *) { color: oklch(0.84 0.10 25); } }
+@utility text-red-800 { &:is(.dark *) { color: oklch(0.84 0.10 25); } }
+@utility text-red-900 { &:is(.dark *) { color: oklch(0.84 0.10 25); } }
+@utility bg-orange-50 { &:is(.dark *) { background-color: oklch(0.27 0.045 55); } }
+@utility bg-orange-100 { &:is(.dark *) { background-color: oklch(0.27 0.045 55); } }
+@utility text-orange-600 { &:is(.dark *) { color: oklch(0.84 0.10 55); } }
+@utility text-orange-700 { &:is(.dark *) { color: oklch(0.84 0.10 55); } }
+@utility text-orange-800 { &:is(.dark *) { color: oklch(0.84 0.10 55); } }
+@utility text-orange-900 { &:is(.dark *) { color: oklch(0.84 0.10 55); } }
+@utility bg-amber-50 { &:is(.dark *) { background-color: oklch(0.27 0.045 80); } }
+@utility bg-amber-100 { &:is(.dark *) { background-color: oklch(0.27 0.045 80); } }
+@utility text-amber-600 { &:is(.dark *) { color: oklch(0.84 0.10 80); } }
+@utility text-amber-700 { &:is(.dark *) { color: oklch(0.84 0.10 80); } }
+@utility text-amber-800 { &:is(.dark *) { color: oklch(0.84 0.10 80); } }
+@utility text-amber-900 { &:is(.dark *) { color: oklch(0.84 0.10 80); } }
+@utility bg-yellow-50 { &:is(.dark *) { background-color: oklch(0.27 0.045 100); } }
+@utility bg-yellow-100 { &:is(.dark *) { background-color: oklch(0.27 0.045 100); } }
+@utility text-yellow-600 { &:is(.dark *) { color: oklch(0.84 0.10 100); } }
+@utility text-yellow-700 { &:is(.dark *) { color: oklch(0.84 0.10 100); } }
+@utility text-yellow-800 { &:is(.dark *) { color: oklch(0.84 0.10 100); } }
+@utility text-yellow-900 { &:is(.dark *) { color: oklch(0.84 0.10 100); } }
+@utility bg-pink-50 { &:is(.dark *) { background-color: oklch(0.27 0.045 345); } }
+@utility bg-pink-100 { &:is(.dark *) { background-color: oklch(0.27 0.045 345); } }
+@utility text-pink-600 { &:is(.dark *) { color: oklch(0.84 0.10 345); } }
+@utility text-pink-700 { &:is(.dark *) { color: oklch(0.84 0.10 345); } }
+@utility text-pink-800 { &:is(.dark *) { color: oklch(0.84 0.10 345); } }
+@utility text-pink-900 { &:is(.dark *) { color: oklch(0.84 0.10 345); } }
+
+.dark .glass { background: rgb(25 28 46 / 82%); }
+.dark .glass-strong { background: rgb(25 28 46 / 94%); }
+.dark .bg-dot-grid { background-image: radial-gradient(circle, #34394f 0.8px, transparent 0.8px); }
+.dark .home-card { border-color: var(--border); }
+.dark ::-webkit-scrollbar-thumb { background: #454c66; }
+.dark ::-webkit-scrollbar-thumb:hover { background: #68718f; }
+
+/* Translucent white surfaces used by older landing pages. Low-opacity white
+   overlays remain white for the navy hero and colored illustrations. */
+@layer utilities {
+  .dark .bg-white\/40 { background-color: color-mix(in srgb, var(--card) 40%, transparent); }
+  .dark .bg-white\/50 { background-color: color-mix(in srgb, var(--card) 50%, transparent); }
+  .dark .bg-white\/60 { background-color: color-mix(in srgb, var(--card) 60%, transparent); }
+  .dark .bg-white\/70 { background-color: color-mix(in srgb, var(--card) 70%, transparent); }
+  .dark .bg-white\/75 { background-color: color-mix(in srgb, var(--card) 75%, transparent); }
+  .dark .bg-white\/80 { background-color: color-mix(in srgb, var(--card) 80%, transparent); }
+  .dark .bg-white\/85 { background-color: color-mix(in srgb, var(--card) 85%, transparent); }
+  .dark .bg-white\/90 { background-color: color-mix(in srgb, var(--card) 90%, transparent); }
+  .dark .bg-white\/95 { background-color: color-mix(in srgb, var(--card) 95%, transparent); }
 }

@@ -4,6 +4,8 @@ import { BRAND } from "../brand";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 
+import ThemeSelector from "./ThemeSelector";
+
 export default function Header() {
   const { pathname } = useLocation();
   const section =
@@ -18,6 +20,7 @@ export default function Header() {
         <span className="truncate font-medium capitalize">{section}</span>
       </div>
       <div className="flex items-center gap-3">
+        <ThemeSelector />
         <Badge
           variant="outline"
           className="hidden bg-card text-muted-foreground sm:inline-flex"

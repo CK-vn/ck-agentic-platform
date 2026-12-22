@@ -1,3 +1,23 @@
+variable "litellm_desired_count" {
+  description = "Gateway task count; one for a pilot, two for production availability"
+  type        = number
+  default     = 2
+  validation {
+    condition     = var.litellm_desired_count >= 1 && floor(var.litellm_desired_count) == var.litellm_desired_count
+    error_message = "litellm_desired_count must be a positive integer."
+  }
+}
+
+variable "postgres_instance_count" {
+  description = "Aurora instance count; one for a pilot, two for production failover"
+  type        = number
+  default     = 2
+  validation {
+    condition     = contains([1, 2], var.postgres_instance_count)
+    error_message = "postgres_instance_count must be one or two."
+  }
+}
+
 variable "project_name" {
   description = "Project name used for resource tagging and naming"
   type        = string

@@ -166,6 +166,9 @@ module "litellm" {
   enabled_models  = var.enabled_models
   litellm_version = var.litellm_version
 
+  litellm_desired_count    = var.litellm_desired_count
+  postgres_instance_count = var.postgres_instance_count
+
   attach_guardrail_id      = var.attach_guardrail_id
   attach_guardrail_version = var.attach_guardrail_version
 

@@ -202,7 +202,7 @@ phases:
               terraform init -input=false \
                 -backend-config="bucket=$STATE_BUCKET" \
                 -backend-config="key=foundry/${USE_CASE_ID}/${FRAMEWORK}/infra/terraform.tfstate" \
-                -backend-config="region=$AWS_TARGET_REGION" \
+                -backend-config="region=${CONTROL_PLANE_REGION:-$AWS_TARGET_REGION}" \
                 -backend-config="dynamodb_table=$LOCK_TABLE"
               USE_CASE_CFN=$(echo "${USE_CASE_ID:-unknown}" | tr '_' '-')
               REGION_SUFFIX=$(echo "$AWS_TARGET_REGION" | tr -d '-')
@@ -261,7 +261,7 @@ phases:
               terraform init -input=false \
                 -backend-config="bucket=$STATE_BUCKET" \
                 -backend-config="key=foundry/${USE_CASE_ID}/${FRAMEWORK}/runtime/terraform.tfstate" \
-                -backend-config="region=$AWS_TARGET_REGION" \
+                -backend-config="region=${CONTROL_PLANE_REGION:-$AWS_TARGET_REGION}" \
                 -backend-config="dynamodb_table=$LOCK_TABLE"
               if echo "$RT_STATUS" | grep -qE "CREATE_COMPLETE|UPDATE_COMPLETE"; then
                 echo "Importing existing runtime stack: $RT_STACK"
@@ -292,7 +292,7 @@ phases:
                     terraform init -input=false \
                       -backend-config="bucket=$STATE_BUCKET" \
                       -backend-config="key=foundry/${USE_CASE_ID}/${FRAMEWORK}/ui/terraform.tfstate" \
-                      -backend-config="region=$AWS_TARGET_REGION" \
+                      -backend-config="region=${CONTROL_PLANE_REGION:-$AWS_TARGET_REGION}" \
                       -backend-config="dynamodb_table=$LOCK_TABLE"
                     UCC=$(echo "${USE_CASE_ID:-unknown}" | tr '_' '-'); R=$(echo "$AWS_TARGET_REGION" | tr -d '-'); FS="lg"; [ "$FRAMEWORK" = "strands" ] && FS="st"
                     P="ava-${UCC}-ui"; B="ava-${UCC}-${FS}-ui-${R}-$(aws sts get-caller-identity --query Account --output text)"
@@ -353,7 +353,7 @@ phases:
               terraform init -input=false \
                 -backend-config="bucket=$STATE_BUCKET" \
                 -backend-config="key=deployments/$DEPLOYMENT_ID/terraform.tfstate" \
-                -backend-config="region=$AWS_TARGET_REGION" \
+                -backend-config="region=${CONTROL_PLANE_REGION:-$AWS_TARGET_REGION}" \
                 -backend-config="dynamodb_table=$LOCK_TABLE"
               if [ "${ACTION:-deploy}" = "destroy" ]; then
                 terraform destroy -input=false -auto-approve || exit 1
@@ -410,7 +410,7 @@ phases:
       - |
         python3 -c "
         import boto3, json, os
-        ddb = boto3.resource('dynamodb', region_name=os.environ['AWS_TARGET_REGION'])
+        ddb = boto3.resource('dynamodb', region_name=os.environ.get('CONTROL_PLANE_REGION') or os.environ['AWS_TARGET_REGION'])
         table = ddb.Table(os.environ['DEPLOYMENTS_TABLE'])
         with open('/tmp/outputs.json') as f:
             outputs = json.load(f)

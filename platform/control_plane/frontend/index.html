@@ -5,6 +5,16 @@
     <link rel="icon" type="image/png" href="/brand/cloud-kinetics-icon.png" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta name="description" content="Cloud Kinetics VN enterprise agentic AI platform on AWS. Development preview." />
+    <script>
+      // Apply before first paint to avoid a light flash for dark-mode users.
+      (() => {
+        let theme = 'system';
+        try { theme = localStorage.getItem('ck-theme') || 'system'; } catch {}
+        const dark = theme === 'dark' || (theme !== 'light' && matchMedia('(prefers-color-scheme: dark)').matches);
+        document.documentElement.classList.toggle('dark', dark);
+        document.documentElement.style.colorScheme = dark ? 'dark' : 'light';
+      })();
+    </script>
     <title>Cloud Kinetics Agentic Platform</title>
     <script>if (typeof global === "undefined") { var global = globalThis; }</script>
   </head>

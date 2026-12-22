@@ -3,6 +3,7 @@ import { Input } from '@/components/ui/input';
 import { Card, CardContent } from '@/components/ui/card';
 import { BRAND } from '../brand';
 import BrandMark from './BrandMark';
+import ThemeSelector from './ThemeSelector';
 import { useState } from 'react';
 import { useAuth } from '../auth/AuthContext';
 
@@ -158,6 +159,7 @@ export default function SignIn() {
 
   return (
     <div className="min-h-dvh bg-background flex items-center justify-center relative px-4 py-10 overflow-hidden">
+      <div className="absolute right-4 top-4 z-10"><ThemeSelector /></div>
       <Card className="w-full max-w-md border-border shadow-sm relative z-10 py-8"><CardContent className="px-8">
         <div className="text-center mb-8">
           <div className="flex justify-center mb-4"><BrandMark className="w-52 h-auto" /></div>
