@@ -1,5 +1,7 @@
-import { useEffect, useState } from 'react';
+import { useContext, useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
+import { UserContext } from '../../contexts/UserContext';
+import { resumeHref } from '../deployments/ApprovalPendingNotice';
 import {
   approvalPoliciesApi,
   approvalRequestsApi,
@@ -321,6 +323,9 @@ function RequestRow({
   onAttributed: () => void;
 }) {
   const busy = decidingId === r.request_id;
+  // UX only: the resume GET itself refuses anyone but the verified requester.
+  const me = (useContext(UserContext)?.user?.email || '').trim().toLowerCase();
+  const isRequester = !!me && me === (r.requested_by || '').trim().toLowerCase();
   // Only pending rows are selectable — approved/denied/expired rows
   // can't be re-decided, so surfacing a checkbox there would confuse.
   // A pending row past its SLA is reported by the server as effective_status 'expired':
@@ -421,6 +426,9 @@ function RequestRow({
         {r.effective_execution_state === 'awaiting_write_only_inputs' && (
           <div className="text-[10px] mt-0.5 text-amber-700" title={`Secret inputs were not stored: ${(r.write_only_fields || []).join(', ')}`}>
             approved — runs when {r.requested_by} resubmits the request with its secret inputs
+            {isRequester && r.command_action === 'application:deploy' && (
+              <> · <Link to={resumeHref(r.request_id)} className="underline font-semibold">Resume deploy</Link></>
+            )}
           </div>
         )}
       </td>

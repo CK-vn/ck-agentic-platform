@@ -275,7 +275,9 @@ describe('the attribution control distinguishes empty from unreadable', () => {
     // A `<label htmlFor="deploy-scope-uc">` would dangle in two of the three states — a
     // screen reader announces it as a label with no field.
     expect(WIZARD).toContain('<span className="label">Attribute this deployment to</span>');
-    expect(count(WIZARD, /htmlFor=/g)).toBe(0);
+    // Scoped to the attribution control: the Secure T04 resume view labels its own
+    // (always-rendered) password inputs with htmlFor, which is correct there.
+    expect(count(WIZARD, /htmlFor="deploy-scope/g)).toBe(0);
   });
 
   it('echoes the uc- anchor in a code element so the join key is confirmable', () => {
@@ -312,8 +314,9 @@ describe('the wizard never carries the anchor in its form state', () => {
   });
 
   it('posts the payload builder, never the raw form', () => {
-    expect(count(WIZARD, /deploymentsApi\.create\(deploymentCreatePayload\(form, scopeUseCaseId\)\)/g)).toBe(1);
-    expect(count(WIZARD, /deploymentsApi\.create\(form\)/g)).toBe(0);
+    // `submit` since Secure T04 (gated create with an Idempotency-Key).
+    expect(count(WIZARD, /deploymentsApi\.submit\(deploymentCreatePayload\(form, scopeUseCaseId\), key\)/g)).toBe(1);
+    expect(count(WIZARD, /deploymentsApi\.(create|submit)\(form[,)]/g)).toBe(0);
   });
 
   it('resets the chosen use case in the Deploy Another handler', () => {

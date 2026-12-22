@@ -1,6 +1,7 @@
 import { useState, useEffect } from 'react';
 import { Link, useSearchParams, useNavigate } from 'react-router-dom';
-import { deploymentsApi } from '../api/client';
+import { deploymentsApi, deployErrorMessage, newIdempotencyKey, type DeployApprovalPending } from '../api/client';
+import ApprovalPendingNotice from './deployments/ApprovalPendingNotice';
 import { openVendorAdminConsole } from '../lib/fsiAppLink';
 import { useCallerRole } from './govern/useCallerRole';
 import { ROLE } from './govern/rbacGate';
@@ -24,6 +25,7 @@ export default function Observability() {
   const [showDeployForm, setShowDeployForm] = useState(false);
   const [deploying, setDeploying] = useState(false);
   const [deployError, setDeployError] = useState('');
+  const [deployPending, setDeployPending] = useState<DeployApprovalPending | null>(null);
   const [deployForm, setDeployForm] = useState({ email: '', password: '', region: 'us-east-1' });
 
   useEffect(() => {
@@ -240,6 +242,7 @@ export default function Observability() {
                             <option value="ap-southeast-1">ap-southeast-1</option>
                           </select>
                         </div>
+                        {deployPending && <ApprovalPendingNotice pending={deployPending} />}
                         {deployError && <p className="text-xs text-red-600">{deployError}</p>}
                         <div className="flex gap-2 pt-1">
                           <button
@@ -248,7 +251,7 @@ export default function Observability() {
                               setDeploying(true);
                               setDeployError('');
                               try {
-                                const created = await deploymentsApi.create({
+                                const outcome = await deploymentsApi.submit({
                                   deployment_name: 'langfuse',
                                   template_id: 'foundation-stack',
                                   iac_type: 'terraform',
@@ -260,11 +263,17 @@ export default function Observability() {
                                     environment: 'dev',
                                     aws_region: deployForm.region,
                                   },
-                                });
+                                }, newIdempotencyKey());
+                                if (outcome.kind === 'pending_approval') {
+                                  // Secure T04: the admin password was NOT stored; clear it here too.
+                                  setDeployForm((f) => ({ ...f, password: '' }));
+                                  setDeployPending(outcome.pending);
+                                  return;
+                                }
                                 setShowDeployForm(false);
-                                navigate(`/deployments/${created.deployment_id}`);
-                              } catch (e: any) {
-                                setDeployError(e?.response?.data?.detail || e?.message || 'Deployment failed');
+                                navigate(`/deployments/${outcome.deployment.deployment_id}`);
+                              } catch (e: unknown) {
+                                setDeployError(deployErrorMessage(e, 'Deployment failed'));
                               } finally {
                                 setDeploying(false);
                               }

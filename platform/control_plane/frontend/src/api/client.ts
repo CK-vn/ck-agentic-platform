@@ -178,8 +178,16 @@ client.interceptors.response.use(
       }
       return Promise.reject(new Error("Session expired. Please log in again."));
     }
-    const errorMessage = error.response?.data?.detail || error.message;
-    return Promise.reject(new Error(errorMessage));
+    // Gate errors (Secure T04) carry a structured `detail: {code, message, ...}`; a bare
+    // `new Error(detail)` rendered it as "[object Object]". The status and the structured
+    // detail stay attached so callers can branch on `detail.code` without parsing text.
+    const detail = error.response?.data?.detail as unknown;
+    const errorMessage =
+      typeof detail === "string" ? detail
+      : detail && typeof detail === "object" && "message" in detail ? String((detail as { message: unknown }).message)
+      : detail ? JSON.stringify(detail)
+      : error.message;
+    return Promise.reject(Object.assign(new Error(errorMessage), { status: error.response?.status, detail }));
   },
 );
 
@@ -276,8 +284,116 @@ export const downloadTemplate = async (templateId: string, iac?: string): Promis
   return response.data;
 };
 
+// ─── Approval-gated deploys (Secure T04) ────────────────────────────────────────
+//
+// POST /deployments, /{id}/redeploy and /{id}/destroy answer 202 when an approval policy
+// requires sign-off: nothing has been provisioned and the body describes the approval
+// request instead of a Deployment. Write-only (secret) inputs are NOT stored with that
+// request; the requester resubmits them after approval with the same Idempotency-Key.
+
+/** The 202 body of a gated deploy/redeploy/destroy. Never carries secret values. */
+export interface DeployApprovalPending {
+  status: 'pending_approval' | 'awaiting_write_only_inputs';
+  approval_request_id: string;
+  action: string;
+  target: string;
+  required_role: string;
+  quorum: number;
+  expires_at: string;
+  policy_id: string;
+  policy_name: string;
+  governed: boolean;
+  /** Names like "parameters.master_key" — the values were deliberately not stored. */
+  write_only_fields: string[];
+  /** Present when write-only inputs exist: resubmit with this key after approval. */
+  idempotency_key: string | null;
+  message: string;
+}
+
+export type DeployOutcome =
+  | { kind: 'done'; deployment: Deployment }
+  | { kind: 'pending_approval'; pending: DeployApprovalPending };
+
+/** INTERIM compatibility for callers still on `create/destroyDeployment/redeployDeployment`:
+ *  a 202 must never resolve as a Deployment (no false "success", no /deployments/undefined).
+ *  New code uses `submit*` and renders `ApprovalPendingNotice` instead. */
+export class ApprovalPendingError extends Error {
+  readonly pending: DeployApprovalPending;
+  constructor(pending: DeployApprovalPending) {
+    super(pending.message || 'Approval required before this operation runs.');
+    this.pending = pending;
+    this.name = 'ApprovalPendingError';
+  }
+}
+
+/** What the REQUESTER sees to resume a gated create (GET /deployments/intents/{id}). */
+export interface DeployResumeInfo {
+  approval_request_id: string;
+  status: string;
+  execution_state: string;
+  effective_execution_state?: string | null;
+  idempotency_key: string;
+  write_only_fields: string[];
+  /** The stored request with write-only values REMOVED (not masked, not present). */
+  request: DeploymentCreate;
+  required_role: string;
+  quorum: number;
+  approvals_count: number;
+  expires_at: string;
+  policy_name: string;
+  deployment_id?: string | null;
+}
+
+/** One key per user-initiated submission; reused verbatim for its resubmission. */
+export function newIdempotencyKey(): string {
+  return `ui-${crypto.randomUUID()}`;
+}
+
+/** Readable text for a deploy error, including the gate's structured `{code, message}`. */
+export function deployErrorMessage(e: unknown, fallback = 'Request failed'): string {
+  const err = e as { response?: { data?: { detail?: unknown } }; message?: string };
+  const d = err?.response?.data?.detail;
+  if (typeof d === 'string') return d;
+  if (d && typeof d === 'object' && 'message' in d) return String((d as { message: unknown }).message);
+  return err?.message || fallback;
+}
+
+function deployOutcome(response: { status: number; data: unknown }): DeployOutcome {
+  if (response.status === 202) {
+    return { kind: 'pending_approval', pending: response.data as DeployApprovalPending };
+  }
+  return { kind: 'done', deployment: response.data as Deployment };
+}
+
+function legacyDeployment(outcome: DeployOutcome): Deployment {
+  if (outcome.kind === 'pending_approval') throw new ApprovalPendingError(outcome.pending);
+  return outcome.deployment;
+}
+
+const idemHeaders = (key: string) => ({ headers: { 'Idempotency-Key': key } });
+
+/** Gated create. Same `idempotencyKey` for the original submit and its resubmission. */
+const submitCreate = async (data: DeploymentCreate, idempotencyKey: string): Promise<DeployOutcome> =>
+  deployOutcome(await client.post("/api/v1/deployments", data, idemHeaders(idempotencyKey)));
+const submitDestroy = async (id: string, idempotencyKey: string): Promise<DeployOutcome> =>
+  deployOutcome(await client.post(`/api/v1/deployments/${id}/destroy`, undefined, idemHeaders(idempotencyKey)));
+const submitRedeploy = async (id: string, idempotencyKey: string): Promise<DeployOutcome> =>
+  deployOutcome(await client.post(`/api/v1/deployments/${id}/redeploy`, undefined, idemHeaders(idempotencyKey)));
+
 // Deployments API
 export const deploymentsApi = {
+  submit: submitCreate,
+  submitDestroy,
+  submitRedeploy,
+
+  /** Requester-only, read-only. 404 for anyone else (same as a missing id). */
+  getResume: async (approvalRequestId: string): Promise<DeployResumeInfo> => {
+    const response = await client.get<DeployResumeInfo>(
+      `/api/v1/deployments/intents/${encodeURIComponent(approvalRequestId)}`,
+    );
+    return response.data;
+  },
+
   list: async (status?: string, templateId?: string): Promise<Deployment[]> => {
     const params = new URLSearchParams();
     if (status) params.append("status", status);
@@ -291,20 +407,18 @@ export const deploymentsApi = {
     return response.data;
   },
 
-  create: async (data: DeploymentCreate): Promise<Deployment> => {
-    const response = await client.post<Deployment>("/api/v1/deployments", data);
-    return response.data;
-  },
+  /** @deprecated interim: throws ApprovalPendingError on 202. Use `submit`. */
+  create: async (data: DeploymentCreate): Promise<Deployment> =>
+    legacyDeployment(await submitCreate(data, newIdempotencyKey())),
 
   getDeploymentStatus: async (id: string): Promise<DeploymentStatusResponse> => {
     const response = await client.get<DeploymentStatusResponse>(`/api/v1/deployments/${id}/status`);
     return response.data;
   },
 
-  destroyDeployment: async (id: string): Promise<Deployment> => {
-    const response = await client.post<Deployment>(`/api/v1/deployments/${id}/destroy`);
-    return response.data;
-  },
+  /** @deprecated interim: throws ApprovalPendingError on 202. Use `submitDestroy`. */
+  destroyDeployment: async (id: string): Promise<Deployment> =>
+    legacyDeployment(await submitDestroy(id, newIdempotencyKey())),
 
   provisionGateway: async (id: string): Promise<{ status: string; gateway_id?: string; gateway_url?: string; gateway_name?: string }> => {
     const response = await client.post(`/api/v1/deployments/${id}/provision-gateway`);
@@ -325,10 +439,9 @@ export const deploymentsApi = {
     return response.data;
   },
 
-  redeployDeployment: async (id: string): Promise<Deployment> => {
-    const response = await client.post<Deployment>(`/api/v1/deployments/${id}/redeploy`);
-    return response.data;
-  },
+  /** @deprecated interim: throws ApprovalPendingError on 202. Use `submitRedeploy`. */
+  redeployDeployment: async (id: string): Promise<Deployment> =>
+    legacyDeployment(await submitRedeploy(id, newIdempotencyKey())),
 
   getDeploymentLogs: async (
     id: string,

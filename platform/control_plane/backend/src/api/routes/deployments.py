@@ -874,6 +874,58 @@ def list_deployments(
         raise
 
 
+@router.get("/intents/{intent_id}")
+def get_deploy_intent_for_resume(
+    intent_id: str,
+    request: Request,
+    role=RBACDepends(require_role(Role.OPERATOR)),
+):
+    """What the REQUESTER needs to resume a gated create after approval. READ-ONLY.
+
+    Identity is checked BEFORE anything about the intent is returned: a caller who is
+    not the verified requester gets the same 404 as a missing id, so this cannot be used
+    to read another operator's request. Secret values are never here: the stored request
+    is already redacted, write-only fields are removed and listed by NAME, and the
+    command payload itself is not returned. Only `application:deploy` create intents
+    are resumable (redeploy/destroy run on the final approval with no inputs).
+    """
+    not_found = HTTPException(status_code=404, detail="No resumable deployment request with this id")
+    try:
+        actor = commands.actor_from_request(request, role)
+        row = commands.get_intent(intent_id).row
+    except commands.NotFound:
+        raise not_found
+    except commands.CommandError as e:
+        raise _gate_http(e)
+    if commands.normalize_principal(row.get("requested_by")) != commands.normalize_principal(actor.principal):
+        raise not_found
+    payload = commands.payload_of(row)
+    if row.get("command_action") != _DEPLOY_ACTION or payload.get("op") != "create":
+        raise not_found
+    write_only = commands.write_only_fields(row)
+    req = dict(payload.get("request") or {})
+    req["parameters"] = {
+        k: v for k, v in (req.get("parameters") or {}).items() if v != _WRITE_ONLY
+    }
+    req = {k: v for k, v in req.items() if v != _WRITE_ONLY}
+    public = commands.public_row(row)
+    return {
+        "approval_request_id": intent_id,
+        "status": public.get("effective_status") or row.get("status"),
+        "execution_state": row.get("execution_state", commands.EXEC_NONE),
+        "effective_execution_state": public.get("effective_execution_state"),
+        "idempotency_key": row.get("idempotency_key"),
+        "write_only_fields": write_only,
+        "request": req,
+        "required_role": row.get("required_role"),
+        "quorum": int(row.get("quorum") or 1),
+        "approvals_count": int(row.get("approvals_count") or 0),
+        "expires_at": row.get("expires_at"),
+        "policy_name": row.get("policy_name", ""),
+        "deployment_id": (row.get("execution_result") or {}).get("deployment_id"),
+    }
+
+
 @router.get("/templates/{template_id}/dependencies")
 def get_template_dependencies(template_id: str, _=RBACDepends(require_role(Role.VIEWER))):
     catalog = get_catalog()

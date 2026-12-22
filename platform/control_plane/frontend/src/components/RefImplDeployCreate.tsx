@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { useParams, useNavigate, useLocation, Link } from 'react-router-dom';
-import { deploymentsApi } from '../api/client';
+import { deploymentsApi, deployErrorMessage, newIdempotencyKey, type DeployApprovalPending } from '../api/client';
+import ApprovalPendingNotice from './deployments/ApprovalPendingNotice';
 import type { RefImplConfig } from './ReferenceImplementations';
 import LoadingSpinner from './LoadingSpinner';
 
@@ -25,6 +26,9 @@ export default function RefImplDeployCreate() {
     }
     return defaults;
   });
+  // Secure T04: a 202 is a WAIT (notice), not an error. The server returns the key to
+  // resume with; each new submission here gets its own.
+  const [pending, setPending] = useState<DeployApprovalPending | null>(null);
 
   if (!impl) {
     // If navigated directly without state, redirect back
@@ -44,7 +48,7 @@ export default function RefImplDeployCreate() {
     setDeploying(true);
     setError(null);
     try {
-      const result = await deploymentsApi.create({
+      const outcome = await deploymentsApi.submit({
         deployment_name: deployName,
         template_id: impl.id,
         iac_type: iacType,
@@ -55,10 +59,18 @@ export default function RefImplDeployCreate() {
           project_name: deployName.toLowerCase().replace(/[^a-z0-9-]/g, '-'),
           aws_region: region,
         },
-      });
-      navigate(`/deployments/${result.deployment_id}`);
-    } catch (e: any) {
-      setError(e.message || 'Deployment failed');
+      }, newIdempotencyKey());
+      if (outcome.kind === 'pending_approval') {
+        // Secret inputs leave page state now; the resume page asks for them again.
+        const drop = new Set((outcome.pending.write_only_fields || []).map((f) => f.replace(/^parameters\./, '')));
+        setParameters((prev) => Object.fromEntries(Object.entries(prev).filter(([k]) => !drop.has(k))));
+        setPending(outcome.pending);
+        setDeploying(false);
+        return;
+      }
+      navigate(`/deployments/${outcome.deployment.deployment_id}`);
+    } catch (e: unknown) {
+      setError(deployErrorMessage(e, 'Deployment failed'));
       setDeploying(false);
     }
   };
@@ -122,6 +134,10 @@ export default function RefImplDeployCreate() {
             </div>
           </div>
         </div>
+      )}
+
+      {pending && (
+        <div className="mb-6"><ApprovalPendingNotice pending={pending} /></div>
       )}
 
       {error && (

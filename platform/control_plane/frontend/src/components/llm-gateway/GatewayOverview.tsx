@@ -1,7 +1,8 @@
 import { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { llmGatewayApi, type GatewayInstance } from '../../api/llmGateway';
-import { deploymentsApi } from '../../api/client';
+import { deploymentsApi, deployErrorMessage, newIdempotencyKey, type DeployApprovalPending } from '../../api/client';
+import ApprovalPendingNotice from '../deployments/ApprovalPendingNotice';
 
 interface Props {
   onSelect: (instance: GatewayInstance) => void;
@@ -44,6 +45,7 @@ export default function GatewayOverview({ onSelect }: Props) {
   const [models, setModels] = useState<string[]>(DEFAULT_MODELS);
   const [deploying, setDeploying] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [pending, setPending] = useState<DeployApprovalPending | null>(null);
 
   useEffect(() => {
     (async () => {
@@ -95,16 +97,22 @@ export default function GatewayOverview({ onSelect }: Props) {
       }
       if (langfuseHost) parameters.langfuse_host = langfuseHost;
 
-      const created = await deploymentsApi.create({
+      const outcome = await deploymentsApi.submit({
         deployment_name: 'llm-gateway',
         template_id: 'llm-gateway',
         iac_type: 'terraform',
         aws_region: region,
         parameters,
-      });
-      navigate(`/deployments/${created.deployment_id}`);
+      }, newIdempotencyKey());
+      if (outcome.kind === 'pending_approval') {
+        // Secure T04: the master key was NOT stored with the request; clear it here too.
+        setMasterKey('');
+        setPending(outcome.pending);
+        return;
+      }
+      navigate(`/deployments/${outcome.deployment.deployment_id}`);
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'Deployment failed');
+      setError(deployErrorMessage(e, 'Deployment failed'));
     } finally {
       setDeploying(false);
     }
@@ -225,6 +233,7 @@ export default function GatewayOverview({ onSelect }: Props) {
                   </div>
                 </div>
 
+                {pending && <ApprovalPendingNotice pending={pending} />}
                 {error && <p className="text-xs text-red-600">{error}</p>}
 
                 <div className="flex gap-2 pt-1">

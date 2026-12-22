@@ -677,3 +677,55 @@ def test_deployment_is_created_by_the_verified_requester_not_the_approver(env):
     rid = next(iter(env.gate.table.rows))
     assert _vote(_client(), rid, APPROVER_1).status_code == 200
     assert env.svc.created_by == REQUESTER
+
+
+# ─── requester-only, read-only resume GET ─────────────────────────────────────────────
+
+
+def _deploy_client(role="OPERATOR"):
+    from core import rbac
+
+    app = FastAPI()
+    app.include_router(deployments.router)
+    rbac._extract_role = lambda _r: getattr(Role, role)
+    return TestClient(app)
+
+
+def test_resume_get_is_requester_only_read_only_and_secret_free(env, monkeypatch):
+    monkeypatch.setattr(deployments, "get_catalog", lambda: SimpleNamespace(get_template=lambda _id: _secret_template()))
+    _deploy(key="idem-resume-1", rpm=10, master_key_secret_arn=SECRET_REF, **SECRETS)
+    rid = next(iter(env.gate.table.rows))
+    writes = env.gate.table.writes
+    client = _deploy_client()
+
+    # Non-requester and unauthenticated callers learn nothing, not even existence.
+    other = client.get(f"/deployments/intents/{rid}", headers={"x-test-principal": APPROVER_1})
+    missing = client.get("/deployments/intents/cmd-doesnotexist", headers={"x-test-principal": REQUESTER})
+    assert other.status_code == missing.status_code == 404
+    assert other.json() == missing.json()
+    assert client.get(f"/deployments/intents/{rid}").status_code == 401
+
+    r = client.get(f"/deployments/intents/{rid}", headers={"x-test-principal": REQUESTER})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    import json
+
+    text = json.dumps(body)
+    for value in SECRETS.values():
+        assert value not in text
+    assert "__write_only__" not in text and "command_payload" not in body
+    assert body["idempotency_key"] == "idem-resume-1"
+    assert sorted(body["write_only_fields"]) == sorted(f"parameters.{k}" for k in SECRETS)
+    assert body["request"]["parameters"] == {"rpm": 10, "master_key_secret_arn": SECRET_REF}
+    assert body["status"] == "pending"
+    assert env.gate.table.writes == writes  # GET wrote nothing
+    _no_side_effects(env)
+
+
+def test_resume_get_refuses_non_create_intents(env):
+    d = _existing(env)
+    _call(deployments.destroy_deployment, d.deployment_id, request=fake_request(REQUESTER),
+          _=Role.OPERATOR, idempotency_key="idem-resume-destroy")
+    rid = next(iter(env.gate.table.rows))
+    r = _deploy_client().get(f"/deployments/intents/{rid}", headers={"x-test-principal": REQUESTER})
+    assert r.status_code == 404
