@@ -419,7 +419,10 @@ class GuardrailService:
         for field, value in update_data.items():
             setattr(template, field, value)
 
-        if template.guardrail_id and template.status == GuardrailStatus.ACTIVE:
+        # A failed update keeps the existing Bedrock guardrail. Retry the AWS
+        # operation after an operator fixes the cause (for example IAM), rather
+        # than persisting edits locally and returning the previous failure.
+        if template.guardrail_id and template.status in (GuardrailStatus.ACTIVE, GuardrailStatus.FAILED):
             self._add_status(template, GuardrailStatus.UPDATING, "Updating Bedrock guardrail")
             try:
                 self._update_bedrock_guardrail(template)

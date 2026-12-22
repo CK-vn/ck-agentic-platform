@@ -358,7 +358,8 @@ def test_dropping_name_still_fails_so_the_regression_is_detectable():
     assert 'Missing required parameter in input: "name"' in str(excinfo.value)
 
 
-def test_update_template_no_longer_silently_records_a_failure():
+@pytest.mark.parametrize("initial_status", [GuardrailStatus.ACTIVE, GuardrailStatus.FAILED])
+def test_update_template_no_longer_silently_records_a_failure(initial_status):
     """`update_template` wraps the call in `except Exception` and writes a FAILED row.
 
     Before the fix that happened on EVERY update. This asserts the end state the caller
@@ -367,6 +368,7 @@ def test_update_template_no_longer_silently_records_a_failure():
     """
     svc = _service()
     template = _active()
+    template.status = initial_status
     svc.get_template = lambda tid: template
 
     params = svc._build_bedrock_params(template)
@@ -387,6 +389,7 @@ def test_update_template_no_longer_silently_records_a_failure():
 
     with stub:
         out = svc.update_template(template.template_id, GuardrailTemplateUpdate())
+        stub.assert_no_pending_responses()
 
     assert out is not None
     assert out.status == GuardrailStatus.ACTIVE
