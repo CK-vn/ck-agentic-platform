@@ -1,0 +1,225 @@
+# Release one reviewed commit of the control plane to the existing AWS stacks.
+# Setup, usage and rollback: platform/docs/architecture/github-actions-cicd.md
+name: Deploy control plane
+
+on:
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: Full SHA of a commit on main whose CI run passed
+        required: true
+        type: string
+
+run-name: Deploy ${{ inputs.sha }}
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  gate:
+    name: Check the commit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read # CI runs and the environment's protection rules
+      pull-requests: read
+    outputs:
+      sha: ${{ steps.gate.outputs.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ inputs.sha }}
+        run: |
+          python3 .github/scripts/release_gate.py deploy --sha "$SHA"
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+
+  # The two build jobs run code from the released commit and its dependencies, so they get
+  # no AWS access. The deploy job gets AWS access, and runs only this workflow's scripts.
+  build-backend:
+    name: Build the backend image
+    needs: gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.gate.outputs.sha }}
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build
+        env:
+          SHA: ${{ needs.gate.outputs.sha }}
+        # Attestations off: they would wrap the image in an index, and ECS would then report
+        # a different digest from the one that was built and pushed.
+        run: |
+          docker buildx build --platform linux/amd64 --provenance=false --sbom=false --no-cache \
+            --build-arg "AVA_BUILD_COMMIT=$SHA" \
+            --output "type=oci,dest=$RUNNER_TEMP/backend-image.tar" \
+            --file platform/control_plane/backend/Dockerfile .
+      - id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: backend-image-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/backend-image.tar
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  build-frontend:
+    name: Build the frontend
+    needs: gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+    defaults:
+      run:
+        shell: bash
+        working-directory: platform/control_plane/frontend
+    env:
+      PUPPETEER_SKIP_DOWNLOAD: "true"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.gate.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          package-manager-cache: false
+      - run: npm ci --no-audit --no-fund
+      - name: Build
+        env:
+          SHA: ${{ needs.gate.outputs.sha }}
+          # Everything named VITE_* ends up readable in the public bundle. Never put a
+          # secret here. An empty API URL means same-origin /api, which CloudFront routes.
+          VITE_API_URL: ""
+          VITE_COGNITO_USER_POOL_ID: ${{ vars.VITE_COGNITO_USER_POOL_ID }}
+          VITE_COGNITO_CLIENT_ID: ${{ vars.VITE_COGNITO_CLIENT_ID }}
+        run: |
+          : "${VITE_COGNITO_USER_POOL_ID:?set this repository variable}"
+          : "${VITE_COGNITO_CLIENT_ID:?set this repository variable}"
+          export VITE_AWS_REGION="${VITE_COGNITO_USER_POOL_ID%%_*}"
+          # Same pattern as HASHED in release.py. A copied file whose name only looks hashed
+          # would be cached for a year, so a later change to it would not reach browsers.
+          if (cd public && find assets -type f) | grep -E '^assets/.+-[A-Za-z0-9_-]{8}\.[a-z0-9]+$'; then
+            echo "::error::Rename these public/assets files: their names look content-hashed"
+            exit 1
+          fi
+          npm run build
+          grep -rqF "$VITE_COGNITO_CLIENT_ID" dist/assets
+          jq -n --arg commit "$SHA" --arg run "$GITHUB_RUN_ID" '{commit: $commit, run: $run}' > dist/build-info.json
+      - id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: frontend-dist-${{ github.run_attempt }}
+          path: platform/control_plane/frontend/dist
+          if-no-files-found: error
+          retention-days: 7
+
+  deploy:
+    name: Deploy
+    needs: [gate, build-backend, build-frontend]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    environment: production
+    # Shared with the rollback workflow. Never cancel a running release, and never let a
+    # newer request silently replace one that is waiting.
+    concurrency:
+      group: control-plane-production
+      cancel-in-progress: false
+      queue: max
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      AWS_REGION: ${{ vars.AWS_REGION }}
+      ECR_REPOSITORY: ${{ vars.ECR_REPOSITORY }}
+      ECS_CLUSTER: ${{ vars.ECS_CLUSTER }}
+      ECS_SERVICE: ${{ vars.ECS_SERVICE }}
+      VITE_COGNITO_USER_POOL_ID: ${{ vars.VITE_COGNITO_USER_POOL_ID }}
+      VITE_COGNITO_CLIENT_ID: ${{ vars.VITE_COGNITO_CLIENT_ID }}
+      # Not credentials. Stored as secrets because this repository's logs are public.
+      AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
+      FRONTEND_BUCKET: ${{ secrets.FRONTEND_BUCKET }}
+      CLOUDFRONT_DISTRIBUTION_ID: ${{ secrets.CLOUDFRONT_DISTRIBUTION_ID }}
+      SITE_URL: ${{ secrets.SITE_URL }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.build-backend.outputs.artifact-id }}
+          path: image
+          merge-multiple: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.build-frontend.outputs.artifact-id }}
+          path: dist
+          merge-multiple: true
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ secrets.AWS_RELEASE_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+          allowed-account-ids: ${{ secrets.AWS_ACCOUNT_ID }}
+          mask-aws-account-id: true
+          role-session-name: deploy-${{ github.run_id }}
+          role-duration-seconds: 3600
+      - name: Check everything and record what is live
+        id: preflight
+        env:
+          SHA: ${{ needs.gate.outputs.sha }}
+        run: python3 .github/scripts/release.py preflight --sha "$SHA" --image image/backend-image.tar
+      - name: Push the image
+        run: python3 .github/scripts/release.py push-image --image image/backend-image.tar
+      - name: Release the backend
+        run: python3 .github/scripts/release.py backend
+      - name: Release the frontend
+        run: python3 .github/scripts/release.py frontend
+      - name: Smoke test
+        run: python3 .github/scripts/release.py smoke
+      - name: Save the state needed to undo this release
+        id: state
+        if: ${{ always() && steps.preflight.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-state-${{ github.run_attempt }}
+          path: release-state.json
+          if-no-files-found: error
+          retention-days: 90
+      - name: Summarize
+        if: ${{ always() && steps.preflight.outcome == 'success' }}
+        env:
+          RESULT: ${{ job.status }}
+          SHA: ${{ needs.gate.outputs.sha }}
+        run: |
+          {
+            echo "### Deploy of \`$SHA\`: $RESULT"
+            echo
+            jq -r '"- Task definition: `\(.previous.taskDefinition)` → `\(.deployed.taskDefinition // "unchanged")`",
+                   "- Image: `\(.deployed.imageDigest // "not pushed")`",
+                   "- Frontend: \(if .deployed.frontend then "uploaded" else "unchanged" end)"' release-state.json
+            echo
+            echo "To restore what was live before this run:"
+            echo '```sh'
+            echo "gh workflow run rollback-control-plane.yml --ref main -f run_id=$GITHUB_RUN_ID -f attempt=$GITHUB_RUN_ATTEMPT"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$RESULT" != success ]; then
+            echo "::error title=Production may be half-released::Nothing was undone automatically. See the run summary for the rollback command."
+          fi
