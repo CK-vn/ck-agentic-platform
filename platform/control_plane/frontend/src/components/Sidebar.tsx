@@ -5,11 +5,20 @@ import { Link, useLocation } from 'react-router-dom';
 import { useRef, useEffect, useState } from 'react';
 import { useAuth } from '../auth/AuthContext';
 import { useUser } from '../contexts/UserContext';
+import SidebarPhaseSelector from './SidebarPhaseSelector';
+import { useSidebarPhases } from '@/hooks/useSidebarPhases';
+import type { SidebarPhase } from '@/lib/sidebarPhases';
 
 type SectionKey = 'plan' | 'apps' | 'aaas' | 'capabilities' | 'harness' | 'memory' | 'registry' | 'catalog' | 'secure' | 'operate' | 'govern';
 
+const SECTION_PHASE: Record<SectionKey, SidebarPhase> = {
+  plan: 'plan', apps: 'build', aaas: 'build', capabilities: 'build', harness: 'build',
+  memory: 'build', registry: 'build', catalog: 'build', secure: 'secure', operate: 'operate', govern: 'govern',
+};
+
 export default function Sidebar() {
   const location = useLocation();
+  const { visiblePhases, setVisiblePhases } = useSidebarPhases();
   const { signOut, user } = useAuth();
   const { user: currentUser } = useUser();
   const [profileOpen, setProfileOpen] = useState(false);
@@ -270,11 +279,15 @@ export default function Sidebar() {
           </Link>
         </div>
 
+        <div className={`shrink-0 border-b border-sidebar-border px-3 py-3 ${isCollapsed ? 'flex justify-center' : ''}`}>
+          <SidebarPhaseSelector collapsed={isCollapsed} visiblePhases={visiblePhases} onChange={phases => { setVisiblePhases(phases); setFlyout(null); }} />
+        </div>
+
         {/* Navigation */}
         <nav className="flex-1 overflow-y-auto px-3 py-4 space-y-1">
           {navLink('/', 'Home', 'M2.25 12l8.954-8.955c.44-.439 1.152-.439 1.591 0L21.75 12M4.5 9.75v10.125c0 .621.504 1.125 1.125 1.125H9.75v-4.875c0-.621.504-1.125 1.125-1.125h2.25c.621 0 1.125.504 1.125 1.125V21h4.125c.621 0 1.125-.504 1.125-1.125V9.75M8.25 21h8.25', isActive('/'))}
 
-          <div className="pt-2">
+          <div hidden={!visiblePhases.includes('plan')} data-sidebar-phase="plan" className="pt-2">
             {!isCollapsed && <div className="px-3 pb-1.5 text-[10px] font-bold uppercase tracking-widest text-slate-400">Plan</div>}
             {sectionHeader('plan', 'Plan', 'M9 6.75V15m6-6v8.25m.503 3.498l4.875-2.437c.381-.19.622-.58.622-1.006V4.82c0-.836-.88-1.38-1.628-1.006l-3.869 1.934c-.317.159-.69.159-1.006 0L9.503 3.252a1.125 1.125 0 00-1.006 0L3.622 5.689C3.24 5.88 3 6.27 3 6.695V19.18c0 .836.88 1.38 1.628 1.006l3.869-1.934c.317-.159.69-.159 1.006 0l4.994 2.497c.317.158.69.158 1.006 0z', '/plan', '/plan')}
             {!isCollapsed && expanded.plan && (
@@ -288,7 +301,7 @@ export default function Sidebar() {
             )}
           </div>
 
-          <div className="pt-2">
+          <div hidden={!visiblePhases.includes('build')} data-sidebar-phase="build" className="pt-2">
             {!isCollapsed && <div className="px-3 pb-1.5 text-[10px] font-bold uppercase tracking-widest text-slate-400">Build</div>}
 
             {sectionHeader('apps', 'Applications', 'M3.75 6A2.25 2.25 0 016 3.75h2.25A2.25 2.25 0 0110.5 6v2.25a2.25 2.25 0 01-2.25 2.25H6a2.25 2.25 0 01-2.25-2.25V6zM3.75 15.75A2.25 2.25 0 016 13.5h2.25a2.25 2.25 0 012.25 2.25V18a2.25 2.25 0 01-2.25 2.25H6A2.25 2.25 0 013.75 18v-2.25zM13.5 6a2.25 2.25 0 012.25-2.25H18A2.25 2.25 0 0120.25 6v2.25A2.25 2.25 0 0118 10.5h-2.25a2.25 2.25 0 01-2.25-2.25V6zM13.5 15.75a2.25 2.25 0 012.25-2.25H18a2.25 2.25 0 012.25 2.25V18A2.25 2.25 0 0118 20.25h-2.25A2.25 2.25 0 0113.5 18v-2.25z', '/applications', '/applications')}
@@ -360,7 +373,7 @@ export default function Sidebar() {
             </div>
           </div>
 
-          <div className="pt-2">
+          <div hidden={!visiblePhases.includes('secure')} data-sidebar-phase="secure" className="pt-2">
             {!isCollapsed && <div className="px-3 pb-1.5 text-[10px] font-bold uppercase tracking-widest text-slate-400">Secure</div>}
             {sectionHeader('secure', 'Secure', 'M12 9v3.75m0-10.036A11.959 11.959 0 013.598 6 11.99 11.99 0 003 9.75c0 5.592 3.824 10.29 9 11.622 5.176-1.332 9-6.03 9-11.622 0-1.31-.21-2.571-.598-3.75h-.152c-3.196 0-6.1-1.248-8.25-3.285z', '/secure', '/secure')}
             {!isCollapsed && expanded.secure && (
@@ -374,7 +387,7 @@ export default function Sidebar() {
             )}
           </div>
 
-          <div className="pt-2">
+          <div hidden={!visiblePhases.includes('operate')} data-sidebar-phase="operate" className="pt-2">
             {!isCollapsed && <div className="px-3 pb-1.5 text-[10px] font-bold uppercase tracking-widest text-slate-400">Operate</div>}
             {/* Single collapsible with 6 sub-items — Deployments, both
                 Observability views, Prompt Optimization, Evaluation,
@@ -396,7 +409,7 @@ export default function Sidebar() {
             )}
           </div>
 
-          <div className="pt-2">
+          <div hidden={!visiblePhases.includes('govern')} data-sidebar-phase="govern" className="pt-2">
             {!isCollapsed && <div className="px-3 pb-1.5 text-[10px] font-bold uppercase tracking-widest text-slate-400">Govern</div>}
             {sectionHeader('govern', 'Govern', 'M12 21v-8.25M15.75 21v-8.25M8.25 21v-8.25M3 9l9-6 9 6m-1.5 12V10.332A48.36 48.36 0 0012 9.75c-2.551 0-5.056.2-7.5.582V21M3 21h18M12 6.75h.008v.008H12V6.75z', '/govern', '/govern')}
             {!isCollapsed && expanded.govern && (
@@ -430,6 +443,10 @@ export default function Sidebar() {
               </div>
             )}
           </div>
+
+          {!isCollapsed && visiblePhases.length === 0 && (
+            <p className="px-3 py-4 text-xs leading-relaxed text-muted-foreground">All phases are hidden. Use Visible phases above to show them again.</p>
+          )}
 
           <div className="pt-2">
             {!isCollapsed && <div className="px-3 pb-1.5 text-[10px] font-bold uppercase tracking-widest text-slate-400">Resources</div>}
