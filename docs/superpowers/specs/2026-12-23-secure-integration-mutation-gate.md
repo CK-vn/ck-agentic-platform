@@ -1,16 +1,20 @@
 # Secure integration registry: gated mutation contract
 
-**Status:** design note for the approval-gated registry mutation work. Not implemented.
+**Status:** design note for the approval-gated registry mutation work. The gate is not implemented; the three mutations are blocked (HTTP 503 `approval_gate_not_configured`) until it is. Lane D owns the integration after the reviewed lane C handoff.
 **Lane:** D (PR 5). Written so lane C's `secure.commands` can wrap the three registry writers without a stale-snapshot overwrite.
 
 ## 1. Where PR 5 stands
 
-`POST /secure/integrations/discover` (with `apply=true`), `/{id}/verify` and `/{id}/reconcile` are ADMIN-only. After the role check they call `IntegrationRegistry.discover/verify/reconcile` directly and log the actor with `logger.info`. There is no approval step and no CK audit record. ADMIN is authorization, not approval, so **PR 5 is not merge-ready for these three commands** until they run through the gate below.
+**Mutation operations are unavailable.** `POST /secure/integrations/discover` with `apply=true`, `/{id}/verify` and `/{id}/reconcile` answer HTTP 503 with `detail = {"code": "approval_gate_not_configured", "action": "<action id>", "message": ...}`. The refusal happens right after the ADMIN role check and before any dependency is built: the discovery registry (and with it every AWS client) is resolved through a factory dependency that blocked paths never call, verify/reconcile take no registry dependency, and no vendor client is constructed. There is no request flag, header, query parameter or environment variable that opens them; unknown body fields are rejected with 422.
+
+Route tests pin this with tripwires on the dependency builder, `aws_clients.client/resource` and both vendor `capabilities()`, plus a spy store showing zero reads and writes.
+
+ADMIN is authorization, not approval, so the writers stay closed until the gate below is wired. The registry methods (`discover(apply=True)`, `verify`, `reconcile`) still exist and are unit-tested; no route reaches them.
 
 Read paths are already safe and stay that way:
 
 - `GET /secure/integrations` and `GET /{id}` use Query/GetItem only (pinned by `test_dynamo_store_reads_only_with_query_and_surfaces_missing_table_as_store_error`).
-- `POST /discover` with `apply=false` is a read-only dry run. It may read the deployments table, tag inventory, ELB/CloudFront and Secrets Manager `DescribeSecret`; it writes nothing.
+- `POST /discover` with `apply=false` is a read-only dry run and works today. It may read the deployments table, tag inventory, ELB/CloudFront and Secrets Manager `DescribeSecret`; it writes nothing.
 
 ## 2. Protected actions
 
@@ -68,7 +72,7 @@ IntegrationRegistry.reconcile(integration_id, *, expected_version)
 # all raise StaleTarget (-> 409 requires_new_approval) before any write
 ```
 
-Route shape after wiring C: the three POSTs call `prepare_command` and return 202 with the pending intent (or 403/503 per C). `register_executor(action, execute, current_revision)` binds the actions above; `current_revision(target)` returns `binding_version` or a freshly computed `plan_digest`; `execute` calls the methods above. Dry run (`apply=false`) bypasses the gate and calls `plan_discovery()` only.
+Route shape after wiring C: the three POSTs replace the 503 with `prepare_command` and return 202 with the pending intent (or 403/503 per C). `register_executor(action, execute, current_revision)` binds the actions above; `current_revision(target)` returns `binding_version` or a freshly computed `plan_digest`; `execute` calls the methods above. Dry run (`apply=false`) bypasses the gate and calls `plan_discovery()` only.
 
 ## 6. Required no-write behaviour
 
@@ -97,8 +101,9 @@ Events, in order, for one command:
 
 Each event also carries `is_test=false` and `source=ck-integration-registry`. The `requested` event is written before any registry write and may exist while the command is pending; that is the only metadata a pending command produces.
 
-## 8. Open decisions for the coordinator
+## 8. Decisions and next task
 
-- Until C's handoff is accepted, should the three routes fail closed (HTTP 503 `approval_gate_not_wired`, no registry call) so the draft cannot be merged with an ungated writer? This is a ~10-line change in `secure_integrations.py`; I have not made it without direction.
-- Whether lane D or E wires `register_executor` for these actions once C's handoff is reviewed.
-- Whether the strict-append helper goes into `govern_audit_service.py` (another lane's file) or the gate uses `was_buffered`.
+- Decided: lane D wires `register_executor` for these actions after the lane C handoff is reviewed. Nothing from C is imported or cherry-picked before then.
+- Decided: until then the three routes fail closed with 503 `approval_gate_not_configured` (done in PR 5).
+- Open: strict durable audit. Either a strict-append helper in `govern_audit_service.py` (another lane's file) or the gate checks `was_buffered`.
+- Next task also covers `plan_discovery`/`apply_discovery(expected_digest)` and `expected_version` on verify/reconcile, and gate tests: pending, deny, expired, policy unreadable and audit unavailable each leave zero registry writes, and a stale target or digest returns 409.

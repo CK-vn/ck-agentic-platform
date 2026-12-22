@@ -2,15 +2,18 @@
 
 GET routes are read-only: they list and show registered bindings and report failure,
 emptiness or partial reads as explicit SourceResult states. They never create a binding,
-never repair a record and never return a stub. The three POST commands are ADMIN-only
-and are the only writers (discover with `apply=true`, verify, reconcile).
+never repair a record and never return a stub. `POST /discover` with `apply=false` is a
+read-only dry run.
+
+MUTATIONS ARE UNAVAILABLE. `discover` with `apply=true`, `verify` and `reconcile` answer
+HTTP 503 `approval_gate_not_configured` before any dependency is built, any AWS or vendor
+call is made or any registry row is written. They stay closed until the approval gate
+(prepare_command / claim_execution) and strict durable audit are wired into this lane; see
+docs/superpowers/specs/2026-12-23-secure-integration-mutation-gate.md. There is deliberately
+no request flag or environment variable that opens them.
 
 Secret ARNs appear only in the ADMIN view of one binding. No secret value is ever read
 into a response: vendor clients receive an injected resolver and return parsed data only.
-
-Not yet gated by the approval engine: that gate (prepare_command / claim_execution) is a
-separate lane. These commands change registry metadata only; they do not touch the gateway
-runtime, keys or guardrails.
 """
 
 from __future__ import annotations
@@ -18,7 +21,7 @@ from __future__ import annotations
 import logging
 import os
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Callable
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict
@@ -57,13 +60,12 @@ def get_registry() -> IntegrationRegistry:
     return IntegrationRegistry(DynamoIntegrationStore(aws_clients.resource("dynamodb", region).Table(name)), now=_now, region=region)
 
 
-def get_admin_registry() -> IntegrationRegistry:
-    """Command-side registry with discovery inputs and vendor clients wired in."""
+def build_discovery_registry() -> IntegrationRegistry:
+    """Read-only discovery registry: store + deployment/inventory readers. No vendor clients."""
     from core import aws_clients, region_config
     from core.config import settings
     from secure.clients import AwsSecretResolver
-    from secure.clients.langfuse import LangfuseClient, fetch_project_id
-    from secure.clients.litellm import LiteLLMClient
+    from secure.clients.langfuse import fetch_project_id
     from secure.registry import (
         AwsDeploymentSource, AwsInventory, DynamoIntegrationStore, FoundationLangfuseDirectory,
     )
@@ -76,21 +78,31 @@ def get_admin_registry() -> IntegrationRegistry:
         aws_clients.resource("dynamodb", region_config.table_region("DEPLOYMENTS")).Table(settings.DEPLOYMENTS_TABLE_NAME)
     )
 
-    def clients(binding):
-        lf = LangfuseClient(binding, resolve_secret=resolver) if binding.langfuse_secret_arn else None
-        return LiteLLMClient(binding, resolve_secret=resolver), lf
-
     def describe_secret(secret_region: str, secret_name: str) -> str:
         return aws_clients.client("secretsmanager", secret_region).describe_secret(SecretId=secret_name)["ARN"]
 
     return IntegrationRegistry(
-        store, now=_now, region=region, client_factory=clients, deployments=deployments,
+        store, now=_now, region=region, deployments=deployments,
         inventory=AwsInventory(lambda service, r: aws_clients.client(service, r)),
         langfuse=FoundationLangfuseDirectory(
             deployments.list_foundation_records, describe_secret,
             lambda endpoint, arn: fetch_project_id(endpoint, arn, resolve_secret=resolver),
         ),
     )
+
+
+def get_discovery_registry_factory() -> Callable[[], IntegrationRegistry]:
+    """Dependency that returns the builder without calling it, so a blocked command never
+    constructs an AWS client (FastAPI resolves every Depends before the handler body runs)."""
+    return build_discovery_registry
+
+
+def _approval_gate_not_configured(action: str) -> HTTPException:
+    return HTTPException(status_code=503, detail={
+        "code": "approval_gate_not_configured",
+        "action": action,
+        "message": "Registry mutations are unavailable until the approval gate and durable audit are integrated.",
+    })
 
 
 # ---------------------------------------------------------------------------
@@ -142,41 +154,24 @@ def discover(
     req: DiscoverRequest,
     request: Request,
     _role=Depends(require_role(Role.ADMIN)),
-    registry: IntegrationRegistry = Depends(get_admin_registry),
+    make_registry: Callable[[], IntegrationRegistry] = Depends(get_discovery_registry_factory),
 ) -> Any:
+    """Dry run only. `apply=true` is refused before any registry or AWS object is built."""
+    if req.apply:
+        raise _approval_gate_not_configured("secure.integration.discover.apply")
     try:
-        report = registry.discover(apply=req.apply)
+        report = make_registry().discover(apply=False)
     except RegistryError as exc:
         raise _fail(exc) from None
-    logger.info("secure.integrations.discover actor=%r apply=%s written=%d", authenticated_principal(request), req.apply, len(report.written))
+    logger.info("secure.integrations.discover actor=%r apply=False", authenticated_principal(request))
     return report
 
 
 @router.post("/{integration_id}/verify")
-def verify(
-    integration_id: str,
-    request: Request,
-    _role=Depends(require_role(Role.ADMIN)),
-    registry: IntegrationRegistry = Depends(get_admin_registry),
-) -> Any:
-    try:
-        binding = registry.verify(integration_id)
-    except RegistryError as exc:
-        raise _fail(exc) from None
-    logger.info("secure.integrations.verify actor=%r id=%s", authenticated_principal(request), binding.id)
-    return PublicIntegration.from_binding(binding)
+def verify(integration_id: str, _role=Depends(require_role(Role.ADMIN))) -> Any:
+    raise _approval_gate_not_configured("secure.integration.verify")
 
 
 @router.post("/{integration_id}/reconcile")
-def reconcile(
-    integration_id: str,
-    request: Request,
-    _role=Depends(require_role(Role.ADMIN)),
-    registry: IntegrationRegistry = Depends(get_admin_registry),
-) -> Any:
-    try:
-        binding = registry.reconcile(integration_id)
-    except RegistryError as exc:
-        raise _fail(exc) from None
-    logger.info("secure.integrations.reconcile actor=%r id=%s", authenticated_principal(request), binding.id)
-    return PublicIntegration.from_binding(binding)
+def reconcile(integration_id: str, _role=Depends(require_role(Role.ADMIN))) -> Any:
+    raise _approval_gate_not_configured("secure.integration.reconcile")
