@@ -1,215 +1,178 @@
-import { useEffect, useState } from 'react';
-import { llmGatewayApi, type GatewayInstance, type VirtualKeyCreate } from '../../api/llmGateway';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  DEFAULT_KEY, keyCreateErrors, secureGatewayApi, type KeyCommandOutcome, type KeyCommandPending, type KeyCreate, type KeyView, type ModelStatus,
+  type PublicIntegration,
+} from '../../api/llmGateway';
+import { deployErrorMessage, submissionKey, type SubmissionKey } from '../../api/client';
+import { isMeasured, unavailableResult, type SourceResult } from '../../api/secure';
+import { SourceState } from '../secure/SourceState';
 
-export default function VirtualKeys({ instance }: { instance: GatewayInstance }) {
-  const [keys, setKeys] = useState<Array<Record<string, unknown>>>([]);
-  const [loading, setLoading] = useState(true);
+const STATE_TONE: Record<KeyView['state'], string> = {
+  active: 'bg-emerald-100 text-emerald-700', expired: 'bg-slate-200 text-slate-600',
+  blocked: 'bg-amber-100 text-amber-800', revoked: 'bg-slate-200 text-slate-600',
+};
+
+export default function VirtualKeys({ integration, canWrite }: { integration: PublicIntegration; canWrite: boolean }) {
+  const [keys, setKeys] = useState<SourceResult<KeyView[]> | null>(null);
+  const [models, setModels] = useState<ModelStatus[]>([]);
+  const [draft, setDraft] = useState<KeyCreate>(DEFAULT_KEY);
   const [showCreate, setShowCreate] = useState(false);
-  const [newKey, setNewKey] = useState<VirtualKeyCreate>({ name: '', max_budget: 100, budget_duration: '30d', models: [], tpm_limit: undefined, rpm_limit: undefined });
-  const [availableModels, setAvailableModels] = useState<string[]>([]);
-  const [issued, setIssued] = useState<string | null>(null);
+  // The plaintext key lives only in this component's memory: never storage, never a URL,
+  // and it is dropped on dismiss, on gateway switch (remount) and on unmount (a reload loses it).
+  const [issued, setIssued] = useState<{ alias: string; key: string } | null>(null);
+  const [pending, setPending] = useState<KeyCommandPending | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const last = useRef<SubmissionKey | null>(null);
+  const id = integration.id;
 
-  const reload = async () => {
-    setLoading(true);
-    try {
-      setKeys(await llmGatewayApi.listVirtualKeys(instance.id));
-    } catch {
-      setKeys([]);
-    } finally {
-      setLoading(false);
-    }
-  };
+  // The parent remounts this tab per gateway (key={integration id}), so no state, issued
+  // key or pending command can carry over from another binding.
+  const reload = useCallback(() => secureGatewayApi.listKeys(id).then(setKeys,
+    () => setKeys(unavailableResult('litellm', integration.region, 'request_failed'))), [id, integration.region]);
 
   useEffect(() => {
-    reload();
-    // Fetch available models for the selector
-    (async () => {
-      try {
-        const models = await llmGatewayApi.listModels(instance.id);
-        setAvailableModels(models.map((m) => m.id || ''));
-      } catch {
-        // Fall back to instance's configured models
-        setAvailableModels(instance.enabled_models);
-      }
-    })();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [instance.id]);
+    void reload();
+    secureGatewayApi.listModels(id)
+      .then((r) => setModels(isMeasured(r) ? r.data.filter((m) => m.state === 'available') : []))
+      .catch(() => setModels([]));
+  }, [id, reload]);
 
-  const toggleModel = (model: string) => {
-    const current = newKey.models || [];
-    if (current.includes(model)) {
-      setNewKey({ ...newKey, models: current.filter((m) => m !== model) });
-    } else {
-      setNewKey({ ...newKey, models: [...current, model] });
-    }
+  const handle = (outcome: KeyCommandOutcome, alias: string) => {
+    if (outcome.kind === 'pending') { setPending(outcome.pending); return; }
+    last.current = null;
+    if (outcome.result.key) setIssued({ alias, key: outcome.result.key });
+    void reload();
   };
 
-  const create = async () => {
-    setError(null);
-    if (!newKey.name) {
-      setError('Name is required');
-      return;
-    }
+  const run = async (body: unknown, call: (key: string) => Promise<KeyCommandOutcome>, alias: string) => {
+    setError(null); setBusy(true);
     try {
-      const payload = { ...newKey };
-      // Don't send empty models array (means "all models allowed")
-      if (!payload.models || payload.models.length === 0) {
-        delete payload.models;
-      }
-      const result = await llmGatewayApi.createVirtualKey(instance.id, payload);
-      setIssued((result as { key?: string }).key || JSON.stringify(result));
-      setShowCreate(false);
-      await reload();
+      // Same Idempotency-Key for a retry of the same command (a lost response replays,
+      // never mints twice), and the same key again to collect an approved key.
+      const sk = submissionKey(last.current, body);
+      last.current = sk;
+      handle(await call(sk.key), alias);
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'Create failed');
+      setError(deployErrorMessage(e, 'Key command failed'));
+    } finally {
+      setBusy(false);
     }
   };
+
+  const create = () => {
+    const errs = keyCreateErrors(draft);
+    if (errs.length) { setError(errs.join('. ')); return; }
+    void run({ op: 'create', id, draft }, (k) => secureGatewayApi.createKey(id, draft, k), draft.alias);
+  };
+
+  const toggleModel = (m: string) =>
+    setDraft((d) => ({ ...d, models: d.models.includes(m) ? d.models.filter((x) => x !== m) : [...d.models, m] }));
 
   return (
-    <div className="space-y-4">
-      <div className="bg-white/95 rounded-2xl border border-slate-200/70 p-5">
-        <div className="flex items-center justify-between mb-3">
-          <div>
-            <h3 className="text-lg font-semibold text-slate-900">Virtual keys</h3>
-            <p className="text-xs text-slate-500 mt-0.5">One key per agent or team. Set budget, rate limits, and model access per key.</p>
-          </div>
-          <button
-            onClick={() => setShowCreate((s) => !s)}
-            className="px-3 py-1.5 rounded-lg bg-indigo-600 text-white text-sm font-semibold hover:bg-indigo-700"
-          >
-            {showCreate ? 'Close' : 'New key'}
-          </button>
+    <div className="space-y-4" data-testid="virtual-keys">
+      {issued && (
+        <div role="status" className="rounded-xl border border-emerald-200 bg-emerald-50 p-4 text-sm">
+          <div className="font-semibold text-emerald-900">Key "{issued.alias}" issued. It is shown once.</div>
+          <p className="text-xs text-emerald-800 mt-1">Store it now. CK does not keep it, and reloading this page loses it.</p>
+          <code className="block mt-2 break-all rounded bg-white px-2 py-1 font-mono text-xs">{issued.key}</code>
+          <button type="button" className="mt-2 text-xs font-medium text-emerald-800" onClick={() => setIssued(null)}>I have stored it</button>
         </div>
+      )}
+      {pending && (
+        <div role="status" className="rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-900">
+          <div className="font-semibold">Waiting for approval. No key was issued or changed.</div>
+          <p className="text-xs mt-1">
+            {pending.quorum} approval{pending.quorum === 1 ? '' : 's'} from {pending.required_role} required
+            {pending.policy_name ? ` (policy ${pending.policy_name})` : ''}. Request {pending.approval_request_id}.
+          </p>
+          {pending.write_only_fields.length > 0 && (
+            <p className="text-xs mt-1">After approval, submit the same request again from this page to receive the key.</p>
+          )}
+        </div>
+      )}
+      {error && <p className="text-xs text-red-600">{error}</p>}
 
-        {showCreate && (
-          <div className="space-y-3 bg-slate-50 rounded-xl p-4 mb-4">
-            {/* Row 1: Name */}
-            <div>
-              <label className="block text-xs font-semibold text-slate-600 mb-1">Key name *</label>
-              <input
-                placeholder="e.g. fraud-detection-agent"
-                value={newKey.name}
-                onChange={(e) => setNewKey({ ...newKey, name: e.target.value })}
-                className="w-full px-3 py-2 rounded-lg border border-slate-200 text-sm"
-              />
-            </div>
-
-            {/* Row 2: Budget + Duration */}
-            <div className="grid grid-cols-2 gap-3">
-              <div>
-                <label className="block text-xs font-semibold text-slate-600 mb-1">Max budget (USD)</label>
-                <input
-                  type="number"
-                  placeholder="100"
-                  value={newKey.max_budget ?? ''}
-                  onChange={(e) => setNewKey({ ...newKey, max_budget: parseFloat(e.target.value) || undefined })}
-                  className="w-full px-3 py-2 rounded-lg border border-slate-200 text-sm"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-semibold text-slate-600 mb-1">Budget resets</label>
-                <select
-                  value={newKey.budget_duration ?? '30d'}
-                  onChange={(e) => setNewKey({ ...newKey, budget_duration: e.target.value })}
-                  className="w-full px-3 py-2 rounded-lg border border-slate-200 text-sm bg-white"
-                >
-                  <option value="1d">Daily</option>
-                  <option value="7d">Weekly</option>
-                  <option value="30d">Monthly</option>
-                  <option value="90d">Quarterly</option>
-                </select>
-              </div>
-            </div>
-
-            {/* Row 3: Rate limits */}
-            <div className="grid grid-cols-2 gap-3">
-              <div>
-                <label className="block text-xs font-semibold text-slate-600 mb-1">TPM limit <span className="font-normal text-slate-400">(optional)</span></label>
-                <input
-                  type="number"
-                  placeholder="100000"
-                  value={newKey.tpm_limit ?? ''}
-                  onChange={(e) => setNewKey({ ...newKey, tpm_limit: parseInt(e.target.value) || undefined })}
-                  className="w-full px-3 py-2 rounded-lg border border-slate-200 text-sm"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-semibold text-slate-600 mb-1">RPM limit <span className="font-normal text-slate-400">(optional)</span></label>
-                <input
-                  type="number"
-                  placeholder="60"
-                  value={newKey.rpm_limit ?? ''}
-                  onChange={(e) => setNewKey({ ...newKey, rpm_limit: parseInt(e.target.value) || undefined })}
-                  className="w-full px-3 py-2 rounded-lg border border-slate-200 text-sm"
-                />
-              </div>
-            </div>
-
-            {/* Row 4: Model selection */}
-            <div>
-              <label className="block text-xs font-semibold text-slate-600 mb-1">
-                Allowed models <span className="font-normal text-slate-400">(empty = all models)</span>
-              </label>
-              <div className="flex flex-wrap gap-1.5">
-                {availableModels.map((m) => {
-                  const selected = (newKey.models || []).includes(m);
-                  return (
-                    <button
-                      key={m}
-                      type="button"
-                      onClick={() => toggleModel(m)}
-                      className={`px-2.5 py-1 rounded-full text-[11px] font-mono border transition ${
-                        selected
-                          ? 'bg-indigo-50 text-indigo-700 border-indigo-200'
-                          : 'bg-white text-slate-500 border-slate-200 hover:border-slate-300'
-                      }`}
-                    >
-                      {m.replace('bedrock/', '').replace('us.anthropic.', '').replace('us.amazon.', '')}
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-
-            {/* Generate button */}
-            <button
-              onClick={create}
-              className="w-full px-3 py-2.5 rounded-lg bg-rose-600 text-white text-sm font-semibold hover:bg-rose-700"
-            >
-              Generate key
+      {canWrite && (
+        <div className="card">
+          {!showCreate ? (
+            <button type="button" onClick={() => setShowCreate(true)} className="px-4 py-2 bg-slate-800 text-white text-sm rounded-lg">
+              Create bounded key
             </button>
-          </div>
-        )}
-
-        {issued && (
-          <div className="bg-amber-50 border border-amber-200 rounded-xl p-3 mb-4">
-            <div className="text-xs font-bold uppercase tracking-wider text-amber-700">One-time secret — copy now</div>
-            <div className="font-mono text-sm text-amber-900 break-all mt-1">{issued}</div>
-          </div>
-        )}
-
-        {error && <div className="text-sm text-rose-600 mb-3">{error}</div>}
-
-        {loading ? (
-          <div className="text-sm text-slate-500">Loading keys…</div>
-        ) : keys.length === 0 ? (
-          <div className="text-sm text-slate-500">No virtual keys yet.</div>
-        ) : (
-          <div className="space-y-1.5">
-            {keys.map((k, i) => (
-              <div key={i} className="flex items-center justify-between px-3 py-2 bg-slate-50 rounded-lg border border-slate-200 text-sm">
-                <span className="font-mono text-slate-700">{String(k.key_alias || k.token || 'key-' + i)}</span>
-                {/* `keys` is an untyped LiteLLM payload, so `spend` can simply be absent.
-                    `?? 0` published "0 spent" for a key whose spend was never reported —
-                    a dollar figure asserted from a field that did not come back. Matches the
-                    `max_budget ?? '∞'` treatment beside it; a reported 0 still prints "0". */}
-                <span className="text-xs text-slate-500">{String(k.max_budget ?? '∞')} USD · {String(k.spend ?? '—')} spent</span>
+          ) : (
+            <div className="space-y-3 max-w-xl">
+              <input value={draft.alias} onChange={(e) => setDraft({ ...draft, alias: e.target.value })}
+                placeholder="Key name" className="w-full px-3 py-2 border border-slate-200 rounded-lg text-sm" />
+              <div>
+                <div className="text-xs font-medium text-slate-600 mb-1">Allowed models (available on this gateway)</div>
+                {models.length === 0 && <p className="text-xs text-slate-500">No model is verified available, so no key can be bounded yet.</p>}
+                <div className="flex flex-wrap gap-1.5">
+                  {models.map((m) => (
+                    <button key={m.model} type="button" onClick={() => toggleModel(m.model)}
+                      className={`px-2.5 py-1 rounded-full text-[11px] font-mono border ${draft.models.includes(m.model) ? 'bg-rose-50 text-rose-700 border-rose-200' : 'bg-white text-slate-500 border-slate-200'}`}>
+                      {m.model}
+                    </button>
+                  ))}
+                </div>
               </div>
-            ))}
-          </div>
-        )}
-      </div>
+              <div className="grid grid-cols-2 gap-2 text-xs">
+                <label>Budget USD<input type="number" min={0.01} max={1000} step={0.01} value={draft.max_budget}
+                  onChange={(e) => setDraft({ ...draft, max_budget: Number(e.target.value) })} className="w-full px-2 py-1 border rounded" /></label>
+                <label>Budget resets<select value={draft.budget_duration}
+                  onChange={(e) => setDraft({ ...draft, budget_duration: e.target.value as KeyCreate['budget_duration'] })} className="w-full px-2 py-1 border rounded">
+                  <option value="1d">daily</option><option value="7d">weekly</option><option value="30d">monthly</option></select></label>
+                <label>Expires after<select value={draft.duration}
+                  onChange={(e) => setDraft({ ...draft, duration: e.target.value as KeyCreate['duration'] })} className="w-full px-2 py-1 border rounded">
+                  <option value="1h">1 hour</option><option value="1d">1 day</option><option value="7d">7 days</option>
+                  <option value="30d">30 days</option><option value="90d">90 days</option></select></label>
+                <label>RPM<input type="number" min={1} value={draft.rpm_limit}
+                  onChange={(e) => setDraft({ ...draft, rpm_limit: Number(e.target.value) })} className="w-full px-2 py-1 border rounded" /></label>
+                <label>TPM<input type="number" min={1} value={draft.tpm_limit}
+                  onChange={(e) => setDraft({ ...draft, tpm_limit: Number(e.target.value) })} className="w-full px-2 py-1 border rounded" /></label>
+              </div>
+              <div className="flex gap-2">
+                <button type="button" disabled={busy} onClick={create} className="px-4 py-2 bg-rose-600 disabled:opacity-50 text-white text-sm rounded-lg">
+                  {busy ? 'Submitting…' : 'Create key'}
+                </button>
+                <button type="button" onClick={() => { setShowCreate(false); last.current = null; }} className="px-3 py-2 text-sm text-slate-600">Cancel</button>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {keys === null ? <p className="text-sm text-slate-500">Loading keys…</p> : (
+        <SourceState title="Virtual keys" state={keys.state} source={keys.source}>
+          {isMeasured(keys) && (keys.data.length === 0 ? <p className="text-sm text-slate-500">This gateway has no keys.</p> : (
+            <table className="w-full text-sm">
+              <thead><tr className="text-left text-xs text-slate-500">
+                <th>Name</th><th>Key</th><th>State</th><th>Models</th><th>Spend / budget</th><th>RPM / TPM</th><th>Expires</th><th />
+              </tr></thead>
+              <tbody>
+                {keys.data.map((k, i) => (
+                  <tr key={k.key_id ?? `${k.alias}-${i}`} className="border-t border-slate-100">
+                    <td>{k.alias ?? '—'}</td>
+                    <td className="font-mono text-xs">{k.display_suffix ?? '—'}</td>
+                    <td><span className={`px-2 py-0.5 rounded-full text-xs ${STATE_TONE[k.state]}`}>{k.state}</span></td>
+                    <td className="text-xs">{k.models.join(', ') || 'unrestricted'}</td>
+                    <td className="text-xs">{k.spend ?? '—'} / {k.max_budget ?? 'unlimited'} {k.budget_duration ? `per ${k.budget_duration}` : ''}</td>
+                    <td className="text-xs">{k.rpm_limit ?? '—'} / {k.tpm_limit ?? '—'}</td>
+                    <td className="text-xs">{k.expires_at ?? 'never'}</td>
+                    <td className="text-xs space-x-2">
+                      {canWrite && k.key_id && k.state === 'active' && (<>
+                        <button type="button" disabled={busy} onClick={() => run({ op: 'rotate', id, key: k.key_id },
+                          (key) => secureGatewayApi.rotateKey(id, k.key_id!, key), `${k.alias ?? 'key'} (rotated)`)}>Rotate</button>
+                        <button type="button" disabled={busy} className="text-red-600" onClick={() => run({ op: 'revoke', id, key: k.key_id },
+                          (key) => secureGatewayApi.revokeKey(id, k.key_id!, key), k.alias ?? 'key')}>Revoke</button>
+                      </>)}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          ))}
+        </SourceState>
+      )}
     </div>
   );
 }

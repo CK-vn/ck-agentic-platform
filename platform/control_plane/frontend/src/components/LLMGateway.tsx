@@ -1,6 +1,15 @@
 import { useState, useEffect, useRef } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
-import { llmGatewayApi, type GatewayInstance } from '../api/llmGateway';
+import { Link, useLocation, useNavigate } from 'react-router-dom';
+import { GATEWAY_TABS, secureGatewayApi, tabFromPath, type GatewayTab, type PublicIntegration } from '../api/llmGateway';
+import { isMeasured } from '../api/secure';
+import { useSecureIntegration } from '../hooks/useSecureIntegration';
+import IntegrationSelector from './secure/IntegrationSelector';
+import { SourceState } from './secure/SourceState';
+import VirtualKeys from './llm-gateway/VirtualKeys';
+import ModelCatalog from './llm-gateway/ModelCatalog';
+import SpendDashboard from './llm-gateway/SpendDashboard';
+import GatewayConfig from './llm-gateway/GatewayConfig';
+import Playground from './llm-gateway/Playground';
 import { deploymentsApi, deployErrorMessage, submissionKey, type SubmissionKey, type DeployApprovalPending } from '../api/client';
 import ApprovalPendingNotice from './deployments/ApprovalPendingNotice';
 import { openVendorAdminConsole } from '../lib/fsiAppLink';
@@ -23,18 +32,41 @@ const DEFAULT_MODELS = [
   'us.amazon.nova-lite-v1:0',
 ];
 
-// CK connection view of the LLM Gateway. The embedded LiteLLM admin UI is gone: it ran
-// on a shared proxy_admin session minted from the master key at the edge. Until the CK
-// gateway screens (T06) land, this page shows connection state only. An ADMIN can open
-// the LiteLLM console in a new tab and sign in there personally.
+// CK screens for the LLM Gateway, per registry binding. The embedded LiteLLM admin UI is
+// gone: it ran on a shared proxy_admin session minted from the master key at the edge.
+// Every tab reads ONE selected binding through the backend; an ADMIN can still open the
+// LiteLLM console in a new tab and sign in there personally.
+
+const TAB_LABEL: Record<GatewayTab, string> = {
+  overview: 'Overview', models: 'Models', keys: 'Virtual keys', spend: 'Usage', config: 'Telemetry', playground: 'Playground',
+};
+
+function Overview({ integration }: { integration: PublicIntegration }) {
+  const caps = Object.entries(integration.capabilities).sort(([a], [b]) => a.localeCompare(b));
+  return (
+    <div className="space-y-3 text-sm" data-testid="gateway-overview">
+      <p>Endpoint: <span className="font-mono">{integration.gateway_endpoint}</span> · {integration.region}</p>
+      <p>Langfuse: {integration.langfuse_configured ? `project ${integration.langfuse_project_id}` : 'not bound'}</p>
+      <p>Config revision: desired {integration.desired_revision ?? 'unknown'} · observed {integration.observed_revision ?? 'unknown'} · {integration.rollout_state}</p>
+      <p>Last verified: {integration.verified_at ?? 'never'}</p>
+      {caps.length === 0 ? <p className="text-slate-500">No capability probe has been recorded for this binding.</p> : (
+        <ul className="grid grid-cols-1 md:grid-cols-2 gap-1">
+          {caps.map(([name, state]) => <li key={name} className="text-xs"><span className="font-mono">{name}</span>: {state.replace('_', ' ')}</li>)}
+        </ul>
+      )}
+    </div>
+  );
+}
 
 export default function LLMGateway(_props?: { initialTab?: string }) {
   const navigate = useNavigate();
-  const [loading, setLoading] = useState(true);
-  const [instance, setInstance] = useState<GatewayInstance | null>(null);
-  const [serverReachable, setServerReachable] = useState<boolean | null>(null);
+  const location = useLocation();
+  const { result, list, selected, select, loading } = useSecureIntegration();
+  const [tab, setTab] = useState<GatewayTab>(() => tabFromPath(location.pathname));
+  const [servedModels, setServedModels] = useState<{ id: string; models: string[] } | null>(null);
   const { roleLevel } = useCallerRole();
   const isAdmin = roleLevel !== null && roleLevel >= ROLE.ADMIN;
+  const canWrite = roleLevel !== null && roleLevel >= ROLE.OPERATOR;
   const [consoleError, setConsoleError] = useState<string | null>(null);
 
   // Deploy form state — restored from the historical GatewayOverview.tsx
@@ -54,19 +86,13 @@ export default function LLMGateway(_props?: { initialTab?: string }) {
   // Same key for a retry of the same command, new key for a changed one (`submissionKey`).
   const lastSubmission = useRef<SubmissionKey | null>(null);
 
+  const selectedId = selected?.id;
   useEffect(() => {
-    (async () => {
-      try {
-        const instances = await llmGatewayApi.listInstances();
-        const active = instances.find((i) => i.status === 'deployed' && i.admin_ui_url) || instances[0] || null;
-        setInstance(active);
-      } catch {
-        setInstance(null);
-      } finally {
-        setLoading(false);
-      }
-    })();
-  }, []);
+    if (!selectedId) return;
+    secureGatewayApi.listModels(selectedId)
+      .then((r) => setServedModels({ id: selectedId, models: isMeasured(r) ? r.data.filter((m) => m.state === 'available').map((m) => m.model) : [] }))
+      .catch(() => setServedModels({ id: selectedId, models: [] }));
+  }, [selectedId]);
 
   const toggleModel = (m: string) =>
     setModels((prev) => (prev.includes(m) ? prev.filter((x) => x !== m) : [...prev, m]));
@@ -108,35 +134,14 @@ export default function LLMGateway(_props?: { initialTab?: string }) {
 
   const openConsole = async () => {
     setConsoleError(null);
-    const raw = instance?.admin_ui_url;
-    if (!raw) return;
+    if (!selected) return;
     // Trailing slash: LiteLLM's /ui handler otherwise 307s through an http:// URL.
-    const ok = await openVendorAdminConsole(raw.endsWith('/') ? raw : raw + '/', 'litellm-admin');
+    const ok = await openVendorAdminConsole(`${selected.gateway_endpoint}/ui/`, 'litellm-admin');
     if (!ok) setConsoleError('Could not open the LiteLLM console. Admin role and SSO are required.');
   };
 
-  // Reachability probe — if the CloudFront distribution is down or the ECS
-  // service isn't up yet, show the empty state instead of a dead connection view.
-  useEffect(() => {
-    const url = instance?.admin_ui_url;
-    if (!url) { setServerReachable(null); return; }
-    let cancelled = false;
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 5000);
-    (async () => {
-      try {
-        await fetch(url, { method: 'GET', mode: 'no-cors', signal: controller.signal });
-        if (!cancelled) setServerReachable(true);
-      } catch {
-        if (!cancelled) setServerReachable(false);
-      } finally {
-        clearTimeout(timeout);
-      }
-    })();
-    return () => { cancelled = true; clearTimeout(timeout); };
-  }, [instance?.admin_ui_url]);
-
-  const hasServer = !!instance?.admin_ui_url && serverReachable !== false;
+  const registryMeasured = isMeasured(result);
+  const showDeploy = !loading && registryMeasured && list.length === 0;
 
   return (
     <div className="min-h-[calc(100vh-4rem)] relative">
@@ -160,60 +165,57 @@ export default function LLMGateway(_props?: { initialTab?: string }) {
               <p className="text-sm text-slate-500">Checking for LLM Gateway deployment…</p>
             </div>
           </div>
-        ) : hasServer && instance?.admin_ui_url ? (
+        ) : !registryMeasured && result ? (
+          // Registry not configured or unreadable: say so. This is not "no gateway".
+          <SourceState title="Gateway registry" state={result.state} source={result.source} />
+        ) : !showDeploy ? (
           <>
-            {/* Deployment status card + Open-in-new-tab */}
             <div className="card border-slate-200 bg-slate-50/40 mb-6">
               <div className="flex items-start justify-between gap-4">
-                <div className="flex items-start gap-4 min-w-0">
-                  <div className="w-10 h-10 rounded-xl bg-emerald-100 flex items-center justify-center flex-shrink-0">
-                    <svg className="w-5 h-5 text-emerald-600" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
-                      <path strokeLinecap="round" strokeLinejoin="round" d="M9 12.75L11.25 15 15 9.75M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
-                    </svg>
-                  </div>
-                  <div className="min-w-0">
-                    <div className="flex items-center gap-2 mb-1">
-                      <h3 className="text-base font-semibold text-slate-900">{instance.name || 'LLM Gateway'}</h3>
-                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-medium bg-emerald-100 text-emerald-700">
-                        <span className="w-1.5 h-1.5 rounded-full bg-emerald-500"></span>
-                        Active
-                      </span>
-                    </div>
-                    <p className="text-sm text-slate-500 truncate">{instance.admin_ui_url}</p>
-                    <div className="flex items-center gap-4 mt-2 text-xs text-slate-400">
-                      <span>Region: {instance.region}</span>
-                      <span>Env: {instance.environment}</span>
-                    </div>
-                  </div>
+                <div className="min-w-0 flex-1">
+                  <IntegrationSelector list={list} selectedId={selected?.id ?? null} onSelect={select} />
+                  {!selected && <p className="text-sm text-slate-500 mt-2">Choose the gateway to manage. Nothing is selected for you.</p>}
                 </div>
                 {isAdmin && (
                   <button
                     type="button"
                     onClick={openConsole}
-                    className="inline-flex items-center gap-2 px-5 py-2.5 bg-slate-800 hover:bg-slate-900 text-white text-sm font-medium rounded-lg transition-colors flex-shrink-0"
+                    disabled={!selected}
+                    className="inline-flex items-center gap-2 px-5 py-2.5 bg-slate-800 hover:bg-slate-900 disabled:opacity-50 text-white text-sm font-medium rounded-lg transition-colors flex-shrink-0"
                   >
                     Open LiteLLM console
-                    <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
-                      <path strokeLinecap="round" strokeLinejoin="round" d="M13.5 6H5.25A2.25 2.25 0 003 8.25v10.5A2.25 2.25 0 005.25 21h10.5A2.25 2.25 0 0018 18.75V10.5m-10.5 6L21 3m0 0h-5.25M21 3v5.25" />
-                    </svg>
                   </button>
                 )}
               </div>
-            </div>
-
-            <div className="card border-slate-200" data-testid="gateway-connection-view">
-              <h3 className="text-base font-semibold text-slate-900 mb-1">Gateway management</h3>
-              <p className="text-sm text-slate-500">
-                Not connected yet. Keys, spend, models and audit will appear here as CK screens backed by the
-                gateway API. The shared LiteLLM admin session that used to be embedded here has been removed.
-              </p>
-              <p className="text-sm text-slate-500 mt-2">
+              <p className="text-xs text-slate-500 mt-2">
                 {isAdmin
-                  ? 'Administrators can open the LiteLLM console in a new tab and sign in there with their own account.'
+                  ? 'The LiteLLM console opens in a new tab; sign in there with your own account.'
                   : 'Opening the LiteLLM console requires the admin role and a personal sign-in.'}
               </p>
               {consoleError && <p className="text-xs text-red-600 mt-2">{consoleError}</p>}
             </div>
+
+            {selected && (
+              <div className="card border-slate-200" data-testid="gateway-tabs">
+                <div role="tablist" className="flex gap-1 border-b border-slate-200 mb-4">
+                  {GATEWAY_TABS.map((t) => (
+                    <button key={t} type="button" role="tab" aria-selected={tab === t} onClick={() => setTab(t)}
+                      className={`px-3 py-2 text-sm ${tab === t ? 'border-b-2 border-slate-800 font-medium text-slate-900' : 'text-slate-500'}`}>
+                      {TAB_LABEL[t]}
+                    </button>
+                  ))}
+                </div>
+                {/* key={selected.id}: switching gateway remounts the tab, so no state crosses bindings. */}
+                <div key={selected.id}>
+                  {tab === 'overview' && <Overview integration={selected} />}
+                  {tab === 'models' && <ModelCatalog integration={selected} />}
+                  {tab === 'keys' && <VirtualKeys integration={selected} canWrite={canWrite} />}
+                  {tab === 'spend' && <SpendDashboard integration={selected} />}
+                  {tab === 'config' && <GatewayConfig integration={selected} />}
+                  {tab === 'playground' && <Playground integration={selected} models={servedModels?.id === selected.id ? servedModels.models : []} />}
+                </div>
+              </div>
+            )}
           </>
         ) : (
           <div className="card border-slate-200 bg-slate-50/50">
@@ -224,7 +226,7 @@ export default function LLMGateway(_props?: { initialTab?: string }) {
                 </svg>
               </div>
               <div className="flex-1 min-w-0">
-                <h3 className="text-base font-semibold text-slate-900 mb-1">No LLM Gateway Detected</h3>
+                <h3 className="text-base font-semibold text-slate-900 mb-1">No LLM Gateway Registered</h3>
                 <p className="text-sm text-slate-500">
                   Deploy LiteLLM in front of Bedrock so every agent request flows through one chokepoint — virtual keys,
                   budgets, guardrails, and audit. One gateway per account/region.
