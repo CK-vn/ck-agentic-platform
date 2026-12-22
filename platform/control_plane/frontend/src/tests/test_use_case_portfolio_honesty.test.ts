@@ -37,6 +37,8 @@ function codeOnly(src: string): string {
 
 const DIR = join(__dirname, '..', 'components', 'govern', 'portfolio');
 const raw = (f: string) => readFileSync(join(DIR, f), 'utf8');
+/** Comment figures wrap across lines, with `//` or indentation between the words. */
+const squash = (s: string) => s.replace(/\s+(?:\/\/\s+)?/g, ' ');
 
 const BOARD = codeOnly(raw('UseCasePortfolio.tsx'));
 const PIPELINE = codeOnly(raw('UseCasePipeline.tsx'));
@@ -754,15 +756,11 @@ describe('control posture: the two blocks are never summed', () => {
  * of the 12 lanes were fully visible, and three stage names ("Risk Assessed", "Threat
  * Modeled", "Evaluated") were clipped mid-word. Exactly ONE lane was occupied.
  *
- * So the width now tracks the content: no rows -> `w-20`, rows -> `w-52`.
+ * So the width now tracks the content. It was `w-20`/`w-52` at first; the lanes are
+ * proportional now, with `min-w-[4.5rem]` and `min-w-[11.5rem]` floors.
  *
- * THE PIXELS ARE NOT THE TAILWIND DEFAULTS. `src/index.css:46` sets `html { font-size:
- * 14.4px }`, a 90% scale on the whole app, so `w-52` = 13rem = 187.2px, `w-20` = 5rem = 72px
- * and `gap-1.5` = 0.375rem = 5.4px. That basis is what reconciles the measurement above and
- * is therefore stated rather than assumed: 12 x 187.2 + 11 x 5.4 = 2305.8px (the 2306px that
- * was measured) and 1226 / 192.6 = 6.4 (the 6 fully-visible lanes). At 16px/rem the same
- * board computes to 2562px and 5 visible, matching neither reading. After the change:
- * 187.2 + 11 x 72 + 11 x 5.4 = 1038.6px inside the 1226px scroller.
+ * THOSE READINGS PREDATE THE 16px ROOT (2026-12-21; it was 14.4px). The current sizes are
+ * derived from the root and the floors in "every lane-width figure", below.
  *
  * THREE THINGS THIS BLOCK EXISTS TO STOP, each of which has already been tried once here:
  *
@@ -796,7 +794,7 @@ describe('control posture: the two blocks are never summed', () => {
  *   - **BUT THE BROWSER CHECK IS NO LONGER DEFERRED, and this paragraph used to say it was.**
  *     It read that the check "is DEFERRED: the backend was reaped for host memory on
  *     2026-12-03 and must not be restarted", and that the after-figures were "COMPUTED from
- *     the class names and the 14.4px root, not observed". Both were true when written and are
+ *     the class names and the 14.4px root [of the time], not observed". Both were true when written and are
  *     now false: the backend was restarted on 2026-12-03 with faulthandler armed, and the
  *     board was driven at 1440x900 against the live response. **Measured, not computed:**
  *     twelve lanes at `[187, 72 x 11]` px, `scrollWidth - clientWidth` NEGATIVE (slack, not
@@ -1293,11 +1291,11 @@ describe('an empty pipeline lane is narrow, and still a lane in the sequence', (
   });
 
   it('an empty lane body is SHORT, and an occupied one keeps its drop floor', () => {
-    // MEASURED, 2026-12-03, Chrome at 1440x900 against the live backend: `min-h-28` is 7rem =
-    // 100.8px on this app's 14.4px root and it was on BOTH arms, so eleven empty lanes each
+    // MEASURED, 2026-12-03, Chrome at 1440x900 against the live backend: `min-h-28` is 7rem,
+    // 100.8px at the 14.4px root of the time, and it was on BOTH arms, so eleven empty lanes each
     // stood 101px tall to say "none at this stage" eleven times - collectively the largest
     // block of ink on the board. The floor is still needed where a card can be dropped into a
-    // list, so it is conditional rather than gone, and the empty arm keeps `min-h-10` (36px)
+    // list, so it is conditional rather than gone, and the empty arm keeps `min-h-10` (40px)
     // because an empty lane is a drop target too.
     //
     // A SIZE CHANGE, NEVER A CONTENT REMOVAL: the header's explicit zero and the visible
@@ -2039,53 +2037,89 @@ describe('the universal-facts row is universal AND measured, or it is absent', (
    */
   const RAW = raw('UseCasePipeline.tsx');
 
-  it('every lane-width figure in the file uses the 14.4px root', () => {
-    // `w-52` is 13rem against `src/index.css`'s `html { font-size: 14.4px }` = 187.2px. Two
-    // comments said 208px - the 16px-root figure - while the board comment expressly rejects
-    // it, so the file contradicted itself about the number the whole change was sized on.
-    expect(RAW).toContain('`w-52` is 13rem = 187.2px (NOT 208)');
-    expect(RAW).toContain('would be 187.2px of room');
-    expect(RAW).toContain('competing for a 187.2px lane');
-    expect(RAW).not.toContain('would be 208px of room');
-    expect(RAW).not.toContain('competing for a 208px lane');
-    // The stale figure survives ONLY inside the corrections that quote it, and each
-    // correction's own marker comes first.
-    expect(RAW.indexOf('187.2px of room')).toBeLessThan(RAW.indexOf('187.2px, not 208'));
-    expect(RAW.indexOf('187.2px lane')).toBeLessThan(RAW.indexOf('this said 208px'));
+  // THE INPUTS, READ FROM THE CODE THAT SETS THEM, so a figure cannot outlive its premise.
+  // These figures were pinned as literals once, and stayed at the 14.4px root after the app
+  // moved to 16px: the comments, the user guide and this file agreed with each other and not
+  // with the screen.
+  const GUIDE = readFileSync(join(__dirname, '..', 'components', 'Documentation.tsx'), 'utf8');
+  const ROOT = Number(
+    readFileSync(join(__dirname, '..', 'index.css'), 'utf8')
+      .match(/^html\s*\{[^}]*?font-size:\s*([\d.]+)px/m)?.[1],
+  );
+  const px = (rem: number) => Number((rem * ROOT).toFixed(1));
+  const [EMPTY, OCCUPIED] = [...PIPELINE.matchAll(/'min-w-\[([\d.]+)rem\]'/g)].map(m => px(Number(m[1])));
+  const GAP = px(0.375); // `gap-1.5`
+  const boardNeeds = (occupied: number) =>
+    occupied * OCCUPIED + (12 - occupied) * EMPTY + 11 * GAP;
+
+  it('every lane-width figure follows from the root font and the lane floors', () => {
+    expect(PIPELINE).toMatch(/laneIsEmpty\s*\?\s*'min-w-\[[\d.]+rem\]'\s*:\s*'min-w-\[[\d.]+rem\]'/);
+    expect(PIPELINE).toContain('className="flex gap-1.5 items-stretch"');
+    expect(EMPTY).toBeLessThan(OCCUPIED);
+
+    expect(RAW).toContain(`\`min-w-[4.5rem]\` is ${EMPTY}px, \`min-w-[11.5rem]\` is ${OCCUPIED}px and \`gap-1.5\` is ${GAP}px`);
+    expect(RAW).toContain(`needs ${OCCUPIED} + 11 x ${EMPTY} + 11 x ${GAP} = ${boardNeeds(1)}px with one stage occupied`);
+    expect(RAW).toContain(`and ${OCCUPIED - EMPTY}px more for each`);
+    expect(RAW).toContain(`two occupied stages need ${boardNeeds(2)}px`);
+    expect(RAW).toContain(`three need ${boardNeeds(3)}px`);
+    expect(RAW).toContain(`five occupied stages (${boardNeeds(5)}px)`);
+    expect(squash(RAW)).toContain(`not six (${boardNeeds(6)}px)`);
+    expect(squash(RAW)).toContain(
+      `at 3 occupied it needs ${boardNeeds(3)}px, at 6 it needs ${boardNeeds(6)}px, at 12 it needs ${boardNeeds(12)}px`,
+    );
+    expect(RAW).toContain(`can be as little as ${OCCUPIED}px of room`);
+    expect(RAW).toContain(`competing for a lane that can be ${OCCUPIED}px wide`);
+  });
+
+  it('what fits is what the measured scroller holds', () => {
+    // The room is a browser reading (2026-12-23) and cannot be derived here; what must agree
+    // with it is the claim about how many occupied stages fit.
+    const claims = [
+      { room: 1172, fits: 2, viewport: '1440x900' },
+      { room: 1494, fits: 5, viewport: '1756x906' },
+    ];
+    for (const { room, fits, viewport } of claims) {
+      expect(squash(RAW)).toContain(viewport);
+      expect(RAW).toContain(`${room}px`);
+      expect(boardNeeds(fits), viewport).toBeLessThanOrEqual(room);
+      expect(boardNeeds(fits + 1), viewport).toBeGreaterThan(room);
+    }
+  });
+
+  it('the user guide states the same sizes as the board', () => {
+    const at = GUIDE.indexOf('**An empty lane renders narrow, in place');
+    const end = GUIDE.indexOf('**Opening the detail is true of every card', at);
+    expect(at).toBeGreaterThan(-1);
+    expect(end).toBeGreaterThan(at);
+    const section = GUIDE.slice(at, end);
+    expect(section).toContain(`as narrow as **${EMPTY}px**`);
+    expect(section).toContain(`never drops below **${OCCUPIED}px**`);
+    expect(section).toContain(`the board needs **${boardNeeds(12)}px**`);
+    expect(section).toContain(`an occupied lane's body is at least ${px(7)}px`);
+    expect(section).toContain(`the app's ${ROOT}px root font`);
+    // The superseded sizes, which a reader would compare with their own screen.
+    for (const old of ['187px', '1039px', '90 percent of the documented', 'runs a 14.4px root']) {
+      expect(section).not.toContain(old);
+    }
   });
 
   it('the empty-state notice is sized from its own padding', () => {
-    // RE-POINTED 2026-12-07, AND THIS IS THE SHARPEST INSTANCE IN THE FILE: THE GATE PINNED
-    // THE STALE FIGURE AND SO DEFENDED IT. It asserted `toContain('in 54px of room')` and
-    // `'72 - 10.8 - 7.2 = 54px'` - a budget derived from `w-20` = 72px, a class that had not
-    // been on this element since the lanes went proportional. The empty arm's floor is
-    // `min-w-[4.5rem]` = 64.8px, so the true budget had been 46.8px for as long as the gate
-    // insisted on 54, and the gate would have gone red on anyone correcting it.
-    //
-    // THE RULE THIS EARNS: a gate over a DERIVED figure must pin the derivation's INPUTS as
-    // well as its result, and cross-check at least one input against the code. Pinning only
-    // the result freezes a number whose premise can move silently - which is the same defect
-    // class this block exists to catch, committed by the block itself.
-    const lanePadding = 5.4; // `p-1.5` on the lane body, 14.4px root
-    const noticePadding = 3.6; // `px-1` on the notice
-    const floor = 64.8; // `min-w-[4.5rem]`
-    const budget = floor - 2 * lanePadding - 2 * noticePadding;
-    expect(budget).toBeCloseTo(46.8, 5);
-    expect(RAW).toContain(`in ${budget.toFixed(1)}px of room`);
-    expect(RAW).toContain(`${floor} - 10.8 - 7.2 = ${budget.toFixed(1)}px`);
-    // THE INPUT, CROSS-CHECKED AGAINST THE CODE rather than against another comment. This is
-    // the assertion the old version lacked: had it been here, the `w-20` premise could not
-    // have gone stale without a failure.
-    expect(RAW).toContain('`min-w-[4.5rem]` =');
-    expect(PIPELINE).toContain("'min-w-[4.5rem]'");
+    // A gate over a DERIVED figure must pin the derivation's INPUTS as well as its result.
+    // This one asserted 54px, from a `w-20` that had left the element, and so defended a stale
+    // figure; then 46.8px, from a root font that had changed.
+    const lanePadding = 2 * px(0.375); // `p-1.5` on the lane body
+    const noticePadding = 2 * px(0.25); // `px-1` on the notice
+    const budget = Number((EMPTY - lanePadding - noticePadding).toFixed(1));
+    expect(RAW).toContain(`in ${budget}px of room`);
+    expect(RAW).toContain(`${EMPTY} - ${lanePadding} - ${noticePadding} = ${budget}px`);
+    expect(PIPELINE).toContain('text-slate-500 text-center px-1 py-1');
+    expect(PIPELINE).toContain('className={`p-1.5 ${');
     expect(PIPELINE).not.toContain('w-20');
-    expect(RAW).not.toContain('in 54px of room');
-    expect(RAW).not.toContain('72 - 10.8 - 7.2 = 54px');
-    expect(RAW).not.toContain('in ~47px of room');
-    // ORDER, not absence, for the superseded figure: it legitimately survives inside the
-    // correction that quotes it, and a correction unable to quote what it supersedes is the
-    // weaker record. The repo's own rule for a claim that lives in a comment.
-    expect(RAW.indexOf('46.8px of room')).toBeLessThan(RAW.indexOf('THE 54px THIS SAID'));
+    for (const old of ['in 54px of room', 'in ~47px of room', 'in 46.8px of room']) {
+      expect(RAW).not.toContain(old);
+    }
+    // The narrow header above it, from the same floor and its own `px-2`.
+    expect(squash(RAW)).toContain(`(2 x 0.5rem = ${px(1)}px) = ${EMPTY - px(1)}px of room`);
   });
 
   it('the chip-count claim matches what HEAD actually rendered', () => {
@@ -2101,10 +2135,15 @@ describe('the universal-facts row is universal AND measured, or it is absent', (
   });
 
   it('no pixel figure in the file is a Tailwind token misread as a count', () => {
-    // "a 44px-wide card" was the token `w-44`. The real chip row is 162px: a 187.2px lane
-    // less the body's `p-1.5` and the card's `px-2`.
-    expect(RAW).toContain('chip row 162px wide');
-    expect(RAW).toContain('187.2 - 10.8 - 14.4 = 162px');
+    // "a 44px-wide card" was the token `w-44`. The real chip row is the lane's floor less the
+    // body's `p-1.5`, the card's own border and its `px-2`; a browser measures the same.
+    const body = 2 * px(0.375);
+    const border = 2;
+    const padding = 2 * px(0.5);
+    const row = OCCUPIED - body - border - padding;
+    expect(RAW).toContain(`chip row ${row}px wide`);
+    expect(RAW).toContain(`${OCCUPIED} - ${body} - ${border} - ${padding} = ${row}px`);
+    expect(squash(RAW)).toContain(`\`w-44\` = ${px(11)}px, less the same border and padding, so ${px(11) - border - padding}px`);
     expect(RAW).not.toContain('44px-wide card');
   });
 
@@ -2127,11 +2166,12 @@ describe('the universal-facts row is universal AND measured, or it is absent', (
     expect((RAW.match(/THE SAME IDENTITY THE BACKEND GUARD USES/g) ?? []).length).toBe(1);
   });
 
-  it('the 14.4px root the figures are derived from is really set', () => {
-    // EVERY figure above rests on this one line. If the app stops scaling the root, all of
-    // them are wrong by 11% and nothing else in this file would notice.
-    const css = readFileSync(join(__dirname, '..', 'index.css'), 'utf8');
-    expect(css).toMatch(/font-size:\s*14\.4px/);
+  it('the 16px root the figures are derived from is really set', () => {
+    // EVERY figure above is computed from this, so changing the root turns those tests red
+    // too. This one says why. `Number(undefined)` is NaN, so a missing rule fails here.
+    expect(ROOT).toBe(16);
+    // Present-tense claims about the old root. Dated history may still name it.
+    expect(squash(RAW)).not.toMatch(/(this app's|on the|runs a|same) 14\.4px root/);
   });
 });
 
@@ -2265,7 +2305,7 @@ describe('the selected use case opens in the shared modal Drawer', () => {
   it('the detail is mounted inside the shared Drawer at width xl', () => {
     expect(PIPELINE).toContain("import Drawer from '../Drawer';");
     const body = drawerMount();
-    // `xl` is `max-w-5xl` = 921.6px on this app's 14.4px root (not 1024): the detail surface
+    // `xl` is `max-w-5xl` = 1024px on this app's 16px root: the detail surface
     // is wide, and `lg`/`max-w-3xl` would reintroduce the width problem a lane had.
     expect(body).toContain('width="xl"');
     expect(body).toContain('<UseCaseDetail key={selected} useCaseId={selected} embedded />');

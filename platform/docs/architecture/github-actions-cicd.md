@@ -38,10 +38,11 @@ AWS rejects. The live probes in `backend/scripts` are not run.
 After editing `requirements.txt` or `requirements.constraints.txt`, run
 `.github/scripts/lock-backend.sh` and commit the result.
 
-**Known failures.** The full suites always run. Tests that already failed on `main` when
-CI was added are listed in [`known-failures.json`](../../../.github/ci/known-failures.json)
-with a reason, an owner and an expiry date. CI turns red if any other test fails, if a listed
-test fails differently, if it starts passing (delete the entry), or when it expires.
+**Known failures.** The full suites always run and every test must pass:
+[`known-failures.json`](../../../.github/ci/known-failures.json) is empty. If a failure ever has
+to be tolerated, list it there with a reason, an owner and an expiry date. CI still turns red
+if any other test fails, if a listed test fails differently, if it starts passing (delete the
+entry), or when it expires.
 
 ## Deploy
 

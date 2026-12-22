@@ -2462,6 +2462,12 @@ the only one that would have sent someone hunting for a thing rather than correc
 scroll inside a lane is gone; cards carry the five fields that actually discriminate across the
 estate and none of the fourteen that do not.
 
+> **Superseded 2026-12-23 for current sizes.** Commit 89da3bd moved the root font from 14.4px to
+> 16px on 2026-12-21, and the lanes are proportional with floors rather than `w-20`/`w-52`. The
+> pixel figures in the next three paragraphs are kept as the record of what was measured then. At 16px the floors are 72px
+> (empty) and 184px (occupied) with 6px gaps. Measured with synthetic rows at 1440x900: one or two
+> occupied stages fit, three scroll (10 of 12 lanes visible). At 1756x906 five fit and six scroll.
+
 **"The board fits one screen" is now DERIVED rather than measured, and it is worth writing out
 because the derivation also names the point where it stops being true.** The Chrome reading that
 used to sit here - content 1038px in a 1226px scroller, 12 of 12 lanes visible - was taken at the

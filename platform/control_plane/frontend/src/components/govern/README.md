@@ -1193,6 +1193,12 @@ the same axis as the lifecycle - the question and the picture have the same shap
   its onward moves **could not be read**, which is a third thing again - an unread list, not an empty
   one. All three are gated, and the mutation sweep kills each.
 
+> **Superseded 2026-12-23 for current sizes.** Commit 89da3bd moved the root font from 14.4px to
+> 16px on 2026-12-21, and the lanes are proportional with floors rather than `w-20`/`w-52`. The
+> pixel figures in this subsection are kept as the record of what was measured then. At 16px the floors are 72px
+> (empty) and 184px (occupied) with 6px gaps. Measured with synthetic rows at 1440x900: one or two
+> occupied stages fit, three scroll (10 of 12 lanes visible). At 1756x906 five fit and six scroll.
+
 **3. An empty lane renders narrow, in place, so the whole lifecycle fits on screen.**
 `laneWidth = laneIsEmpty ? 'w-20' : 'w-52'`, where `laneIsEmpty` is `rows.length === 0` for that
 lane's own rows. Derived from the content and **never hand-listed per stage**: a list of "the empty
@@ -1423,7 +1429,8 @@ UNREACHABLE, because the unscored ladder's unconditional `else` always pushed. F
 makes it reachable and correct - the universal-facts row must be able to fall silent when there
 is nothing universal to say - and there is a gate that crosses it.
 
-**8. Four stale or contradictory figures in the new comments.** Two comments sized the lane at
+**8. Four stale or contradictory figures in the new comments.** (Sizes here are at the 14.4px root
+of the time; the note above "An empty lane renders narrow" has the current ones.) Two comments sized the lane at
 **208px** while the board comment insists `w-52` is **187.2px**; since `src/index.css:46` sets
 `html { font-size: 14.4px }`, every rem utility is 90% of its documented value, so 187.2 is
 right and the file contradicted itself about the number the whole change was sized on. The

@@ -1,12 +1,1 @@
-[
-  {
-    "suite": "frontend",
-    "test": "src/tests/test_use_case_portfolio_honesty.test.ts::the universal-facts row is universal AND measured, or it is absent > the 14.4px root the figures are derived from is really set",
-    "message_contains": "14\\.4px",
-    "reason": "Fails on main at 5490ddd. Commit 89da3bd (brand refresh) deliberately changed the root font size in index.css from 14.4px to 16px. The portfolio board's documented widths, its user guide text and this test still assume 14.4px. Either choice changes what users see or are told, so it needs an owner decision.",
-    "fix": "Owner decision: re-derive and re-measure the board figures, guide text and tests for 16px (recommended), or restore the 14.4px root for the whole app.",
-    "owner": "Govern frontend",
-    "since": "2026-12-23",
-    "expires": "2027-01-22"
-  }
-]
+[]
