@@ -7,8 +7,8 @@ nothing is auto-created because a GET found the table empty.
 Writes happen only in `apply_discovery(expected_digest=...)`, `verify(expected_version=...)` and
 `reconcile(expected_version=...)`. Each is bound to the exact target the caller approved and
 raises `StaleTarget` (HTTP 409 `requires_new_approval`) instead of writing when it has moved.
-`discover()` / `plan_discovery()` are read-only previews. The routes currently expose only the
-preview; the writers are closed behind `approval_gate_not_configured`. Discovery works from existing deployment records and real
+`discover()` / `plan_discovery()` are read-only previews. The routes reach the writers only through
+`secure.registry_gate` executors, after approval and a strict durable audit event. Discovery works from existing deployment records and real
 tagged inventory. When the record lacks the ECS cluster/service, the service is resolved
 from tag inventory and accepted only if its load balancer and the CloudFront distribution in
 the record confirm the gateway endpoint. Ambiguity or a missing match is reported as

@@ -5,12 +5,16 @@ emptiness or partial reads as explicit SourceResult states. They never create a 
 never repair a record and never return a stub. `POST /discover` with `apply=false` is a
 read-only dry run.
 
-MUTATIONS ARE UNAVAILABLE. `discover` with `apply=true`, `verify` and `reconcile` answer
-HTTP 503 `approval_gate_not_configured` before any dependency is built, any AWS or vendor
-call is made or any registry row is written. They stay closed until the approval gate
-(prepare_command / claim_execution) and strict durable audit are wired into this lane; see
-docs/superpowers/specs/2026-12-23-secure-integration-mutation-gate.md. There is deliberately
-no request flag or environment variable that opens them.
+MUTATIONS ARE APPROVAL-GATED. `discover` with `apply=true`, `verify` and `reconcile` never
+write on the request path. They compute the read-only target (plan digest or binding
+version), persist an approval intent through `secure.commands.prepare_command`, make a strict
+durable audit event, and return 202 pending. The registry is written only by the executors in
+`secure.registry_gate`, after quorum, through `commands.dispatch`: policy deny, unreadable
+policy, pending, expired, unavailable approval store or audit, and any drift in the target
+(HTTP 409 `requires_new_approval`) leave the registry untouched. A partial or unsettled write
+is recorded as an `unknown` execution and must be reconciled, never re-run. See
+docs/superpowers/specs/2026-12-23-secure-integration-mutation-gate.md. There is no request
+flag or environment variable that skips the gate.
 
 Secret ARNs appear only in the ADMIN view of one binding. No secret value is ever read
 into a response: vendor clients receive an injected resolver and return parsed data only.
@@ -21,12 +25,16 @@ from __future__ import annotations
 import logging
 import os
 from datetime import datetime, timezone
-from typing import Any, Callable
+from typing import Any, Callable, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from pydantic import BaseModel, ConfigDict
+import hashlib
+
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, ConfigDict, Field
 
 from core.rbac import Role, authenticated_principal, require_role
+from secure import audit, commands, registry_gate
 from secure.contracts import AdminIntegration, PublicIntegration
 from secure.registry import (
     BindingInvalid, BindingNotFound, IntegrationRegistry, NotConfiguredStore, RegistryError,
@@ -62,47 +70,13 @@ def get_registry() -> IntegrationRegistry:
 
 def build_discovery_registry() -> IntegrationRegistry:
     """Read-only discovery registry: store + deployment/inventory readers. No vendor clients."""
-    from core import aws_clients, region_config
-    from core.config import settings
-    from secure.clients import AwsSecretResolver
-    from secure.clients.langfuse import fetch_project_id
-    from secure.registry import (
-        AwsDeploymentSource, AwsInventory, DynamoIntegrationStore, FoundationLangfuseDirectory,
-    )
-
-    name = os.environ.get(TABLE_ENV, "").strip()
-    region = _table_region()
-    store = (DynamoIntegrationStore(aws_clients.resource("dynamodb", region).Table(name)) if name else NotConfiguredStore())
-    resolver = AwsSecretResolver()
-    deployments = AwsDeploymentSource(
-        aws_clients.resource("dynamodb", region_config.table_region("DEPLOYMENTS")).Table(settings.DEPLOYMENTS_TABLE_NAME)
-    )
-
-    def describe_secret(secret_region: str, secret_name: str) -> str:
-        return aws_clients.client("secretsmanager", secret_region).describe_secret(SecretId=secret_name)["ARN"]
-
-    return IntegrationRegistry(
-        store, now=_now, region=region, deployments=deployments,
-        inventory=AwsInventory(lambda service, r: aws_clients.client(service, r)),
-        langfuse=FoundationLangfuseDirectory(
-            deployments.list_foundation_records, describe_secret,
-            lambda endpoint, arn: fetch_project_id(endpoint, arn, resolve_secret=resolver),
-        ),
-    )
+    return registry_gate.build_registry(with_clients=False)
 
 
 def get_discovery_registry_factory() -> Callable[[], IntegrationRegistry]:
     """Dependency that returns the builder without calling it, so a blocked command never
     constructs an AWS client (FastAPI resolves every Depends before the handler body runs)."""
     return build_discovery_registry
-
-
-def _approval_gate_not_configured(action: str) -> HTTPException:
-    return HTTPException(status_code=503, detail={
-        "code": "approval_gate_not_configured",
-        "action": action,
-        "message": "Registry mutations are unavailable until the approval gate and durable audit are integrated.",
-    })
 
 
 # ---------------------------------------------------------------------------
@@ -146,32 +120,169 @@ def get_integration(
 
 class DiscoverRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    apply: bool = False  # default is a dry run
+    apply: bool = False  # default is a read-only preview
+
+
+class TargetVersion(BaseModel):
+    """The binding_version the requester saw. The approval is bound to exactly this version."""
+
+    model_config = ConfigDict(extra="forbid")
+    expected_version: int = Field(..., ge=1)
+
+
+def _gate_http(exc: "commands.CommandError") -> HTTPException:
+    return HTTPException(status_code=exc.status_code, detail=exc.to_detail())
+
+
+def _stale() -> HTTPException:
+    return HTTPException(status_code=409, detail={
+        "code": registry_gate.REQUIRES_NEW_APPROVAL,
+        "message": "The target changed since it was read. Nothing was written; request a new approval.",
+    })
+
+
+def _key(header: Optional[str], action: str, target: str, revision: str) -> str:
+    """Caller's Idempotency-Key, else one derived from (action, target, revision): the same
+    request for the same state replays the same intent instead of creating a second."""
+    if isinstance(header, str) and header.strip():
+        return header.strip()
+    return "reg-" + hashlib.sha256(f"{action}|{target}|{revision}".encode()).hexdigest()[:40]
+
+
+def _pending(intent: "commands.CommandIntent", extra: dict) -> JSONResponse:
+    return JSONResponse(status_code=202, content={
+        "status": "pending_approval", "approval_request_id": intent.intent_id, "action": intent.action,
+        "target": intent.target, "required_role": intent.required_role, "quorum": intent.quorum,
+        "expires_at": intent.expires_at, "message": "Approval required. Nothing has been written.", **extra,
+    })
+
+
+def _submit(request: Request, role: Role, action: str, target: str, revision: str, payload: dict, label: str,
+            idempotency_key: Optional[str], extra: dict) -> Any:
+    """prepare -> strict audit -> (dispatch if auto-approved). Never writes the registry itself."""
+    actor = commands.actor_from_request(request, role)
+    try:
+        intent = commands.prepare_command(
+            actor, action, target, revision, _key(idempotency_key, action, target, revision),
+            payload=payload, label=label, justification=f"{action} on {target}",
+        )
+    except commands.CommandError as exc:
+        raise _gate_http(exc) from None
+    if intent.created:
+        try:
+            audit.record(audit.REQUESTED, actor=actor.principal, intent_id=intent.intent_id, action=action, target=target,
+                         details={"revision": revision, "status": intent.status, **extra})
+        except audit.AuditUnavailable as exc:
+            try:  # the request was not auditable: withdraw it instead of leaving an orphan intent
+                commands.cancel_command(actor, intent.intent_id, comment="audit unavailable")
+            except commands.CommandError:
+                logger.error("could not withdraw intent %s after an audit failure", intent.intent_id)
+            raise HTTPException(status_code=503, detail={"code": "audit_unavailable", "reason": exc.code,
+                                                         "message": "The request could not be audited. Nothing was written."}) from None
+    if intent.status == commands.PENDING:
+        return _pending(intent, extra)
+    if intent.status == commands.APPROVED and intent.execution_state == commands.EXEC_NONE:
+        try:
+            result = commands.dispatch(intent.intent_id)
+        except commands.CommandError as exc:
+            raise _gate_http(exc) from None
+        except commands.DefinitiveFailure as exc:
+            raise HTTPException(status_code=exc.status_code, detail={
+                "code": exc.result.get("code", "failed"), "approval_request_id": intent.intent_id, "written": [],
+                "message": "The command did not run to completion; nothing was written.",
+            }) from None
+        except registry_gate.RegistryCommandUnknown as exc:
+            raise HTTPException(status_code=502, detail={
+                "code": "command_outcome_unknown", "approval_request_id": intent.intent_id, "result": exc.result,
+                "message": "The registry may have been partly written. Reconcile this request; do not retry it.",
+            }) from None
+        return {"status": "executed", "approval_request_id": intent.intent_id,
+                "result": {k: str(v) for k, v in result.items() if not k.startswith("_")}}
+    if intent.execution_state == commands.EXEC_SUCCEEDED:  # replay of a finished command: report, never re-run
+        return {"status": "executed", "replayed": True, "approval_request_id": intent.intent_id,
+                "result": dict(intent.row.get("execution_result") or {})}
+    raise HTTPException(status_code=409, detail={
+        "code": "intent_not_executable", "approval_request_id": intent.intent_id,
+        "message": f"approval request is {intent.status} with execution {intent.execution_state}",
+    })
 
 
 @router.post("/discover")
 def discover(
     req: DiscoverRequest,
     request: Request,
-    _role=Depends(require_role(Role.ADMIN)),
+    role: Role = Depends(require_role(Role.ADMIN)),
     make_registry: Callable[[], IntegrationRegistry] = Depends(get_discovery_registry_factory),
+    idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
 ) -> Any:
-    """Dry run only. `apply=true` is refused before any registry or AWS object is built."""
-    if req.apply:
-        raise _approval_gate_not_configured("secure.integration.discover.apply")
+    """Preview (default) or request an approved apply of exactly the previewed plan."""
     try:
-        report = make_registry().discover()
+        plan = make_registry().plan_discovery()  # read-only
     except RegistryError as exc:
         raise _fail(exc) from None
-    logger.info("secure.integrations.discover actor=%r apply=False", authenticated_principal(request))
-    return report
+    if not req.apply:
+        logger.info("secure.integrations.discover actor=%r apply=False", authenticated_principal(request))
+        return plan.report()
+    if not plan.entries:
+        return {"status": "nothing_to_apply", "plan_digest": plan.plan_digest, "applied": False}
+    entries = [{"integration_id": e.integration_id, "action": e.action, "expected_version": e.expected_version} for e in plan.entries]
+    return _submit(
+        request, role, registry_gate.ACTION_DISCOVER, registry_gate.TARGET_REGISTRY, plan.plan_digest,
+        {"op": "discover", "plan_digest": plan.plan_digest, "entries": entries}, "Apply integration discovery",
+        idempotency_key, {"plan_digest": plan.plan_digest, "entries": len(entries)},
+    )
+
+
+def _binding_command(action: str, op: str, integration_id: str, body: TargetVersion, request: Request, role: Role,
+                     registry: IntegrationRegistry, idempotency_key: Optional[str]) -> Any:
+    try:
+        binding = registry.get_binding(integration_id)
+    except RegistryError as exc:
+        raise _fail(exc) from None
+    if binding.binding_version != body.expected_version:
+        # The requester's view is out of date: never create an intent for it. The one exception
+        # is a retry of a request that already ran, which replays its recorded result.
+        actor = commands.actor_from_request(request, role)
+        revision = registry_gate.binding_revision(binding.id, body.expected_version)
+        iid = commands.intent_id_for(actor.principal, action, binding.id, _key(idempotency_key, action, binding.id, revision))
+        try:
+            prior = commands.get_intent(iid)
+        except commands.NotFound:
+            raise _stale() from None
+        except commands.CommandError as exc:
+            raise _gate_http(exc) from None
+        if prior.execution_state == commands.EXEC_SUCCEEDED:
+            return {"status": "executed", "replayed": True, "approval_request_id": prior.intent_id,
+                    "result": dict(prior.row.get("execution_result") or {})}
+        raise _stale()
+    revision = registry_gate.binding_revision(binding.id, binding.binding_version)
+    return _submit(
+        request, role, action, binding.id, revision,
+        {"op": op, "integration_id": binding.id, "expected_version": binding.binding_version},
+        f"{op} integration {binding.gateway_id}", idempotency_key,
+        {"integration_id": binding.id, "expected_version": binding.binding_version},
+    )
 
 
 @router.post("/{integration_id}/verify")
-def verify(integration_id: str, _role=Depends(require_role(Role.ADMIN))) -> Any:
-    raise _approval_gate_not_configured("secure.integration.verify")
+def verify(
+    integration_id: str,
+    body: TargetVersion,
+    request: Request,
+    role: Role = Depends(require_role(Role.ADMIN)),
+    registry: IntegrationRegistry = Depends(get_registry),
+    idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
+) -> Any:
+    return _binding_command(registry_gate.ACTION_VERIFY, "verify", integration_id, body, request, role, registry, idempotency_key)
 
 
 @router.post("/{integration_id}/reconcile")
-def reconcile(integration_id: str, _role=Depends(require_role(Role.ADMIN))) -> Any:
-    raise _approval_gate_not_configured("secure.integration.reconcile")
+def reconcile(
+    integration_id: str,
+    body: TargetVersion,
+    request: Request,
+    role: Role = Depends(require_role(Role.ADMIN)),
+    registry: IntegrationRegistry = Depends(get_registry),
+    idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
+) -> Any:
+    return _binding_command(registry_gate.ACTION_RECONCILE, "reconcile", integration_id, body, request, role, registry, idempotency_key)

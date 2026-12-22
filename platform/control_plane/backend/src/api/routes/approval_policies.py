@@ -84,15 +84,47 @@ AVA_ROLES = ["ADMIN", "OPERATOR"]  # VIEWER can't approve anything
 # `memory` are authorable here and seeded by nothing (see `UNSEEDED_KINDS` in
 # tests/test_approval_policy_coverage.py), so a decision about either self-approves on a
 # fresh deployment.
+# `integration` ADDED 2026-12-23 for the Secure integration registry mutations
+# (`secure/registry_gate.py`: integration:discover | verify | reconcile). Nothing is seeded for
+# it and nothing may be: an unmatched action is fail-closed `require_approval` (ADMIN) in the
+# engine, so the kind needs no policy to be safe, and a policy is only ever authored here.
 RESOURCE_KINDS = [
     "application", "harness", "memory", "mcp", "a2a", "identity", "model",
-    "agent", "skill", "custom", "*",
+    "agent", "skill", "custom", "integration", "*",
 ]
 
 # Coarse action verbs. Enforcement code turns its own operation into one of
 # these when checking a policy. Everything not listed here today is
 # authored as `*` (matches anything).
-ACTION_VERBS = ["deploy", "delete", "invoke", "update", "register", "*"]
+# `discover`, `verify`, `reconcile` are the integration-registry verbs (kind `integration`).
+ACTION_VERBS = ["deploy", "delete", "invoke", "update", "register", "discover", "verify", "reconcile", "*"]
+
+_GLOB_CHARS = frozenset("*?[")
+
+
+def _valid_action_pattern(pattern: str) -> bool:
+    """A listed verb (or `*`), or a glob that matches at least one listed verb."""
+    if pattern in ACTION_VERBS:
+        return True
+    if not (_GLOB_CHARS & set(pattern)):
+        return False
+    return any(fnmatch.fnmatchcase(v, pattern) for v in ACTION_VERBS if v != "*")
+
+
+def _check_action_pattern(pattern: str) -> None:
+    if not _valid_action_pattern(pattern):
+        raise HTTPException(
+            status_code=400,
+            detail=f"action_pattern must be one of {ACTION_VERBS} or a glob matching one of them",
+        )
+
+
+def _check_match_inputs(req: "PolicyMatchRequest") -> None:
+    """A match/preview names ONE concrete kind and verb; the wildcard is policy-only."""
+    if req.resource_kind not in RESOURCE_KINDS or req.resource_kind == "*":
+        raise HTTPException(status_code=400, detail=f"resource_kind must be one of {[k for k in RESOURCE_KINDS if k != '*']}")
+    if req.action not in ACTION_VERBS or req.action == "*":
+        raise HTTPException(status_code=400, detail=f"action must be one of {[v for v in ACTION_VERBS if v != '*']}")
 
 
 class PolicyCreate(BaseModel):
@@ -173,6 +205,7 @@ def create_policy(req: PolicyCreate, _=RBACDepends(require_role(Role.ADMIN))):
         raise HTTPException(status_code=400, detail=f"resource_kind must be one of {RESOURCE_KINDS}")
     if req.required_role not in AVA_ROLES:
         raise HTTPException(status_code=400, detail=f"required_role must be one of {AVA_ROLES}")
+    _check_action_pattern((req.action_pattern or "").strip())  # the model default is "*"; an explicit "" is refused, as on update
     if not settings.APPROVAL_POLICIES_TABLE_NAME:
         raise HTTPException(status_code=503, detail="APPROVAL_POLICIES_TABLE_NAME not configured")
     now = datetime.now(timezone.utc).isoformat()
@@ -206,6 +239,8 @@ def update_policy(policy_id: str, req: PolicyUpdate, _=RBACDepends(require_role(
         raise HTTPException(status_code=400, detail=f"resource_kind must be one of {RESOURCE_KINDS}")
     if "required_role" in updates and updates["required_role"] not in AVA_ROLES:
         raise HTTPException(status_code=400, detail=f"required_role must be one of {AVA_ROLES}")
+    if "action_pattern" in updates:
+        _check_action_pattern(str(updates["action_pattern"]).strip())
     if "status" in updates and updates["status"] not in ("active", "disabled"):
         raise HTTPException(status_code=400, detail="status must be 'active' or 'disabled'")
     updates["updated_at"] = datetime.now(timezone.utc).isoformat()
@@ -242,6 +277,7 @@ def match_policies(req: PolicyMatchRequest, _=RBACDepends(require_role(Role.VIEW
     endpoint so it can be unit-tested and observed independently of the
     actions that consume it. NOT WIRED YET into deploy/delete handlers.
     """
+    _check_match_inputs(req)
     if not settings.APPROVAL_POLICIES_TABLE_NAME:
         # Not "no matches": nothing was read. An empty list here rendered as "no policy
         # applies" in the Simulate preview while the gate itself refuses (503).
@@ -277,6 +313,7 @@ def preview_verdict(req: PolicyMatchRequest, _=RBACDepends(require_role(Role.VIE
     """
     from services import approval_policy_engine as engine
 
+    _check_match_inputs(req)
     try:
         verdict = engine.evaluate(kind=req.resource_kind, resource_id=req.resource_id, action=req.action)
     except Exception as e:  # noqa: BLE001 - a preview of an unevaluable gate is an error
