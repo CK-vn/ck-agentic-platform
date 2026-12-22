@@ -24,8 +24,8 @@ State column: **real** = existing backend read/write, unchanged. **not_configure
 | | Import/Export | `GuardrailImportExport` | not_configured (no fake download or import success) | T08 |
 | | Reasoning Panel | `AutomatedReasoningPanel` | not_configured | T08 |
 | | Regex Builder | `RegexPatternBuilder` | static local tool, regex runs in the browser on user text; built-in sample text labeled | none |
-| | Topics Builder | `DeniedTopicsBuilder` | static drafting aid, nothing saved; simulated test (random confidence) removed, test pane is not_configured | T07/T09 |
-| | Grounding Tuner | `GroundingThresholdTuner` | static, labeled "illustrative only, invented scores"; recommendation text scoped to the illustrative examples | T09 |
+| | Topics Builder | `DeniedTopicsBuilder` | static drafting aid, nothing saved, no outcome shown; simulated test (random confidence) removed, test pane is not_configured | T07/T09 |
+| | Grounding Tuner | `GroundingThresholdTuner` | static threshold authoring only (two sliders + presets are settings, not measurements); invented example scores, pass/block counts, precision/F1, FP tags and recommendation removed; effect panel is not_configured | F/H real assessments with ground truth (T09) |
 | `/secure/guardrails/assignments` | n/a | redirect to observability | n/a | n/a |
 
 ## /secure/policy*
