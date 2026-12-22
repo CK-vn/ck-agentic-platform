@@ -44,6 +44,116 @@
     "DeploymentStateMachineArn": {
       "Type": "String",
       "Default": ""
+    },
+    "SecureGatewaySecretArns": {
+      "Type": "CommaDelimitedList",
+      "Default": "",
+      "Description": "Secrets Manager ARNs (full, with suffix) the integration adapters may read: each managed gateway master key and Langfuse project key secret"
+    },
+    "SecureConfigParameterArns": {
+      "Type": "CommaDelimitedList",
+      "Default": "",
+      "Description": "SSM parameter ARNs the integration adapters may read to reconcile desired config revision"
+    },
+    "SecureRolloutParameterArns": {
+      "Type": "CommaDelimitedList",
+      "Default": "",
+      "Description": "SSM parameter ARNs a future approved rollout may write. Leave empty until the rollout lane ships"
+    },
+    "SecureRolloutServiceArns": {
+      "Type": "CommaDelimitedList",
+      "Default": "",
+      "Description": "ECS service ARNs a future approved rollout may update. Leave empty until the rollout lane ships"
+    }
+  },
+  "Conditions": {
+    "HasSecureSecrets": {
+      "Fn::Not": [
+        {
+          "Fn::Equals": [
+            {
+              "Fn::Join": [
+                "",
+                {
+                  "Ref": "SecureGatewaySecretArns"
+                }
+              ]
+            },
+            ""
+          ]
+        }
+      ]
+    },
+    "HasSecureConfigParams": {
+      "Fn::Not": [
+        {
+          "Fn::Equals": [
+            {
+              "Fn::Join": [
+                "",
+                {
+                  "Ref": "SecureConfigParameterArns"
+                }
+              ]
+            },
+            ""
+          ]
+        }
+      ]
+    },
+    "HasSecureRolloutParams": {
+      "Fn::Not": [
+        {
+          "Fn::Equals": [
+            {
+              "Fn::Join": [
+                "",
+                {
+                  "Ref": "SecureRolloutParameterArns"
+                }
+              ]
+            },
+            ""
+          ]
+        }
+      ]
+    },
+    "HasSecureRolloutServices": {
+      "Fn::Not": [
+        {
+          "Fn::Equals": [
+            {
+              "Fn::Join": [
+                "",
+                {
+                  "Ref": "SecureRolloutServiceArns"
+                }
+              ]
+            },
+            ""
+          ]
+        }
+      ]
+    },
+    "HasSecureReads": {
+      "Fn::Or": [
+        {
+          "Condition": "HasSecureSecrets"
+        },
+        {
+          "Condition": "HasSecureConfigParams"
+        }
+      ]
+    },
+    "HasSecureRollout": {
+      "Fn::Or": [
+        {
+          "Condition": "HasSecureRolloutParams"
+        },
+        {
+          "Condition": "HasSecureRolloutServices"
+        }
+      ]
     }
   },
   "Resources": {
@@ -386,6 +496,132 @@
                 }
               ]
             }
+          },
+          {
+            "PolicyName": "SecureIntegrationDiscovery",
+            "PolicyDocument": {
+              "Version": "2012-10-17",
+              "Statement": [
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "cloudfront:GetDistribution"
+                  ],
+                  "Resource": {
+                    "Fn::Sub": "arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/*"
+                  }
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "elasticloadbalancing:DescribeTargetGroups",
+                    "elasticloadbalancing:DescribeLoadBalancers"
+                  ],
+                  "Resource": "*"
+                }
+              ]
+            }
+          },
+          {
+            "Fn::If": [
+              "HasSecureReads",
+              {
+                "PolicyName": "SecureIntegrationReadAdapters",
+                "PolicyDocument": {
+                  "Version": "2012-10-17",
+                  "Statement": [
+                    {
+                      "Fn::If": [
+                        "HasSecureSecrets",
+                        {
+                          "Effect": "Allow",
+                          "Action": [
+                            "secretsmanager:GetSecretValue",
+                            "secretsmanager:DescribeSecret"
+                          ],
+                          "Resource": {
+                            "Ref": "SecureGatewaySecretArns"
+                          }
+                        },
+                        {
+                          "Ref": "AWS::NoValue"
+                        }
+                      ]
+                    },
+                    {
+                      "Fn::If": [
+                        "HasSecureConfigParams",
+                        {
+                          "Effect": "Allow",
+                          "Action": [
+                            "ssm:GetParameter"
+                          ],
+                          "Resource": {
+                            "Ref": "SecureConfigParameterArns"
+                          }
+                        },
+                        {
+                          "Ref": "AWS::NoValue"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              },
+              {
+                "Ref": "AWS::NoValue"
+              }
+            ]
+          },
+          {
+            "Fn::If": [
+              "HasSecureRollout",
+              {
+                "PolicyName": "SecureIntegrationConfigRollout",
+                "PolicyDocument": {
+                  "Version": "2012-10-17",
+                  "Statement": [
+                    {
+                      "Fn::If": [
+                        "HasSecureRolloutParams",
+                        {
+                          "Effect": "Allow",
+                          "Action": [
+                            "ssm:PutParameter"
+                          ],
+                          "Resource": {
+                            "Ref": "SecureRolloutParameterArns"
+                          }
+                        },
+                        {
+                          "Ref": "AWS::NoValue"
+                        }
+                      ]
+                    },
+                    {
+                      "Fn::If": [
+                        "HasSecureRolloutServices",
+                        {
+                          "Effect": "Allow",
+                          "Action": [
+                            "ecs:UpdateService"
+                          ],
+                          "Resource": {
+                            "Ref": "SecureRolloutServiceArns"
+                          }
+                        },
+                        {
+                          "Ref": "AWS::NoValue"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              },
+              {
+                "Ref": "AWS::NoValue"
+              }
+            ]
           }
         ]
       }
@@ -553,6 +789,14 @@
               {
                 "Name": "GOVERN_KILLSWITCH_TABLE_NAME",
                 "Value": "ck-agentic-platform-harness-killswitch"
+              },
+              {
+                "Name": "SECURE_INTEGRATIONS_TABLE_NAME",
+                "Value": "ck-agentic-platform-secure-integrations"
+              },
+              {
+                "Name": "SECURE_OPERATIONS_TABLE_NAME",
+                "Value": "ck-agentic-platform-secure-operations"
               },
               {
                 "Name": "ENVIRONMENT",

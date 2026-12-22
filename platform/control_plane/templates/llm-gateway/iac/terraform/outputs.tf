@@ -57,3 +57,18 @@ output "audit_log_group_name" {
   description = "CloudWatch log group for LiteLLM audit / request logs"
   value       = module.litellm.audit_log_group_name
 }
+
+output "cluster_arn" {
+  description = "ECS cluster ARN. Lets the CK integration registry bind this gateway without guessing names."
+  value       = module.litellm.cluster_arn
+}
+
+output "service_arn" {
+  description = "ECS service ARN for the gateway service"
+  value       = module.litellm.service_arn
+}
+
+output "config_parameter_arn" {
+  description = "SSM parameter ARN holding the rendered LiteLLM config.yaml"
+  value       = module.litellm.config_parameter_arn
+}

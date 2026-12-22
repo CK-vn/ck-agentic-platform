@@ -13,7 +13,7 @@ with the repository's real FastAPI backend. AWS profile: `default`; account:
 
 - `ck-agentic-platform-backend-core`: VPC, two public and two isolated subnets,
   security groups, ECR, private PostgreSQL 16 on RDS, Secrets Manager credentials,
-  encrypted artifact storage, 33 DynamoDB stores, and Cognito authentication.
+  encrypted artifact storage, 35 DynamoDB stores, and Cognito authentication.
 - `ck-agentic-platform-backend-service`: one Fargate task (1 vCPU, 3 GiB), an
   internal ALB, API Gateway VPC Link, and a JWT-protected HTTP API.
 - `ck-agentic-platform-web`: the existing private S3/CloudFront stack. Its
@@ -64,6 +64,31 @@ Build the frontend with `VITE_COGNITO_USER_POOL_ID`, `VITE_COGNITO_CLIENT_ID`, a
 routing. Upload hashed assets before `index.html`, keep previous assets, and invalidate
 `/`, `/index.html`, and `/build-info.json`. The deployment stamp must describe the dirty
 working tree and exact image digest rather than claim a clean Git commit.
+
+## Secure integration stores and grants
+
+`core.json` adds `ck-agentic-platform-secure-integrations` (gateway bindings) and
+`ck-agentic-platform-secure-operations` (jobs, revisions, alerts). Both are encrypted,
+point-in-time-recoverable and retained on stack deletion; the task receives their names
+as `SECURE_INTEGRATIONS_TABLE_NAME` and `SECURE_OPERATIONS_TABLE_NAME`.
+
+`service.json` takes four optional `CommaDelimitedList` parameters. Each defaults to empty,
+which grants nothing. Pass the full ARNs the integration registry reports for each managed
+gateway:
+
+| Parameter | Grants | Condition |
+|---|---|---|
+| `SecureGatewaySecretArns` | `secretsmanager:GetSecretValue`, `DescribeSecret` on exactly these secrets (gateway master key, Langfuse project key) | non-empty |
+| `SecureConfigParameterArns` | `ssm:GetParameter` on exactly these parameters | non-empty |
+| `SecureRolloutParameterArns` | `ssm:PutParameter` on exactly these parameters | non-empty, for the later rollout lane |
+| `SecureRolloutServiceArns` | `ecs:UpdateService` on exactly these services | non-empty, for the later rollout lane |
+
+Read and rollout permissions are separate policies. `SecureIntegrationDiscovery` adds
+read-only `cloudfront:GetDistribution` and ELB `Describe*` (the latter has no
+resource-level scoping) for endpoint confirmation. The older `fdn-*-langfuse*`,
+`ck-gw-litellm-*-secrets-*` and `ecs:UpdateService` wildcard statements under
+`InfrastructureDeploymentPipeline` are unchanged; narrowing them to the exact ARNs is a
+follow-up once both gateways are bound.
 
 ## Verification and recovery
 
