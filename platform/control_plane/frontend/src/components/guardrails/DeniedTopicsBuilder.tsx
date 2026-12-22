@@ -12,7 +12,6 @@ interface DeniedTopic {
   examples: string[];
   severity: 'block' | 'warn' | 'log';
   enabled: boolean;
-  testResults?: { matched: boolean; confidence: number }[];
 }
 
 interface Props {

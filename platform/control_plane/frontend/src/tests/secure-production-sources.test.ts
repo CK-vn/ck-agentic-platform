@@ -33,6 +33,7 @@ import GuardrailComparison from '../components/guardrails/GuardrailComparison';
 import GuardrailImportExport from '../components/guardrails/GuardrailImportExport';
 import AutomatedReasoningPanel from '../components/guardrails/AutomatedReasoningPanel';
 import DeniedTopicsBuilder from '../components/guardrails/DeniedTopicsBuilder';
+import GroundingThresholdTuner from '../components/guardrails/GroundingThresholdTuner';
 import PolicyObservability from '../components/policies/PolicyObservability';
 import PolicyPlayground from '../components/policies/PolicyPlayground';
 import PolicyTools from '../components/policies/PolicyTools';
@@ -217,6 +218,36 @@ describe('rendered Secure routes carry no fabricated data', () => {
     expect(out).not.toMatch(/<textarea/);
   });
 
+  it('GroundingThresholdTuner keeps usable threshold inputs but shows no scores, precision or recommendation', () => {
+    const out = html(GroundingThresholdTuner as ComponentType<object>, {
+      initialGroundingThreshold: 0.62,
+      initialRelevanceThreshold: 0.41,
+    });
+    // Authoring inputs remain: two enabled range inputs carrying the configured values, plus presets.
+    const ranges = out.match(/<input[^>]*type="range"[^>]*>/g) ?? [];
+    expect(ranges).toHaveLength(2);
+    for (const r of ranges) expect(r).not.toMatch(/disabled/);
+    expect(ranges[0]).toContain('value="62"');
+    expect(ranges[1]).toContain('value="41"');
+    for (const preset of ['Permissive', 'Balanced', 'Strict', 'Very Strict']) expect(out).toContain(`>${preset}</button>`);
+    // The effect panel is explicit about having no source.
+    expect(out).toContain('data-source-state="not_configured"');
+    expect(out).toContain('nothing is estimated here');
+    // No invented assessments or derived performance claims.
+    for (const banned of ['Precision', 'F1', 'True Pos', 'False Pos', 'FALSE POSITIVE', 'HALLUCINATION', 'BLOCKED', 'PASSED',
+      'Score Distribution', 'Recommendation', 'refund policy', 'Bitcoin', 'rates_table', 'Illustrative']) {
+      expect(out, banned).not.toContain(banned);
+    }
+    // The only percentages are the two configured thresholds and the slider end labels.
+    const pct = [...out.replace(/\(\d+%\)/g, '').matchAll(/(\d+)%/g)].map(m => m[1]).sort();
+    expect(pct).toEqual(['41', '62']);
+  });
+
+  it('Guardrails tools tab offers the Grounding Tuner without any score output', () => {
+    const out = routed(Guardrails as ComponentType<object>, '/secure/guardrails/tools', { initialTab: 'tools' });
+    expect(out).toContain('Grounding Tuner');
+  });
+
   it('DeniedTopicsBuilder drafts topics but offers no test button or verdict', () => {
     const out = html(DeniedTopicsBuilder as ComponentType<object>);
     expect(out).toContain('data-source-state="not_configured"');
@@ -268,6 +299,10 @@ describe('active import closure of /secure/guardrails* and /secure/policy*', () 
       if (/setInterval\s*\(/.test(code)) offenders.push(`${f}: setInterval`);
       if (/\bMOCK_[A-Z_]+/.test(code)) offenders.push(`${f}: MOCK_ fixture`);
       if (/new Promise\([^)]*setTimeout/.test(code)) offenders.push(`${f}: simulated latency`);
+      // Assessment outputs that need ground truth: no scored examples, hallucination labels or derived precision/F1.
+      for (const id of ['groundingScore', 'relevanceScore', 'isHallucination', 'falsePositives', 'truePositives', 'falseNegatives', 'EXAMPLE_OUTPUTS', 'precision', 'f1']) {
+        if (new RegExp(`\\b${id}\\b`).test(code)) offenders.push(`${f}: ${id}`);
+      }
     }
     expect(offenders).toEqual([]);
   });
