@@ -133,6 +133,11 @@ class ReconcileRequired(CommandError):
     code = "reconcile_required"
 
 
+class RequiresNewApproval(CommandError):
+    """A pre-canonical-identity row whose principals cannot be compared safely."""
+    code = "requires_new_approval"
+
+
 class NotDispatchable(CommandError):
     code = "not_dispatchable"
 
@@ -332,11 +337,59 @@ def _is_due(row: Dict[str, Any], now: datetime) -> bool:
     return exp is None or now >= exp
 
 
+#: Rows written with canonical_principal identities carry this marker. Rows WITHOUT it
+#: predate it: their opaque (non-email) principals were stored LOWERCASED, so comparing
+#: them with a case-preserved verified subject could let a requester pass as another
+#: identity. Those rows fail closed (see `require_comparable_identity`); email principals
+#: canonicalize identically either way and stay usable. Rows are never rewritten.
+IDENTITY_SEMANTICS_VERSION = 2
+
+
+def _is_email_principal(value: Any) -> bool:
+    p = str(value or "").strip()
+    if p.endswith(_DEV_SUFFIX):
+        p = p[: -len(_DEV_SUFFIX)].strip()
+    return "@" in p and not any(c.isspace() for c in p)
+
+
+def require_comparable_identity(row: Dict[str, Any]) -> None:
+    """Raise RequiresNewApproval (409) when a legacy row's identities are ambiguous.
+
+    Legacy = no `identity_semantics_version`. Ambiguous = the requester or any recorded
+    voter is not an email (an opaque subject, "unknown", ...). Applies to voting,
+    requester cancel, replay, execution claims and resume; the remedy is a new request
+    (or an ADMIN cancel). No case-folding guess is made.
+    """
+    if int(row.get("identity_semantics_version") or 0) >= IDENTITY_SEMANTICS_VERSION:
+        return
+    from core.model_decision_store import DECISION_PROVENANCE_RECORDED
+
+    principals = [row.get("requested_by")] + list(row.get("approvers") or []) + [
+        d.get("by") for d in (row.get("decisions") or []) if d.get("provenance") == DECISION_PROVENANCE_RECORDED
+    ]
+    if not all(_is_email_principal(p) for p in principals):
+        raise RequiresNewApproval(
+            "this request predates canonical identities and names a non-email principal; "
+            "submit a new request",
+            intent_id=row.get("request_id"),
+        )
+
+
 def normalize_principal(value: Any) -> str:
+    """Comparison/storage key for an identity: lane B's `canonical_principal`.
+
+    Emails are trimmed and lowercased; opaque subjects (Cognito `sub`, ...) keep their
+    case, so two subjects differing only in case stay two principals for requester,
+    vote, self-approval and idempotency checks. The dev-auth marker is stripped HERE
+    (gate semantics: a dev-captured "alice@x (dev-auth, unverified)" is alice@x for
+    distinct-voter and self-approval checks); the helper itself preserves it.
+    """
+    from secure.access import canonical_principal
+
     p = str(value or "").strip()
     if p.endswith(_DEV_SUFFIX):
         p = p[: -len(_DEV_SUFFIX)]
-    return p.strip().lower()
+    return canonical_principal(p) or ""
 
 
 def _principal(actor: Any) -> str:
@@ -584,6 +637,7 @@ def prepare_command(
         "command_payload": json.dumps(payload or {}, sort_keys=True, default=str),
         "execution_state": EXEC_NONE,
         "version": 1,
+        "identity_semantics_version": IDENTITY_SEMANTICS_VERSION,
         **scope_item_attrs(scope_use_case_id),
     }
     if review_body and review_body.strip():
@@ -594,6 +648,7 @@ def prepare_command(
 
 
 def _replay(row: Dict[str, Any], action: str, target: str, revision: str) -> CommandIntent:
+    require_comparable_identity(row)
     if row.get("command_action") != action or row.get("resource_id") != target or row.get("command_revision") != revision:
         raise IdempotencyConflict(
             "idempotency key was already used for a different command or revision",
@@ -657,6 +712,7 @@ def cast_vote(
         v = _version(row)
         if row.get("status") != PENDING:
             raise NotPending(f"request is already {row.get('status')}", status=row.get("status"))
+        require_comparable_identity(row)
         if _is_due(row, ts):
             if _expire(row, ts):
                 raise Expired("approval window elapsed; the request is now expired", intent_id=intent_id)
@@ -702,8 +758,10 @@ def cancel_command(actor: Any, intent_id: str, *, comment: str = "", now: Option
         v = _version(row)
         if row.get("status") != PENDING:
             raise NotPending(f"request is already {row.get('status')}", status=row.get("status"))
-        if principal != normalize_principal(row.get("requested_by")) and _role(actor) < Role.ADMIN:
-            raise Forbidden("only the requester or an ADMIN can cancel a request")
+        if _role(actor) < Role.ADMIN:
+            require_comparable_identity(row)  # an ADMIN cancel needs no identity match
+            if principal != normalize_principal(row.get("requested_by")):
+                raise Forbidden("only the requester or an ADMIN can cancel a request")
         row["status"] = CANCELLED
         row["updated_at"] = ts.isoformat()
         row["decisions"] = list(row.get("decisions") or []) + [{
@@ -729,6 +787,7 @@ def claim_execution(intent_id: str, revision: str, *, now: Optional[datetime] = 
         status = row.get("status")
         if not row.get("command_action"):
             raise NotDispatchable("this request does not describe an executable command")
+        require_comparable_identity(row)
         state = row.get("execution_state", EXEC_NONE)
         if state in (EXEC_CLAIMED, EXEC_UNKNOWN):
             raise ReconcileRequired(

@@ -1444,6 +1444,8 @@ def _pending(request_id: str, resource_kind: str, resource_id: str) -> Dict[str,
         "resource_label": "Claude 3.5 Sonnet",
         "action": "invoke",
         "status": "pending",
+        # A real queue row always names its requester; a row without one now fails closed.
+        "requested_by": "requester@example.com",
         "decisions": [],
         "created_at": _AT,
         "updated_at": _AT,
