@@ -40,6 +40,7 @@ from fastapi import APIRouter, Depends as RBACDepends, Header, HTTPException, Re
 from pydantic import BaseModel, Field
 
 from core.rbac import Role, audit_actor, require_role
+from secure.commands import verified_principal_from_request
 from core.security_utils import mask_arn
 from services import agent_context_service as ctx
 from services import agent_registry_client as reg
@@ -342,6 +343,8 @@ def register_agent(
             record=record,
             kind="agent",
             requested_by=audit_actor(request, x_user_email),
+            # Marks the stored requester trusted ONLY when a verified token says who it is.
+            verified_principal=verified_principal_from_request(request),
             justification=f"Register Agent '{req.name.strip()}' → {req.runtime}:{req.runtime_ref.strip()}",
             verdict=verdict,
         )

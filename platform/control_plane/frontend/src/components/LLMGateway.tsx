@@ -1,7 +1,8 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { llmGatewayApi, type GatewayInstance } from '../api/llmGateway';
-import { deploymentsApi } from '../api/client';
+import { deploymentsApi, deployErrorMessage, submissionKey, type SubmissionKey, type DeployApprovalPending } from '../api/client';
+import ApprovalPendingNotice from './deployments/ApprovalPendingNotice';
 import { openVendorAdminConsole } from '../lib/fsiAppLink';
 import { useCallerRole } from './govern/useCallerRole';
 import { ROLE } from './govern/rbacGate';
@@ -49,6 +50,9 @@ export default function LLMGateway(_props?: { initialTab?: string }) {
   const [models, setModels] = useState<string[]>(DEFAULT_MODELS);
   const [deploying, setDeploying] = useState(false);
   const [deployError, setDeployError] = useState<string | null>(null);
+  const [deployPending, setDeployPending] = useState<DeployApprovalPending | null>(null);
+  // Same key for a retry of the same command, new key for a changed one (`submissionKey`).
+  const lastSubmission = useRef<SubmissionKey | null>(null);
 
   useEffect(() => {
     (async () => {
@@ -82,18 +86,21 @@ export default function LLMGateway(_props?: { initialTab?: string }) {
         parameters.attach_guardrail_version = 'DRAFT';
       }
       if (langfuseHost) parameters.langfuse_host = langfuseHost;
-
-      const created = await deploymentsApi.create({
+      const body = {
         deployment_name: 'llm-gateway',
         template_id: 'llm-gateway',
         iac_type: 'terraform',
         aws_region: region,
         parameters,
-      });
-      navigate(`/deployments/${created.deployment_id}`);
+      };
+      const sk = submissionKey(lastSubmission.current, body);
+      lastSubmission.current = sk;
+      const outcome = await deploymentsApi.submit(body, sk.key);
+      // Secure T04: approval required -> a notice, not a failure, and no navigation.
+      if (outcome.kind === 'pending_approval') { lastSubmission.current = null; setDeployPending(outcome.pending); return; }
+      navigate(`/deployments/${outcome.deployment.deployment_id}`);
     } catch (err) {
-      const anyErr = err as { response?: { data?: { detail?: string } }; message?: string };
-      setDeployError(anyErr?.response?.data?.detail || anyErr?.message || 'Deployment failed');
+      setDeployError(deployErrorMessage(err, 'Deployment failed'));
     } finally {
       setDeploying(false);
     }
@@ -301,6 +308,7 @@ export default function LLMGateway(_props?: { initialTab?: string }) {
                       </div>
                     </div>
 
+                    {deployPending && <ApprovalPendingNotice pending={deployPending} />}
                     {deployError && <p className="text-xs text-red-600">{deployError}</p>}
 
                     <div className="flex gap-2 pt-1">

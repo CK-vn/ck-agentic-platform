@@ -30,6 +30,7 @@ from fastapi import APIRouter, Depends as RBACDepends, Header, HTTPException, Re
 from pydantic import BaseModel, Field
 
 from core.rbac import Role, audit_actor, require_role
+from secure.commands import verified_principal_from_request
 from services import agent_registry_client as reg
 from services import approval_policy_engine as policy
 
@@ -159,7 +160,7 @@ def register_skill(
     req: SkillCreate,
     request: Request,
     x_user_email: Optional[str] = Header(default=None, alias="x-user-email"),
-    _=RBACDepends(require_role(Role.VIEWER)),
+    _=RBACDepends(require_role(Role.OPERATOR)),
 ):
     """Publish a Skill. Policy engine decides auto-approve vs. queue vs. deny."""
     if not reg._registry_id():
@@ -233,6 +234,8 @@ def register_skill(
             record=record,
             kind="skill",
             requested_by=audit_actor(request, x_user_email),
+            # Marks the stored requester trusted ONLY when a verified token says who it is.
+            verified_principal=verified_principal_from_request(request),
             justification=f"Register Skill '{req.name.strip()}' ({req.kind})",
             verdict=verdict,
         )

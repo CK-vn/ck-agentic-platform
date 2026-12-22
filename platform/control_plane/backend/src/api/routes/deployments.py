@@ -1,6 +1,6 @@
 """Deployment CRUD API routes"""
 
-from fastapi import APIRouter, HTTPException, Query, Request, UploadFile, File as FastAPIFile, Header
+from fastapi import APIRouter, HTTPException, Query, Request, Response, UploadFile, File as FastAPIFile, Header
 from pydantic import BaseModel
 from typing import Optional, List, Dict, Any
 import asyncio
@@ -872,6 +872,70 @@ def list_deployments(
         if "ResourceNotFoundException" in type(e).__name__ or "ResourceNotFoundException" in str(e):
             return []
         raise
+
+
+@router.get("/intents/{intent_id}")
+def get_deploy_intent_for_resume(
+    intent_id: str,
+    request: Request,
+    response: Response,
+    role=RBACDepends(require_role(Role.OPERATOR)),
+):
+    """What the REQUESTER needs to resume a gated create after approval. READ-ONLY.
+
+    Identity is checked BEFORE anything about the intent is returned: a caller who is
+    not the verified requester gets the same 404 as a missing id, so this cannot be used
+    to read another operator's request. Secret values are never here: the stored request
+    is already redacted, write-only fields are removed and listed by NAME, and the
+    command payload itself is not returned. Only `application:deploy` create intents
+    are resumable (redeploy/destroy run on the final approval with no inputs).
+    """
+    # Authenticated, per-requester metadata: never cached by a browser or intermediary,
+    # on success or refusal.
+    no_store = {"Cache-Control": "no-store", "Pragma": "no-cache"}
+    response.headers.update(no_store)
+    not_found = HTTPException(status_code=404, detail="No resumable deployment request with this id",
+                              headers=no_store)
+    try:
+        actor = commands.actor_from_request(request, role)
+        row = commands.get_intent(intent_id).row
+    except commands.NotFound:
+        raise not_found
+    except commands.CommandError as e:
+        raise HTTPException(status_code=e.status_code, detail=e.to_detail(), headers=no_store)
+    # A legacy row whose identities cannot be compared safely is refused BEFORE the owner
+    # comparison (which could otherwise match a case-folded subject). Code + message only.
+    try:
+        commands.require_comparable_identity(row)
+    except commands.RequiresNewApproval as e:
+        raise HTTPException(status_code=409, detail={"code": e.code, "message": e.message}, headers=no_store)
+    if commands.normalize_principal(row.get("requested_by")) != commands.normalize_principal(actor.principal):
+        raise not_found
+    payload = commands.payload_of(row)
+    if row.get("command_action") != _DEPLOY_ACTION or payload.get("op") != "create":
+        raise not_found
+    write_only = commands.write_only_fields(row)
+    req = dict(payload.get("request") or {})
+    req["parameters"] = {
+        k: v for k, v in (req.get("parameters") or {}).items() if v != _WRITE_ONLY
+    }
+    req = {k: v for k, v in req.items() if v != _WRITE_ONLY}
+    public = commands.public_row(row)
+    return {
+        "approval_request_id": intent_id,
+        "status": public.get("effective_status") or row.get("status"),
+        "execution_state": row.get("execution_state", commands.EXEC_NONE),
+        "effective_execution_state": public.get("effective_execution_state"),
+        "idempotency_key": row.get("idempotency_key"),
+        "write_only_fields": write_only,
+        "request": req,
+        "required_role": row.get("required_role"),
+        "quorum": int(row.get("quorum") or 1),
+        "approvals_count": int(row.get("approvals_count") or 0),
+        "expires_at": row.get("expires_at"),
+        "policy_name": row.get("policy_name", ""),
+        "deployment_id": (row.get("execution_result") or {}).get("deployment_id"),
+    }
 
 
 @router.get("/templates/{template_id}/dependencies")

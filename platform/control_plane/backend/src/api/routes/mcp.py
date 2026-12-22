@@ -29,6 +29,7 @@ from pydantic import BaseModel, Field
 
 from core.config import settings
 from core.rbac import Role, audit_actor, require_role
+from secure.commands import verified_principal_from_request
 from services import agent_registry_client as reg
 from services import approval_policy_engine as policy
 
@@ -188,11 +189,10 @@ def register_server(
     req: McpServerCreate,
     request: Request,
     x_user_email: Optional[str] = Header(default=None, alias="x-user-email"),
-    # VIEWER can propose a registration — the policy engine decides
-    # whether approval is required. If no active policy matches, the
-    # register is auto-approved and the record lands APPROVED directly.
-    # Route-level RBAC keeps VIEWER as the floor so nothing bypasses auth.
-    _=RBACDepends(require_role(Role.VIEWER)),
+    # OPERATOR floor (the sibling DELETE's level); the policy engine then decides
+    # whether approval is required. The record is still created BEFORE approval
+    # (PENDING_APPROVAL), a documented gap outside this change.
+    _=RBACDepends(require_role(Role.OPERATOR)),
 ):
     """Publish an MCP server. Policy engine decides auto-approve vs. queue vs. deny."""
     if not reg._registry_id():
@@ -253,6 +253,8 @@ def register_server(
             record=record,
             kind="mcp",
             requested_by=audit_actor(request, x_user_email),
+            # Marks the stored requester trusted ONLY when a verified token says who it is.
+            verified_principal=verified_principal_from_request(request),
             justification=f"Register MCP server '{req.name.strip()}' at {req.url.strip()}",
             verdict=verdict,
         )

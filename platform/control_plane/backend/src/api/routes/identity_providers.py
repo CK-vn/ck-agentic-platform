@@ -23,6 +23,7 @@ from core import aws_clients
 from core import safe_fetch
 from core.config import settings
 from core.rbac import Role, audit_actor, require_role
+from secure.commands import verified_principal_from_request
 from core.safe_fetch import SafeFetchError
 from secure.access import principal_from_request
 from secure.secrets import SecretInputError, SecretStoreError, store_secret_input
@@ -405,10 +406,11 @@ def register_provider(
     req: ProviderCreate,
     request: Request,
     x_user_email: Optional[str] = Header(default=None, alias="x-user-email"),
-    # VIEWER floor — Approval Policies decide who has to sign off.
+    # ADMIN: identity changes how people sign in (secure.access identity.secret.store).
+    # Approval Policies still decide who has to sign off.
     # Default seed requires ADMIN (identity registration has high blast
     # radius: it changes how users authenticate).
-    _=RBACDepends(require_role(Role.VIEWER)),
+    _=RBACDepends(require_role(Role.ADMIN)),
 ):
     if req.provider_type not in PROVIDER_TYPES:
         raise HTTPException(status_code=400, detail=f"provider_type must be one of {PROVIDER_TYPES}")
@@ -497,6 +499,8 @@ def register_provider(
             },
             kind="identity",
             requested_by=audit_actor(request, x_user_email),
+            # Marks the stored requester trusted ONLY when a verified token says who it is.
+            verified_principal=verified_principal_from_request(request),
             justification=f"Register IdP '{req.name.strip()}' ({req.provider_type}) — discovery {req.discovery_url.strip()}",
             verdict=verdict,
         )
@@ -512,7 +516,7 @@ def update_provider(
     provider_id: str,
     req: ProviderUpdate,
     request: Request,
-    _=RBACDepends(require_role(Role.OPERATOR)),
+    _=RBACDepends(require_role(Role.ADMIN)),
 ):
     updates = {k: v for k, v in req.model_dump().items() if v is not None}
     if not updates:
@@ -542,7 +546,7 @@ def update_provider(
 
 
 @router.delete("/{provider_id}", status_code=204)
-def delete_provider(provider_id: str, _=RBACDepends(require_role(Role.OPERATOR))):
+def delete_provider(provider_id: str, _=RBACDepends(require_role(Role.ADMIN))):
     try:
         _table().delete_item(Key={"provider_id": provider_id})
     except ClientError as e:

@@ -146,7 +146,7 @@ const sentBody = () => {
 
 describe('the deploy POST body is sparse in the scope anchor', () => {
   it('OMITS scope_use_case_id entirely when no use case was chosen', async () => {
-    await deploymentsApi.create(deploymentCreatePayload(FORM, ''));
+    await deploymentsApi.submit(deploymentCreatePayload(FORM, ''), 'ui-test-key-0001');
     const body = sentBody();
     // THE CENTRAL PROPERTY. `Object.keys(...)` with `not.toContain` THROWS on an absent
     // key rather than passing vacuously, unlike `not.toBe(undefined)`. The key must be
@@ -158,27 +158,27 @@ describe('the deploy POST body is sparse in the scope anchor', () => {
   });
 
   it('CARRIES scope_use_case_id when a use case was chosen', async () => {
-    await deploymentsApi.create(deploymentCreatePayload(FORM, UC));
+    await deploymentsApi.submit(deploymentCreatePayload(FORM, UC), 'ui-test-key-0001');
     expect(sentBody()).toEqual({ ...FORM, scope_use_case_id: UC });
     expect(sentBody().scope_use_case_id).toBe(UC);
   });
 
   it.each(['', '   ', '\t', '\n'])('omits the key for the blank value %j', async (blank) => {
-    await deploymentsApi.create(deploymentCreatePayload(FORM, blank));
+    await deploymentsApi.submit(deploymentCreatePayload(FORM, blank), 'ui-test-key-0001');
     const body = sentBody();
     expect(Object.keys(body)).not.toContain('scope_use_case_id');
     expect(body).toEqual(FORM);
   });
 
   it('never sends a null, and never sends the key at all, when unattributed', async () => {
-    await deploymentsApi.create(deploymentCreatePayload(FORM, ''));
+    await deploymentsApi.submit(deploymentCreatePayload(FORM, ''), 'ui-test-key-0001');
     const wire = JSON.stringify(sentBody());
     expect(wire).not.toContain('scope_use_case_id');
     expect(wire).not.toContain('null');
   });
 
   it('trims the chosen id rather than sending surrounding whitespace', async () => {
-    await deploymentsApi.create(deploymentCreatePayload(FORM, `  ${UC}  `));
+    await deploymentsApi.submit(deploymentCreatePayload(FORM, `  ${UC}  `), 'ui-test-key-0001');
     expect(sentBody().scope_use_case_id).toBe(UC);
   });
 
@@ -190,7 +190,7 @@ describe('the deploy POST body is sparse in the scope anchor', () => {
   });
 
   it('posts to the existing deployments endpoint — no new endpoint was added', async () => {
-    await deploymentsApi.create(deploymentCreatePayload(FORM, UC));
+    await deploymentsApi.submit(deploymentCreatePayload(FORM, UC), 'ui-test-key-0001');
     expect(posts[posts.length - 1][0]).toBe('/api/v1/deployments');
   });
 });
@@ -275,7 +275,9 @@ describe('the attribution control distinguishes empty from unreadable', () => {
     // A `<label htmlFor="deploy-scope-uc">` would dangle in two of the three states — a
     // screen reader announces it as a label with no field.
     expect(WIZARD).toContain('<span className="label">Attribute this deployment to</span>');
-    expect(count(WIZARD, /htmlFor=/g)).toBe(0);
+    // Scoped to the attribution control: the Secure T04 resume view labels its own
+    // (always-rendered) password inputs with htmlFor, which is correct there.
+    expect(count(WIZARD, /htmlFor="deploy-scope/g)).toBe(0);
   });
 
   it('echoes the uc- anchor in a code element so the join key is confirmable', () => {
@@ -312,8 +314,10 @@ describe('the wizard never carries the anchor in its form state', () => {
   });
 
   it('posts the payload builder, never the raw form', () => {
-    expect(count(WIZARD, /deploymentsApi\.create\(deploymentCreatePayload\(form, scopeUseCaseId\)\)/g)).toBe(1);
-    expect(count(WIZARD, /deploymentsApi\.create\(form\)/g)).toBe(0);
+    // `submit` since Secure T04 (gated create with an Idempotency-Key).
+    expect(count(WIZARD, /const body = deploymentCreatePayload\(form, scopeUseCaseId\);/g)).toBe(1);
+    expect(count(WIZARD, /deploymentsApi\.submit\(body, key\)/g)).toBe(1);
+    expect(count(WIZARD, /deploymentsApi\.(create|submit)\(form[,)]/g)).toBe(0);
   });
 
   it('resets the chosen use case in the Deploy Another handler', () => {
