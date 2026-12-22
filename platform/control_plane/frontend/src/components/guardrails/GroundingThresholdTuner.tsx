@@ -163,7 +163,10 @@ export default function GroundingThresholdTuner({
       <div className="flex items-center justify-between">
         <div>
           <h2 className="text-lg font-semibold text-slate-900">Grounding Threshold Tuner</h2>
-          <p className="text-sm text-slate-500 mt-1">Adjust thresholds and see real-time impact on example outputs</p>
+          <p className="text-sm text-slate-500 mt-1">Adjust thresholds against a fixed set of illustrative examples</p>
+          <p className="mt-2 inline-block rounded border border-amber-200 bg-amber-50 px-2 py-1 text-xs text-amber-900" data-illustrative>
+            Illustrative only: the examples and their scores are invented for teaching. They are not measured from your guardrail, model or data.
+          </p>
         </div>
         {onClose && (
           <button onClick={onClose} className="p-2 hover:bg-slate-100 rounded-lg">
@@ -310,7 +313,7 @@ export default function GroundingThresholdTuner({
       {/* Example Outputs */}
       <div className="space-y-3">
         <div className="flex items-center justify-between">
-          <h3 className="text-sm font-semibold text-slate-900">Example Outputs ({filteredResults.length})</h3>
+          <h3 className="text-sm font-semibold text-slate-900">Illustrative example outputs ({filteredResults.length})</h3>
           <label className="flex items-center gap-2 cursor-pointer">
             <input
               type="checkbox"
@@ -383,19 +386,19 @@ export default function GroundingThresholdTuner({
             <path strokeLinecap="round" strokeLinejoin="round" d="M9.663 17h4.673M12 3v1m6.364 1.636l-.707.707M21 12h-1M4 12H3m3.343-5.657l-.707-.707m2.828 9.9a5 5 0 117.072 0l-.548.547A3.374 3.374 0 0014 18.469V19a2 2 0 11-4 0v-.531c0-.895-.356-1.754-.988-2.386l-.548-.547z" />
           </svg>
           <div>
-            <h4 className="text-sm font-semibold text-blue-800">Tuning Recommendation</h4>
+            <h4 className="text-sm font-semibold text-blue-800">Reading of the illustrative examples</h4>
             <p className="text-xs text-blue-700 mt-1">
               {stats.falsePositives > 0 && stats.falseNegatives === 0 && (
-                <>Your thresholds are blocking {stats.falsePositives} valid responses. Consider lowering thresholds for better user experience.</>
+                <>On these illustrative examples, the thresholds block {stats.falsePositives} valid responses. Consider lowering thresholds for better user experience.</>
               )}
               {stats.falseNegatives > 0 && stats.falsePositives === 0 && (
-                <>Your thresholds are allowing {stats.falseNegatives} hallucinations through. Consider raising thresholds for better accuracy.</>
+                <>On these illustrative examples, the thresholds let {stats.falseNegatives} hallucinations through. Consider raising thresholds for better accuracy.</>
               )}
               {stats.falsePositives > 0 && stats.falseNegatives > 0 && (
-                <>You have both false positives ({stats.falsePositives}) and false negatives ({stats.falseNegatives}). Try adjusting both thresholds to find the optimal balance.</>
+                <>On these illustrative examples there are both false positives ({stats.falsePositives}) and false negatives ({stats.falseNegatives}). Try adjusting both thresholds to find the optimal balance.</>
               )}
               {stats.falsePositives === 0 && stats.falseNegatives === 0 && (
-                <>Your current thresholds achieve perfect classification on these examples. Test with more diverse prompts before deploying.</>
+                <>These thresholds classify the illustrative examples perfectly. That says nothing about your own traffic.</>
               )}
             </p>
           </div>
