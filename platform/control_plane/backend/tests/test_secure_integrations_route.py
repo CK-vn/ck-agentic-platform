@@ -126,66 +126,7 @@ def test_discover_without_inputs_is_503_not_an_empty_success(make_client):
     assert r.status_code == 503 and r.json()["detail"] == "discovery_not_configured"
 
 
-BLOCKED = [
-    ("/discover", {"apply": True}, "secure.integration.discover.apply"),
-    (f"/{A.id}/verify", None, "secure.integration.verify"),
-    (f"/{A.id}/reconcile", None, "secure.integration.reconcile"),
-]
-
-
-@pytest.mark.parametrize("path,body,action", BLOCKED)
-def test_mutations_are_503_approval_gate_not_configured_with_zero_side_effects(make_client, path, body, action):
-    """Every dependency that could touch AWS, a vendor or the store is a tripwire."""
-    store = FakeStore(A)
-    probes = []
-    discovery = reg(store, client_factory=lambda b: probes.append(b),
-                    deployments=FakeDeployments(record("gw-alpha")), inventory=FakeInventory({"gw-alpha": ecs_match("gw-alpha")}))
-    c = make_client(reg(store), discovery)
-    r = c.post(f"/api/v1/secure/integrations{path}", headers=H("admin"), json=body)
-    assert r.status_code == 503
-    assert r.json()["detail"]["code"] == "approval_gate_not_configured" and r.json()["detail"]["action"] == action
-    assert store.puts == [] and store.reads == 0 and probes == []
-    assert c.registries_built == []  # the discovery registry was never even constructed
-
-
-@pytest.mark.parametrize("path,body,action", BLOCKED)
-def test_blocked_mutations_construct_no_aws_client_through_the_real_dependency(make_client, monkeypatch, path, body, action):
-    """No dependency override: the real builder is replaced by a tripwire, and the AWS client
-    modules and vendor clients are made to fail loudly if anything reaches for them."""
-    from core import aws_clients
-    from secure.clients.langfuse import LangfuseClient
-    from secure.clients.litellm import LiteLLMClient
-
-    def tripwire(*a, **k):
-        raise AssertionError("a blocked command reached AWS or a vendor")
-
-    monkeypatch.setattr(route, "build_discovery_registry", tripwire)
-    monkeypatch.setattr(aws_clients, "client", tripwire)
-    monkeypatch.setattr(aws_clients, "resource", tripwire)
-    monkeypatch.setattr(LiteLLMClient, "capabilities", tripwire)
-    monkeypatch.setattr(LangfuseClient, "capabilities", tripwire)
-    monkeypatch.setenv(route.TABLE_ENV, "some-table")
-    monkeypatch.setattr(rbac, "_extract_role", lambda request: Role.ADMIN)
-    app = FastAPI()
-    app.include_router(route.router, prefix="/api/v1")
-    r = TestClient(app).post(f"/api/v1/secure/integrations{path}", json=body)
-    assert r.status_code == 503 and r.json()["detail"]["code"] == "approval_gate_not_configured"
-
-
-def test_there_is_no_client_or_environment_bypass(make_client, monkeypatch):
-    for name in ("SECURE_INTEGRATION_COMMANDS_ENABLED", "SECURE_APPROVAL_GATE_DISABLED", "APPROVAL_BYPASS"):
-        monkeypatch.setenv(name, "true")
-    store = FakeStore(A)
-    c = make_client(reg(store))
-    hdr = {**H("admin"), "x-approval-id": "approved", "x-approved": "true"}
-    assert c.post("/api/v1/secure/integrations/discover", headers=hdr, json={"apply": True}).status_code == 503
-    assert c.post("/api/v1/secure/integrations/discover", headers=hdr, json={"apply": True, "approved": True}).status_code == 422
-    assert c.post(f"/api/v1/secure/integrations/{A.id}/verify?approved=true", headers=hdr).status_code == 503
-    assert c.post(f"/api/v1/secure/integrations/{A.id}/reconcile", headers=hdr, json={"approved": True}).status_code == 503
-    assert store.puts == [] and c.registries_built == []
-
-
-def test_reads_stay_functional_while_mutations_are_blocked(make_client):
+def test_reads_stay_functional(make_client):
     c = make_client(reg(FakeStore(A, B)))
     assert c.get("/api/v1/secure/integrations", headers=H("viewer")).json()["state"] == "live"
     assert c.get(f"/api/v1/secure/integrations/{A.id}", headers=H("admin")).status_code == 200

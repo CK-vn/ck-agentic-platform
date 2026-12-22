@@ -3,6 +3,8 @@ import { Link } from 'react-router-dom';
 import {
   approvalPoliciesApi,
   APPROVAL_POLICY_REFERENCE_FALLBACK,
+  actionVerbLabel,
+  kindScopeHint,
   type ApprovalPolicy,
   type ApprovalPolicyReference,
   type ApprovalPolicyCreate,
@@ -325,10 +327,15 @@ function PolicyForm({
         <Field label="Action">
           <select value={actionPattern} onChange={(e) => setActionPattern(e.target.value)}
             className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm bg-white focus:outline-none focus:ring-2 focus:ring-amber-400/40">
-            {reference.action_verbs.map((a) => <option key={a} value={a}>{a}</option>)}
+            {reference.action_verbs.map((a) => <option key={a} value={a}>{actionVerbLabel(a)}</option>)}
           </select>
         </Field>
       </div>
+      {kindScopeHint(resourceKind) && (
+        <p data-testid="kind-scope-hint" className="text-xs text-slate-600 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">
+          {kindScopeHint(resourceKind)}
+        </p>
+      )}
 
       <div className="grid grid-cols-3 gap-4">
         <Field label="Required role">

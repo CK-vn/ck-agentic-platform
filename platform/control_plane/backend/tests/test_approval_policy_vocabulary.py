@@ -376,6 +376,13 @@ FORWARD_DECLARED_KINDS = {
         "Memory resources are created through /memory, same position as harness: no "
         "evaluate() call site yet, so a rule written for it does NOT fire today."
     ),
+    "integration": (
+        "Integration registry mutations are gated through secure.commands.prepare_command, whose "
+        "approval_policy_engine.evaluate(kind=kind, ...) call takes the kind from the action string "
+        "'integration:<verb>' (secure/registry_gate.py), so the literal-kind scan of route modules "
+        "cannot see it. It DOES fire: tests/test_secure_registry_gate.py and "
+        "tests/test_secure_integration_policy_vocabulary.py drive a policy through it end to end."
+    ),
     "model": (
         "ModelApprovalPanel.tsx creates approval REQUESTS with resource_kind 'model', and "
         "approval_requests.py routes them, but no handler calls "
