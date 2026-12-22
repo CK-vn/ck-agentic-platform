@@ -76,3 +76,9 @@ variable "ava_ui_login_url" {
   type        = string
   default     = ""
 }
+
+variable "fsi_app_signing_secret_arn" {
+  description = "Secrets Manager ARN injected into CodeBuild at runtime; preferred over a plaintext signing secret."
+  type        = string
+  default     = ""
+}

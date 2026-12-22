@@ -299,6 +299,14 @@ def create_deployment(
     if not template:
         raise HTTPException(status_code=404, detail=f"Template not found: {req.template_id}")
 
+    # Fail before creating a bucket or persisting user-supplied credentials when
+    # the asynchronous infrastructure runner has not been configured.
+    if has_pipeline_jobs(template) and not settings.STATE_MACHINE_ARN.strip():
+        raise HTTPException(
+            status_code=503,
+            detail="Infrastructure deployment is not configured. Ask the platform administrator to enable the deployment pipeline.",
+        )
+
     # Validate required parameters
     for param in template.metadata.parameters or []:
         if param.required and param.name not in req.parameters:
