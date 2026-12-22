@@ -92,6 +92,11 @@ jobs:
       - run: npm run typecheck
       - name: Test
         run: |
+          # test_assessment_signal_absence expects a 1ms timer to beat a call to a backend on
+          # port 8000. With nothing there, "connection refused" often wins the race. Listen
+          # and never answer, so the timeout under test is what happens.
+          python3 -c 'import signal, socket; s = socket.create_server(("127.0.0.1", 8000), backlog=1024); signal.pause()' &
+          trap 'kill %1' EXIT
           status=0
           npx vitest --run --reporter=default --reporter=junit \
             --outputFile.junit="$RUNNER_TEMP/frontend.xml" 2>&1 | tee "$RUNNER_TEMP/frontend.log" || status=$?
