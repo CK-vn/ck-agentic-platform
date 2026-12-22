@@ -325,3 +325,46 @@ def test_registry_enqueue_writes_to_the_same_approval_table_region(monkeypatch, 
     arc.enqueue_approval(record={"recordId": "r", "recordArn": "", "displayName": "d"},
                          kind="mcp", requested_by="alice@example.com")
     assert seen == [expected]
+
+
+# ─── canonical principal (lane B secure.access.canonical_principal) ───────────────────
+
+SUB_A = "a1B2c3D4-0000-4000-8000-00000000000a"
+SUB_A_LOWER = SUB_A.lower()
+
+
+def test_opaque_subjects_differing_only_in_case_stay_distinct(gate):
+    assert commands.normalize_principal(SUB_A) != commands.normalize_principal(SUB_A_LOWER)
+    # idempotency: same key, two subjects -> two intents, never a replay of the other's
+    i1 = commands.prepare_command(Actor(SUB_A, Role.OPERATOR), "application:deploy", "agent-x", "rev-1", "idem-sub-0001")
+    i2 = commands.prepare_command(Actor(SUB_A_LOWER, Role.OPERATOR), "application:deploy", "agent-x", "rev-1", "idem-sub-0001")
+    assert i1.intent_id != i2.intent_id and i2.created is True
+    # votes: the case-variant subject is a different person (not self-approval) and
+    # counts as a separate distinct approver
+    state = commands.cast_vote(Actor(SUB_A_LOWER, Role.ADMIN), i1.intent_id, "approve")
+    assert state.approvals == (SUB_A_LOWER,)
+    with pytest.raises(commands.SelfApproval):
+        commands.cast_vote(Actor(SUB_A, Role.ADMIN), i1.intent_id, "approve")
+
+
+def test_mixed_case_email_is_one_principal_everywhere(gate):
+    intent = commands.prepare_command(Actor("  Alice@Example.COM ", Role.OPERATOR),
+                                      "application:deploy", "agent-x", "rev-1", "idem-mail-0001")
+    assert intent.requested_by == "alice@example.com"
+    again = commands.prepare_command(Actor("alice@example.com", Role.OPERATOR),
+                                     "application:deploy", "agent-x", "rev-1", "idem-mail-0001")
+    assert again.intent_id == intent.intent_id and again.created is False
+    with pytest.raises(commands.SelfApproval):
+        commands.cast_vote(Actor("ALICE@example.com (dev-auth, unverified)", Role.ADMIN), intent.intent_id, "approve")
+    commands.cast_vote(Actor("Bob@Example.com", Role.ADMIN), intent.intent_id, "approve")
+    with pytest.raises(commands.DuplicateVote):
+        commands.cast_vote(Actor("bob@example.com", Role.ADMIN), intent.intent_id, "approve")
+
+
+def test_gate_and_secret_owner_agree_on_the_requester():
+    """The deploy executor passes lease.requested_by as B's secret owner; both sides must
+    spell the requester identically."""
+    from secure.access import canonical_principal
+
+    for raw in ("  Alice@Example.COM ", SUB_A, "dev-auth"):
+        assert commands.normalize_principal(raw) == canonical_principal(raw)

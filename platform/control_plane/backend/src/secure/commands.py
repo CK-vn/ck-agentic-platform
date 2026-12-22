@@ -333,10 +333,20 @@ def _is_due(row: Dict[str, Any], now: datetime) -> bool:
 
 
 def normalize_principal(value: Any) -> str:
+    """Comparison/storage key for an identity: lane B's `canonical_principal`.
+
+    Emails are trimmed and lowercased; opaque subjects (Cognito `sub`, ...) keep their
+    case, so two subjects differing only in case stay two principals for requester,
+    vote, self-approval and idempotency checks. The dev-auth marker is stripped HERE
+    (gate semantics: a dev-captured "alice@x (dev-auth, unverified)" is alice@x for
+    distinct-voter and self-approval checks); the helper itself preserves it.
+    """
+    from secure.access import canonical_principal
+
     p = str(value or "").strip()
     if p.endswith(_DEV_SUFFIX):
         p = p[: -len(_DEV_SUFFIX)]
-    return p.strip().lower()
+    return canonical_principal(p) or ""
 
 
 def _principal(actor: Any) -> str:
