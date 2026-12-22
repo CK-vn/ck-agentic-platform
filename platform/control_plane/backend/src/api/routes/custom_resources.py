@@ -120,7 +120,7 @@ def register_custom_resource(
     req: CustomResourceCreate,
     request: Request,
     x_user_email: Optional[str] = Header(default=None, alias="x-user-email"),
-    _=RBACDepends(require_role(Role.VIEWER)),
+    _=RBACDepends(require_role(Role.OPERATOR)),
 ):
     """Publish a custom resource. Policy engine decides auto-approve vs. queue vs. deny."""
     if not reg._registry_id():

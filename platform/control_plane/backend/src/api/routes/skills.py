@@ -160,7 +160,7 @@ def register_skill(
     req: SkillCreate,
     request: Request,
     x_user_email: Optional[str] = Header(default=None, alias="x-user-email"),
-    _=RBACDepends(require_role(Role.VIEWER)),
+    _=RBACDepends(require_role(Role.OPERATOR)),
 ):
     """Publish a Skill. Policy engine decides auto-approve vs. queue vs. deny."""
     if not reg._registry_id():

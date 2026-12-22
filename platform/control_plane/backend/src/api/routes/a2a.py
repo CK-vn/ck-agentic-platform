@@ -377,8 +377,9 @@ def register_agent(
     req: A2aAgentCreate,
     request: Request,
     x_user_email: Optional[str] = Header(default=None, alias="x-user-email"),
-    # VIEWER floor — the policy engine decides whether approval is needed.
-    _=RBACDepends(require_role(Role.VIEWER)),
+    # OPERATOR floor (the sibling DELETE's level); the policy engine then decides whether
+    # approval is needed. VIEWER could create governed records it could not remove.
+    _=RBACDepends(require_role(Role.OPERATOR)),
 ):
     """Publish an A2A server. Policy engine decides auto-approve vs. queue vs. deny.
 

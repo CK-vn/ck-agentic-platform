@@ -406,10 +406,11 @@ def register_provider(
     req: ProviderCreate,
     request: Request,
     x_user_email: Optional[str] = Header(default=None, alias="x-user-email"),
-    # VIEWER floor — Approval Policies decide who has to sign off.
+    # ADMIN: identity changes how people sign in (secure.access identity.secret.store).
+    # Approval Policies still decide who has to sign off.
     # Default seed requires ADMIN (identity registration has high blast
     # radius: it changes how users authenticate).
-    _=RBACDepends(require_role(Role.VIEWER)),
+    _=RBACDepends(require_role(Role.ADMIN)),
 ):
     if req.provider_type not in PROVIDER_TYPES:
         raise HTTPException(status_code=400, detail=f"provider_type must be one of {PROVIDER_TYPES}")
@@ -515,7 +516,7 @@ def update_provider(
     provider_id: str,
     req: ProviderUpdate,
     request: Request,
-    _=RBACDepends(require_role(Role.OPERATOR)),
+    _=RBACDepends(require_role(Role.ADMIN)),
 ):
     updates = {k: v for k, v in req.model_dump().items() if v is not None}
     if not updates:
@@ -545,7 +546,7 @@ def update_provider(
 
 
 @router.delete("/{provider_id}", status_code=204)
-def delete_provider(provider_id: str, _=RBACDepends(require_role(Role.OPERATOR))):
+def delete_provider(provider_id: str, _=RBACDepends(require_role(Role.ADMIN))):
     try:
         _table().delete_item(Key={"provider_id": provider_id})
     except ClientError as e:

@@ -189,11 +189,10 @@ def register_server(
     req: McpServerCreate,
     request: Request,
     x_user_email: Optional[str] = Header(default=None, alias="x-user-email"),
-    # VIEWER can propose a registration — the policy engine decides
-    # whether approval is required. If no active policy matches, the
-    # register is auto-approved and the record lands APPROVED directly.
-    # Route-level RBAC keeps VIEWER as the floor so nothing bypasses auth.
-    _=RBACDepends(require_role(Role.VIEWER)),
+    # OPERATOR floor (the sibling DELETE's level); the policy engine then decides
+    # whether approval is required. The record is still created BEFORE approval
+    # (PENDING_APPROVAL), a documented gap outside this change.
+    _=RBACDepends(require_role(Role.OPERATOR)),
 ):
     """Publish an MCP server. Policy engine decides auto-approve vs. queue vs. deny."""
     if not reg._registry_id():
