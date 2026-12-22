@@ -568,6 +568,21 @@
             }
           },
           {
+            "PolicyName": "SecureGatewayModelAvailability",
+            "PolicyDocument": {
+              "Version": "2012-10-17",
+              "Statement": [
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "bedrock:GetFoundationModelAvailability"
+                  ],
+                  "Resource": "*"
+                }
+              ]
+            }
+          },
+          {
             "Fn::If": [
               "HasSecureReads",
               {

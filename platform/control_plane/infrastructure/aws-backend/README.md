@@ -95,6 +95,16 @@ put/update/delete/rotate/list/batch-get. The `ck-secure-input/` prefix and tag k
 step with `secure/secrets.py`. Gateway ECS execution roles are not changed here: the llm-gateway
 module grants them the exact `master_key_secret_arn` it is given.
 
+Gateway runtime reads (lane E): the per-binding config read is `ssm:GetParameter` with the binding's
+config parameter ARN as `Name` (plain String, no `WithDecryption`, so no `kms:Decrypt`), once per registered
+binding, in that binding's region. Pass every registered binding's `config_parameter_arn` in
+`SecureConfigParameterArns`; AWS supports resource-level scoping for this action (resource type `parameter`),
+so there is no wildcard and no `GetParametersByPath`. A binding whose ARN is not in the list gets
+`config_access_denied`, never a silent fallback. The model-availability probe calls
+`bedrock:GetFoundationModelAvailability`, which has no resource type and no condition key in the AWS
+Service Authorization Reference, so `SecureGatewayModelAvailability` grants exactly that one read-only action
+on `*` (the older `bedrock:Get*` statement already covered it).
+
 The older `fdn-*-langfuse*`,
 `ck-gw-litellm-*-secrets-*` and `ecs:UpdateService` wildcard statements under
 `InfrastructureDeploymentPipeline` are unchanged; narrowing them to the exact ARNs is a

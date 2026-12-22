@@ -181,6 +181,15 @@ r['TaskRole']['Properties']['Policies'].append({'PolicyName':'SecureInputSecrets
     {**stmt(['secretsmanager:CreateSecret','secretsmanager:TagResource'], INPUT_SECRETS),'Condition':{'StringEquals':{'aws:RequestTag/ck-secure:managed-by':'control-plane'},'ForAllValues:StringEquals':{'aws:TagKeys':['ck-secure:kind','ck-secure:managed-by','ck-secure:owner']}}},
     {**stmt(['secretsmanager:GetSecretValue','secretsmanager:DescribeSecret'], INPUT_SECRETS),'Condition':{'StringEquals':{'aws:ResourceTag/ck-secure:managed-by':'control-plane'}}},
 ])})
+# Gateway model-availability probe (secure/gateway.py `bedrock_access`). Per the AWS Service
+# Authorization Reference, bedrock:GetFoundationModelAvailability has no resource type and no
+# condition key, so `*` is the only possible scope. Read-only; it never accepts a marketplace
+# agreement. The older `bedrock:Get*` statement already covers it; this keeps the dependency
+# explicit if that statement is ever narrowed. The per-binding SSM config read needs no new
+# statement: its exact ARNs go in SecureConfigParameterArns (SecureIntegrationReadAdapters).
+r['TaskRole']['Properties']['Policies'].append({'PolicyName':'SecureGatewayModelAvailability','PolicyDocument':policy([
+    stmt(['bedrock:GetFoundationModelAvailability'], '*'),
+])})
 r['TaskRole']['Properties']['Policies'].append(iff('HasSecureReads',{'PolicyName':'SecureIntegrationReadAdapters','PolicyDocument':policy([
     iff('HasSecureSecrets', stmt(['secretsmanager:GetSecretValue','secretsmanager:DescribeSecret'], ref('SecureGatewaySecretArns'))),
     iff('HasSecureConfigParams', stmt(['ssm:GetParameter'], ref('SecureConfigParameterArns'))),
