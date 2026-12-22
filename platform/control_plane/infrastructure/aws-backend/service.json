@@ -523,6 +523,50 @@
             }
           },
           {
+            "PolicyName": "SecureInputSecrets",
+            "PolicyDocument": {
+              "Version": "2012-10-17",
+              "Statement": [
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "secretsmanager:CreateSecret",
+                    "secretsmanager:TagResource"
+                  ],
+                  "Resource": {
+                    "Fn::Sub": "arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:ck-secure-input/*"
+                  },
+                  "Condition": {
+                    "StringEquals": {
+                      "aws:RequestTag/ck-secure:managed-by": "control-plane"
+                    },
+                    "ForAllValues:StringEquals": {
+                      "aws:TagKeys": [
+                        "ck-secure:kind",
+                        "ck-secure:managed-by",
+                        "ck-secure:owner"
+                      ]
+                    }
+                  }
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "secretsmanager:GetSecretValue"
+                  ],
+                  "Resource": {
+                    "Fn::Sub": "arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:ck-secure-input/*"
+                  },
+                  "Condition": {
+                    "StringEquals": {
+                      "aws:ResourceTag/ck-secure:managed-by": "control-plane"
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          {
             "Fn::If": [
               "HasSecureReads",
               {

@@ -172,6 +172,15 @@ r['TaskRole']['Properties']['Policies'].append({'PolicyName':'SecureIntegrationD
     stmt(['cloudfront:GetDistribution'], sub('arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/*')),
     stmt(['elasticloadbalancing:DescribeTargetGroups','elasticloadbalancing:DescribeLoadBalancers'], '*'),
 ])})
+# Write-only secret inputs created by the backend (lane B, secure/secrets.py). Fixed namespace and
+# tags on purpose: the backend constant SECRET_NAME_PREFIX is `ck-secure-input/`. Create/tag only
+# with the managed-by tag and the three allowed tag keys; read only secrets carrying that tag.
+# No Put/Update/Delete/Rotate/Describe/List: a stored input is immutable and resolved by ARN.
+INPUT_SECRETS=sub('arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:ck-secure-input/*')
+r['TaskRole']['Properties']['Policies'].append({'PolicyName':'SecureInputSecrets','PolicyDocument':policy([
+    {**stmt(['secretsmanager:CreateSecret','secretsmanager:TagResource'], INPUT_SECRETS),'Condition':{'StringEquals':{'aws:RequestTag/ck-secure:managed-by':'control-plane'},'ForAllValues:StringEquals':{'aws:TagKeys':['ck-secure:kind','ck-secure:managed-by','ck-secure:owner']}}},
+    {**stmt(['secretsmanager:GetSecretValue'], INPUT_SECRETS),'Condition':{'StringEquals':{'aws:ResourceTag/ck-secure:managed-by':'control-plane'}}},
+])})
 r['TaskRole']['Properties']['Policies'].append(iff('HasSecureReads',{'PolicyName':'SecureIntegrationReadAdapters','PolicyDocument':policy([
     iff('HasSecureSecrets', stmt(['secretsmanager:GetSecretValue','secretsmanager:DescribeSecret'], ref('SecureGatewaySecretArns'))),
     iff('HasSecureConfigParams', stmt(['ssm:GetParameter'], ref('SecureConfigParameterArns'))),

@@ -85,7 +85,15 @@ gateway:
 
 Read and rollout permissions are separate policies. `SecureIntegrationDiscovery` adds
 read-only `cloudfront:GetDistribution` and ELB `Describe*` (the latter has no
-resource-level scoping) for endpoint confirmation. The older `fdn-*-langfuse*`,
+resource-level scoping) for endpoint confirmation. `SecureInputSecrets` serves the backend-created write-only inputs (lane B): `CreateSecret` and
+`TagResource` on `secret:ck-secure-input/*` in the stack region and account, only when the request
+carries `ck-secure:managed-by=control-plane` and only the keys `ck-secure:kind`, `ck-secure:owner`,
+`ck-secure:managed-by`; `GetSecretValue` only on secrets that carry the managed-by tag. There is no
+put/update/delete/rotate/describe/list. The `ck-secure-input/` prefix and tag keys must stay in
+step with `secure/secrets.py`. Gateway ECS execution roles are not changed here: the llm-gateway
+module grants them the exact `master_key_secret_arn` it is given.
+
+The older `fdn-*-langfuse*`,
 `ck-gw-litellm-*-secrets-*` and `ecs:UpdateService` wildcard statements under
 `InfrastructureDeploymentPipeline` are unchanged; narrowing them to the exact ARNs is a
 follow-up once both gateways are bound.

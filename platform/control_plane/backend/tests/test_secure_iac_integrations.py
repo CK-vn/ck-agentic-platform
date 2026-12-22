@@ -99,3 +99,25 @@ def test_pre_existing_secret_grants_were_not_widened():
             if any(a.startswith("secretsmanager:") for a in s["Action"]):
                 found.add(s["Resource"]["Fn::Sub"])
     assert found == allowed
+
+
+SECRET_PREFIX_ARN = "arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:ck-secure-input/*"
+MANAGED_TAG = {"ck-secure:managed-by": "control-plane"}
+
+
+def test_backend_created_secret_namespace_has_minimum_tag_conditioned_grants():
+    """Lane B stores write-only inputs under `ck-secure-input/` and resolves them by ARN."""
+    pol = _policies()["SecureInputSecrets"]
+    assert "_condition" not in pol  # always present: it names a fixed namespace, not an optional ARN list
+    create, read = list(pol["PolicyDocument"]["Statement"])
+    assert sorted(create["Action"]) == ["secretsmanager:CreateSecret", "secretsmanager:TagResource"]
+    assert read["Action"] == ["secretsmanager:GetSecretValue"]
+    for s in (create, read):
+        assert s["Effect"] == "Allow" and s["Resource"] == {"Fn::Sub": SECRET_PREFIX_ARN}
+    assert create["Condition"] == {
+        "StringEquals": {"aws:RequestTag/ck-secure:managed-by": "control-plane"},
+        "ForAllValues:StringEquals": {"aws:TagKeys": ["ck-secure:kind", "ck-secure:managed-by", "ck-secure:owner"]},
+    }
+    assert read["Condition"] == {"StringEquals": {"aws:ResourceTag/ck-secure:managed-by": "control-plane"}}
+    actions = {a for s in (create, read) for a in s["Action"]}
+    assert not any(a.split(":")[1].startswith(("Put", "Update", "Delete", "Rotate", "Restore", "Replicate", "Cancel", "Describe", "List")) for a in actions)
