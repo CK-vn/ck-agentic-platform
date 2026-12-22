@@ -417,16 +417,17 @@ def _split_write_only(body: Dict[str, Any], template) -> "tuple[Dict[str, Any], 
     carrying it.
     """
     password_params = {
-        p.name for p in (template.metadata.parameters or [])
+        p.name for p in ((template.metadata.parameters or []) if template is not None else [])
         if str(getattr(p, "input_type", "") or "").lower() == "password"
     }
+    template_id = template.metadata.id if template is not None else ""
     safe = dict(body)
     secrets: Dict[str, Any] = {}
 
     params = dict(safe.get("parameters") or {})
     for name, value in list(params.items()):
         if value in (None, "") or (
-            name not in password_params and _is_secret_reference(template.metadata.id, name, value)
+            name not in password_params and _is_secret_reference(template_id, name, value)
         ):
             continue
         if name in password_params or _SECRET_NAME_RE.search(name) or _names_secret(value):
@@ -496,6 +497,9 @@ def _create_revision(payload: Dict[str, Any]) -> str:
         raise commands.RevisionMismatch("template no longer exists in the catalog")
     deps = template.metadata.dependencies or []
     dep_outputs = get_deploy_svc().resolve_dependencies(deps) if deps else {}
+    # Redacted like a request: a secret-valued output must not become a persisted,
+    # enumerable digest inside the revision.
+    dep_outputs = _split_write_only({"parameters": dep_outputs}, None)[0]["parameters"]
     return commands.revision_of({
         "payload": payload,
         "template": [template.metadata.id, getattr(template.metadata, "version", ""),
@@ -510,15 +514,22 @@ def _deployment_revision(payload: Dict[str, Any]) -> str:
 
     The record state (status, bundle, execution, history) PLUS the inputs the executor
     actually uses: the stored parameters and target fields it repackages and sends to
-    Step Functions, the CURRENT template file content it re-delivers (standard templates;
-    Foundry destroys build the SFN input from the record), and the state machine. A
-    template edited without a version bump therefore needs a new approval.
+    Step Functions (secret values redacted, see below), the CURRENT template file content
+    it re-delivers (standard templates; Foundry destroys build the SFN input from the
+    record), and the state machine. A template edited without a version bump therefore
+    needs a new approval.
     """
     deployment = get_deploy_svc().get_deployment(payload["deployment_id"])
     if not deployment:
         raise commands.RevisionMismatch("deployment no longer exists")
     is_foundry = bool(deployment.template_id and deployment.template_id.startswith("foundry-"))
     template = None if is_foundry else get_catalog().get_template(deployment.template_id)
+    # LEGACY RECORDS MAY HOLD RAW SECRETS in `parameters` (written before lane B's
+    # externalization). The revision is persisted on the intent, so secret values are
+    # redacted before hashing: the revision binds the non-secret inputs and WHICH secret
+    # fields exist, never a digest of a secret value. A secret rotated in place on the
+    # record therefore does not invalidate an approval; anything else does.
+    stored = _split_write_only({"parameters": deployment.parameters or {}}, template)[0]["parameters"]
     return commands.revision_of({
         "op": payload["op"],
         "deployment_id": deployment.deployment_id,
@@ -528,9 +539,9 @@ def _deployment_revision(payload: Dict[str, Any]) -> str:
         "s3_key": deployment.s3_key,
         "s3_bucket": deployment.s3_bucket,
         "history": len(deployment.status_history or []),
-        # Hashed, never stored: the revision is a digest.
+        # Hashed into the persisted revision, so secret VALUES are redacted above.
         "inputs": {
-            "parameters": deployment.parameters or {},
+            "parameters": stored,
             "iac_type": deployment.iac_type,
             "framework_id": deployment.framework_id,
             "aws_region": deployment.aws_region,
@@ -765,11 +776,12 @@ def _execute_create(lease: "commands.ExecutionLease") -> Dict[str, Any]:
         deployment = svc.create_deployment(req)
     except Exception as e:
         # Lane B's secure.secrets.SecretInputError (matched by name: that module is not on
-        # this branch yet). Contract: B raises it while validating/externalizing secret
-        # inputs BEFORE any bucket or secret is created, so it is a definitive, sanitized
-        # 400 and never an ambiguous execution.
+        # this branch yet). The caller gets a sanitized 400, never the message. It is NOT
+        # treated as definitive: until B confirms every secret input is validated before
+        # any bucket or Secrets Manager write, dispatch records the outcome `unknown`, so
+        # the intent is reconciled rather than re-run.
         if type(e).__name__ == "SecretInputError":
-            raise commands.DefinitiveFailure("Invalid secret input", status_code=400) from None
+            raise HTTPException(status_code=400, detail="Invalid secret input") from None
         raise
 
     # Set cross-account fields from request

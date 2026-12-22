@@ -602,7 +602,7 @@ def test_changed_stored_inputs_invalidate_redeploy_and_destroy(env, op):
     _no_side_effects(env)
 
 
-def test_secret_input_error_is_a_definitive_sanitized_400(env, monkeypatch):
+def test_secret_input_error_is_a_sanitized_400_recorded_unknown(env, monkeypatch):
     class SecretInputError(ValueError):
         pass
 
@@ -616,7 +616,8 @@ def test_secret_input_error_is_a_definitive_sanitized_400(env, monkeypatch):
         _deploy(key="idem-secret-err")
     assert ei.value.status_code == 400 and "sk-raw" not in str(ei.value.detail)
     (row,) = env.gate.table.rows.values()
-    assert row["execution_state"] == "failed"
+    # Not definitive until lane B confirms validate-before-write: reconcile, never re-run.
+    assert row["execution_state"] == "unknown"
     assert "sk-raw" not in str(row)
     _no_side_effects(env)
 
@@ -637,3 +638,18 @@ def test_foundation_stack_admin_password_is_never_persisted(env, monkeypatch, au
         assert env.s3.deliver_template.call_args.kwargs["parameters"]["langfuse_admin_password"] == raw
     else:
         _no_side_effects(env)
+
+
+def test_legacy_record_secrets_never_reach_the_persisted_revision(env):
+    """A pre-externalization record holding a raw secret: the revision must not be a
+    digest of it, and changing only that value must not change the revision."""
+    d = _existing(env)
+    d.parameters = {"master_key": "sk-legacy-raw-1", "instance_size": "small"}
+    rev1 = deployments._deployment_revision({"op": "destroy", "deployment_id": d.deployment_id})
+    d.parameters = {"master_key": "sk-legacy-raw-2", "instance_size": "small"}
+    rev2 = deployments._deployment_revision({"op": "destroy", "deployment_id": d.deployment_id})
+    assert rev1 == rev2
+    d.parameters = {"master_key": "sk-legacy-raw-2", "instance_size": "large"}
+    assert deployments._deployment_revision({"op": "destroy", "deployment_id": d.deployment_id}) != rev2
+    import hashlib, json
+    assert hashlib.sha256(b"sk-legacy-raw-1").hexdigest() not in json.dumps(env.gate.table.rows)
