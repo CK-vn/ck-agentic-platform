@@ -495,6 +495,8 @@ def _approval_item(model_id: str, status: str = "approved") -> Dict[str, Any]:
         "resource_id": model_id,
         "status": status,
         "created_at": "2026-10-01T00:00:00+00:00",
+        # A real queue row always names its requester; a row without one now fails closed.
+        "requested_by": "requester@example.com",
     }
 
 

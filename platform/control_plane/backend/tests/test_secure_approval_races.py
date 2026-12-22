@@ -368,3 +368,86 @@ def test_gate_and_secret_owner_agree_on_the_requester():
 
     for raw in ("  Alice@Example.COM ", SUB_A, "dev-auth"):
         assert commands.normalize_principal(raw) == canonical_principal(raw)
+
+
+# ─── legacy rows from before canonical identities fail closed ─────────────────────────
+
+SUB_MIXED = "AbC-subject-0001"
+
+
+def _legacy_row(gate, rid, requested_by, **over):
+    now = datetime.now(timezone.utc)
+    row = {
+        "request_id": rid, "resource_kind": "application", "resource_id": "agent-x", "action": "deploy",
+        "status": "pending", "decisions": [], "requested_by": requested_by, "required_role": "ADMIN",
+        "quorum": 1, "expires_at": (now + timedelta(hours=1)).isoformat(), "version": 1,
+        "command_action": "application:deploy", "command_revision": "rev-1", "idempotency_key": "idem-legacy-0001",
+        "execution_state": "none", "policy_fingerprint": "x",
+    }
+    row.update(over)
+    gate.table.rows[rid] = row
+    return row
+
+
+def test_new_intents_carry_the_identity_marker(gate):
+    intent = _prepare()
+    assert intent.row["identity_semantics_version"] == commands.IDENTITY_SEMANTICS_VERSION
+
+
+def test_legacy_lowercased_subject_cannot_self_approve_execute_or_replay(gate):
+    # Stored under the OLD rule: the opaque subject was lowercased.
+    _legacy_row(gate, "legacy-sub", SUB_MIXED.lower())
+    requester = Actor(SUB_MIXED, Role.ADMIN)  # the same person, verified, case-preserved
+    with pytest.raises(commands.RequiresNewApproval):
+        commands.cast_vote(requester, "legacy-sub", "approve")
+    with pytest.raises(commands.RequiresNewApproval):
+        commands.cast_vote(A1, "legacy-sub", "approve")  # nobody can vote it through
+    with pytest.raises(commands.RequiresNewApproval):
+        commands.cancel_command(Actor(SUB_MIXED, Role.OPERATOR), "legacy-sub")
+    gate.table.rows["legacy-sub"]["status"] = "approved"
+    with pytest.raises(commands.RequiresNewApproval):
+        commands.claim_execution("legacy-sub", "rev-1")
+    assert gate.table.rows["legacy-sub"]["execution_state"] == "none"
+    # replay: same principal/key/command maps to the legacy id only under the old
+    # spelling; force that collision and the replay refuses.
+    rid = commands.intent_id_for(SUB_MIXED, "application:deploy", "agent-x", "idem-legacy-0002")
+    _legacy_row(gate, rid, SUB_MIXED.lower(), idempotency_key="idem-legacy-0002")
+    with pytest.raises(commands.RequiresNewApproval):
+        commands.prepare_command(Actor(SUB_MIXED, Role.OPERATOR), "application:deploy", "agent-x", "rev-1",
+                                 "idem-legacy-0002")
+    # an ADMIN can still cancel it (no identity comparison needed)
+    gate.table.rows["legacy-sub"]["status"] = "pending"
+    assert commands.cancel_command(A1, "legacy-sub").status == "cancelled"
+
+
+def test_legacy_row_with_an_opaque_recorded_voter_fails_closed(gate):
+    _legacy_row(gate, "legacy-voter", "alice@example.com", quorum=2, approvers=["abc-sub"],
+                decisions=[{"by": "abc-sub", "outcome": "approved", "provenance": "recorded"}])
+    with pytest.raises(commands.RequiresNewApproval):
+        commands.cast_vote(Actor("ABC-sub", Role.ADMIN), "legacy-voter", "approve")
+
+
+def test_legacy_email_rows_and_registry_rows_still_work(gate):
+    _legacy_row(gate, "legacy-mail", "Alice@Example.com")
+    with pytest.raises(commands.SelfApproval):
+        commands.cast_vote(Actor("alice@example.com", Role.ADMIN), "legacy-mail", "approve")
+    assert commands.cast_vote(A1, "legacy-mail", "approve").status == "approved"
+    # enqueue_approval-style registry row (no marker, email requester)
+    _legacy_row(gate, "legacy-reg", "carol@example.com", resource_kind="registry_record:mcp",
+                command_action=None, version=None)
+    assert commands.cast_vote(A1, "legacy-reg", "approve").status == "approved"
+    # ... but one with no verified requester ("unknown") cannot be judged: fail closed
+    _legacy_row(gate, "legacy-unknown", "unknown", resource_kind="registry_record:mcp", command_action=None)
+    with pytest.raises(commands.RequiresNewApproval):
+        commands.cast_vote(A1, "legacy-unknown", "approve")
+
+
+def test_new_case_distinct_subjects_remain_valid(gate):
+    i1 = commands.prepare_command(Actor(SUB_MIXED, Role.OPERATOR), "application:deploy", "agent-x", "rev-1", "idem-new-0001")
+    # a case-variant subject on a NEW (marked) row is a different, valid voter ...
+    state = commands.cast_vote(Actor(SUB_MIXED.lower(), Role.ADMIN), i1.intent_id, "approve")
+    assert state.approvals == (SUB_MIXED.lower(),)  # counted (quorum=2 here)
+    # ... and the exact subject is still recognised as the requester
+    i2 = commands.prepare_command(Actor(SUB_MIXED, Role.OPERATOR), "application:deploy", "agent-x", "rev-1", "idem-new-0002")
+    with pytest.raises(commands.SelfApproval):
+        commands.cast_vote(Actor(SUB_MIXED, Role.ADMIN), i2.intent_id, "approve")
