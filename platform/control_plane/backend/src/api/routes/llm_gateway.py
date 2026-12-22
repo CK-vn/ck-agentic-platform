@@ -1340,6 +1340,7 @@ from typing import Callable  # noqa: E402
 from fastapi import Header  # noqa: E402
 from fastapi.responses import JSONResponse  # noqa: E402
 
+from secure import audit  # noqa: E402
 from secure import commands  # noqa: E402
 from secure import gateway as gw  # noqa: E402
 from secure.access import same_principal  # noqa: E402
@@ -1568,7 +1569,9 @@ def _run(intent: "commands.CommandIntent", transient: Optional[Dict[str, Any]] =
         except commands.CommandError as e:
             raise _gate(e)
         except commands.DefinitiveFailure as e:
-            raise HTTPException(status_code=e.status_code, detail=str(e))
+            raise HTTPException(status_code=e.status_code, detail={
+                "code": e.result.get("code") or str(e)[:80], "message": str(e), "approval_request_id": intent.intent_id,
+                "audit": e.result.get("audit"), "written": False})
         except HTTPException:
             raise
         except Exception:
@@ -1605,6 +1608,69 @@ def _key_revision(payload: Dict[str, Any]) -> str:
     if info is None:
         raise commands.RevisionMismatch("the key no longer exists")
     return commands.revision_of({"binding_version": b.binding_version, "key_id": payload["key_id"], "key": _key_fingerprint(info)})
+
+
+# --------------------------------------------------------------------------- strict audit
+#
+# Every key command is durably audited (secure.audit.append_strict): REQUESTED after the
+# intent is stored (unauditable -> intent withdrawn, 503, nothing issued), STARTED before
+# the first LiteLLM call (unauditable -> definite failure, nothing written), then
+# SUCCEEDED / FAILED / UNKNOWN. A final event that cannot be made durable cannot undo the
+# gateway write, so it is reported as `audit: incomplete`, never by repeating the command.
+# Context carries ids and reason codes only: never a key, endpoint, ARN or vendor text.
+
+KEY_AUDIT_SOURCE = "ck-llm-gateway"
+KEY_REQUESTED = "secure.gateway.key.requested"
+KEY_STARTED = "secure.gateway.key.started"
+KEY_SUCCEEDED = "secure.gateway.key.succeeded"
+KEY_FAILED = "secure.gateway.key.failed"
+KEY_UNKNOWN = "secure.gateway.key.unknown"
+
+
+def _key_audit(event: str, *, actor: str, intent_id: str, action: str, target: str, details: Dict[str, Any]) -> None:
+    import json
+
+    from models.govern_audit import AuditCategory, AuditEventCreate, AuditSeverity
+
+    context = {"source": KEY_AUDIT_SOURCE, "intent_id": intent_id, "command": action, "target": target,
+               "is_test": False, **details}
+    audit.append_strict(AuditEventCreate(
+        category=AuditCategory.CONFIG, severity=AuditSeverity.MEDIUM, actor=(actor or "unknown")[:240],
+        summary=f"{event} {action}"[:500], action=event, evidence=intent_id[:500],
+        decision_context=json.dumps(context, sort_keys=True, default=str)[:4000],
+    ), created_by=actor or "unknown")
+
+
+def _final(event: str, lease: "commands.ExecutionLease", details: Dict[str, Any]) -> str:
+    try:
+        _key_audit(event, actor=lease.requested_by, intent_id=lease.intent_id, action=lease.action,
+                   target=lease.target, details=details)
+        return "recorded"
+    except audit.AuditUnavailable:
+        logger.error("final key audit %s for %s was not durable", event, lease.intent_id)
+        return "incomplete"
+
+
+def _audited(execute: Callable[["commands.ExecutionLease"], Dict[str, Any]]):
+    def run(lease: "commands.ExecutionLease") -> Dict[str, Any]:
+        try:
+            _key_audit(KEY_STARTED, actor=lease.requested_by, intent_id=lease.intent_id, action=lease.action,
+                       target=lease.target, details={"revision": lease.revision, "lease_id": lease.lease_id})
+        except audit.AuditUnavailable as exc:
+            raise commands.DefinitiveFailure("audit_unavailable", {"code": "audit_unavailable", "reason": exc.code}, 503) from None
+        try:
+            result = execute(lease)
+        except commands.DefinitiveFailure as exc:
+            exc.result["audit"] = _final(KEY_FAILED, lease, {"outcome": "no_write", "code": str(exc)[:80]})
+            raise
+        except BaseException as exc:
+            _final(KEY_UNKNOWN, lease, {"outcome": "unknown", "code": type(exc).__name__})
+            raise
+        safe = {k: v for k, v in result.items() if k in ("status", "key_id", "old_key_id", "old_key_revoked")}
+        result["audit"] = _final(KEY_SUCCEEDED, lease, {"outcome": "succeeded", **safe})
+        return result
+
+    return run
 
 
 def _definitive(exc: VendorFailure) -> bool:
@@ -1682,9 +1748,25 @@ def _execute_rotate(lease: "commands.ExecutionLease") -> Dict[str, Any]:
 # Only the canonical module registers: a harness that exec's a private copy of this file
 # (tests/test_llm_gateway_master_key.py) must not re-point the process-wide executors.
 if __name__ == "api.routes.llm_gateway":
-    commands.register_executor(KEY_CREATE_ACTION, _execute_create, _create_revision)
-    commands.register_executor(KEY_REVOKE_ACTION, _execute_revoke, _key_revision)
-    commands.register_executor(KEY_ROTATE_ACTION, _execute_rotate, _key_revision)
+    commands.register_executor(KEY_CREATE_ACTION, _audited(_execute_create), _create_revision)
+    commands.register_executor(KEY_REVOKE_ACTION, _audited(_execute_revoke), _key_revision)
+    commands.register_executor(KEY_ROTATE_ACTION, _audited(_execute_rotate), _key_revision)
+
+
+def _audit_requested(actor: "commands.Actor", intent: "commands.CommandIntent", details: Dict[str, Any]) -> None:
+    """REQUESTED, durably, for a newly stored intent. Unauditable -> withdraw it, 503."""
+    if not intent.created:
+        return
+    try:
+        _key_audit(KEY_REQUESTED, actor=commands.normalize_principal(actor.principal), intent_id=intent.intent_id,
+                   action=intent.action, target=intent.target, details={"status": intent.status, **details})
+    except audit.AuditUnavailable as exc:
+        try:
+            commands.cancel_command(actor, intent.intent_id, comment="audit unavailable")
+        except commands.CommandError:
+            logger.error("could not withdraw key intent %s after an audit failure", intent.intent_id)
+        raise HTTPException(status_code=503, detail={"code": "audit_unavailable", "reason": exc.code,
+                                                     "message": "The request could not be audited. No key was issued or changed."}) from None
 
 
 def _actor(request: Request, role: Role) -> "commands.Actor":
@@ -1723,6 +1805,7 @@ def create_binding_key(
         )
     except commands.CommandError as e:
         raise _gate(e)
+    _audit_requested(actor, intent, {"integration_id": binding.id})
     return _run(intent, transient={KEY_RECIPIENT: True})
 
 
@@ -1758,6 +1841,7 @@ def _key_command(integration_id: str, key_id: str, request: Request, role: Role,
         )
     except commands.CommandError as e:
         raise _gate(e)
+    _audit_requested(actor, intent, {"integration_id": binding.id, "key_id": key_id})
     return _run(intent, transient={KEY_RECIPIENT: True} if action == KEY_ROTATE_ACTION else None)
 
 

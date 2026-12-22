@@ -105,6 +105,28 @@ def _json(obj) -> HttpResponse:
     return HttpResponse(status=200, body=json.dumps(obj).encode())
 
 
+class FakeAudit:
+    """GovernAuditService stand-in: `fail_on` events are buffered (not durable)."""
+
+    def __init__(self):
+        self.events, self.fail_on, self._buffered = [], set(), set()
+
+    def append(self, req, created_by=None):
+        from models.govern_audit import AuditEvent
+
+        ev = AuditEvent(**req.model_dump(), created_by=created_by)
+        self.events.append(ev)
+        if req.action.rsplit(".", 1)[-1] in self.fail_on:
+            self._buffered.add(ev.id)
+        return ev
+
+    def was_buffered(self, event_id):
+        return event_id in self._buffered
+
+    def kinds(self):
+        return [e.action.rsplit(".", 1)[-1] for e in self.events if e.id not in self._buffered]
+
+
 class FakeSSM:
     def __init__(self, config: Optional[dict] = None, error: Optional[str] = None, version: int = 7):
         self.config, self.error, self.version, self.names = config, error, version, []
@@ -163,8 +185,12 @@ def env(monkeypatch):
     monkeypatch.setattr(routes, "_runtime", lambda: rt)
     monkeypatch.setattr(routes, "_registry", lambda: registry)
     gate = install_gate(monkeypatch, [AUTO])
+    from secure import audit
+
+    fake_audit = FakeAudit()
+    monkeypatch.setattr(audit, "service_provider", lambda: fake_audit)
     return SimpleNamespace(a=a, b=b, store=store, lite=fakes[a.id], lite_b=fakes[b.id], gate=gate, ssm=ssm,
-                           bedrock=bedrock, resolvers=resolvers)
+                           bedrock=bedrock, resolvers=resolvers, audit=fake_audit)
 
 
 def _spec(**over):
@@ -341,7 +367,7 @@ def test_only_the_owner_or_an_admin_can_revoke(env):
 
 def test_revoke_is_confirmed_by_read_back(env):
     h = env.lite.add(1)
-    assert _revoke(env, h) == {"status": "revoked", "key_id": h}
+    assert _revoke(env, h) == {"status": "revoked", "key_id": h, "audit": "recorded"}
     assert env.lite.paths()[-2:] == ["/key/delete", "/key/info"]
     with pytest.raises(HTTPException) as e:  # a revoked key is gone, not "active"
         _revoke(env, h, idem="idem-revoke-0002")
@@ -454,3 +480,59 @@ def test_listing_legacy_instances_never_writes(monkeypatch):
     monkeypatch.setattr(routes, "_gateway_fetch", lambda *a, **k: SimpleNamespace(status=200))
     assert routes._list_instances_internal() == []
     assert puts == []
+
+
+# --------------------------------------------------------------------------- strict audit
+
+
+def test_every_key_command_is_durably_audited_without_the_key(env):
+    out = _create(env)
+    assert env.audit.kinds() == ["requested", "started", "succeeded"] and out["audit"] == "recorded"
+    trail = json.dumps([e.model_dump() for e in env.audit.events], default=str)
+    assert PLAIN not in trail and MASTER not in trail and env.a.gateway_endpoint not in trail
+    assert all(json.loads(e.decision_context)["source"] == "ck-llm-gateway" for e in env.audit.events)
+
+
+def test_an_unauditable_request_is_withdrawn_and_issues_nothing(env):
+    env.audit.fail_on = {"requested"}
+    with pytest.raises(HTTPException) as e:
+        _create(env)
+    assert e.value.status_code == 503 and e.value.detail["code"] == "audit_unavailable"
+    assert "/key/generate" not in env.lite.paths()
+    (row,) = env.gate.table.rows.values()
+    # An auto-approved intent cannot be cancelled; it stays unexecuted, and any later run
+    # still needs a durable STARTED event first.
+    assert row["execution_state"] == "none"
+
+
+def test_an_unauditable_pending_request_is_withdrawn(env):
+    env.gate.policies.policies = [policy(policy_id="p-keys", resource_kind="llm_gateway_key", action_pattern="*")]
+    env.audit.fail_on = {"requested"}
+    with pytest.raises(HTTPException):
+        _create(env)
+    (row,) = env.gate.table.rows.values()
+    assert row["status"] == "cancelled"
+
+
+def test_an_unauditable_start_writes_nothing_to_the_gateway(env):
+    h = env.lite.add(1)
+    env.audit.fail_on = {"started"}
+    with pytest.raises(HTTPException) as e:
+        _revoke(env, h)
+    assert e.value.status_code == 503 and e.value.detail["written"] is False
+    assert "/key/delete" not in env.lite.paths() and h in env.lite.keys
+
+
+def test_a_final_audit_failure_reports_incomplete_and_never_repeats(env):
+    h = env.lite.add(1)
+    env.audit.fail_on = {"succeeded"}
+    out = _revoke(env, h)
+    assert out["status"] == "revoked" and out["audit"] == "incomplete"
+    assert env.lite.paths().count("/key/delete") == 1
+
+
+def test_an_ambiguous_outcome_is_audited_unknown(env):
+    env.lite.fail["/key/generate"] = 502
+    with pytest.raises(HTTPException):
+        _create(env)
+    assert env.audit.kinds() == ["requested", "started", "unknown"]
