@@ -29,6 +29,7 @@ from pydantic import BaseModel, Field
 
 from core.config import settings
 from core.rbac import Role, audit_actor, require_role
+from secure.commands import verified_principal_from_request
 from services import agent_registry_client as reg
 from services import approval_policy_engine as policy
 
@@ -253,6 +254,8 @@ def register_server(
             record=record,
             kind="mcp",
             requested_by=audit_actor(request, x_user_email),
+            # Marks the stored requester trusted ONLY when a verified token says who it is.
+            verified_principal=verified_principal_from_request(request),
             justification=f"Register MCP server '{req.name.strip()}' at {req.url.strip()}",
             verdict=verdict,
         )

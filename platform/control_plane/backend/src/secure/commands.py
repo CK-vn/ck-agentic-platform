@@ -530,6 +530,25 @@ def public_row(row: Dict[str, Any]) -> Dict[str, Any]:
     return out
 
 
+def verified_principal_from_request(request: Any) -> Optional[str]:
+    """The caller's identity ONLY when a verified token establishes it, else None.
+
+    For writers that must decide whether to mark a stored identity trusted (e.g.
+    `agent_registry_client.enqueue_approval(verified_principal=...)`). Delegates to lane
+    B's `secure.access.principal_from_request`: a valid JWT with a `sub` yields its
+    canonical principal (email if present, else the case-preserved subject). The
+    dev-auth bypass, the x-user-email header, "unknown" and any failure yield None, so
+    a header or an email-shaped string can never be marked trusted.
+    """
+    from secure.access import principal_from_request
+
+    try:
+        actor = principal_from_request(request)
+    except Exception:  # noqa: BLE001 - no verified identity is an answer, not an error
+        return None
+    return actor.principal if actor.verified else None
+
+
 def actor_from_request(request: Any, role: Any) -> Actor:
     """Plain Actor from the VERIFIED token (core.rbac.authenticated_principal).
 

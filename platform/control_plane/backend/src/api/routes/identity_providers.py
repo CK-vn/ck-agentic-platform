@@ -23,6 +23,7 @@ from core import aws_clients
 from core import safe_fetch
 from core.config import settings
 from core.rbac import Role, audit_actor, require_role
+from secure.commands import verified_principal_from_request
 from core.safe_fetch import SafeFetchError
 from secure.access import principal_from_request
 from secure.secrets import SecretInputError, SecretStoreError, store_secret_input
@@ -497,6 +498,8 @@ def register_provider(
             },
             kind="identity",
             requested_by=audit_actor(request, x_user_email),
+            # Marks the stored requester trusted ONLY when a verified token says who it is.
+            verified_principal=verified_principal_from_request(request),
             justification=f"Register IdP '{req.name.strip()}' ({req.provider_type}) — discovery {req.discovery_url.strip()}",
             verdict=verdict,
         )
