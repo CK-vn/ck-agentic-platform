@@ -32,9 +32,18 @@ locals {
         host = aws_elasticache_replication_group.redis.primary_endpoint_address
         port = 6379
       }
-      request_timeout  = 600
-      success_callback = compact([local.attach_lf ? "langfuse" : ""])
-      failure_callback = compact([local.attach_lf ? "langfuse" : ""])
+      request_timeout = 600
+      # Langfuse v4 over OTel only. `callbacks` covers success and failure, so the legacy
+      # `langfuse` success/failure callbacks are NOT set as well (that would trace every
+      # request twice). Pinned v1.106.6 reads LANGFUSE_HOST + LANGFUSE_PUBLIC_KEY/SECRET_KEY.
+      callbacks = compact([local.attach_lf ? "langfuse_otel" : ""])
+      # Metadata-only telemetry, on every gateway whether or not Langfuse is attached:
+      # the OTel exporter then captures no message content, and v1.106.6 strips the
+      # client's `litellm-disable-message-redaction` header and body opt-outs.
+      turn_off_message_logging = true
+      # A client header (`x-litellm-disable-callbacks`) or key metadata must not switch
+      # the mandatory callbacks off.
+      allow_dynamic_callback_disabling = false
       }, local.attach_gr ? {
       guardrails = [
         {
