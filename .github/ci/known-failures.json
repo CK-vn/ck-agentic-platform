@@ -28,15 +28,5 @@
     "owner": "Govern backend",
     "since": "2026-12-23",
     "expires": "2027-01-22"
-  },
-  {
-    "suite": "backend",
-    "test": "tests.test_govern_path_jail_matcher::test_the_real_enforcer_agrees_on_the_payloads_that_used_to_diverge",
-    "message_contains": "PermissionError: [Errno 13] Permission denied: '/root/.bashrc'",
-    "reason": "Fails for any non-root Linux user, with source identical to main at 5490ddd (first seen in CI run 51133483940). PathJail.is_allowed promises not to raise, but path.is_symlink() in _resolve_safely leaks PermissionError for a path it may not read. The path is still not allowed. Hidden as root, which the deployed image uses, and on macOS.",
-    "fix": "Make PathJail._resolve_safely turn OSError from is_symlink() into a PathJailViolation.",
-    "owner": "Govern backend",
-    "since": "2026-12-23",
-    "expires": "2027-01-22"
   }
 ]
