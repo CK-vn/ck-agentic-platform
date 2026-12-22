@@ -23,6 +23,41 @@ from fastapi import HTTPException, Request
 from core.rbac import Role, _decode_jwt, _extract_role, _is_dev_auth_allowed
 
 
+_DEV_MARKER = " (dev-auth, unverified)"
+
+
+def canonical_principal(value: Optional[str]) -> Optional[str]:
+    """One spelling per identity, for owner tags, requester fields and comparisons.
+
+    * Surrounding whitespace is trimmed.
+    * An email (contains "@", no inner whitespace) is lowercased, matching the existing
+      convention (`core.rbac` lowercases x-user-email; approval requesters are stored
+      lowercased).
+    * Anything else is an opaque subject ID (Cognito `sub`, "dev-auth") and is returned
+      unchanged: subjects are case-sensitive and must stay distinct.
+    * The dev-auth "(dev-auth, unverified)" marker is preserved; only its email part is
+      canonicalized.
+    * Empty -> None.
+    """
+    if value is None:
+        return None
+    v = str(value).strip()
+    if not v:
+        return None
+    marker = ""
+    if v.endswith(_DEV_MARKER):
+        v, marker = v[: -len(_DEV_MARKER)].strip(), _DEV_MARKER
+    if "@" in v and not any(c.isspace() for c in v):
+        v = v.lower()
+    return v + marker
+
+
+def same_principal(a: Optional[str], b: Optional[str]) -> bool:
+    """True when both canonicalize to the same non-empty identity."""
+    ca, cb = canonical_principal(a), canonical_principal(b)
+    return ca is not None and ca == cb
+
+
 @dataclass(frozen=True)
 class AuthorizedActor:
     """Who is acting, at which role, and whether a verified token says so."""
@@ -33,6 +68,11 @@ class AuthorizedActor:
     verified: bool
     action: Optional[str] = None
     integration_id: Optional[str] = None
+
+    @property
+    def principal(self) -> str:
+        """Canonical identity to record and compare: email if known, else the subject."""
+        return canonical_principal(self.email) or self.sub
 
 
 #: Minimum role per Secure action. Absent = denied.
@@ -67,12 +107,12 @@ def principal_from_request(request: Request) -> AuthorizedActor:
     sub = claims.get("sub")
     if sub:
         email = claims.get("email")
-        return AuthorizedActor(sub=str(sub), email=str(email) if email else None, role=role, verified=True)
+        return AuthorizedActor(sub=str(sub), email=canonical_principal(email), role=role, verified=True)
     if _is_dev_auth_allowed():
         header = request.headers.get("x-user-email")
         return AuthorizedActor(
             sub="dev-auth",
-            email=f"{header} (dev-auth, unverified)" if header else None,
+            email=canonical_principal(f"{header}{_DEV_MARKER}") if header else None,
             role=role,
             verified=False,
         )

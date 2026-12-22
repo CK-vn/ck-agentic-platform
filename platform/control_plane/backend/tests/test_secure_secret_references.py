@@ -503,3 +503,59 @@ def test_migration_apply_uses_only_the_injected_writers():
     assert stored == [("deployment/llm-gateway/master_key", "master_key"), ("identity/client_secret", "client_secret")]
     assert dep_updates == [({"pk": "DEPLOY#1", "sk": "META"}, "master_key", _arn())]
     assert idp_updates == [({"provider_id": "p1"}, _arn())]
+
+
+# --- canonical principal -------------------------------------------------------
+
+def test_canonical_principal_normalizes_email_and_preserves_opaque_subjects():
+    from secure.access import canonical_principal, same_principal
+
+    assert canonical_principal("  Op@Example.COM ") == "op@example.com"
+    assert canonical_principal("Op@Example.com (dev-auth, unverified)") == "op@example.com (dev-auth, unverified)"
+    assert canonical_principal("8f1c-AbC-Sub") == "8f1c-AbC-Sub"
+    assert canonical_principal("   ") is None and canonical_principal(None) is None
+    assert not same_principal("Sub-ABC", "sub-abc")
+    assert not same_principal(None, None)
+
+
+def test_mixed_case_email_owner_reuses_its_reference(aws):
+    sm, _, _ = aws
+    ref = _own_ref(sm, owner="Op@Example.com")
+    assert sm.tags[ref][1] == {"Key": "ck-secure:owner", "Value": "op@example.com"}  # written canonical
+    externalize_secret_parameters("llm-gateway", {"master_key_secret_arn": ref}, owner=" op@EXAMPLE.com ")
+
+
+def test_legacy_mixed_case_owner_tag_still_matches_without_a_tag_write(aws):
+    sm, _, _ = aws
+    ref = _own_ref(sm, owner="op@example.com")
+    sm.tags[ref] = [t if t["Key"] != "ck-secure:owner" else {**t, "Value": "Op@Example.COM"} for t in sm.tags[ref]]
+    externalize_secret_parameters("llm-gateway", {"master_key_secret_arn": ref}, owner="op@example.com")
+    assert sm.created == []
+
+
+def test_foreign_email_owner_is_denied(aws):
+    sm, _, _ = aws
+    ref = _own_ref(sm, owner="Other@Example.com")
+    with pytest.raises(SecretInputError, match="scoped"):
+        externalize_secret_parameters("llm-gateway", {"master_key_secret_arn": ref}, owner="op@example.com")
+
+
+def test_opaque_subjects_differing_only_by_case_stay_distinct(aws):
+    sm, _, _ = aws
+    ref = _own_ref(sm, owner="sub-AbC123")
+    externalize_secret_parameters("llm-gateway", {"master_key_secret_arn": ref}, owner="sub-AbC123")
+    with pytest.raises(SecretInputError, match="scoped"):
+        externalize_secret_parameters("llm-gateway", {"master_key_secret_arn": ref}, owner="sub-abc123")
+
+
+def test_store_secret_input_tags_the_canonical_actor(aws):
+    from core.rbac import Role
+    from secure.access import AuthorizedActor
+
+    sm, _, _ = aws
+    actor = AuthorizedActor(sub="Sub-1", email="Admin@Example.com", role=Role.ADMIN, verified=True)
+    assert actor.principal == "admin@example.com"
+    sec.store_secret_input(actor, "identity/client_secret", RAW, client=sm)
+    assert {"Key": "ck-secure:owner", "Value": "admin@example.com"} in sm.created[0]["Tags"]
+    no_email = AuthorizedActor(sub="Sub-1", email=None, role=Role.ADMIN, verified=True)
+    assert no_email.principal == "Sub-1"
