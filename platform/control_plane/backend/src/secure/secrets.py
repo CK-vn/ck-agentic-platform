@@ -113,7 +113,21 @@ def _sm(client: Any, region: Optional[str]) -> Any:
 
 
 def _owner_tag(owner: str) -> str:
-    return (owner or "unknown")[:256]
+    """Owner tag value as WRITTEN: the canonical principal (see secure.access)."""
+    from secure.access import canonical_principal
+
+    return (canonical_principal(owner) or "unknown")[:256]
+
+
+def _owner_matches(tag_value: Optional[str], owner: str) -> bool:
+    """Owner COMPARISON. Both sides are canonicalized, so a legacy tag written with a
+    mixed-case email still matches its owner without rewriting the tag; distinct opaque
+    subjects (case-sensitive) never collapse."""
+    from secure.access import canonical_principal
+
+    if not tag_value:
+        return False
+    return canonical_principal(tag_value)[:256] == _owner_tag(owner)
 
 
 def _partition_for(region: Optional[str]) -> str:
@@ -165,7 +179,7 @@ def verify_reference_scope(
         desc.get("ARN") != arn
         or tags.get("ck-secure:managed-by") != "control-plane"
         or tags.get("ck-secure:kind") != kind
-        or tags.get("ck-secure:owner") != _owner_tag(owner)
+        or not _owner_matches(tags.get("ck-secure:owner"), owner)
     ):
         raise SecretInputError("secret reference is not scoped to this actor and input")
     return arn
@@ -216,7 +230,7 @@ def store_secret_input(
 
     action = "identity.secret.store" if kind.startswith("identity") else "deployment.secret_input.store"
     actor = authorize_secure_command(principal, action)
-    return _create_secret(kind, value, owner=actor.email or actor.sub, json_field=json_field, region=region, client=client)
+    return _create_secret(kind, value, owner=actor.principal, json_field=json_field, region=region, client=client)
 
 
 def resolve_secret_reference(ref: SecretReference, *, region: Optional[str] = None, client: Any = None) -> str:
