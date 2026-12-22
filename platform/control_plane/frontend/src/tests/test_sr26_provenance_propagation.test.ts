@@ -595,8 +595,10 @@ describe('the refuted "SR 26-2 is silent on AI" claim cannot come back', () => {
     'components/govern/mockData.ts',
     'components/govern/operations/FrameworkReportsModule.tsx',
     'components/govern/ragEvalData.ts',
-    'components/guardrails/GuardrailComplianceReports.tsx',
   ];
+  // 'components/guardrails/GuardrailComplianceReports.tsx' dropped out deliberately: that panel
+  // was reduced to a not_configured notice (no report templates), so it no longer carries the
+  // SR 26-2 wording at all, correct or otherwise.
 
   it('the corrections are on record across the files that carried the claim', () => {
     const recorded = SILENCE_CLAIMS.filter(
@@ -613,7 +615,7 @@ describe('the refuted "SR 26-2 is silent on AI" claim cannot come back', () => {
     ).toEqual(RECORDED_IN);
     // Line floor as well as the file set: two corrections in one file and none in another
     // would otherwise be invisible.
-    expect(recorded.length).toBeGreaterThanOrEqual(13);
+    expect(recorded.length).toBeGreaterThanOrEqual(12);
   });
 
   // ACCOUNTING, so no phrase line is covered by nothing. Every hit in the tree must be in

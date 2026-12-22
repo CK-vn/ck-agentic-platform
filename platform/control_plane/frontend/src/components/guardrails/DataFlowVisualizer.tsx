@@ -1,4 +1,3 @@
-import { useEffect, useState } from 'react';
 import type { ContentFilterConfig, PiiEntityConfig, DeniedTopic, WordFilterConfig, ContextualGroundingConfig } from '../../types';
 
 interface Props {
@@ -18,9 +17,6 @@ interface Stage {
 }
 
 export default function DataFlowVisualizer({ contentFilters, piiEntities, deniedTopics, wordFilter, contextualGrounding }: Props) {
-  const [particlePos, setParticlePos] = useState(0);
-  const [animating, setAnimating] = useState(true);
-
   const stages: Stage[] = [
     {
       id: 'content',
@@ -62,14 +58,6 @@ export default function DataFlowVisualizer({ contentFilters, piiEntities, denied
   const activeStages = stages.filter((s) => s.active);
   const totalStages = activeStages.length;
 
-  useEffect(() => {
-    if (!animating || totalStages === 0) return;
-    const interval = setInterval(() => {
-      setParticlePos((prev) => (prev + 1) % ((totalStages + 2) * 10));
-    }, 80);
-    return () => clearInterval(interval);
-  }, [animating, totalStages]);
-
   if (totalStages === 0) {
     return (
       <div className="p-6 bg-slate-50 rounded-xl border border-slate-200 text-center">
@@ -81,21 +69,15 @@ export default function DataFlowVisualizer({ contentFilters, piiEntities, denied
     );
   }
 
-  // Calculate which stage the particle is at
-  const segmentSize = 10; // frames per segment
-  const particleSegment = Math.floor(particlePos / segmentSize);
-  const segmentProgress = (particlePos % segmentSize) / segmentSize;
+  // Static illustration of the configured stages. No traffic is measured or animated here:
+  // the old timer-driven particle ended in a green check that implied a request had passed.
+  const particleSegment: number = -1;
+  const segmentProgress = 0;
 
   return (
     <div className="p-5 bg-gradient-to-r from-slate-50 to-blue-50/30 rounded-xl border border-slate-200">
       <div className="flex items-center justify-between mb-3">
-        <p className="text-xs font-semibold text-slate-500 uppercase tracking-wider">Data Flow Preview</p>
-        <button
-          onClick={() => setAnimating(!animating)}
-          className="text-xs text-slate-400 hover:text-slate-600 transition-colors"
-        >
-          {animating ? 'Pause' : 'Play'}
-        </button>
+        <p className="text-xs font-semibold text-slate-500 uppercase tracking-wider">Configured stages (illustration, not live traffic)</p>
       </div>
 
       {/* Pipeline visualization */}

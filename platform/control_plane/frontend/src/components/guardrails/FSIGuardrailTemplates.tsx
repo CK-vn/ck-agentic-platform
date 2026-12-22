@@ -854,7 +854,8 @@ export default function FSIGuardrailTemplates({ onApplyTemplate, onClose }: Prop
         <div>
           <h2 className="text-lg font-semibold text-slate-900">FSI Guardrail Template Library</h2>
           <p className="text-sm text-slate-500 mt-1">
-            Pre-configured guardrails for financial services use cases with regulatory alignment
+            Starter configurations for financial services use cases. Static authoring templates: they are not measured,
+            tested or certified against any regulation until you create and validate a guardrail from one.
           </p>
         </div>
         {onClose && (
