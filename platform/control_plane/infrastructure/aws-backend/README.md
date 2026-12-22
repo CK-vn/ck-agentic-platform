@@ -105,6 +105,16 @@ so there is no wildcard and no `GetParametersByPath`. A binding whose ARN is not
 Service Authorization Reference, so `SecureGatewayModelAvailability` grants exactly that one read-only action
 on `*` (the older `bedrock:Get*` statement already covered it).
 
+Automated Reasoning authoring (guardrail tools lane): `BedrockAutomatedReasoningAuthoring` grants
+`bedrock:CreateAutomatedReasoningPolicy` (no resource type exists for it, so `*` pinned to the stack
+region with `aws:RequestedRegion`) and `bedrock:StartAutomatedReasoningPolicyBuildWorkflow` on
+`automated-reasoning-policy/*` in this account and region. Reads are already covered by `bedrock:List*`
+and `bedrock:Get*`. The test-workflow pair (`StartAutomatedReasoningPolicyTestWorkflow`,
+`CreateAutomatedReasoningPolicyTestCase`) is granted only when `SecureAutomatedReasoningTestWorkflow` is
+`enabled` (default `disabled`). No delete, update, cancel, export, invoke or tag action is granted. The
+grant covers every Automated Reasoning policy in the account and region, not only ones this platform created
+(policy ids are server-generated; tag-based scoping needs the create call to tag its policies first).
+
 The older `fdn-*-langfuse*`,
 `ck-gw-litellm-*-secrets-*` and `ecs:UpdateService` wildcard statements under
 `InfrastructureDeploymentPipeline` are unchanged; narrowing them to the exact ARNs is a

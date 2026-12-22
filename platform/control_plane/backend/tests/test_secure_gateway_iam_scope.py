@@ -84,3 +84,79 @@ def test_no_statement_reads_ssm_parameters_on_a_wildcard():
         raise AssertionError(f"{name} allows listing parameters by path")
     for name, _c, st in _grants("kms:Decrypt"):
         raise AssertionError(f"{name} allows kms:Decrypt; the gateway config is a plain String parameter")
+
+
+# --------------------------------------------------------------------------- Automated Reasoning
+#
+# Lane F (`services/guardrail_tools_service.py`) calls, on the governed-region `bedrock` client:
+#   list_automated_reasoning_policies(maxResults=1)        capability probe (read)
+#   create_automated_reasoning_policy(name, token, [description])      no tags passed
+#   start_automated_reasoning_policy_build_workflow(policyArn=...)
+#   get_automated_reasoning_policy_build_workflow(policyArn=..., buildWorkflowId=...)   (read)
+# and, once its test workflow lands, start_automated_reasoning_policy_test_workflow /
+# create_automated_reasoning_policy_test_case. Reads are already covered by `bedrock:List*` /
+# `bedrock:Get*`; only the writes below need a grant.
+#
+# OFFICIAL SCOPING (AWS machine-readable service reference for `bedrock`, retrieved 2026-12-23):
+#   CreateAutomatedReasoningPolicy             resource types: none; conditions: aws:RequestTag, aws:TagKeys
+#   StartAutomatedReasoningPolicyBuildWorkflow resource type automated-reasoning-policy; no action conditions
+#   StartAutomatedReasoningPolicyTestWorkflow  resource type automated-reasoning-policy; no action conditions
+#   CreateAutomatedReasoningPolicyTestCase     resource type automated-reasoning-policy; no action conditions
+#   automated-reasoning-policy ARN: arn:${Partition}:bedrock:${Region}:${Account}:automated-reasoning-policy/${Id}
+OFFICIAL = {
+    "bedrock:CreateAutomatedReasoningPolicy": None,
+    "bedrock:StartAutomatedReasoningPolicyBuildWorkflow": "automated-reasoning-policy",
+    "bedrock:StartAutomatedReasoningPolicyTestWorkflow": "automated-reasoning-policy",
+    "bedrock:CreateAutomatedReasoningPolicyTestCase": "automated-reasoning-policy",
+}
+AR_ARN = {"Fn::Sub": "arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:automated-reasoning-policy/*"}
+
+
+def _ar_statements():
+    return [(c, st) for n, c, st in _all_statements() if n == "BedrockAutomatedReasoningAuthoring"]
+
+
+def test_automated_reasoning_authoring_grants_only_the_calls_lane_f_makes():
+    sts = _ar_statements()
+    assert sts, "BedrockAutomatedReasoningAuthoring is missing"
+    actions = {a for _c, st in sts for a in st["Action"]}
+    assert actions == set(OFFICIAL)
+    assert not any("*" in a for a in actions)
+    # nothing destructive or invoke-capable: no delete/update/cancel/export/invoke/tag
+    assert not any(any(v in a for v in ("Delete", "Update", "Cancel", "Export", "Invoke", "Tag")) for a in actions)
+
+
+def test_every_resource_scoped_action_is_limited_to_this_accounts_policies_in_this_region():
+    assert _ar_statements(), "BedrockAutomatedReasoningAuthoring is missing"
+    for _c, st in _ar_statements():
+        for a in st["Action"]:
+            if OFFICIAL[a] is not None:
+                assert st["Resource"] == AR_ARN, f"{a} must use the automated-reasoning-policy ARN, not {st['Resource']!r}"
+
+
+def test_create_has_no_resource_type_so_it_is_region_conditioned_not_open():
+    (create,) = [st for _c, st in _ar_statements() if "bedrock:CreateAutomatedReasoningPolicy" in st["Action"]]
+    assert create["Action"] == ["bedrock:CreateAutomatedReasoningPolicy"]
+    assert create["Resource"] == "*"  # the action supports no resource type
+    assert create["Condition"] == {"StringEquals": {"aws:RequestedRegion": {"Ref": "AWS::Region"}}}
+
+
+def test_the_test_workflow_grants_are_off_until_enabled():
+    params = _service()["Parameters"]["SecureAutomatedReasoningTestWorkflow"]
+    assert params["Default"] == "disabled" and params["AllowedValues"] == ["disabled", "enabled"]
+    gated = {a for c, st in _ar_statements() if c == "ArTestWorkflowEnabled" for a in st["Action"]}
+    assert gated == {"bedrock:StartAutomatedReasoningPolicyTestWorkflow", "bedrock:CreateAutomatedReasoningPolicyTestCase"}
+    ungated = {a for c, st in _ar_statements() if c is None for a in st["Action"]}
+    assert ungated == {"bedrock:CreateAutomatedReasoningPolicy", "bedrock:StartAutomatedReasoningPolicyBuildWorkflow"}
+    cond = _service()["Conditions"]["ArTestWorkflowEnabled"]
+    assert cond == {"Fn::Equals": [{"Ref": "SecureAutomatedReasoningTestWorkflow"}, "enabled"]}
+
+
+@pytest.mark.parametrize(
+    "action",
+    ["bedrock:ListAutomatedReasoningPolicies", "bedrock:GetAutomatedReasoningPolicyBuildWorkflow",
+     "bedrock:GetAutomatedReasoningPolicyTestResult", "bedrock:ListAutomatedReasoningPolicyTestCases"],
+)
+def test_the_reads_lane_f_needs_are_already_granted_so_no_new_read_statement_is_added(action):
+    assert any(n != "BedrockAutomatedReasoningAuthoring" for n, _c, _st in _grants(action))
+    assert action not in {a for _c, st in _ar_statements() for a in st["Action"]}
