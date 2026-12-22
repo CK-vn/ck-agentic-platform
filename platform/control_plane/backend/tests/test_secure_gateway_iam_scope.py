@@ -93,22 +93,20 @@ def test_no_statement_reads_ssm_parameters_on_a_wildcard():
 #   create_automated_reasoning_policy(name, token, [description])      no tags passed
 #   start_automated_reasoning_policy_build_workflow(policyArn=...)
 #   get_automated_reasoning_policy_build_workflow(policyArn=..., buildWorkflowId=...)   (read)
-# and, once its test workflow lands, start_automated_reasoning_policy_test_workflow /
-# create_automated_reasoning_policy_test_case. Reads are already covered by `bedrock:List*` /
+# (its test-workflow adapters are not confirmed, so no test action is granted). Reads are already covered by `bedrock:List*` /
 # `bedrock:Get*`; only the writes below need a grant.
 #
 # OFFICIAL SCOPING (AWS machine-readable service reference for `bedrock`, retrieved 2026-12-23):
 #   CreateAutomatedReasoningPolicy             resource types: none; conditions: aws:RequestTag, aws:TagKeys
 #   StartAutomatedReasoningPolicyBuildWorkflow resource type automated-reasoning-policy; no action conditions
-#   StartAutomatedReasoningPolicyTestWorkflow  resource type automated-reasoning-policy; no action conditions
-#   CreateAutomatedReasoningPolicyTestCase     resource type automated-reasoning-policy; no action conditions
 #   automated-reasoning-policy ARN: arn:${Partition}:bedrock:${Region}:${Account}:automated-reasoning-policy/${Id}
 OFFICIAL = {
     "bedrock:CreateAutomatedReasoningPolicy": None,
     "bedrock:StartAutomatedReasoningPolicyBuildWorkflow": "automated-reasoning-policy",
-    "bedrock:StartAutomatedReasoningPolicyTestWorkflow": "automated-reasoning-policy",
-    "bedrock:CreateAutomatedReasoningPolicyTestCase": "automated-reasoning-policy",
 }
+# Official actions that exist but are deliberately NOT granted: lane F has not confirmed it calls them.
+NOT_YET = ("bedrock:StartAutomatedReasoningPolicyTestWorkflow", "bedrock:CreateAutomatedReasoningPolicyTestCase",
+           "bedrock:UpdateAutomatedReasoningPolicyTestCase", "bedrock:DeleteAutomatedReasoningPolicy")
 AR_ARN = {"Fn::Sub": "arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:automated-reasoning-policy/*"}
 
 
@@ -141,15 +139,14 @@ def test_create_has_no_resource_type_so_it_is_region_conditioned_not_open():
     assert create["Condition"] == {"StringEquals": {"aws:RequestedRegion": {"Ref": "AWS::Region"}}}
 
 
-def test_the_test_workflow_grants_are_off_until_enabled():
-    params = _service()["Parameters"]["SecureAutomatedReasoningTestWorkflow"]
-    assert params["Default"] == "disabled" and params["AllowedValues"] == ["disabled", "enabled"]
-    gated = {a for c, st in _ar_statements() if c == "ArTestWorkflowEnabled" for a in st["Action"]}
-    assert gated == {"bedrock:StartAutomatedReasoningPolicyTestWorkflow", "bedrock:CreateAutomatedReasoningPolicyTestCase"}
-    ungated = {a for c, st in _ar_statements() if c is None for a in st["Action"]}
-    assert ungated == {"bedrock:CreateAutomatedReasoningPolicy", "bedrock:StartAutomatedReasoningPolicyBuildWorkflow"}
-    cond = _service()["Conditions"]["ArTestWorkflowEnabled"]
-    assert cond == {"Fn::Equals": [{"Ref": "SecureAutomatedReasoningTestWorkflow"}, "enabled"]}
+def test_no_unconfirmed_test_workflow_action_is_granted_even_behind_a_parameter():
+    """Granted only after the guardrail tools lane confirms its exact SDK call list."""
+    svc = _service()
+    assert "SecureAutomatedReasoningTestWorkflow" not in svc["Parameters"] and "ArTestWorkflowEnabled" not in svc.get("Conditions", {})
+    for name, _c, st in _all_statements():
+        for a in st["Action"] if isinstance(st["Action"], list) else [st["Action"]]:
+            assert a not in NOT_YET, f"{name} grants {a}, which no confirmed caller uses"
+    assert all(c is None for c, _st in _ar_statements())  # nothing in the policy is conditional on a switch
 
 
 @pytest.mark.parametrize(

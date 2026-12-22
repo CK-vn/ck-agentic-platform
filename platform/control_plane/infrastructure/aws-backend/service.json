@@ -64,15 +64,6 @@
       "Type": "CommaDelimitedList",
       "Default": "",
       "Description": "ECS service ARNs a future approved rollout may update. Leave empty until the rollout lane ships"
-    },
-    "SecureAutomatedReasoningTestWorkflow": {
-      "Type": "String",
-      "Default": "disabled",
-      "AllowedValues": [
-        "disabled",
-        "enabled"
-      ],
-      "Description": "Grant the Automated Reasoning test-workflow actions (start test workflow, create test case). Leave disabled until the guardrail tools lane confirms its exact call list"
     }
   },
   "Conditions": {
@@ -142,14 +133,6 @@
             ""
           ]
         }
-      ]
-    },
-    "ArTestWorkflowEnabled": {
-      "Fn::Equals": [
-        {
-          "Ref": "SecureAutomatedReasoningTestWorkflow"
-        },
-        "enabled"
       ]
     },
     "HasSecureReads": {
@@ -611,24 +594,6 @@
                   "Resource": {
                     "Fn::Sub": "arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:automated-reasoning-policy/*"
                   }
-                },
-                {
-                  "Fn::If": [
-                    "ArTestWorkflowEnabled",
-                    {
-                      "Effect": "Allow",
-                      "Action": [
-                        "bedrock:StartAutomatedReasoningPolicyTestWorkflow",
-                        "bedrock:CreateAutomatedReasoningPolicyTestCase"
-                      ],
-                      "Resource": {
-                        "Fn::Sub": "arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:automated-reasoning-policy/*"
-                      }
-                    },
-                    {
-                      "Ref": "AWS::NoValue"
-                    }
-                  ]
                 }
               ]
             }

@@ -109,9 +109,8 @@ Automated Reasoning authoring (guardrail tools lane): `BedrockAutomatedReasoning
 `bedrock:CreateAutomatedReasoningPolicy` (no resource type exists for it, so `*` pinned to the stack
 region with `aws:RequestedRegion`) and `bedrock:StartAutomatedReasoningPolicyBuildWorkflow` on
 `automated-reasoning-policy/*` in this account and region. Reads are already covered by `bedrock:List*`
-and `bedrock:Get*`. The test-workflow pair (`StartAutomatedReasoningPolicyTestWorkflow`,
-`CreateAutomatedReasoningPolicyTestCase`) is granted only when `SecureAutomatedReasoningTestWorkflow` is
-`enabled` (default `disabled`). No delete, update, cancel, export, invoke or tag action is granted. The
+and `bedrock:Get*`. No test-workflow, delete, update, cancel, export, invoke or tag action is granted; test-workflow
+actions are added only once the guardrail tools lane confirms its exact SDK call list. The
 grant covers every Automated Reasoning policy in the account and region, not only ones this platform created
 (policy ids are server-generated; tag-based scoping needs the create call to tag its policies first).
 

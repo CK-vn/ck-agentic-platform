@@ -134,8 +134,6 @@ for name, text in [
     params[name]={'Type':'CommaDelimitedList','Default':'','Description':text}
 has=lambda n:{'Fn::Not':[{'Fn::Equals':[{'Fn::Join':['',ref(n)]},'']}]}
 conditions={'HasSecureSecrets':has('SecureGatewaySecretArns'),'HasSecureConfigParams':has('SecureConfigParameterArns'),'HasSecureRolloutParams':has('SecureRolloutParameterArns'),'HasSecureRolloutServices':has('SecureRolloutServiceArns')}
-params['SecureAutomatedReasoningTestWorkflow']={'Type':'String','Default':'disabled','AllowedValues':['disabled','enabled'],'Description':'Grant the Automated Reasoning test-workflow actions (start test workflow, create test case). Leave disabled until the guardrail tools lane confirms its exact call list'}
-conditions['ArTestWorkflowEnabled']={'Fn::Equals':[ref('SecureAutomatedReasoningTestWorkflow'),'enabled']}
 conditions['HasSecureReads']={'Fn::Or':[{'Condition':'HasSecureSecrets'},{'Condition':'HasSecureConfigParams'}]}
 conditions['HasSecureRollout']={'Fn::Or':[{'Condition':'HasSecureRolloutParams'},{'Condition':'HasSecureRolloutServices'}]}
 NO=ref('AWS::NoValue')
@@ -189,13 +187,12 @@ r['TaskRole']['Properties']['Policies'].append({'PolicyName':'SecureInputSecrets
 # the build/test actions are resource-level on the automated-reasoning-policy ARN, which is limited here
 # to this account and region (policy ids are server-generated, so the id segment is the only wildcard).
 # Reads (List/Get*) are already granted by bedrock:List*/Get*. No delete/update/cancel/export/invoke/tag:
-# F passes no tags on create. The test-workflow pair stays off until the SecureAutomatedReasoningTestWorkflow
-# parameter is set to `enabled` after F confirms its exact call list.
+# F passes no tags on create. Test-workflow actions are NOT granted: they are added only after the guardrail
+# tools lane confirms its exact SDK call list. Tag conditions wait for F's tagging contract.
 AR_POLICY=sub('arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:automated-reasoning-policy/*')
 r['TaskRole']['Properties']['Policies'].append({'PolicyName':'BedrockAutomatedReasoningAuthoring','PolicyDocument':policy([
     {**stmt(['bedrock:CreateAutomatedReasoningPolicy']),'Condition':{'StringEquals':{'aws:RequestedRegion':ref('AWS::Region')}}},
     stmt(['bedrock:StartAutomatedReasoningPolicyBuildWorkflow'], AR_POLICY),
-    iff('ArTestWorkflowEnabled', stmt(['bedrock:StartAutomatedReasoningPolicyTestWorkflow','bedrock:CreateAutomatedReasoningPolicyTestCase'], AR_POLICY)),
 ])})
 # Gateway model-availability probe (secure/gateway.py `bedrock_access`). Per the AWS Service
 # Authorization Reference, bedrock:GetFoundationModelAvailability has no resource type and no
