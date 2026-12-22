@@ -104,6 +104,8 @@ class FakeStore:
         for r in raw or []:
             self.items[r["id"]] = r
         self.fail, self.puts, self.reads, self.race = fail, [], 0, None
+        self.put_script: List[Dict[str, Any]] = []  # per-put fault injection: {commit, error, reads_fail}
+        self.put_calls: List[str] = []
 
     def read_page(self, *, after: Optional[str], limit: int) -> List[Mapping[str, Any]]:
         self.reads += 1
@@ -120,9 +122,15 @@ class FakeStore:
     def put(self, binding: IntegrationBinding) -> None:
         """Mirrors DynamoIntegrationStore.put: conditional on binding_version. `race`, when set,
         runs once just before the write to simulate a concurrent writer."""
+        self.put_calls.append(binding.id)
         if self.race:
             hook, self.race = self.race, None
             hook()
+        step = self.put_script.pop(0) if self.put_script else None
+        if step and not step.get("commit"):
+            if step.get("reads_fail"):
+                self.fail = StoreError("store_unreachable")
+            raise step["error"]
         current = self.items.get(binding.id)
         if binding.binding_version == 1:
             ok = current is None
@@ -132,3 +140,7 @@ class FakeStore:
             raise StoreError("store_conflict")
         self.puts.append(binding.id)
         self.items[binding.id] = {"id": binding.id, "binding_json": binding.model_dump_json()}
+        if step:  # committed, then the caller still sees an error (timeout after commit)
+            if step.get("reads_fail"):
+                self.fail = StoreError("store_unreachable")
+            raise step["error"]

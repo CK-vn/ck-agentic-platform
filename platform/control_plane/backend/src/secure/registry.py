@@ -57,8 +57,16 @@ class RegistryError(Exception):
         self.code = code
 
 
+#: Store codes after which a WRITE may still have committed (a read timeout, an unclassified
+#: error). Everything else is a definite "not written": throttled, denied, missing, unreachable
+#: (connect failed before the request was sent) and conflict.
+_AMBIGUOUS_WRITE = frozenset({"store_timeout", "store_error"})
+
+
 class StoreError(RegistryError):
-    pass
+    @property
+    def ambiguous_write(self) -> bool:
+        return self.code in _AMBIGUOUS_WRITE
 
 
 class StoreNotConfigured(StoreError):
@@ -74,12 +82,50 @@ class BindingNotFound(RegistryError):
 class StaleTarget(RegistryError):
     """The approved target no longer matches the registry or inventory (HTTP 409).
 
-    Raised before any write, except mid-batch in `apply_discovery` where `written` lists
-    the entries that were already persisted when a later one conflicted."""
+    Raised before any write (preflight: zero writes), except mid-batch in `apply_discovery`
+    where `written` lists the entries already persisted and `not_attempted` the ones skipped
+    when a later one conflicted."""
 
-    def __init__(self, written: Optional[List[str]] = None):
+    def __init__(self, written: Optional[List[str]] = None, not_attempted: Optional[List[str]] = None):
         super().__init__("requires_new_approval")
         self.written = list(written or [])
+        self.not_attempted = list(not_attempted or [])
+
+
+@dataclass(frozen=True)
+class FailedWrite:
+    integration_id: str
+    code: str  # a store reason code, never store text
+    ambiguous: bool  # True only when a read-back could not tell whether the write committed
+
+
+class PartialApply(RegistryError):
+    """A write failed after the batch started. The outcome is NOT success.
+
+    `written` were persisted (including ones confirmed by read-back after a timeout),
+    `failed` carries the entry that stopped the batch, `not_attempted` were never tried.
+    `ambiguous` is true when a store timeout could not be resolved by reading back: the
+    executor must reconcile that entry from the store, never replay the approval."""
+
+    def __init__(self, written: List[str], failed: List[FailedWrite], not_attempted: List[str]):
+        super().__init__("partial_apply")
+        self.written, self.failed, self.not_attempted = list(written), list(failed), list(not_attempted)
+        self.ambiguous = any(f.ambiguous for f in failed)
+
+    def detail(self) -> Dict[str, Any]:
+        return {
+            "code": self.code, "ambiguous": self.ambiguous, "written": self.written,
+            "failed": [{"integration_id": f.integration_id, "code": f.code, "ambiguous": f.ambiguous} for f in self.failed],
+            "not_attempted": self.not_attempted,
+        }
+
+
+class WriteOutcomeUnknown(RegistryError):
+    """A single write timed out and the read-back failed too: it may or may not have committed."""
+
+    def __init__(self, cause_code: str):
+        super().__init__("write_outcome_unknown")
+        self.cause_code = cause_code
 
 
 class BindingInvalid(RegistryError):
@@ -121,7 +167,17 @@ _DDB_CODES = {
 
 
 def _ddb_error(exc: Exception) -> StoreError:
-    code = getattr(exc, "response", {}).get("Error", {}).get("Code") if hasattr(exc, "response") else None
+    response = getattr(exc, "response", None)
+    code = response.get("Error", {}).get("Code") if isinstance(response, dict) else None
+    if code is None:
+        try:
+            from botocore.exceptions import ConnectTimeoutError, EndpointConnectionError, ReadTimeoutError
+        except ImportError:  # pragma: no cover
+            return StoreError("store_error")
+        if isinstance(exc, ReadTimeoutError):
+            return StoreError("store_timeout")  # request was sent; a write may have committed
+        if isinstance(exc, (ConnectTimeoutError, EndpointConnectionError)):
+            return StoreError("store_unreachable")  # never reached the service
     return StoreError(_DDB_CODES.get(code or "", "store_error"))
 
 
@@ -227,6 +283,7 @@ class DiscoveryReport(BaseModel):
     applied: bool
     candidates: List[Candidate]
     written: List[str]
+    confirmed_after_error: List[str] = []  # written entries whose put raised a timeout but read back as committed
 
 
 class PlanEntry(BaseModel):
@@ -367,10 +424,42 @@ class IntegrationRegistry:
             raise StaleTarget()  # nothing probed, nothing written
         return binding
 
+    def _confirm(self, binding: IntegrationBinding) -> str:
+        """After an ambiguous write error: is exactly this binding stored? written|not_written|unknown."""
+        try:
+            record = self._store.get(binding.id)
+        except StoreError:
+            return "unknown"
+        if record is None:
+            return "not_written"
+        try:
+            return "written" if self._parse(record) == binding else "not_written"
+        except (ValidationError, ValueError, KeyError, TypeError):
+            return "not_written"
+
+    def _write(self, binding: IntegrationBinding) -> bool:
+        """Conditional put. Returns True when it only succeeded by read-back after an error.
+
+        Conflict re-raises (the caller maps it to StaleTarget). An ambiguous failure is resolved
+        by reading back: committed -> success, not committed -> the original error,
+        unreadable -> WriteOutcomeUnknown. Definite failures re-raise unchanged."""
+        try:
+            self._save(binding)
+            return False
+        except StoreError as exc:
+            if not exc.ambiguous_write:
+                raise
+            outcome = self._confirm(binding)
+            if outcome == "written":
+                return True
+            if outcome == "not_written":
+                raise
+            raise WriteOutcomeUnknown(exc.code) from None
+
     def _save_expected(self, updated: IntegrationBinding) -> None:
         """Conditional write. A concurrent change between load and write is stale, not an overwrite."""
         try:
-            self._save(updated)
+            self._write(updated)
         except StoreError as exc:
             if exc.code == "store_conflict":
                 raise StaleTarget() from None
@@ -438,26 +527,31 @@ class IntegrationRegistry:
 
         Re-plans from live inventory and store state. If the digest differs (a candidate
         appeared, changed or vanished, an endpoint or ARN changed, or a stored binding_version
-        moved) raises StaleTarget before any write. Each write is a conditional put, so a
-        change that lands between the re-plan and a put stops the batch with StaleTarget
-        carrying the entries already written."""
+        moved) raises StaleTarget before any write (preflight, zero writes). Each write is a
+        conditional put. Once writes start, nothing is reported as success unless every entry
+        was written: a conflict raises StaleTarget(written, not_attempted); any other failure
+        raises PartialApply, ambiguous when a timeout could not be resolved by read-back."""
         if not isinstance(expected_digest, str) or not _DIGEST.match(expected_digest):
             raise StaleTarget()
         plan = self.plan_discovery()
         if plan.plan_digest != expected_digest:
             raise StaleTarget()
-        by_id = {c.integration_id: c for c in plan.candidates}
         written: List[str] = []
-        for entry in plan.entries:
+        confirmed: List[str] = []
+        ids = [e.integration_id for e in plan.entries]
+        for i, integration_id in enumerate(ids):
+            rest = ids[i + 1:]
             try:
-                self._save(plan.bindings[entry.integration_id])
-                written.append(entry.integration_id)
+                if self._write(plan.bindings[integration_id]):
+                    confirmed.append(integration_id)
+                written.append(integration_id)
+            except WriteOutcomeUnknown as exc:
+                raise PartialApply(written, [FailedWrite(integration_id, exc.cause_code, True)], rest) from None
             except StoreError as exc:
                 if exc.code == "store_conflict":
-                    raise StaleTarget(written) from None
-                c = by_id[entry.integration_id]
-                c.status, c.reason = "unresolved", exc.code
-        return DiscoveryReport(applied=True, candidates=list(plan.candidates), written=written)
+                    raise StaleTarget(written, rest) from None
+                raise PartialApply(written, [FailedWrite(integration_id, exc.code, False)], rest) from None
+        return DiscoveryReport(applied=True, candidates=list(plan.candidates), written=written, confirmed_after_error=confirmed)
 
     def _resolve(self, rec: Mapping[str, Any]) -> Tuple[Candidate, Optional[IntegrationBinding], Optional[IntegrationBinding]]:
         gid, region = rec.get("deployment_id"), rec.get("region")
@@ -605,7 +699,8 @@ class AwsInventory:
                 if len(svc) == 1 and self._confirms(svc[0], outputs, region):
                     confirmed.append(EcsMatch(cluster_arn=svc[0]["clusterArn"], service_arn=svc[0]["serviceArn"], endpoint_confirmed=True))
         except Exception as exc:  # noqa: BLE001
-            code = getattr(exc, "response", {}).get("Error", {}).get("Code", "")
+            response = getattr(exc, "response", None)
+            code = response.get("Error", {}).get("Code", "") if isinstance(response, dict) else ""
             return "inventory_denied" if "AccessDenied" in code or "Unauthorized" in code else "inventory_error"
         if len(confirmed) == 1:
             return confirmed[0]

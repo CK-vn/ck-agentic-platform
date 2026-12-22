@@ -77,6 +77,19 @@ PlanEntry(integration_id, action, expected_version, identity_sha256)
 - `reconcile` that finds nothing to change writes nothing and keeps the version.
 - `discover(apply=True)` no longer exists.
 
+### Failure outcomes: preflight stale vs mid-batch partial
+
+| Situation | Exception | Writes | Executor must record |
+|---|---|---|---|
+| Digest or `expected_version` no longer matches (preflight) | `StaleTarget` (`written == []`) | none | 409 `requires_new_approval`; lease not succeeded |
+| Conflict on a conditional put after writes began | `StaleTarget(written, not_attempted)` | `written` only | partial, 409; do not replay |
+| Definite store failure (throttled, access denied, missing table, unreachable) on entry N | `PartialApply(written, failed=[N, code, ambiguous=False], not_attempted)` | `written` only | failed/partial with the lists; batch stopped, later entries untried |
+| Timeout or unclassified error on entry N, read-back shows it committed | none: entry counts as written, listed in `DiscoveryReport.confirmed_after_error` | all | succeeded |
+| Timeout on entry N, read-back shows it did not commit | `PartialApply` with `ambiguous=False` | `written` only | failed/partial |
+| Timeout on entry N and the read-back also fails | `PartialApply` with `ambiguous=True` (single write: `WriteOutcomeUnknown`) | unknown for N | ambiguous: reconcile N from the store; never mark succeeded |
+
+`apply_discovery` returns only when every planned entry was written; it never reports `applied=True` with a failed entry. Failure details carry reason codes and integration ids only (`PartialApply.detail()`). There is no retry inside the registry. After any partial outcome the re-planned digest no longer matches the approved one (written entries become unchanged), so replaying the same approval is a zero-write `StaleTarget`; a new approval must be requested for the remainder. `verify`/`reconcile` single writes follow the same read-back rule.
+
 Route shape after wiring C: the three POSTs replace the 503 with `prepare_command` and return 202 with the pending intent (or 403/503 per C). `register_executor(action, execute, current_revision)` binds the actions above; `current_revision(target)` returns `binding_version` or a freshly computed `plan_digest`; `execute` calls the methods above. Dry run (`apply=false`) bypasses the gate and calls `plan_discovery()` only.
 
 ## 6. Required no-write behaviour
