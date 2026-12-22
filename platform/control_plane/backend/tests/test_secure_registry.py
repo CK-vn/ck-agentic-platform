@@ -195,6 +195,11 @@ def ecs_match(gid, region="us-east-1"):
     )
 
 
+def apply_all(reg):
+    """Apply exactly the plan the registry currently computes (what an approval would bind)."""
+    return reg.apply_discovery(expected_digest=reg.plan_discovery().plan_digest)
+
+
 def discover_reg(records, inventory=None, store=None, langfuse=None):
     return registry(
         store or FakeStore(),
@@ -222,7 +227,7 @@ def test_discovery_is_stable_when_the_scan_order_reverses():
 
 def test_apply_writes_each_gateway_with_its_own_secret_region_and_config():
     store = FakeStore()
-    rep = discover_reg([record("gw-alpha"), record("gw-beta", "us-west-2")], store=store).discover(apply=True)
+    rep = apply_all(discover_reg([record("gw-alpha"), record("gw-beta", "us-west-2")], store=store))
     assert rep.applied is True and sorted(store.puts) == sorted([A.id, B.id])
     a = IntegrationBinding.model_validate_json(store.items[A.id]["binding_json"])
     b = IntegrationBinding.model_validate_json(store.items[B.id]["binding_json"])
@@ -249,7 +254,7 @@ def test_missing_ecs_outputs_resolve_through_tagged_inventory_only():
 def test_unresolvable_ecs_is_reported_and_never_guessed_or_written(answer):
     store = FakeStore()
     inv = FakeInventory({"gw-alpha": answer})
-    rep = discover_reg([record("gw-alpha")], inventory=inv, store=store).discover(apply=True)
+    rep = apply_all(discover_reg([record("gw-alpha")], inventory=inv, store=store))
     assert rep.candidates[0].status == "unresolved" and rep.candidates[0].reason == answer
     assert store.puts == [] and rep.written == []
 
@@ -257,14 +262,14 @@ def test_unresolvable_ecs_is_reported_and_never_guessed_or_written(answer):
 def test_inventory_match_without_endpoint_confirmation_is_not_accepted():
     unconfirmed = EcsMatch(cluster_arn=ecs_match("gw-alpha").cluster_arn, service_arn=ecs_match("gw-alpha").service_arn, endpoint_confirmed=False)
     store = FakeStore()
-    rep = discover_reg([record("gw-alpha")], inventory=FakeInventory({"gw-alpha": unconfirmed}), store=store).discover(apply=True)
+    rep = apply_all(discover_reg([record("gw-alpha")], inventory=FakeInventory({"gw-alpha": unconfirmed}), store=store))
     assert rep.candidates[0].reason == "endpoint_unconfirmed" and store.puts == []
 
 
 def test_one_unresolved_gateway_does_not_block_or_corrupt_the_other():
     store = FakeStore()
     inv = FakeInventory({"gw-beta": ecs_match("gw-beta", "us-west-2")})
-    rep = discover_reg([record("gw-alpha"), record("gw-beta", "us-west-2")], inventory=inv, store=store).discover(apply=True)
+    rep = apply_all(discover_reg([record("gw-alpha"), record("gw-beta", "us-west-2")], inventory=inv, store=store))
     assert store.puts == [B.id] and rep.written == [B.id]
     assert {c.integration_id: c.status for c in rep.candidates} == {A.id: "unresolved", B.id: "resolved"}
 
@@ -278,7 +283,7 @@ def test_only_deployed_llm_gateway_records_are_considered():
 
 def test_unresolved_langfuse_leaves_the_binding_without_langfuse_not_with_a_guess():
     store = FakeStore()
-    rep = discover_reg([record("gw-alpha")], store=store, langfuse=FakeLangfuse(code="langfuse_ambiguous")).discover(apply=True)
+    rep = apply_all(discover_reg([record("gw-alpha")], store=store, langfuse=FakeLangfuse(code="langfuse_ambiguous")))
     b = IntegrationBinding.model_validate_json(store.items[A.id]["binding_json"])
     assert b.langfuse_endpoint is None and b.langfuse_secret_arn is None
     assert "langfuse_ambiguous" in rep.candidates[0].warnings
@@ -287,18 +292,18 @@ def test_unresolved_langfuse_leaves_the_binding_without_langfuse_not_with_a_gues
 def test_reapplying_an_unchanged_binding_does_not_bump_the_version_or_write():
     store = FakeStore()
     reg = discover_reg([record("gw-alpha")], store=store)
-    reg.discover(apply=True)
+    apply_all(reg)
     first = IntegrationBinding.model_validate_json(store.items[A.id]["binding_json"])
-    reg.discover(apply=True)
+    apply_all(reg)
     assert store.puts == [A.id]  # second apply found nothing to change
     assert first.binding_version == 1
 
 
 def test_a_changed_binding_increments_binding_version():
     store = FakeStore()
-    discover_reg([record("gw-alpha")], store=store).discover(apply=True)
+    apply_all(discover_reg([record("gw-alpha")], store=store))
     moved = record("gw-alpha", host="gw-alpha.moved.example.com")
-    discover_reg([moved], store=store).discover(apply=True)
+    apply_all(discover_reg([moved], store=store))
     now = IntegrationBinding.model_validate_json(store.items[A.id]["binding_json"])
     assert now.binding_version == 2 and now.gateway_endpoint == "https://gw-alpha.moved.example.com"
 
@@ -336,7 +341,7 @@ def test_probe_merges_both_vendors_without_persisting_and_defaults_unproven_clai
 def test_verify_persists_the_probe_and_bumps_the_version_once():
     store = FakeStore(A)
     reg = registry(store, client_factory=lambda b: (FakeClient({"litellm.version": CapabilityState.AVAILABLE}), None))
-    reg.verify(A.id)
+    reg.verify(A.id, expected_version=A.binding_version)
     saved = IntegrationBinding.model_validate_json(store.items[A.id]["binding_json"])
     assert saved.capabilities.capabilities["litellm.version"].state is CapabilityState.AVAILABLE
     assert saved.verified_at == NOW and saved.binding_version == A.binding_version + 1

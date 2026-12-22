@@ -160,7 +160,7 @@ def discover(
     if req.apply:
         raise _approval_gate_not_configured("secure.integration.discover.apply")
     try:
-        report = make_registry().discover(apply=False)
+        report = make_registry().discover()
     except RegistryError as exc:
         raise _fail(exc) from None
     logger.info("secure.integrations.discover actor=%r apply=False", authenticated_principal(request))

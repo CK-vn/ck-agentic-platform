@@ -113,15 +113,15 @@ class FakeInv:
 
 def test_reconcile_records_revisions_and_derives_rollout_state():
     store = FakeStore(ALPHA)
-    out = IntegrationRegistry(store, now=lambda: NOW, inventory=FakeInv(Rollout(7, 7))).reconcile(ALPHA.id)
+    out = IntegrationRegistry(store, now=lambda: NOW, inventory=FakeInv(Rollout(7, 7))).reconcile(ALPHA.id, expected_version=1)
     assert (out.desired_revision, out.observed_revision, out.rollout_state, out.binding_version) == (7, 7, "in_sync", 2)
-    pending = IntegrationRegistry(store, now=lambda: NOW, inventory=FakeInv(Rollout(8, None))).reconcile(ALPHA.id)
+    pending = IntegrationRegistry(store, now=lambda: NOW, inventory=FakeInv(Rollout(8, None))).reconcile(ALPHA.id, expected_version=2)
     assert (pending.desired_revision, pending.observed_revision, pending.rollout_state) == (8, 7, "pending")  # keeps last observed
 
 
 def test_reconcile_with_no_change_writes_nothing():
     store = FakeStore(ALPHA.updated(desired_revision=7, observed_revision=7))
-    IntegrationRegistry(store, now=lambda: NOW, inventory=FakeInv(Rollout(7, 7))).reconcile(ALPHA.id)
+    IntegrationRegistry(store, now=lambda: NOW, inventory=FakeInv(Rollout(7, 7))).reconcile(ALPHA.id, expected_version=1)
     assert store.puts == []
 
 

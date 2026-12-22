@@ -103,7 +103,7 @@ class FakeStore:
         self.items: Dict[str, dict] = {b.id: {"id": b.id, "binding_json": b.model_dump_json()} for b in bindings}
         for r in raw or []:
             self.items[r["id"]] = r
-        self.fail, self.puts, self.reads = fail, [], 0
+        self.fail, self.puts, self.reads, self.race = fail, [], 0, None
 
     def read_page(self, *, after: Optional[str], limit: int) -> List[Mapping[str, Any]]:
         self.reads += 1
@@ -118,5 +118,17 @@ class FakeStore:
         return self.items.get(integration_id)
 
     def put(self, binding: IntegrationBinding) -> None:
+        """Mirrors DynamoIntegrationStore.put: conditional on binding_version. `race`, when set,
+        runs once just before the write to simulate a concurrent writer."""
+        if self.race:
+            hook, self.race = self.race, None
+            hook()
+        current = self.items.get(binding.id)
+        if binding.binding_version == 1:
+            ok = current is None
+        else:
+            ok = current is not None and IntegrationBinding.model_validate_json(current["binding_json"]).binding_version == binding.binding_version - 1
+        if not ok:
+            raise StoreError("store_conflict")
         self.puts.append(binding.id)
         self.items[binding.id] = {"id": binding.id, "binding_json": binding.model_dump_json()}

@@ -1,6 +1,6 @@
 # Secure integration registry: gated mutation contract
 
-**Status:** design note for the approval-gated registry mutation work. The gate is not implemented; the three mutations are blocked (HTTP 503 `approval_gate_not_configured`) until it is. Lane D owns the integration after the reviewed lane C handoff.
+**Status:** design note for the approval-gated registry mutation work. The registry primitives in section 5 are implemented; the gate is not; the three mutations are blocked (HTTP 503 `approval_gate_not_configured`) until it is. Lane D owns the integration after the reviewed lane C handoff.
 **Lane:** D (PR 5). Written so lane C's `secure.commands` can wrap the three registry writers without a stale-snapshot overwrite.
 
 ## 1. Where PR 5 stands
@@ -60,17 +60,22 @@ plan_digest = sha256(canonical_json(plan_entries))
 - verify and reconcile are not idempotent (`binding_version` advances). A retry after success sees version `N + 1` and must not run blindly. Resolution on retry: if the lease is marked executed, return its stored result; if the lease is still `claimed` and the stored binding is at `N + 1` with `verified_at` (or the revisions) at or after the claim time, mark it applied by reconciliation; otherwise 409.
 - Failure after the external probe but before the write: nothing was persisted, the lease stays reclaimable by C's rules, and the probe is read-only so re-running it is safe.
 
-## 5. Registry API changes needed (small, mine to make once assigned)
-
-Current signatures re-read and write in one call, which is what allows the approval to drift from what is written.
+## 5. Registry primitives (implemented, not yet reachable from any route)
 
 ```python
-IntegrationRegistry.plan_discovery() -> DiscoveryPlan          # read-only; entries + plan_digest + candidates
-IntegrationRegistry.apply_discovery(plan, *, expected_digest)  # re-plan, compare digest, then put each entry
-IntegrationRegistry.verify(integration_id, *, expected_version)
-IntegrationRegistry.reconcile(integration_id, *, expected_version)
-# all raise StaleTarget (-> 409 requires_new_approval) before any write
+IntegrationRegistry.discover() -> DiscoveryReport                  # read-only preview, no apply switch
+IntegrationRegistry.plan_discovery() -> DiscoveryPlan              # read-only; entries + plan_digest + candidates
+IntegrationRegistry.apply_discovery(*, expected_digest) -> DiscoveryReport
+IntegrationRegistry.verify(integration_id, *, expected_version) -> IntegrationBinding
+IntegrationRegistry.reconcile(integration_id, *, expected_version) -> IntegrationBinding
+StaleTarget(RegistryError)   # code "requires_new_approval" (map to HTTP 409); .written lists entries already persisted
+PlanEntry(integration_id, action, expected_version, identity_sha256)
 ```
+
+- `apply_discovery` re-plans from live inventory and store state, compares `plan_digest`, and raises `StaleTarget` before any write on mismatch or on a malformed digest. Each write is a conditional put; a conflict inside the batch stops it and raises `StaleTarget(written=[...])`. After a successful apply the re-planned digest no longer matches, so an approval cannot be replayed.
+- `verify`/`reconcile` load the binding, refuse with `StaleTarget` if `binding_version != expected_version` (nothing probed, nothing written), and write exactly `expected_version + 1` through a conditional put; a concurrent writer yields `StaleTarget`, never an overwrite. `expected_version` is a required keyword.
+- `reconcile` that finds nothing to change writes nothing and keeps the version.
+- `discover(apply=True)` no longer exists.
 
 Route shape after wiring C: the three POSTs replace the 503 with `prepare_command` and return 202 with the pending intent (or 403/503 per C). `register_executor(action, execute, current_revision)` binds the actions above; `current_revision(target)` returns `binding_version` or a freshly computed `plan_digest`; `execute` calls the methods above. Dry run (`apply=false`) bypasses the gate and calls `plan_discovery()` only.
 
@@ -106,4 +111,4 @@ Each event also carries `is_test=false` and `source=ck-integration-registry`. Th
 - Decided: lane D wires `register_executor` for these actions after the lane C handoff is reviewed. Nothing from C is imported or cherry-picked before then.
 - Decided: until then the three routes fail closed with 503 `approval_gate_not_configured` (done in PR 5).
 - Open: strict durable audit. Either a strict-append helper in `govern_audit_service.py` (another lane's file) or the gate checks `was_buffered`.
-- Next task also covers `plan_discovery`/`apply_discovery(expected_digest)` and `expected_version` on verify/reconcile, and gate tests: pending, deny, expired, policy unreadable and audit unavailable each leave zero registry writes, and a stale target or digest returns 409.
+- Done in PR 5: `plan_discovery`, `apply_discovery(expected_digest)`, required `expected_version` on verify/reconcile, with deterministic stale/race/digest tests (`test_secure_registry_gated_primitives.py`). Still to do, after the reviewed C handoff: route wiring, strict durable audit, and gate tests: pending, deny, expired, policy unreadable and audit unavailable each leave zero registry writes, and a stale target or digest returns 409.

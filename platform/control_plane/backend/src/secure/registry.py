@@ -4,8 +4,11 @@ Reads (`list_integrations`, `get_binding`, `probe_binding`) never write. A faile
 unconfigured store is reported as such; it is never replaced by a synthetic binding, and
 nothing is auto-created because a GET found the table empty.
 
-Writes happen only in `discover(apply=True)`, `verify` and `reconcile`, which the route
-layer exposes as ADMIN commands. Discovery works from existing deployment records and real
+Writes happen only in `apply_discovery(expected_digest=...)`, `verify(expected_version=...)` and
+`reconcile(expected_version=...)`. Each is bound to the exact target the caller approved and
+raises `StaleTarget` (HTTP 409 `requires_new_approval`) instead of writing when it has moved.
+`discover()` / `plan_discovery()` are read-only previews. The routes currently expose only the
+preview; the writers are closed behind `approval_gate_not_configured`. Discovery works from existing deployment records and real
 tagged inventory. When the record lacks the ECS cluster/service, the service is resolved
 from tag inventory and accepted only if its load balancer and the CloudFront distribution in
 the record confirm the gateway endpoint. Ambiguity or a missing match is reported as
@@ -17,8 +20,10 @@ re-discovery cannot change them, and every listing is sorted by id.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Callable, Dict, List, Literal, Mapping, Optional, Protocol, Tuple, Union
 
@@ -64,6 +69,17 @@ class StoreNotConfigured(StoreError):
 class BindingNotFound(RegistryError):
     def __init__(self):
         super().__init__("binding_not_found")
+
+
+class StaleTarget(RegistryError):
+    """The approved target no longer matches the registry or inventory (HTTP 409).
+
+    Raised before any write, except mid-batch in `apply_discovery` where `written` lists
+    the entries that were already persisted when a later one conflicted."""
+
+    def __init__(self, written: Optional[List[str]] = None):
+        super().__init__("requires_new_approval")
+        self.written = list(written or [])
 
 
 class BindingInvalid(RegistryError):
@@ -213,6 +229,45 @@ class DiscoveryReport(BaseModel):
     written: List[str]
 
 
+class PlanEntry(BaseModel):
+    """One write a discovery plan would make. Carries hashes, not references."""
+
+    model_config = {"frozen": True}
+    integration_id: str
+    action: Literal["create", "update"]
+    expected_version: int  # 0 for create, else the stored binding_version
+    identity_sha256: str
+
+
+@dataclass(frozen=True)
+class DiscoveryPlan:
+    """Read-only preview of discovery plus the digest an approval is bound to."""
+
+    entries: Tuple[PlanEntry, ...]
+    plan_digest: str
+    candidates: Tuple[Candidate, ...]
+    bindings: Dict[str, IntegrationBinding] = field(default_factory=dict, repr=False)
+
+    def report(self) -> DiscoveryReport:
+        return DiscoveryReport(applied=False, candidates=list(self.candidates), written=[])
+
+
+def _canonical(value: Any) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"))
+
+
+def identity_sha256(binding: IntegrationBinding) -> str:
+    return hashlib.sha256(_canonical({f: getattr(binding, f) for f in _IDENTITY}).encode()).hexdigest()
+
+
+def digest_entries(entries: List[PlanEntry]) -> str:
+    rows = [[e.integration_id, e.action, e.expected_version, e.identity_sha256] for e in sorted(entries, key=lambda e: e.integration_id)]
+    return hashlib.sha256(_canonical(rows).encode()).hexdigest()
+
+
+_DIGEST = re.compile(r"^[0-9a-f]{64}$")
+
+
 def _ssm_arn_from_name(name: str, master_arn: str) -> str:
     _, partition, _, region, account = master_arn.split(":")[:5]
     return f"arn:{partition}:ssm:{region}:{account}:parameter/{name.lstrip('/')}"
@@ -292,28 +347,46 @@ class IntegrationRegistry:
 
     def probe_binding(self, integration_id: str) -> CapabilityReport:
         """Read-only probes of both vendors. Persists nothing."""
-        binding = self.get_binding(integration_id)
-        if self._clients is None:
-            raise RegistryError("probe_not_configured")
-        litellm, langfuse = self._clients(binding)
-        reports = [litellm.capabilities()] + ([langfuse.capabilities()] if langfuse is not None else [])
-        return CapabilityReport.merge(binding.id, self._now(), *reports)
+        return self._probe(self.get_binding(integration_id))
 
     # ---------------------------------------------------------------- commands (write)
 
     def _save(self, binding: IntegrationBinding) -> None:
         self._store.put(binding)
 
-    def verify(self, integration_id: str) -> IntegrationBinding:
+    def _probe(self, binding: IntegrationBinding) -> CapabilityReport:
+        if self._clients is None:
+            raise RegistryError("probe_not_configured")
+        litellm, langfuse = self._clients(binding)
+        reports = [litellm.capabilities()] + ([langfuse.capabilities()] if langfuse is not None else [])
+        return CapabilityReport.merge(binding.id, self._now(), *reports)
+
+    def _load_expected(self, integration_id: str, expected_version: int) -> IntegrationBinding:
         binding = self.get_binding(integration_id)
-        report = self.probe_binding(integration_id)
-        updated = binding.updated(capabilities=report, verified_at=self._now(), binding_version=binding.binding_version + 1)
-        self._save(updated)
+        if binding.binding_version != expected_version:
+            raise StaleTarget()  # nothing probed, nothing written
+        return binding
+
+    def _save_expected(self, updated: IntegrationBinding) -> None:
+        """Conditional write. A concurrent change between load and write is stale, not an overwrite."""
+        try:
+            self._save(updated)
+        except StoreError as exc:
+            if exc.code == "store_conflict":
+                raise StaleTarget() from None
+            raise
+
+    def verify(self, integration_id: str, *, expected_version: int) -> IntegrationBinding:
+        """Probe both vendors and persist the result at exactly `expected_version + 1`."""
+        binding = self._load_expected(integration_id, expected_version)
+        report = self._probe(binding)
+        updated = binding.updated(capabilities=report, verified_at=self._now(), binding_version=expected_version + 1)
+        self._save_expected(updated)
         return updated
 
-    def reconcile(self, integration_id: str) -> IntegrationBinding:
+    def reconcile(self, integration_id: str, *, expected_version: int) -> IntegrationBinding:
         """Refresh desired/observed config revision from SSM and the ECS deployment."""
-        binding = self.get_binding(integration_id)
+        binding = self._load_expected(integration_id, expected_version)
         if self._inventory is None:
             raise RegistryError("inventory_not_configured")
         rollout = self._inventory.read_rollout(binding)
@@ -321,11 +394,18 @@ class IntegrationRegistry:
         observed = rollout.observed_revision if rollout.observed_revision is not None else binding.observed_revision
         if (desired, observed) == (binding.desired_revision, binding.observed_revision):
             return binding
-        updated = binding.updated(desired_revision=desired, observed_revision=observed, binding_version=binding.binding_version + 1)
-        self._save(updated)
+        updated = binding.updated(desired_revision=desired, observed_revision=observed, binding_version=expected_version + 1)
+        self._save_expected(updated)
         return updated
 
-    def discover(self, apply: bool = False) -> DiscoveryReport:
+    # ---------------------------------------------------------------- discovery (plan, then apply)
+
+    def discover(self) -> DiscoveryReport:
+        """Read-only preview. Never writes."""
+        return self.plan_discovery().report()
+
+    def plan_discovery(self) -> DiscoveryPlan:
+        """Resolve every candidate and bind the would-be writes into a digest. Side-effect free."""
         if self._deployments is None:
             raise RegistryError("discovery_not_configured")
         try:
@@ -337,33 +417,55 @@ class IntegrationRegistry:
             key=lambda r: (str(r.get("region")), str(r.get("deployment_id"))),
         )
         candidates: List[Candidate] = []
-        pending: List[IntegrationBinding] = []
+        bindings: Dict[str, IntegrationBinding] = {}
+        entries: List[PlanEntry] = []
         for rec in records:
-            cand, binding = self._resolve(rec)
+            cand, binding, discovered = self._resolve(rec)
             candidates.append(cand)
-            if binding is not None and cand.action in ("create", "update"):
-                pending.append(binding)
+            if binding is not None and cand.action in ("create", "update") and discovered is not None:
+                bindings[binding.id] = binding
+                entries.append(PlanEntry(
+                    integration_id=binding.id, action=cand.action,
+                    expected_version=0 if cand.action == "create" else binding.binding_version - 1,
+                    identity_sha256=identity_sha256(discovered),
+                ))
         candidates.sort(key=lambda c: c.integration_id or "")
+        entries.sort(key=lambda e: e.integration_id)
+        return DiscoveryPlan(entries=tuple(entries), plan_digest=digest_entries(entries), candidates=tuple(candidates), bindings=bindings)
 
+    def apply_discovery(self, *, expected_digest: str) -> DiscoveryReport:
+        """Write the plan the approval was bound to, and only that plan.
+
+        Re-plans from live inventory and store state. If the digest differs (a candidate
+        appeared, changed or vanished, an endpoint or ARN changed, or a stored binding_version
+        moved) raises StaleTarget before any write. Each write is a conditional put, so a
+        change that lands between the re-plan and a put stops the batch with StaleTarget
+        carrying the entries already written."""
+        if not isinstance(expected_digest, str) or not _DIGEST.match(expected_digest):
+            raise StaleTarget()
+        plan = self.plan_discovery()
+        if plan.plan_digest != expected_digest:
+            raise StaleTarget()
+        by_id = {c.integration_id: c for c in plan.candidates}
         written: List[str] = []
-        if apply:
-            by_id = {c.integration_id: c for c in candidates}
-            for b in sorted(pending, key=lambda b: b.id):
-                try:
-                    self._save(b)
-                    written.append(b.id)
-                except StoreError as exc:
-                    c = by_id[b.id]
-                    c.status, c.reason = "unresolved", exc.code
-        return DiscoveryReport(applied=apply, candidates=candidates, written=written)
+        for entry in plan.entries:
+            try:
+                self._save(plan.bindings[entry.integration_id])
+                written.append(entry.integration_id)
+            except StoreError as exc:
+                if exc.code == "store_conflict":
+                    raise StaleTarget(written) from None
+                c = by_id[entry.integration_id]
+                c.status, c.reason = "unresolved", exc.code
+        return DiscoveryReport(applied=True, candidates=list(plan.candidates), written=written)
 
-    def _resolve(self, rec: Mapping[str, Any]) -> Tuple[Candidate, Optional[IntegrationBinding]]:
+    def _resolve(self, rec: Mapping[str, Any]) -> Tuple[Candidate, Optional[IntegrationBinding], Optional[IntegrationBinding]]:
         gid, region = rec.get("deployment_id"), rec.get("region")
         cand = Candidate(gateway_id=gid if isinstance(gid, str) else None, region=region if isinstance(region, str) else None, status="unresolved")
 
-        def fail(reason: str) -> Tuple[Candidate, None]:
+        def fail(reason: str) -> Tuple[Candidate, None, None]:
             cand.reason = reason
-            return cand, None
+            return cand, None, None
 
         if not (isinstance(gid, str) and isinstance(region, str)):
             return fail("record_invalid")
@@ -421,17 +523,17 @@ class IntegrationRegistry:
         cand.status = "resolved"
         if existing_rec is None:
             cand.action = "create"
-            return cand, binding
+            return cand, binding, binding
         try:
             existing = self._parse(existing_rec)
         except (ValidationError, ValueError, KeyError, TypeError):
             return fail("existing_binding_invalid")
         if all(getattr(existing, f) == getattr(binding, f) for f in _IDENTITY):
             cand.action = "unchanged"
-            return cand, None
+            return cand, None, binding
         cand.action = "update"
         fresh = {f: getattr(binding, f) for f in _IDENTITY}
-        return cand, existing.updated(**fresh, binding_version=existing.binding_version + 1, capabilities=None, verified_at=None)
+        return cand, existing.updated(**fresh, binding_version=existing.binding_version + 1, capabilities=None, verified_at=None), binding
 
 
 # ----------------------------------------------------------------------------- AWS-backed inputs
