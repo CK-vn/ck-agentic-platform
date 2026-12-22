@@ -349,6 +349,16 @@ export function newIdempotencyKey(): string {
   return `ui-${crypto.randomUUID()}`;
 }
 
+/** The key for submitting `body`: the SAME key when the user retries the same command
+ *  (a lost response or a 5xx must replay, not deploy twice), a NEW key as soon as the
+ *  command differs (an explicitly new deployment must not replay or 409 on the old one).
+ *  Held in component memory only; callers drop it after a 202 so no secret survives. */
+export interface SubmissionKey { key: string; fingerprint: string }
+export function submissionKey(prev: SubmissionKey | null, body: unknown): SubmissionKey {
+  const fingerprint = JSON.stringify(body);
+  return prev && prev.fingerprint === fingerprint ? prev : { key: newIdempotencyKey(), fingerprint };
+}
+
 /** Readable text for a deploy error, including the gate's structured `{code, message}`. */
 export function deployErrorMessage(e: unknown, fallback = 'Request failed'): string {
   const err = e as { response?: { data?: { detail?: unknown } }; message?: string };

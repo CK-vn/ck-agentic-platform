@@ -12,6 +12,7 @@ import client, {
   deploymentsApi,
   deployErrorMessage,
   newIdempotencyKey,
+  submissionKey,
   type DeployApprovalPending,
   type DeployResumeInfo,
 } from '../api/client';
@@ -168,5 +169,42 @@ describe('secret inputs do not outlive the 202', () => {
     const src = readFileSync(join(__dirname, '..', 'components/deployments/ApprovalPendingNotice.tsx'), 'utf8');
     expect(src).toContain('role="status"');
     expect(src).not.toMatch(/bg-red|text-red/);
+  });
+});
+
+
+describe('an Idempotency-Key per command, not per page', () => {
+  const A = { ...REQ, deployment_name: 'gw-a' };
+  const B = { ...REQ, deployment_name: 'gw-b' };
+
+  it('a retry of the same command reuses the key (lost response / 5xx must replay)', () => {
+    const first = submissionKey(null, A);
+    expect(submissionKey(first, structuredClone(A)).key).toBe(first.key);
+  });
+
+  it('a changed command gets a new key (no replay, no 409 on the old request)', () => {
+    const first = submissionKey(null, A);
+    expect(submissionKey(first, B).key).not.toBe(first.key);
+  });
+
+  it('second deployment: after the first completes, Deploy Another resets -> same fields get a NEW key', () => {
+    const first = submissionKey(null, A); // first deployment submitted and completed
+    const afterReset = null;              // "Deploy Another" drops the submission
+    const second = submissionKey(afterReset, A);
+    expect(second.key).not.toBe(first.key);
+  });
+
+  it('Deploy Another, a 202 and every create caller manage the key explicitly', () => {
+    const wizard = readFileSync(join(__dirname, '..', 'components/DeploymentCreate.tsx'), 'utf8');
+    const reset = wizard.slice(wizard.indexOf('setSuccessResult(null); setStep(0);'), wizard.indexOf('>Deploy Another<'));
+    expect(reset).toContain('setSubmission(null)');
+    expect(wizard).toContain('submissionKey(submission, body)');
+    for (const f of ['components/RefImplDeployCreate.tsx', 'components/LLMGateway.tsx',
+      'components/llm-gateway/GatewayOverview.tsx', 'components/Observability.tsx']) {
+      const src = readFileSync(join(__dirname, '..', f), 'utf8');
+      expect(src, f).toContain('submissionKey(lastSubmission.current, body)');
+      expect(src, f).toContain('lastSubmission.current = null;'); // dropped on 202
+      expect(src, f).not.toContain('newIdempotencyKey()');
+    }
   });
 });

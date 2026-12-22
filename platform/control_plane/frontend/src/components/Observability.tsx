@@ -1,6 +1,6 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { Link, useSearchParams, useNavigate } from 'react-router-dom';
-import { deploymentsApi, deployErrorMessage, newIdempotencyKey, type DeployApprovalPending } from '../api/client';
+import { deploymentsApi, deployErrorMessage, submissionKey, type SubmissionKey, type DeployApprovalPending } from '../api/client';
 import ApprovalPendingNotice from './deployments/ApprovalPendingNotice';
 import { openVendorAdminConsole } from '../lib/fsiAppLink';
 import { useCallerRole } from './govern/useCallerRole';
@@ -26,6 +26,8 @@ export default function Observability() {
   const [deploying, setDeploying] = useState(false);
   const [deployError, setDeployError] = useState('');
   const [deployPending, setDeployPending] = useState<DeployApprovalPending | null>(null);
+  // Same key for a retry of the same command, new key for a changed one (`submissionKey`).
+  const lastSubmission = useRef<SubmissionKey | null>(null);
   const [deployForm, setDeployForm] = useState({ email: '', password: '', region: 'us-east-1' });
 
   useEffect(() => {
@@ -251,7 +253,7 @@ export default function Observability() {
                               setDeploying(true);
                               setDeployError('');
                               try {
-                                const outcome = await deploymentsApi.submit({
+                                const body = {
                                   deployment_name: 'langfuse',
                                   template_id: 'foundation-stack',
                                   iac_type: 'terraform',
@@ -263,11 +265,14 @@ export default function Observability() {
                                     environment: 'dev',
                                     aws_region: deployForm.region,
                                   },
-                                }, newIdempotencyKey());
+                                };
+                                const sk = submissionKey(lastSubmission.current, body);
+                                lastSubmission.current = sk;
+                                const outcome = await deploymentsApi.submit(body, sk.key);
                                 if (outcome.kind === 'pending_approval') {
                                   // Secure T04: the admin password was NOT stored; clear it here too.
                                   setDeployForm((f) => ({ ...f, password: '' }));
-                                  setDeployPending(outcome.pending);
+                                  lastSubmission.current = null; setDeployPending(outcome.pending);
                                   return;
                                 }
                                 setShowDeployForm(false);

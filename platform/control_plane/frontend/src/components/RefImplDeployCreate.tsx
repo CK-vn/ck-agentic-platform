@@ -1,6 +1,6 @@
-import { useState } from 'react';
+import { useState, useRef } from 'react';
 import { useParams, useNavigate, useLocation, Link } from 'react-router-dom';
-import { deploymentsApi, deployErrorMessage, newIdempotencyKey, type DeployApprovalPending } from '../api/client';
+import { deploymentsApi, deployErrorMessage, submissionKey, type SubmissionKey, type DeployApprovalPending } from '../api/client';
 import ApprovalPendingNotice from './deployments/ApprovalPendingNotice';
 import type { RefImplConfig } from './ReferenceImplementations';
 import LoadingSpinner from './LoadingSpinner';
@@ -29,6 +29,8 @@ export default function RefImplDeployCreate() {
   // Secure T04: a 202 is a WAIT (notice), not an error. The server returns the key to
   // resume with; each new submission here gets its own.
   const [pending, setPending] = useState<DeployApprovalPending | null>(null);
+  // Same key for a retry of the same command, new key for a changed one (`submissionKey`).
+  const lastSubmission = useRef<SubmissionKey | null>(null);
 
   if (!impl) {
     // If navigated directly without state, redirect back
@@ -48,7 +50,7 @@ export default function RefImplDeployCreate() {
     setDeploying(true);
     setError(null);
     try {
-      const outcome = await deploymentsApi.submit({
+      const body = {
         deployment_name: deployName,
         template_id: impl.id,
         iac_type: iacType,
@@ -59,12 +61,15 @@ export default function RefImplDeployCreate() {
           project_name: deployName.toLowerCase().replace(/[^a-z0-9-]/g, '-'),
           aws_region: region,
         },
-      }, newIdempotencyKey());
+      };
+      const sk = submissionKey(lastSubmission.current, body);
+      lastSubmission.current = sk;
+      const outcome = await deploymentsApi.submit(body, sk.key);
       if (outcome.kind === 'pending_approval') {
         // Secret inputs leave page state now; the resume page asks for them again.
         const drop = new Set((outcome.pending.write_only_fields || []).map((f) => f.replace(/^parameters\./, '')));
         setParameters((prev) => Object.fromEntries(Object.entries(prev).filter(([k]) => !drop.has(k))));
-        setPending(outcome.pending);
+        lastSubmission.current = null; setPending(outcome.pending);
         setDeploying(false);
         return;
       }

@@ -1,6 +1,6 @@
 """Deployment CRUD API routes"""
 
-from fastapi import APIRouter, HTTPException, Query, Request, UploadFile, File as FastAPIFile, Header
+from fastapi import APIRouter, HTTPException, Query, Request, Response, UploadFile, File as FastAPIFile, Header
 from pydantic import BaseModel
 from typing import Optional, List, Dict, Any
 import asyncio
@@ -878,6 +878,7 @@ def list_deployments(
 def get_deploy_intent_for_resume(
     intent_id: str,
     request: Request,
+    response: Response,
     role=RBACDepends(require_role(Role.OPERATOR)),
 ):
     """What the REQUESTER needs to resume a gated create after approval. READ-ONLY.
@@ -889,14 +890,19 @@ def get_deploy_intent_for_resume(
     command payload itself is not returned. Only `application:deploy` create intents
     are resumable (redeploy/destroy run on the final approval with no inputs).
     """
-    not_found = HTTPException(status_code=404, detail="No resumable deployment request with this id")
+    # Authenticated, per-requester metadata: never cached by a browser or intermediary,
+    # on success or refusal.
+    no_store = {"Cache-Control": "no-store", "Pragma": "no-cache"}
+    response.headers.update(no_store)
+    not_found = HTTPException(status_code=404, detail="No resumable deployment request with this id",
+                              headers=no_store)
     try:
         actor = commands.actor_from_request(request, role)
         row = commands.get_intent(intent_id).row
     except commands.NotFound:
         raise not_found
     except commands.CommandError as e:
-        raise _gate_http(e)
+        raise HTTPException(status_code=e.status_code, detail=e.to_detail(), headers=no_store)
     if commands.normalize_principal(row.get("requested_by")) != commands.normalize_principal(actor.principal):
         raise not_found
     payload = commands.payload_of(row)

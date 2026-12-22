@@ -1,7 +1,7 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { llmGatewayApi, type GatewayInstance } from '../api/llmGateway';
-import { deploymentsApi, deployErrorMessage, newIdempotencyKey, type DeployApprovalPending } from '../api/client';
+import { deploymentsApi, deployErrorMessage, submissionKey, type SubmissionKey, type DeployApprovalPending } from '../api/client';
 import ApprovalPendingNotice from './deployments/ApprovalPendingNotice';
 import { openVendorAdminConsole } from '../lib/fsiAppLink';
 import { useCallerRole } from './govern/useCallerRole';
@@ -51,6 +51,8 @@ export default function LLMGateway(_props?: { initialTab?: string }) {
   const [deploying, setDeploying] = useState(false);
   const [deployError, setDeployError] = useState<string | null>(null);
   const [deployPending, setDeployPending] = useState<DeployApprovalPending | null>(null);
+  // Same key for a retry of the same command, new key for a changed one (`submissionKey`).
+  const lastSubmission = useRef<SubmissionKey | null>(null);
 
   useEffect(() => {
     (async () => {
@@ -84,16 +86,18 @@ export default function LLMGateway(_props?: { initialTab?: string }) {
         parameters.attach_guardrail_version = 'DRAFT';
       }
       if (langfuseHost) parameters.langfuse_host = langfuseHost;
-
-      const outcome = await deploymentsApi.submit({
+      const body = {
         deployment_name: 'llm-gateway',
         template_id: 'llm-gateway',
         iac_type: 'terraform',
         aws_region: region,
         parameters,
-      }, newIdempotencyKey());
+      };
+      const sk = submissionKey(lastSubmission.current, body);
+      lastSubmission.current = sk;
+      const outcome = await deploymentsApi.submit(body, sk.key);
       // Secure T04: approval required -> a notice, not a failure, and no navigation.
-      if (outcome.kind === 'pending_approval') { setDeployPending(outcome.pending); return; }
+      if (outcome.kind === 'pending_approval') { lastSubmission.current = null; setDeployPending(outcome.pending); return; }
       navigate(`/deployments/${outcome.deployment.deployment_id}`);
     } catch (err) {
       setDeployError(deployErrorMessage(err, 'Deployment failed'));

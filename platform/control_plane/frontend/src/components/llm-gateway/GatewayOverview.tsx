@@ -1,7 +1,7 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useState, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { llmGatewayApi, type GatewayInstance } from '../../api/llmGateway';
-import { deploymentsApi, deployErrorMessage, newIdempotencyKey, type DeployApprovalPending } from '../../api/client';
+import { deploymentsApi, deployErrorMessage, submissionKey, type SubmissionKey, type DeployApprovalPending } from '../../api/client';
 import ApprovalPendingNotice from '../deployments/ApprovalPendingNotice';
 
 interface Props {
@@ -46,6 +46,8 @@ export default function GatewayOverview({ onSelect }: Props) {
   const [deploying, setDeploying] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [pending, setPending] = useState<DeployApprovalPending | null>(null);
+  // Same key for a retry of the same command, new key for a changed one (`submissionKey`).
+  const lastSubmission = useRef<SubmissionKey | null>(null);
 
   useEffect(() => {
     (async () => {
@@ -96,18 +98,20 @@ export default function GatewayOverview({ onSelect }: Props) {
         parameters.attach_guardrail_version = 'DRAFT';
       }
       if (langfuseHost) parameters.langfuse_host = langfuseHost;
-
-      const outcome = await deploymentsApi.submit({
+      const body = {
         deployment_name: 'llm-gateway',
         template_id: 'llm-gateway',
         iac_type: 'terraform',
         aws_region: region,
         parameters,
-      }, newIdempotencyKey());
+      };
+      const sk = submissionKey(lastSubmission.current, body);
+      lastSubmission.current = sk;
+      const outcome = await deploymentsApi.submit(body, sk.key);
       if (outcome.kind === 'pending_approval') {
         // Secure T04: the master key was NOT stored with the request; clear it here too.
         setMasterKey('');
-        setPending(outcome.pending);
+        lastSubmission.current = null; setPending(outcome.pending);
         return;
       }
       navigate(`/deployments/${outcome.deployment.deployment_id}`);

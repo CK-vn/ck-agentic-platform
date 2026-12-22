@@ -7,7 +7,7 @@ import { useNavigate, useLocation } from 'react-router-dom';
 // is ~66s cold — far too slow for a control inside a deploy wizard.
 import {
   getTemplates, getTemplate, deploymentsApi, prioritizationApi, type UseCase,
-  newIdempotencyKey, deployErrorMessage, type DeployApprovalPending, type DeployResumeInfo,
+  submissionKey, type SubmissionKey, deployErrorMessage, type DeployApprovalPending, type DeployResumeInfo,
 } from '../api/client';
 import type { Template, DeploymentCreate as DeploymentCreateType } from '../types';
 import LoadingSpinner from './LoadingSpinner';
@@ -98,8 +98,10 @@ export default function DeploymentCreate() {
   const [submitting, setSubmitting] = useState(false);
   const [successResult, setSuccessResult] = useState<{bucket: string, key: string} | null>(null);
   // ── Approval gate (Secure T04) ────────────────────────────────────────────
-  // One Idempotency-Key per submission, memory only. `pending` is a WAIT, not a failure.
-  const [idempotencyKey, setIdempotencyKey] = useState<string | null>(null);
+  // Idempotency-Key per COMMAND (see `submissionKey`), memory only: a retry of the same
+  // form replays; a changed form or "Deploy Another" is a new request.
+  const [submission, setSubmission] = useState<SubmissionKey | null>(null);
+  // `pending` is a WAIT, not a failure.
   const [pending, setPending] = useState<DeployApprovalPending | null>(null);
   // Resume (`?resume=<approval_request_id>`): the server's secret-free request, plus the
   // secret inputs the requester re-types. `resumeSecrets` lives in memory only.
@@ -201,11 +203,15 @@ export default function DeploymentCreate() {
     try {
       // NOT `create(form)`. The scope anchor is spread in here and the key is omitted when
       // nothing was chosen — see `deploymentCreatePayload`.
-      const key = idempotencyKey ?? newIdempotencyKey();
-      setIdempotencyKey(key);
-      const outcome = await deploymentsApi.submit(deploymentCreatePayload(form, scopeUseCaseId), key);
+      const body = deploymentCreatePayload(form, scopeUseCaseId);
+      const next = submissionKey(submission, body);
+      setSubmission(next);
+      const key = next.key;
+      const outcome = await deploymentsApi.submit(body, key);
       if (outcome.kind === 'pending_approval') {
-        // Secret inputs leave page state NOW; resume re-asks for them.
+        // Secret inputs leave page state NOW (form and key fingerprint); resume re-asks
+        // for them and uses the server's key.
+        setSubmission(null);
         setForm(withoutWriteOnly(form, outcome.pending.write_only_fields || []));
         setPending(outcome.pending);
         return;
@@ -339,7 +345,7 @@ export default function DeploymentCreate() {
                     attribution onto the next one — silently crediting a second
                     initiative's deployment to the first one's use case.
                   */}
-                  <button onClick={() => { setSuccessResult(null); setStep(0); setSelectedTemplate(null); setScopeUseCaseId(''); setForm({deployment_name:'',template_id:'',iac_type:'',framework_id:'',aws_region:'',parameters:{}}); }} className="btn-secondary">Deploy Another</button>
+                  <button onClick={() => { setSuccessResult(null); setStep(0); setSubmission(null); setSelectedTemplate(null); setScopeUseCaseId(''); setForm({deployment_name:'',template_id:'',iac_type:'',framework_id:'',aws_region:'',parameters:{}}); }} className="btn-secondary">Deploy Another</button>
                 </div>
               </div>
             </div>

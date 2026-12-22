@@ -705,8 +705,10 @@ def test_resume_get_is_requester_only_read_only_and_secret_free(env, monkeypatch
     assert other.json() == missing.json()
     assert client.get(f"/deployments/intents/{rid}").status_code == 401
 
+    assert other.headers.get("cache-control") == "no-store"
     r = client.get(f"/deployments/intents/{rid}", headers={"x-test-principal": REQUESTER})
     assert r.status_code == 200, r.text
+    assert r.headers.get("cache-control") == "no-store"
     body = r.json()
     import json
 

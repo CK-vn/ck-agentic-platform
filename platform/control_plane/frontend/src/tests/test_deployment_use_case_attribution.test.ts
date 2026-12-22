@@ -315,7 +315,8 @@ describe('the wizard never carries the anchor in its form state', () => {
 
   it('posts the payload builder, never the raw form', () => {
     // `submit` since Secure T04 (gated create with an Idempotency-Key).
-    expect(count(WIZARD, /deploymentsApi\.submit\(deploymentCreatePayload\(form, scopeUseCaseId\), key\)/g)).toBe(1);
+    expect(count(WIZARD, /const body = deploymentCreatePayload\(form, scopeUseCaseId\);/g)).toBe(1);
+    expect(count(WIZARD, /deploymentsApi\.submit\(body, key\)/g)).toBe(1);
     expect(count(WIZARD, /deploymentsApi\.(create|submit)\(form[,)]/g)).toBe(0);
   });
 
