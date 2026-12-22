@@ -373,23 +373,27 @@ _SECRET_NAME_RE = re.compile(
     r"private_?key|credential|salt)",
     re.IGNORECASE,
 )
-#: REFERENCE FIELDS — the only fields whose value may be persisted although the name
-#: mentions a secret. Both halves must hold: the NAME is a declared reference field and
-#: the VALUE is a complete Secrets Manager secret ARN or SSM parameter ARN. A raw-secret
-#: field (master_key, admin_password, client_secret, ...) is never exempted by its value,
-#: however ARN-like. Whether the actor may USE the referenced secret is lane B's check
-#: at execution, not this one.
-_SECRET_REF_NAME_RE = re.compile(r"(^|_)(secret_arn|secret_ref|secret_reference|parameter_arn)$", re.IGNORECASE)
+#: SUPPORTED REFERENCE FIELDS — the only parameters whose value may be persisted although
+#: the name mentions a secret. Mirrors lane B's TEMPLATE_SECRET_INPUTS: per template, the
+#: reference alias of each supported write-only input. All three must hold: the template
+#: and field are listed here, the field is not password-typed, and the value is a complete
+#: Secrets Manager ARN under `ck-secure-input/`. Anything else secret-looking stays
+#: write-only, including every raw field (master_key, langfuse_admin_password, ...)
+#: whatever its value. Whether the actor may USE the referenced secret (owner, purpose,
+#: account, region, managed metadata) is lane B's check at execution, not this one.
+_SUPPORTED_SECRET_REFS = {
+    "llm-gateway": {"master_key_secret_arn"},
+    "foundation-stack": {"langfuse_admin_password_secret_arn"},
+}
 _SECRET_REF_VALUE_RE = re.compile(
-    r"^arn:aws(-us-gov|-cn)?:"
-    r"(secretsmanager:[a-z]{2}(-gov)?-[a-z]+-\d:\d{12}:secret:[A-Za-z0-9/_+=.@-]{1,512}"
-    r"|ssm:[a-z]{2}(-gov)?-[a-z]+-\d:\d{12}:parameter/[A-Za-z0-9/_.-]{1,2048})$"
+    r"^arn:aws(-us-gov|-cn)?:secretsmanager:[a-z]{2}(-gov)?-[a-z]+-\d:\d{12}:"
+    r"secret:ck-secure-input/[A-Za-z0-9/_+=.@-]{1,480}$"
 )
 _WRITE_ONLY = "__write_only__"
 
 
-def _is_secret_reference(name: str, value: Any) -> bool:
-    return bool(_SECRET_REF_NAME_RE.search(name)) and isinstance(value, str) \
+def _is_secret_reference(template_id: str, name: str, value: Any) -> bool:
+    return name in _SUPPORTED_SECRET_REFS.get(template_id, ()) and isinstance(value, str) \
         and bool(_SECRET_REF_VALUE_RE.match(value))
 
 
@@ -406,8 +410,8 @@ def _split_write_only(body: Dict[str, Any], template) -> "tuple[Dict[str, Any], 
     """(request safe to persist, {dotted field: secret value}) for a deploy request.
 
     Secret = a parameter the template marks `input_type: password`, or any field whose
-    name (or ANY nested key) looks like a credential. The single exemption is a declared
-    reference field holding a well-formed secret ARN (see `_is_secret_reference`); nested
+    name (or ANY nested key) looks like a credential. The single exemption is a supported
+    reference parameter holding a well-formed secret ARN (see `_SUPPORTED_SECRET_REFS`); nested
     objects are never exempted, they are write-only whole. Redacted values are replaced
     by a marker so the stored request shows that a write-only input exists without
     carrying it.
@@ -421,14 +425,16 @@ def _split_write_only(body: Dict[str, Any], template) -> "tuple[Dict[str, Any], 
 
     params = dict(safe.get("parameters") or {})
     for name, value in list(params.items()):
-        if value in (None, "") or (name not in password_params and _is_secret_reference(name, value)):
+        if value in (None, "") or (
+            name not in password_params and _is_secret_reference(template.metadata.id, name, value)
+        ):
             continue
         if name in password_params or _SECRET_NAME_RE.search(name) or _names_secret(value):
             secrets[f"parameters.{name}"] = value
             params[name] = _WRITE_ONLY
     safe["parameters"] = params
     for name, value in list(safe.items()):
-        if name == "parameters" or value in (None, "") or _is_secret_reference(name, value):
+        if name == "parameters" or value in (None, ""):
             continue
         if _SECRET_NAME_RE.search(name) or _names_secret(value):
             secrets[name] = value

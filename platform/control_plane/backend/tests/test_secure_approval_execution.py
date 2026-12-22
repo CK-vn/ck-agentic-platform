@@ -410,11 +410,12 @@ SECRETS = {
     "client_secret": "cs-raw-Otter-55",
     "db_pass": "typed-password-Heron-3",  # flagged by the template's input_type, not its name
 }
-SECRET_REF = "arn:aws:secretsmanager:us-east-1:000000000000:secret:gw-master-AbCdEf"
+SECRET_REF = "arn:aws:secretsmanager:us-east-1:000000000000:secret:ck-secure-input/gw-master-AbCdEf"
 
 
-def _secret_template():
+def _secret_template(template_id="llm-gateway"):
     t = _template()
+    t.metadata.id = template_id
     t.metadata.parameters = [
         SimpleNamespace(name="db_pass", required=False, input_type="password"),
         SimpleNamespace(name="ui_password_secret_arn", required=False, input_type="password"),
@@ -436,7 +437,7 @@ def _assert_no_raw_secret(env):
 
 def test_pending_approval_storage_contains_no_raw_secret(env, monkeypatch):
     monkeypatch.setattr(deployments, "get_catalog", lambda: SimpleNamespace(get_template=lambda _id: _secret_template()))
-    resp = _deploy(key="idem-secret-1", region_note="ok", secret_ref=SECRET_REF, **SECRETS)
+    resp = _deploy(key="idem-secret-1", region_note="ok", master_key_secret_arn=SECRET_REF, **SECRETS)
     assert resp.status_code == 202
     import json
 
@@ -456,25 +457,25 @@ def test_pending_approval_storage_contains_no_raw_secret(env, monkeypatch):
     _assert_no_raw_secret(env)
 
     # Another principal cannot run it with their own resubmission.
-    other = _deploy(principal=APPROVER_2, key="idem-secret-1", region_note="ok", secret_ref=SECRET_REF, **SECRETS)
+    other = _deploy(principal=APPROVER_2, key="idem-secret-1", region_note="ok", master_key_secret_arn=SECRET_REF, **SECRETS)
     assert other.status_code == 202
     _no_side_effects(env)
 
     # A changed non-secret field is a different command, not this approval.
     with pytest.raises(HTTPException) as ei:
-        _deploy(key="idem-secret-1", region_note="changed", secret_ref=SECRET_REF, **SECRETS)
+        _deploy(key="idem-secret-1", region_note="changed", master_key_secret_arn=SECRET_REF, **SECRETS)
     assert ei.value.status_code == 409
 
     # The requester resubmits the same request: it runs once, with the real values in memory.
-    done = _deploy(key="idem-secret-1", region_note="ok", secret_ref=SECRET_REF, **SECRETS)
+    done = _deploy(key="idem-secret-1", region_note="ok", master_key_secret_arn=SECRET_REF, **SECRETS)
     assert done.deployment_id
     assert env.sfn.start_pipeline.call_count == 1
     delivered = env.s3.deliver_template.call_args.kwargs["parameters"]
     assert all(delivered[k] == v for k, v in SECRETS.items())
-    assert delivered["secret_ref"] == SECRET_REF
+    assert delivered["master_key_secret_arn"] == SECRET_REF
     _assert_no_raw_secret(env)
 
-    _deploy(key="idem-secret-1", region_note="ok", secret_ref=SECRET_REF, **SECRETS)
+    _deploy(key="idem-secret-1", region_note="ok", master_key_secret_arn=SECRET_REF, **SECRETS)
     assert env.sfn.start_pipeline.call_count == 1
 
 
@@ -498,39 +499,47 @@ def test_execute_endpoint_cannot_run_a_secret_bearing_intent_without_the_inputs(
     _no_side_effects(env)
 
 
-@pytest.mark.parametrize("field, value", [
+@pytest.mark.parametrize("template_id, field, value", [
     # raw-secret fields are never exempted by an ARN-looking value
-    ("master_key", "arn:aws:secretsmanager:hunter2"),
-    ("admin_password", "arn:aws:secretsmanager:us-east-1:000000000000:secret:x"),
-    ("client_secret", "arn:aws:ssm:raw-Otter"),
-    # reference-named fields with a malformed / prefix-only / suffixed value
-    ("secret_ref", "arn:aws:secretsmanager:"),
-    ("master_key_secret_arn", "arn:aws:secretsmanager:us-east-1:12345:secret:short-account"),
-    ("master_key_secret_arn", "arn:aws:secretsmanager:us-east-1:000000000000:secret:x pw=hunter2"),
-    ("master_key_secret_arn", "arn:aws:s3:::bucket/secret"),
-    ("master_key_secret_arn", "prefix arn:aws:secretsmanager:us-east-1:000000000000:secret:x"),
+    ("llm-gateway", "master_key", SECRET_REF),
+    ("foundation-stack", "langfuse_admin_password", "arn:aws:secretsmanager:hunter2"),
+    ("llm-gateway", "client_secret", "arn:aws:ssm:raw-Otter"),
+    # the supported alias with malformed / prefix-only / suffixed / wrong-prefix values
+    ("llm-gateway", "master_key_secret_arn", "arn:aws:secretsmanager:"),
+    ("llm-gateway", "master_key_secret_arn", "arn:aws:secretsmanager:us-east-1:12345:secret:ck-secure-input/x"),
+    ("llm-gateway", "master_key_secret_arn", SECRET_REF + " pw=hunter2"),
+    ("llm-gateway", "master_key_secret_arn", "prefix " + SECRET_REF),
+    ("llm-gateway", "master_key_secret_arn", "arn:aws:secretsmanager:us-east-1:000000000000:secret:other/x"),
+    ("llm-gateway", "master_key_secret_arn", "arn:aws:ssm:us-east-1:000000000000:parameter/ck-secure-input/x"),
+    # a well-formed reference under an UNSUPPORTED name or on the wrong template
+    ("llm-gateway", "secret_ref", SECRET_REF),
+    ("llm-gateway", "langfuse_admin_password_secret_arn", SECRET_REF),
+    ("foundation-stack", "master_key_secret_arn", SECRET_REF),
     # password-typed parameter, even when reference-named
-    ("ui_password_secret_arn", "arn:aws:secretsmanager:us-east-1:000000000000:secret:x"),
+    ("llm-gateway", "ui_password_secret_arn", SECRET_REF),
     # nested secret object, even if it holds a valid reference
-    ("gateway", {"master_key": "sk-nested-raw", "secret_arn": "arn:aws:secretsmanager:us-east-1:000000000000:secret:x"}),
-    ("gateway", [{"token": "tok-nested-raw"}]),
+    ("llm-gateway", "gateway", {"master_key": "sk-nested-raw", "master_key_secret_arn": SECRET_REF}),
+    ("llm-gateway", "gateway", [{"token": "tok-nested-raw"}]),
 ])
-def test_write_only_classification_is_strict(field, value):
+def test_write_only_classification_is_strict(template_id, field, value):
     body = {"parameters": {field: value, "plain": "kept"}}
-    safe, secrets = deployments._split_write_only(body, _secret_template())
+    safe, secrets = deployments._split_write_only(body, _secret_template(template_id))
     assert f"parameters.{field}" in secrets
     assert safe["parameters"][field] == "__write_only__"
     assert safe["parameters"]["plain"] == "kept"
 
 
-@pytest.mark.parametrize("field, value", [
-    ("secret_ref", "arn:aws:secretsmanager:us-east-1:000000000000:secret:gw-master-AbCdEf"),
-    ("master_key_secret_arn", "arn:aws-us-gov:secretsmanager:us-gov-west-1:000000000000:secret:gw/master"),
-    ("client_secret_arn", "arn:aws-cn:secretsmanager:cn-north-1:000000000000:secret:idp"),
-    ("admin_password_parameter_arn", "arn:aws:ssm:eu-west-1:000000000000:parameter/ck/admin"),
+@pytest.mark.parametrize("template_id, field, value", [
+    ("llm-gateway", "master_key_secret_arn", SECRET_REF),
+    ("foundation-stack", "langfuse_admin_password_secret_arn",
+     "arn:aws:secretsmanager:eu-west-1:000000000000:secret:ck-secure-input/langfuse-admin-Xy12"),
+    ("llm-gateway", "master_key_secret_arn",
+     "arn:aws-us-gov:secretsmanager:us-gov-west-1:000000000000:secret:ck-secure-input/gw"),
+    ("llm-gateway", "master_key_secret_arn",
+     "arn:aws-cn:secretsmanager:cn-north-1:000000000000:secret:ck-secure-input/gw"),
 ])
-def test_declared_reference_fields_with_full_arns_are_kept(field, value):
-    safe, secrets = deployments._split_write_only({"parameters": {field: value}}, _secret_template())
+def test_supported_reference_fields_with_full_arns_are_kept(template_id, field, value):
+    safe, secrets = deployments._split_write_only({"parameters": {field: value}}, _secret_template(template_id))
     assert secrets == {}
     assert safe["parameters"][field] == value
 
@@ -610,3 +619,21 @@ def test_secret_input_error_is_a_definitive_sanitized_400(env, monkeypatch):
     assert row["execution_state"] == "failed"
     assert "sk-raw" not in str(row)
     _no_side_effects(env)
+
+
+@pytest.mark.parametrize("auto", [False, True])
+def test_foundation_stack_admin_password_is_never_persisted(env, monkeypatch, auto):
+    """B's supported foundation-stack input, pending and auto-approved."""
+    if auto:
+        env.gate.policies.policies = [policy(mode="auto_approve")]
+    monkeypatch.setattr(deployments, "get_catalog",
+                        lambda: SimpleNamespace(get_template=lambda _id: _secret_template("foundation-stack")))
+    raw = "Langfuse-Admin-Raw-Pw-77"
+    _deploy(key=f"idem-fdn-{auto}", langfuse_admin_password=raw)
+    import json
+
+    assert raw not in json.dumps(env.gate.table.rows, default=str)
+    if auto:
+        assert env.s3.deliver_template.call_args.kwargs["parameters"]["langfuse_admin_password"] == raw
+    else:
+        _no_side_effects(env)
