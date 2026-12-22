@@ -107,6 +107,35 @@ def _sm(client: Any, region: Optional[str]) -> Any:
     return client if client is not None else aws_clients.client("secretsmanager", region)
 
 
+def _owner_tag(owner: str) -> str:
+    return (owner or "unknown")[:256]
+
+
+def verify_reference_scope(
+    arn: str, *, kind: str, owner: str, region: Optional[str] = None, client: Any = None
+) -> str:
+    """Execution-time check that a supplied reference belongs to this actor and input.
+
+    The grammar check alone would let one operator point a deployment at another
+    operator's staged secret. The tags written by `_create_secret` are the scope: the
+    secret must be control-plane managed, created for this exact input kind, and owned
+    by the same verified actor that is executing. DescribeSecret only; never reads the value.
+    """
+    validate_reference(arn)
+    try:
+        tags = {t["Key"]: t["Value"] for t in _sm(client, region).describe_secret(SecretId=arn).get("Tags", [])}
+    except Exception as exc:
+        logger.error("Secret reference scope check failed: %s", type(exc).__name__)
+        raise SecretInputError("secret reference could not be verified") from None
+    if (
+        tags.get("ck-secure:managed-by") != "control-plane"
+        or tags.get("ck-secure:kind") != kind
+        or tags.get("ck-secure:owner") != _owner_tag(owner)
+    ):
+        raise SecretInputError("secret reference is not scoped to this actor and input")
+    return arn
+
+
 def _create_secret(
     kind: str,
     value: str,
@@ -126,7 +155,7 @@ def _create_secret(
             Description=f"CK Secure write-only input ({kind})",
             Tags=[
                 {"Key": "ck-secure:kind", "Value": kind},
-                {"Key": "ck-secure:owner", "Value": (owner or "unknown")[:256]},
+                {"Key": "ck-secure:owner", "Value": _owner_tag(owner)},
                 {"Key": "ck-secure:managed-by", "Value": "control-plane"},
             ],
         )
@@ -199,9 +228,14 @@ def externalize_secret_parameters(
 ) -> ExternalizedParameters:
     """Replace declared write-only inputs with backend-created references.
 
-    Idempotent: reference-only input passes through with no AWS call, so a caller that
-    externalized before persisting an approval intent can resubmit the same parameters.
-    Callers have already authorized the deployment (OPERATOR) before reaching here.
+    Runs at EXECUTION time only (inside DeploymentService.create_deployment, after the
+    approval/execution claim), so a denied or pending request causes no Secrets Manager
+    write. Raw values are write-only execution inputs: an approval binds non-secret
+    parameters, explicit reference values and which secret fields are present, never the
+    values. A supplied reference is accepted only if `verify_reference_scope` shows it was
+    created for this input by this same `owner` (the verified executing actor); that
+    check is a DescribeSecret read, never a write. Callers have already authorized the
+    deployment (OPERATOR) before reaching here.
     """
     declared = TEMPLATE_SECRET_INPUTS.get(template_id, {})
     out = dict(parameters or {})
@@ -220,7 +254,10 @@ def externalize_secret_parameters(
             )
             out[ref_key] = refs[name].secret_arn
         elif ref:
-            refs[name] = SecretReference(secret_arn=validate_reference(ref), json_field=name)
+            arn = verify_reference_scope(
+                ref, kind=f"deployment/{template_id}/{name}", owner=owner, region=region, client=client
+            )
+            refs[name] = SecretReference(secret_arn=arn, json_field=name)
         elif (template_id, name) in GENERATED_SECRET_INPUTS:
             refs[name] = _create_secret(
                 f"deployment/{template_id}/{name}", GENERATED_SECRET_INPUTS[(template_id, name)](),

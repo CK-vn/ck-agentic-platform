@@ -45,12 +45,23 @@ class FakeSM:
     def __init__(self):
         self.created: list[dict] = []
         self.store: dict[str, str] = {}
+        self.tags: dict[str, list] = {}
 
     def create_secret(self, **kw):
         self.created.append(kw)
         arn = _arn(kw["Name"][len(SECRET_NAME_PREFIX):])
         self.store[arn] = kw["SecretString"]
+        self.tags[arn] = kw["Tags"]
         return {"ARN": arn, "Name": kw["Name"]}
+
+    def describe_secret(self, SecretId):  # noqa: N803
+        if SecretId not in self.tags:
+            raise RuntimeError("ResourceNotFoundException")
+        return {"ARN": SecretId, "Tags": self.tags[SecretId]}
+
+    def stage(self, kind: str, owner: str) -> str:
+        """A reference created earlier by the control plane for `owner` (test setup only)."""
+        return sec._create_secret(kind, "staged-value", owner=owner, json_field="x", client=self)
 
     def get_secret_value(self, SecretId):  # noqa: N803
         return {"SecretString": self.store[SecretId]}
@@ -118,12 +129,39 @@ def test_raw_input_becomes_a_reference_and_only_secretsmanager_sees_the_value(aw
     _no_raw(caplog.text)
 
 
-def test_reference_only_input_is_idempotent_and_makes_no_aws_call(aws):
+def _own_ref(sm, owner="op", kind="deployment/llm-gateway/master_key") -> str:
+    arn = sm.stage(kind, owner).secret_arn
+    sm.created.clear()
+    return arn
+
+
+def test_reference_only_input_is_idempotent_and_writes_nothing(aws):
     sm, _, _ = aws
-    params = {"master_key_secret_arn": _arn(), "environment": "dev"}
+    params = {"master_key_secret_arn": _own_ref(sm), "environment": "dev"}
     ext = externalize_secret_parameters("llm-gateway", dict(params), owner="op")
     assert ext.parameters == params and sm.created == []
     assert ext.revision == externalize_secret_parameters("llm-gateway", dict(params), owner="op").revision
+
+
+@pytest.mark.parametrize(
+    "owner,kind",
+    [
+        ("other-operator", "deployment/llm-gateway/master_key"),  # another actor's staged secret
+        ("op", "deployment/foundation-stack/langfuse_admin_password"),  # right actor, wrong input
+        ("op", "identity/client_secret"),
+    ],
+)
+def test_supplied_reference_must_be_scoped_to_the_executing_actor_and_input(aws, owner, kind):
+    sm, _, _ = aws
+    ref = _own_ref(sm, owner=owner, kind=kind)
+    with pytest.raises(SecretInputError, match="scoped"):
+        externalize_secret_parameters("llm-gateway", {"master_key_secret_arn": ref}, owner="op")
+    assert sm.created == []
+
+
+def test_well_formed_but_unknown_reference_is_rejected(aws):
+    with pytest.raises(SecretInputError, match="could not be verified"):
+        externalize_secret_parameters("llm-gateway", {"master_key_secret_arn": _arn()}, owner="op")
 
 
 @pytest.mark.parametrize(
@@ -232,10 +270,20 @@ def test_cross_account_target_is_refused_rather_than_silently_unreadable(aws):
     assert aws[0].created == [] and aws[2].items == []
 
 
-def test_non_secure_deployment_is_unchanged(aws):
-    dep, row, files = _create_and_deliver(aws, "llm-gateway", {"master_key_secret_arn": _arn(), "environment": "dev"})
+def test_reference_only_deployment_is_unchanged(aws):
+    ref = _own_ref(aws[0], owner="op@example.com")
+    dep, row, files = _create_and_deliver(aws, "llm-gateway", {"master_key_secret_arn": ref, "environment": "dev"})
     assert aws[0].created == []
-    assert row["parameters"] == {"master_key_secret_arn": _arn(), "environment": "dev"}
+    assert row["parameters"] == {"master_key_secret_arn": ref, "environment": "dev"}
+
+
+def test_non_secure_template_deployment_is_unchanged_and_writes_no_secret(aws):
+    from services.deployment_service import DeploymentService
+
+    req = DeploymentCreate(deployment_name="d", template_id="some-fsi-app", iac_type="terraform",
+                           parameters={"api_key": "legacy-app-value", "x": "1"})
+    DeploymentService(table_name="t", region="us-east-1").create_deployment(req, created_by="op")
+    assert aws[0].created == [] and aws[2].items[0]["parameters"] == {"api_key": "legacy-app-value", "x": "1"}
 
 
 # --- browser serializers ------------------------------------------------------------

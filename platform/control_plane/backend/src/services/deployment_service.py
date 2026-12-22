@@ -141,8 +141,10 @@ class DeploymentService:
         # backend-created Secrets Manager references BEFORE anything is persisted. The
         # swap is IN PLACE on req.parameters on purpose: the route hands that same dict
         # to S3DeliveryService.deliver_template next, so the tfvars archive gets the
-        # reference too without the route changing. Reference-only input is a no-op, so
-        # an approval flow that externalized earlier can resubmit the same parameters.
+        # reference too without the route changing. This is the EXECUTION step: callers
+        # gate approval before calling it, so a denied/pending request never writes a
+        # secret. `created_by` must be the verified executing actor: supplied references
+        # are accepted only if they were created for that actor and input.
         if TEMPLATE_SECRET_INPUTS.get(req.template_id):
             if req.target_account_id:
                 raise SecretInputError(

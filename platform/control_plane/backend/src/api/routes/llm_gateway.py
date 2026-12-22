@@ -417,7 +417,7 @@ def _get_instance_by_id(gateway_id: str) -> GatewayInstance:
 # ---------------------------------------------------------------------------
 
 @router.post("/deploy")
-def deploy(req: DeployRequest, _=Depends(require_role(Role.OPERATOR))) -> Dict[str, Any]:
+def deploy(req: DeployRequest, request: Request, _=Depends(require_role(Role.OPERATOR))) -> Dict[str, Any]:
     """Kick off a deployment of the `llm-gateway` template.
 
     Delegates to the same `DeploymentService.create_deployment` path every
@@ -425,6 +425,9 @@ def deploy(req: DeployRequest, _=Depends(require_role(Role.OPERATOR))) -> Dict[s
     writes a row to the deployments DDB table and starts the CodeBuild +
     Step Functions pipeline. We just hand it the LLM Gateway template id,
     iac_type=terraform, and the user-supplied parameters."""
+    actor = authenticated_principal(request)
+    if not actor:
+        raise HTTPException(status_code=401, detail="Verified identity required")
     try:
         from models.deployment import DeploymentCreate
         from services.deployment_service import DeploymentService
@@ -460,7 +463,7 @@ def deploy(req: DeployRequest, _=Depends(require_role(Role.OPERATOR))) -> Dict[s
             iac_type="terraform",
             aws_region=req.aws_region,
             parameters=parameters,
-        ))
+        ), created_by=actor)
         return {
             "deployment_id": deployment.deployment_id,
             "status": deployment.status,
