@@ -604,8 +604,7 @@ def test_changed_stored_inputs_invalidate_redeploy_and_destroy(env, op):
 
 
 def test_secret_input_error_is_a_definitive_sanitized_400(env, monkeypatch):
-    class SecretInputError(ValueError):
-        pass
+    from secure.secrets import SecretInputError
 
     env.gate.policies.policies = [policy(mode="auto_approve")]
 

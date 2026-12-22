@@ -43,6 +43,7 @@ from core import aws_clients
 from core.security_utils import mask_aws_error
 from core.deployment_outputs import mask_outputs
 from secure import commands
+from secure import secrets as secure_secrets
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/deployments", tags=["deployments"])
@@ -374,27 +375,28 @@ _SECRET_NAME_RE = re.compile(
     re.IGNORECASE,
 )
 #: SUPPORTED REFERENCE FIELDS — the only parameters whose value may be persisted although
-#: the name mentions a secret. Mirrors lane B's TEMPLATE_SECRET_INPUTS: per template, the
-#: reference alias of each supported write-only input. All three must hold: the template
-#: and field are listed here, the field is not password-typed, and the value is a complete
-#: Secrets Manager ARN under `ck-secure-input/`. Anything else secret-looking stays
-#: write-only, including every raw field (master_key, langfuse_admin_password, ...)
-#: whatever its value. Whether the actor may USE the referenced secret (owner, purpose,
-#: account, region, managed metadata) is lane B's check at execution, not this one.
-_SUPPORTED_SECRET_REFS = {
-    "llm-gateway": {"master_key_secret_arn"},
-    "foundation-stack": {"langfuse_admin_password_secret_arn"},
-}
-_SECRET_REF_VALUE_RE = re.compile(
-    r"^arn:aws(-us-gov|-cn)?:secretsmanager:[a-z]{2}(-gov)?-[a-z]+-\d:\d{12}:"
-    r"secret:ck-secure-input/[A-Za-z0-9/_+=.@-]{1,480}$"
-)
+#: the name mentions a secret: lane B's `<input>_secret_arn` alias for each declared
+#: TEMPLATE_SECRET_INPUTS entry, holding an ARN that passes B's `validate_reference`
+#: (Secrets Manager, ck-secure-input/). Anything else secret-looking stays write-only,
+#: including every raw field whatever its value. Whether the actor may USE the referenced
+#: secret is B's `verify_reference_scope` at execution, not this check.
 _WRITE_ONLY = "__write_only__"
 
 
 def _is_secret_reference(template_id: str, name: str, value: Any) -> bool:
-    return name in _SUPPORTED_SECRET_REFS.get(template_id, ()) and isinstance(value, str) \
-        and bool(_SECRET_REF_VALUE_RE.match(value))
+    if name not in {secure_secrets.reference_name(n) for n in secure_secrets.TEMPLATE_SECRET_INPUTS.get(template_id, {})}:
+        return False
+    try:
+        secure_secrets.validate_reference(value)
+        return True
+    except secure_secrets.SecretInputError:
+        return False
+
+
+def _legacy_raw_secrets(deployment) -> List[str]:
+    """Declared write-only inputs a pre-externalization record still holds RAW (names)."""
+    declared = secure_secrets.TEMPLATE_SECRET_INPUTS.get(deployment.template_id or "", {})
+    return [n for n in secure_secrets.find_raw_secret_parameters(deployment.parameters or {}) if n in declared]
 
 
 def _names_secret(value: Any) -> bool:
@@ -411,7 +413,7 @@ def _split_write_only(body: Dict[str, Any], template) -> "tuple[Dict[str, Any], 
 
     Secret = a parameter the template marks `input_type: password`, or any field whose
     name (or ANY nested key) looks like a credential. The single exemption is a supported
-    reference parameter holding a well-formed secret ARN (see `_SUPPORTED_SECRET_REFS`); nested
+    reference parameter holding a valid secret reference (see `_is_secret_reference`); nested
     objects are never exempted, they are write-only whole. Redacted values are replaced
     by a marker so the stored request shows that a write-only input exists without
     carrying it.
@@ -777,13 +779,12 @@ def _execute_create(lease: "commands.ExecutionLease") -> Dict[str, Any]:
         # vote triggered the dispatch.
         deployment = svc.create_deployment(req, created_by=lease.requested_by)
     except Exception as e:
-        # Lane B's secure.secrets contract (matched by class name until that module is
-        # composed onto this branch; switch to the real class then):
+        # Lane B's secure.secrets contract:
         # * SecretInputError is raised while VALIDATING declared inputs, before any bucket
         #   or Secrets Manager write -> definitive, sanitized 400 (`failed`).
         # * SecretStoreError (or anything else) may follow a write -> propagates, so
         #   dispatch records `unknown` and the intent is reconciled, never re-run.
-        if type(e).__name__ == "SecretInputError":
+        if isinstance(e, secure_secrets.SecretInputError):
             raise commands.DefinitiveFailure("Invalid secret input", status_code=400) from None
         raise
 
@@ -1162,21 +1163,31 @@ def _destroy_now(deployment_id: str) -> Deployment:
         # before the repackage below, which overwrites the deployment's bundle in S3.
         template = get_catalog().get_template(deployment.template_id)
 
-        # Re-package template so destroy.sh is included in the zip
-        try:
-            s3_svc = get_s3_svc()
-            pattern = template.get_deployment_pattern(deployment.iac_type)
-            s3_key = s3_svc.deliver_template(
-                template_path=template.path,
-                template_id=deployment.template_id,
-                deployment_id=deployment.deployment_id,
-                iac_path=(pattern.path if pattern and pattern.path else "iac/terraform"),
-                parameters=deployment.parameters,
-                s3_bucket=deployment.s3_bucket,
+        # Re-package template so destroy.sh is included in the zip — EXCEPT for a legacy
+        # record that still holds raw secret inputs: re-packaging would write a NEW
+        # plaintext archive. Its teardown runs from the bundle already delivered at
+        # `deployment.s3_key` (same fallback as a failed repackage below).
+        legacy = _legacy_raw_secrets(deployment)
+        if legacy:
+            logger.warning(
+                "Destroy of %s reuses its existing bundle: legacy raw secret inputs %s are not re-archived",
+                deployment.deployment_id, legacy,
             )
-            deployment.s3_key = s3_key
-        except Exception as e:
-            logger.error(f"Destroy repackaging failed: {e}")
+        else:
+            try:
+                s3_svc = get_s3_svc()
+                pattern = template.get_deployment_pattern(deployment.iac_type)
+                s3_key = s3_svc.deliver_template(
+                    template_path=template.path,
+                    template_id=deployment.template_id,
+                    deployment_id=deployment.deployment_id,
+                    iac_path=(pattern.path if pattern and pattern.path else "iac/terraform"),
+                    parameters=deployment.parameters,
+                    s3_bucket=deployment.s3_bucket,
+                )
+                deployment.s3_key = s3_key
+            except Exception as e:
+                logger.error(f"Destroy repackaging failed: {e}")
 
         try:
             pipeline_svc = get_pipeline_svc()
@@ -1250,6 +1261,16 @@ def _redeploy_preflight(deployment_id: str):
     template = get_catalog().get_template(deployment.template_id)
     if not template:
         raise HTTPException(status_code=404, detail=f"Template not found: {deployment.template_id}")
+    legacy = _legacy_raw_secrets(deployment)
+    if legacy:
+        # Redeploy re-packages the stored parameters: it would write a NEW plaintext
+        # archive of a raw secret. Refused until the record is migrated to references
+        # (secure.secrets.plan_legacy_secret_migration). Names only, never values.
+        raise HTTPException(status_code=409, detail={
+            "code": "legacy_raw_secret_migration_required",
+            "message": "This deployment stores raw secret inputs from before secret references; migrate it before redeploying.",
+            "fields": legacy,
+        })
     return deployment, template
 
 
