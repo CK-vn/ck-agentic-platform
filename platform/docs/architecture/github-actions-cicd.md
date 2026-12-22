@@ -55,7 +55,9 @@ gh workflow run deploy-control-plane.yml --ref main -f sha=FULL_40_CHARACTER_SHA
 2. **Build** the image and the frontend from that commit, in jobs without AWS access.
 3. **Wait for approval**, then assume the release role through OIDC.
 4. **Preflight.** Compare the artifacts with the commit, the task's CPU architecture and the
-   running Cognito settings. Record the live task definition and S3 object versions.
+   running Cognito settings. Record the live task definition, the image digest its tasks are
+   actually running, and the S3 object versions. Stop if the tasks run different images or
+   ECR no longer has that image.
 5. **Backend.** Push the image, register a copy of the live task definition with only the
    image digest changed, and wait. If ECS falls back to the old revision, the run fails.
 6. **Frontend.** Upload hashed assets (cached for a year), then other files, then
@@ -73,10 +75,14 @@ automatically. Do not cancel one by hand while it is releasing.
 gh workflow run rollback-control-plane.yml --ref main -f run_id=DEPLOYMENT_RUN_ID
 ```
 
-This restores the frontend versions and task definition that were live before that
+This restores the frontend versions, task settings and exact image that were live before that
 deployment, then smoke tests them. It needs the same approval. It refuses to start if
 something newer is live, so undo deployments newest first. If a deployment was re-run, pass
-`-f attempt=N`, again newest first.
+`-f attempt=N`, again newest first. A rollback that stopped part-way can be run again.
+
+If the old task definition names its image by tag, the tag may have moved since. The rollback
+then registers a copy of that definition with the image pinned to the recorded digest. Either
+way it fails unless every running task reports that digest.
 
 After a failed deployment, roll back **before** deploying again. Otherwise the next run
 records the half-released state as its starting point.
@@ -90,6 +96,7 @@ Limits:
   AWS CLI:
 
   ```sh
+  # Only if FAMILY:REVISION names its image by digest. Otherwise register a copy that does.
   aws ecs update-service --cluster CLUSTER --service SERVICE --task-definition FAMILY:REVISION
   aws s3api list-object-versions --bucket BUCKET --prefix index.html
   aws s3api copy-object --bucket BUCKET --key index.html \

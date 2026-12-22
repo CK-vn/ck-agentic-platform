@@ -15,7 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import release
 
 SHA, OLD_SHA = "a" * 40, "b" * 40
-NEW, OLD = "sha256:" + "1" * 64, "sha256:" + "2" * 64
+NEW, OLD, MOVED = ("sha256:" + c * 64 for c in "123")
 CFG = {
     "AWS_ACCOUNT_ID": "111122223333", "AWS_REGION": "us-east-1", "ECR_REPOSITORY": "cp-backend",
     "ECS_CLUSTER": "cp", "ECS_SERVICE": "backend", "FRONTEND_BUCKET": "cp-web-bucket",
@@ -49,6 +49,8 @@ class FakeAws:
         self.definitions = {"cp:7": task_definition(7, OLD)}
         self.live = "cp:7"
         self.images = {OLD}
+        self.tags = {}           # tag -> digest; assigning again moves the tag
+        self.running = [OLD]     # what each task pulled when it started
         self.versioning = "Enabled"
         self.circuit_breaker = False
         self.log = []            # mutations, in order
@@ -69,6 +71,7 @@ class FakeAws:
     # release.aws
     def aws(self, *args):
         opts = {a: args[i + 1] for i, a in enumerate(args[:-1]) if a.startswith("--")}
+        opts["last"] = args[-1]
         return getattr(self, args[1].replace("-", "_"))(opts)
 
     def describe_services(self, _):
@@ -85,9 +88,10 @@ class FakeAws:
     def register_task_definition(self, opts):
         request = json.loads(Path(opts["--cli-input-json"].removeprefix("file://")).read_text())
         self.registered = request
-        self.definitions["cp:8"] = request
+        name = f"cp:{max(int(n.split(':')[1]) for n in self.definitions) + 1}"
+        self.definitions[name] = {k: v for k, v in copy.deepcopy(request).items() if k != "tags"}
         self.log.append("register")
-        return "arn:aws:ecs:us-east-1:111122223333:task-definition/cp:8"
+        return f"arn:aws:ecs:us-east-1:111122223333:task-definition/{name}"
 
     def update_service(self, opts):
         arn = opts["--task-definition"]
@@ -95,15 +99,18 @@ class FakeAws:
         self.log.append(f"update {release.short(arn)}")
         if not self.circuit_breaker:
             self.live = release.short(arn)
+            image = release.backend_container(self.definitions[self.live])["image"]
+            self.running = [image.split("@")[1] if "@" in image else self.tags[image.split(":")[1]]]
         return "backend"
 
     def list_tasks(self, _):
-        return {"taskArns": ["t"]}
+        return {"taskArns": ["t"] * len(self.running)}
 
     def describe_tasks(self, _):
-        image = release.backend_container(self.definitions[self.live])["image"]
         return {"tasks": [{"taskDefinitionArn": f"arn/{self.live}", "healthStatus": "HEALTHY",
-                           "containers": [{"name": "backend", "imageDigest": image.split("@")[1]}]}]}
+                           "containers": [{"name": "sidecar", "imageDigest": MOVED},
+                                          {"name": "backend", "imageDigest": digest}]}
+                          for digest in self.running]}
 
     def get_bucket_versioning(self, _):
         return {"Status": self.versioning} if self.versioning else {}
@@ -123,6 +130,9 @@ class FakeAws:
         return {}
 
     def get_object(self, opts):
+        versions = self.objects[opts["--key"]]
+        wanted = opts.get("--version-id", versions[-1][0])
+        Path(opts["last"]).write_bytes(next(v[1] for v in versions if v[0] == wanted))
         return {}
 
     def create_invalidation(self, _):
@@ -279,6 +289,19 @@ class Preflight(ReleaseCase):
         del self.cloud.objects["index.html"]
         self.fails("preflight", "FRONTEND_BUCKET")
 
+    def test_the_running_image_must_be_one_known_image_still_in_ecr(self):
+        self.step("preflight")
+        self.assertEqual(self.state()["previous"]["imageDigest"], OLD)
+        for running, text in (([], "no task is running"), ([OLD, MOVED], "different images"),
+                              ([None], "does not report"), ([MOVED], "ImageNotFound")):
+            self.args.state.unlink(missing_ok=True)
+            self.cloud.running = running
+            self.assertEqual(self.fails("preflight", text), [])
+            self.assertFalse(self.args.state.exists())
+        task = self.cloud.describe_tasks({})["tasks"][0] | {"taskDefinitionArn": "arn/cp:6"}
+        with mock.patch.object(self.cloud, "describe_tasks", lambda _: {"tasks": [task]}):
+            self.fails("preflight", "not every running task uses cp:7")
+
     def test_symlinks_and_incomplete_builds_are_refused(self):
         (self.dist / "leak").symlink_to("/etc/hosts")
         self.fails("preflight", "symlink")
@@ -290,17 +313,16 @@ class Preflight(ReleaseCase):
 class Rollback(ReleaseCase):
     def test_restores_the_exact_previous_release(self):
         self.deploy()
-        with mock.patch.object(Path, "read_bytes", return_value=OLD_INDEX):
-            self.step("rollback")
+        self.step("rollback")
         self.assertEqual(self.cloud.live, "cp:7")
+        self.assertEqual(self.cloud.log.count("register"), 1, "a pinned revision is reused as it is")
         self.assertEqual(self.cloud.current("index.html")[1], OLD_INDEX)
         self.assertEqual(self.cloud.current("offerings.json")[1], b"old")
         self.smoke.assert_called_once_with(CFG["SITE_URL"], OLD_INDEX, None)
 
     def test_works_after_a_deploy_that_stopped_before_the_frontend(self):
         self.step("preflight", "push-image", "backend")
-        with mock.patch.object(Path, "read_bytes", return_value=OLD_INDEX):
-            self.step("rollback")
+        self.step("rollback")
         self.assertEqual(self.cloud.live, "cp:7")
         self.assertFalse([e for e in self.cloud.log if e.startswith("put")])
 
@@ -318,14 +340,87 @@ class Rollback(ReleaseCase):
         self.cloud.images.discard(OLD)
         self.assertEqual(self.fails("rollback", "ImageNotFound"), [])
 
+    def test_a_restored_task_running_another_image_is_a_failure(self):
+        self.deploy()
+        task = self.cloud.describe_tasks({})["tasks"][0]
+        task |= {"taskDefinitionArn": "arn/cp:7", "containers": [{"name": "backend", "imageDigest": MOVED}]}
+        with mock.patch.object(self.cloud, "describe_tasks", lambda _: {"tasks": [task]}):
+            self.fails("rollback", f"a task runs image {MOVED}, expected {OLD}")
+
     def test_malformed_state_is_refused(self):
         self.step("preflight")
+        previous = self.state()["previous"]
+        for digest in (None, "", "latest"):
+            self.args.state.write_text(json.dumps(self.state() | {"previous": previous | {"imageDigest": digest or ""}}))
+            self.assertEqual(self.fails("rollback", "not a usable release state"), [])
+        del previous["imageDigest"]
+        self.args.state.write_text(json.dumps(self.state() | {"previous": previous}))
+        self.assertEqual(self.fails("rollback", "not a usable release state"), [])
         for change in ({"schema": 2}, {"previous": {}}, {"previous": {"taskDefinition": "x", "objects": {}}},
                        {"previous": {"taskDefinition": "cp:7", "objects": {"a": "v"}}}):
             path = self.tmp / "bad.json"
             path.write_text(json.dumps(self.state() | change))
             with self.assertRaises(release.ReleaseError):
                 release.load_state(path)
+
+
+class RollbackFromMovedTag(ReleaseCase):
+    """The old revision names a tag, and someone moves that tag after the release."""
+
+    def setUp(self):
+        super().setUp()
+        self.old = self.cloud.definitions["cp:7"]
+        self.old["containerDefinitions"][0]["image"] = f"{REPO_URI}:stable"
+        self.cloud.tags["stable"] = OLD
+        self.deploy()
+        self.cloud.tags["stable"] = MOVED
+        self.cloud.images.add(MOVED)
+        self.cloud.log.clear()
+
+    def test_the_original_image_runs_again_with_every_setting_kept(self):
+        self.step("rollback")
+        self.assertEqual(self.cloud.running, [OLD])
+        self.assertEqual(self.cloud.live, "cp:9")
+        got = self.cloud.registered
+        self.assertEqual(got["containerDefinitions"][0]["image"], f"{REPO_URI}@{OLD}")
+        self.assertEqual(got.pop("tags"), [{"key": "team", "value": "cp"}])
+        got["containerDefinitions"][0]["image"] = f"{REPO_URI}:stable"
+        self.assertEqual(got, {k: v for k, v in self.old.items() if k not in release.READ_ONLY})
+        # Registering is checked before users see any change; the backend switches last.
+        self.assertEqual((self.cloud.log[0], self.cloud.log[-1]), ("register", "update cp:9"))
+
+    def test_the_stand_in_would_run_the_moved_image_from_the_old_revision(self):
+        self.cloud.update_service({"--task-definition": self.old["taskDefinitionArn"]})
+        self.assertEqual(self.cloud.running, [MOVED])
+
+    def test_refuses_before_changing_anything_if_the_original_image_is_gone(self):
+        self.cloud.images.discard(OLD)  # the tag still resolves, to the wrong image
+        self.assertEqual(self.fails("rollback", "ImageNotFound"), [])
+
+    def test_repeating_the_rollback_reuses_its_revision(self):
+        self.step("rollback")
+        self.cloud.definitions["cp:9"]["containerDefinitions"].reverse()  # ECS may reorder lists
+        self.cloud.log.clear()
+        self.step("rollback")
+        self.assertEqual((self.cloud.live, self.cloud.running), ("cp:9", [OLD]))
+        self.assertFalse([e for e in self.cloud.log if e.startswith(("register", "update"))])
+
+    def test_a_rollback_that_stopped_after_the_frontend_can_be_run_again(self):
+        with mock.patch.object(self.cloud, "update_service", side_effect=release.ReleaseError("throttled")):
+            self.fails("rollback", "throttled")
+        self.assertEqual((self.cloud.live, self.cloud.current("index.html")[1]), ("cp:8", OLD_INDEX))
+        self.step("rollback")
+        self.assertEqual((self.cloud.running, self.cloud.current("index.html")[1]), ([OLD], OLD_INDEX))
+
+    def test_the_same_image_with_other_settings_is_a_newer_release(self):
+        self.step("rollback")
+        self.cloud.definitions["cp:9"]["cpu"] = "2048"
+        self.assertEqual(self.fails("rollback", "cp:9 is live"), [])
+
+    def test_a_service_still_on_the_tagged_revision_is_pinned_too(self):
+        self.cloud.update_service({"--task-definition": self.old["taskDefinitionArn"]})
+        self.step("rollback")
+        self.assertEqual((self.cloud.live, self.cloud.running), ("cp:9", [OLD]))
 
 
 class Config(unittest.TestCase):

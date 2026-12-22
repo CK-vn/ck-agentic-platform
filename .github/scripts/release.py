@@ -58,6 +58,7 @@ BUILD_CONFIG = {
     "VITE_COGNITO_CLIENT_ID": r"[a-z0-9]{20,128}",
 }
 PLACEHOLDER = re.compile(r"123456789012|example\.com|REPLACE|EXAMPLE")
+DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 SENSITIVE = ("AWS_ACCOUNT_ID", "FRONTEND_BUCKET", "CLOUDFRONT_DISTRIBUTION_ID", "SITE_URL")
 
 
@@ -95,6 +96,7 @@ def load_state(path: Path) -> dict:
     previous = state.get("previous", {})
     if (state.get("schema") != 1
             or not re.fullmatch(r"[A-Za-z0-9_-]+:[0-9]+", previous.get("taskDefinition", ""))
+            or not DIGEST.fullmatch(previous.get("imageDigest", ""))
             or not isinstance(previous.get("objects"), dict)
             or "index.html" not in previous["objects"]):
         raise ReleaseError(f"{path} is not a usable release state file")
@@ -169,6 +171,66 @@ def with_image(definition: dict, tags: list, image: str) -> dict:
     return request
 
 
+def image_uri(cfg: dict, digest: str) -> str:
+    return (f"{cfg['AWS_ACCOUNT_ID']}.dkr.ecr.{cfg['AWS_REGION']}.amazonaws.com/"
+            f"{cfg['ECR_REPOSITORY']}@{digest}")
+
+
+def require_image(cfg: dict, digest: str) -> None:
+    """Fail unless ECR still holds this image. Its lifecycle rule keeps only the newest."""
+    aws("ecr", "describe-images", "--repository-name", cfg["ECR_REPOSITORY"],
+        "--image-ids", f"imageDigest={digest}")
+
+
+def register(request: dict) -> str:
+    with tempfile.NamedTemporaryFile("w", suffix=".json") as fh:  # created mode 0600
+        json.dump(request, fh)
+        fh.flush()
+        return short(aws("ecs", "register-task-definition", "--cli-input-json", f"file://{fh.name}",
+                         "--query", "taskDefinition.taskDefinitionArn"))
+
+
+def same_settings(a: dict, b: dict) -> bool:
+    """Whether two definitions differ only in revision metadata. ECS may reorder lists."""
+    def canonical(value):
+        if isinstance(value, dict):
+            return {k: canonical(v) for k, v in value.items()}
+        if isinstance(value, list):
+            return sorted(map(canonical, value), key=lambda v: json.dumps(v, sort_keys=True))
+        return value
+    return canonical(with_image(a, [], "")) == canonical(with_image(b, [], ""))
+
+
+def running_tasks(cfg: dict) -> list[tuple[str, str | None, str | None]]:
+    """(revision, backend image digest, health) of every running task."""
+    arns = aws("ecs", "list-tasks", "--cluster", cfg["ECS_CLUSTER"], "--service-name",
+               cfg["ECS_SERVICE"], "--desired-status", "RUNNING")["taskArns"]
+    tasks = aws("ecs", "describe-tasks", "--cluster", cfg["ECS_CLUSTER"], "--tasks",
+                *arns)["tasks"] if arns else []
+    return [(short(t["taskDefinitionArn"]),
+             next((c.get("imageDigest") for c in t["containers"] if c["name"] == CONTAINER), None),
+             t.get("healthStatus")) for t in tasks]
+
+
+def running_digest(cfg: dict, revision: str) -> str:
+    """The one image every running task uses.
+
+    The task definition cannot answer this: it may name a tag, and a tag can be moved.
+    """
+    tasks = running_tasks(cfg)
+    if not tasks:
+        raise ReleaseError("no task is running, so there is no image to return to")
+    if any(r != revision for r, _, _ in tasks):
+        raise ReleaseError(f"not every running task uses {revision}; let the service settle first")
+    digests = {d for _, d, _ in tasks}
+    if len(digests) != 1:
+        raise ReleaseError("the running tasks use different images, so there is no single image to return to")
+    digest = digests.pop()
+    if not DIGEST.fullmatch(digest or ""):
+        raise ReleaseError("ECS does not report which image is running")
+    return digest
+
+
 def wait_for_rollout(cfg: dict, target: str, timeout: int = 1500, interval: int = 15) -> None:
     """Wait until `target` alone is serving.
 
@@ -195,26 +257,22 @@ def wait_for_rollout(cfg: dict, target: str, timeout: int = 1500, interval: int 
         time.sleep(interval)
 
 
-def check_running_tasks(cfg: dict, target: str, digest: str | None, timeout: int = 240,
+def check_running_tasks(cfg: dict, target: str, digest: str, timeout: int = 240,
                         interval: int = 10) -> None:
     """Every running task uses the target revision, the expected image, and is healthy."""
     deadline = time.monotonic() + timeout
     while True:
-        arns = aws("ecs", "list-tasks", "--cluster", cfg["ECS_CLUSTER"], "--service-name",
-                   cfg["ECS_SERVICE"], "--desired-status", "RUNNING")["taskArns"]
-        tasks = aws("ecs", "describe-tasks", "--cluster", cfg["ECS_CLUSTER"], "--tasks",
-                    *arns)["tasks"] if arns else []
+        tasks = running_tasks(cfg)
         problems = [] if tasks else ["no running task"]
-        for task in tasks:
-            container = next((c for c in task["containers"] if c["name"] == CONTAINER), {})
-            if short(task["taskDefinitionArn"]) != target:
-                problems.append(f"a task still runs {short(task['taskDefinitionArn'])}")
-            if digest and container.get("imageDigest") != digest:
-                problems.append(f"a task runs image {container.get('imageDigest')}, expected {digest}")
-            if task.get("healthStatus") != "HEALTHY":
-                problems.append(f"a task reports health {task.get('healthStatus')}")
+        for revision, image, health in tasks:
+            if revision != target:
+                problems.append(f"a task still runs {revision}")
+            if image != digest:
+                problems.append(f"a task runs image {image}, expected {digest}")
+            if health != "HEALTHY":
+                problems.append(f"a task reports health {health}")
         if not problems:
-            print(f"  {len(tasks)} healthy task(s) on {target}")
+            print(f"  {len(tasks)} healthy task(s) on {target}, image {digest}")
             return
         if time.monotonic() >= deadline:
             raise ReleaseError("; ".join(sorted(set(problems))))
@@ -253,6 +311,13 @@ def upload(cfg: dict, dist: Path, name: str, cache: str, sha: str) -> None:
     run(["aws", "s3", "cp", str(dist / name), f"s3://{cfg['FRONTEND_BUCKET']}/{name}",
          "--only-show-errors", "--no-follow-symlinks", "--cache-control", cache,
          "--metadata", f"commit={sha}"])
+
+
+def index_body(cfg: dict, *version: str) -> bytes:
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "index.html"
+        aws("s3api", "get-object", "--bucket", cfg["FRONTEND_BUCKET"], "--key", "index.html", *version, str(path))
+        return path.read_bytes()
 
 
 def invalidate(cfg: dict) -> None:
@@ -365,7 +430,10 @@ def cmd_preflight(args, cfg: dict) -> None:
     service = describe_service(cfg)
     if len(service["deployments"]) != 1:
         raise ReleaseError("the ECS service is already mid-deployment; let it settle first")
-    definition, _ = describe_task_definition(service["taskDefinition"])
+    revision_live = short(service["taskDefinition"])
+    digest = running_digest(cfg, revision_live)
+    require_image(cfg, digest)
+    definition, _ = describe_task_definition(revision_live)
     container = backend_container(definition)
     wanted = {"X86_64": "amd64", "ARM64": "arm64"}[
         definition.get("runtimePlatform", {}).get("cpuArchitecture", "X86_64")]
@@ -387,17 +455,17 @@ def cmd_preflight(args, cfg: dict) -> None:
     save(args.state, {
         "schema": 1,
         "commit": args.sha,
-        "previous": {"taskDefinition": short(service["taskDefinition"]), "objects": objects},
+        "previous": {"taskDefinition": revision_live, "imageDigest": digest, "objects": objects},
         "deployed": {},
     })
-    print(f"Live now: {short(service['taskDefinition'])}, {len(objects)} mutable frontend objects. State saved.")
+    print(f"Live now: {revision_live} running {digest}, {len(objects)} mutable frontend objects. State saved.")
 
 
 def cmd_push_image(args, cfg: dict) -> None:
     state = load_state(args.state)
     archive = f"oci-archive:{args.image}"
     digest = run(["skopeo", "inspect", "--format", "{{.Digest}}", archive]).strip()
-    if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+    if not DIGEST.fullmatch(digest):
         raise ReleaseError("could not read the image digest")
     registry = f"{cfg['AWS_ACCOUNT_ID']}.dkr.ecr.{cfg['AWS_REGION']}.amazonaws.com"
     # The repository's tags are immutable, so each attempt gets its own. ECS uses the digest.
@@ -422,14 +490,7 @@ def cmd_backend(args, cfg: dict) -> None:
     if live != state["previous"]["taskDefinition"]:
         raise ReleaseError(f"the service moved to {live} since preflight; start a new deployment")
     definition, tags = describe_task_definition(live)
-    image = (f"{cfg['AWS_ACCOUNT_ID']}.dkr.ecr.{cfg['AWS_REGION']}.amazonaws.com/"
-             f"{cfg['ECR_REPOSITORY']}@{digest}")
-    with tempfile.NamedTemporaryFile("w", suffix=".json") as fh:  # created mode 0600
-        json.dump(with_image(definition, tags, image), fh)
-        fh.flush()
-        registered = aws("ecs", "register-task-definition", "--cli-input-json", f"file://{fh.name}",
-                         "--query", "taskDefinition.taskDefinitionArn")
-    target = short(registered)
+    target = register(with_image(definition, tags, image_uri(cfg, digest)))
     state["deployed"]["taskDefinition"] = target
     save(args.state, state)
     print(f"Switching the service from {live} to {target}", flush=True)
@@ -462,24 +523,33 @@ def cmd_smoke(args, cfg: dict) -> None:
 def cmd_rollback(args, cfg: dict) -> None:
     state = load_state(args.state)
     previous, deployed = state["previous"], state["deployed"]
-    target = previous["taskDefinition"]
+    target, digest = previous["taskDefinition"], previous["imageDigest"]
+    definition, tags = describe_task_definition(target)
+    # A definition that names a tag starts whatever the tag points to today, so returning to
+    # it may run a different image. Return to the recorded digest through a new revision.
+    pinned = "@" in backend_container(definition)["image"]
 
     # Check everything before changing anything. If something newer is live, that release's
     # run is the one to undo; restoring this one would silently discard it.
     live = short(describe_service(cfg)["taskDefinition"])
-    if live not in (target, deployed.get("taskDefinition")):
+    if not pinned:
+        now, _ = describe_task_definition(live)
+        if backend_container(now)["image"] == image_uri(cfg, digest) and same_settings(now, definition):
+            target, pinned = live, True  # an earlier attempt at this rollback got this far
+    if live not in (target, previous["taskDefinition"], deployed.get("taskDefinition")):
         raise ReleaseError(f"{live} is live, which this run did not deploy; roll back the newer run")
-    bucket = cfg["FRONTEND_BUCKET"]
-    if current_objects(cfg).get("index.html") != previous["objects"]["index.html"]:
-        head = aws("s3api", "head-object", "--bucket", bucket, "--key", "index.html")
-        if not deployed.get("frontend") or head.get("Metadata", {}).get("commit") != state["commit"]:
+    before = previous["objects"]["index.html"]
+    if current_objects(cfg).get("index.html") != before:
+        head = aws("s3api", "head-object", "--bucket", cfg["FRONTEND_BUCKET"], "--key", "index.html")
+        ours = deployed.get("frontend") and head.get("Metadata", {}).get("commit") == state["commit"]
+        # Restoring makes a new version, so after an interrupted rollback only the content matches.
+        if not ours and index_body(cfg) != index_body(cfg, "--version-id", before):
             raise ReleaseError("a newer frontend is live, which this run did not deploy; roll back the newer run")
-    definition, _ = describe_task_definition(target)
-    image = backend_container(definition)["image"]
-    selector = f"imageDigest={image.split('@')[1]}" if "@" in image else f"imageTag={image.rsplit(':', 1)[1]}"
-    # ECR keeps only the newest images, so an old target may no longer be startable.
-    aws("ecr", "describe-images", "--repository-name", cfg["ECR_REPOSITORY"], "--image-ids", selector)
+    require_image(cfg, digest)
 
+    if not pinned:
+        target = register(with_image(definition, tags, image_uri(cfg, digest)))
+        print(f"Registered {target}: {previous['taskDefinition']} with its image pinned to {digest}")
     # Frontend first: the old backend must not have to serve the new frontend.
     print("Restoring the previous frontend", flush=True)
     changed = restore_objects(cfg, previous["objects"])
@@ -489,15 +559,10 @@ def cmd_rollback(args, cfg: dict) -> None:
     if live != target:
         switch_service(cfg, target)
     wait_for_rollout(cfg, target)
-    # The revision pins the image. An older image may be a multi-arch index, for which ECS
-    # reports a different digest than the one the task definition names, so do not compare.
-    check_running_tasks(cfg, target, None)
+    check_running_tasks(cfg, target, digest)
 
-    with tempfile.TemporaryDirectory() as tmp:
-        index = Path(tmp) / "index.html"
-        aws("s3api", "get-object", "--bucket", bucket, "--key", "index.html", str(index))
-        # Releases made before this pipeline have no reliable stamp, so match by content only.
-        smoke(cfg["SITE_URL"], index.read_bytes(), None)
+    # Releases made before this pipeline have no reliable stamp, so match by content only.
+    smoke(cfg["SITE_URL"], index_body(cfg), None)
 
 
 COMMANDS = {
