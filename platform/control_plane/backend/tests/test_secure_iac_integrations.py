@@ -111,7 +111,9 @@ def test_backend_created_secret_namespace_has_minimum_tag_conditioned_grants():
     assert "_condition" not in pol  # always present: it names a fixed namespace, not an optional ARN list
     create, read = list(pol["PolicyDocument"]["Statement"])
     assert sorted(create["Action"]) == ["secretsmanager:CreateSecret", "secretsmanager:TagResource"]
-    assert read["Action"] == ["secretsmanager:GetSecretValue"]
+    # DescribeSecret: B verifies a reference's metadata (ARN, tags, kind, owner) before accepting it.
+    # AWS documents aws:ResourceTag support for both actions (Service Authorization Reference).
+    assert sorted(read["Action"]) == ["secretsmanager:DescribeSecret", "secretsmanager:GetSecretValue"]
     for s in (create, read):
         assert s["Effect"] == "Allow" and s["Resource"] == {"Fn::Sub": SECRET_PREFIX_ARN}
     assert create["Condition"] == {
@@ -120,4 +122,4 @@ def test_backend_created_secret_namespace_has_minimum_tag_conditioned_grants():
     }
     assert read["Condition"] == {"StringEquals": {"aws:ResourceTag/ck-secure:managed-by": "control-plane"}}
     actions = {a for s in (create, read) for a in s["Action"]}
-    assert not any(a.split(":")[1].startswith(("Put", "Update", "Delete", "Rotate", "Restore", "Replicate", "Cancel", "Describe", "List")) for a in actions)
+    assert not any(a.split(":")[1].startswith(("Put", "Update", "Delete", "Rotate", "Restore", "Replicate", "Cancel", "List", "Batch", "Get" + "ResourcePolicy")) for a in actions)

@@ -88,8 +88,10 @@ read-only `cloudfront:GetDistribution` and ELB `Describe*` (the latter has no
 resource-level scoping) for endpoint confirmation. `SecureInputSecrets` serves the backend-created write-only inputs (lane B): `CreateSecret` and
 `TagResource` on `secret:ck-secure-input/*` in the stack region and account, only when the request
 carries `ck-secure:managed-by=control-plane` and only the keys `ck-secure:kind`, `ck-secure:owner`,
-`ck-secure:managed-by`; `GetSecretValue` only on secrets that carry the managed-by tag. There is no
-put/update/delete/rotate/describe/list. The `ck-secure-input/` prefix and tag keys must stay in
+`ck-secure:managed-by`; `GetSecretValue` and `DescribeSecret` only on secrets that carry the managed-by tag (the backend
+verifies a reference's ARN, tags, kind and owner with `DescribeSecret` before accepting it; AWS
+documents `aws:ResourceTag` support for both actions). There is no
+put/update/delete/rotate/list/batch-get. The `ck-secure-input/` prefix and tag keys must stay in
 step with `secure/secrets.py`. Gateway ECS execution roles are not changed here: the llm-gateway
 module grants them the exact `master_key_secret_arn` it is given.
 
