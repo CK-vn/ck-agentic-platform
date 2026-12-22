@@ -18,15 +18,5 @@
     "owner": "Govern frontend",
     "since": "2026-12-23",
     "expires": "2027-01-22"
-  },
-  {
-    "suite": "backend",
-    "test": "tests.test_govern_model_enforcement_plan::test_enforced_and_attached_are_literal_false_not_computed",
-    "message_contains": "assert None is False",
-    "reason": "Fails on main at 5490ddd without real AWS credentials. The `_plan` helper says every AWS read is stubbed, but the attachment read still calls IAM, so `attached` is None (unreadable) instead of False.",
-    "fix": "Stub the IAM attachment read in the test's `_plan` helper.",
-    "owner": "Govern backend",
-    "since": "2026-12-23",
-    "expires": "2027-01-22"
   }
 ]
