@@ -1,16 +1,6 @@
 [
   {
     "suite": "frontend",
-    "test": "src/tests/test_ungated_zero_withheld.test.ts::the reports hook gates every figure on the payload that produced it > routes the posture figures through the predicate, at both producers",
-    "message_contains": "expected 1 to be +0",
-    "reason": "Fails on main at 5490ddd. The forbidden text `complianceData.posture\\n      ? Math.round` is also a substring of the correct gated form `postureRead && complianceData.posture\\n      ? Math.round` in useReportsLiveData.ts, so the test cannot pass with LF line endings.",
-    "fix": "Make the assertion reject only the ungated form.",
-    "owner": "Govern frontend",
-    "since": "2026-12-23",
-    "expires": "2027-01-22"
-  },
-  {
-    "suite": "frontend",
     "test": "src/tests/test_use_case_portfolio_honesty.test.ts::the universal-facts row is universal AND measured, or it is absent > the 14.4px root the figures are derived from is really set",
     "message_contains": "14\\.4px",
     "reason": "Fails on main at 5490ddd. Commit 89da3bd (brand refresh) changed the root font size in index.css from 14.4px to 16px, but the portfolio layout figures this test guards are still derived from 14.4px.",
