@@ -78,10 +78,36 @@ export interface ApprovalPolicyReference {
 // imports the Python lists and parses THIS declaration, asserting both ordered and exact.
 // Adding a kind on either side fails until it is added on the other.
 export const APPROVAL_POLICY_REFERENCE_FALLBACK: ApprovalPolicyReference = {
-  resource_kinds: ['application', 'harness', 'memory', 'mcp', 'a2a', 'identity', 'model', 'agent', 'skill', 'custom', '*'],
-  action_verbs:   ['deploy', 'delete', 'invoke', 'update', 'register', '*'],
+  resource_kinds: ['application', 'harness', 'memory', 'mcp', 'a2a', 'identity', 'model', 'agent', 'skill', 'custom', 'integration', '*'],
+  action_verbs:   ['deploy', 'delete', 'invoke', 'update', 'register', 'discover', 'verify', 'reconcile', '*'],
   ava_roles:      ['ADMIN', 'OPERATOR'],
 };
+
+// Option labels for verbs whose meaning is not obvious from the word alone. The option VALUE is
+// always the bare verb the backend matches on; only the visible text is extended.
+export const ACTION_VERB_LABELS: Record<string, string> = {
+  discover: 'discover (apply integration discovery)',
+  verify: 'verify (probe and record an integration)',
+  reconcile: 'reconcile (refresh an integration\'s config revision)',
+};
+
+// What a policy for a kind actually governs, shown beside the form. Only kinds whose scope is
+// not self-explanatory have an entry. `integration` is the Secure integration registry: its
+// actions are never auto-approved by default, a missing policy means ADMIN approval.
+export const KIND_SCOPE_HINTS: Record<string, string> = {
+  integration:
+    'Secure integration registry changes. discover applies a previewed plan (resource id "integration-registry"); ' +
+    'verify and reconcile act on one integration (resource id "sec-…"). With no matching policy these actions still ' +
+    'require ADMIN approval; a policy here can only change the role, quorum or SLA, or set auto_approve on purpose.',
+};
+
+export function kindScopeHint(kind: string): string | null {
+  return KIND_SCOPE_HINTS[kind] ?? null;
+}
+
+export function actionVerbLabel(verb: string): string {
+  return ACTION_VERB_LABELS[verb] ?? verb;
+}
 
 // Kinds a REQUEST can be about. DERIVED from the list above rather than restated, so a
 // new kind reaches both pickers. `*` is the one value removed and the reason is not

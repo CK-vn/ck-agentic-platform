@@ -463,3 +463,29 @@ def test_there_is_no_request_flag_that_skips_the_gate(env):
     r = env.client.post(f"/api/v1/secure/integrations/{A.id}/verify", headers=headers, json={"expected_version": 1, "approved": True})
     assert r.status_code == 422
     no_registry_write(env)
+
+
+@pytest.mark.parametrize("scenario", SCENARIOS)
+def test_a_crash_after_the_durable_started_event_is_unknown_and_reconcilable_never_retried(env, scenario):
+    """`started` is durable before any write, so an executor that dies leaves evidence to reconcile from."""
+    if scenario == "discover":
+        env.store.items.pop(A.id)
+    intent = pending(env, scenario)
+    approve(env, intent)
+
+    def die(*a, **k):
+        raise RuntimeError("process died mid-command")
+
+    env.monkeypatch.setattr(env.reg, {"discover": "apply_discovery", "verify": "verify", "reconcile": "reconcile"}[scenario], die)
+    with pytest.raises(RuntimeError):
+        commands.dispatch(intent)
+    row = env.gate.table.rows[intent]
+    assert row["execution_state"] == commands.EXEC_UNKNOWN
+    assert env.audit.kinds == ["requested", "started"]  # no terminal event: this is what reconciliation starts from
+    with pytest.raises(commands.ReconcileRequired):
+        commands.dispatch(intent)  # never retried
+    done = commands.reconcile_execution(commands.Actor(APPROVER, Role.ADMIN), intent, "failed", detail="verified the registry row is unchanged")
+    assert done["execution_state"] == commands.EXEC_FAILED
+    with pytest.raises(commands.CommandError):
+        commands.dispatch(intent)
+    assert env.store.puts == [] and env.edges.probes == 0

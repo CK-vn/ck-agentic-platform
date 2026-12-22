@@ -133,10 +133,20 @@ Events, in order, for one command:
 
 Each event also carries `is_test=false` and `source=ck-integration-registry`. The `requested` event is written before any registry write and may exist while the command is pending; that is the only metadata a pending command produces.
 
+## 7a. Policy vocabulary and audit limits
+
+**Authoring.** `integration` is a resource kind and `discover`, `verify`, `reconcile` are action verbs in `approval_policies.py` (`RESOURCE_KINDS`, `ACTION_VERBS`, published at `GET /reference`, mirrored in the frontend fallback and the policy form with labels and a scope hint). A policy for each registry action can be created, updated, matched and previewed through the API with no direct table edit. Action values are validated the same way everywhere: `action_pattern` on create and update must be a listed verb, `*`, or a glob that matches a listed verb (an explicit empty string is refused); `match` and `preview` take one concrete listed verb and one concrete kind (neither `*`).
+
+**Fail closed, nothing seeded.** The bootstrap seeds no `integration` policy and the authoring API cannot set a mode, so the vocabulary cannot auto-allow anything. An unmatched integration action is `require_approval` (ADMIN, `governed=false`); an unreadable policy store is 503 on preview and `policy_unavailable` on the gate.
+
+**Audit limits.**
+- The durable `started` event is written before the first registry write. If the executor then dies, the intent is `unknown` and `started` is the only audit evidence; reconcile from the store, never retry (`commands.reconcile_execution`; `dispatch` refuses with `reconcile_required`).
+- A terminal audit event (`succeeded`, `stale`, `failed`, `unknown`) is written after the outcome is known. If it cannot be made durable after a successful write, the side effect stands and the result carries `audit=incomplete`. This is a documented limitation: the approval row's `execution_result` is then the durable record, and the missing terminal event is an audit gap to repair, not a reason to retry or roll back.
+
 ## 8. Decisions and remaining work
 
 - Decided: lane D owns the gate wiring and `register_executor` for these actions; nothing from lane C is imported beyond the merged `secure.commands` API.
 - Done: `plan_discovery`, `apply_discovery(expected_digest)`, required `expected_version` on verify/reconcile, partial/ambiguous write semantics (PR 5) and the gate wiring, executors, strict durable audit and the no-write matrix (`test_secure_registry_gate.py`).
-- Open: `integration` is not in the approval-policy authoring vocabulary (`RESOURCE_KINDS`/`ACTION_VERBS` in `approval_policies.py`, not this lane's file); until it is, these actions are governed by the fail-closed default (`require_approval`, ADMIN, quorum 1) and a specific policy can only use kind `*`.
+- Done: `integration` kind and the three verbs are in the approval-policy vocabulary (section 7a).
 - Open: the verified-principal helper is `commands.actor_from_request`; B's canonical helper replaces it when it reaches the base.
 - Open: the Approval Queue "execute"/"reconcile" UI paths work unchanged for these intents (generic `dispatch` result handling); UI copy for them belongs to lane C.
