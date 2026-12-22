@@ -339,11 +339,15 @@ def create_deployment(
     payload = {"op": "create", "request": request_body, "write_only_fields": sorted(secrets)}
     key = _idempotency_key(idempotency_key)
     try:
+        revision = _create_revision(payload)
+    except ValueError as e:  # a foundation dependency is not delivered: same 400 as before
+        raise HTTPException(status_code=400, detail=str(e))
+    try:
         intent = commands.prepare_command(
             commands.actor_from_request(request, _),
             _DEPLOY_ACTION,
             req.template_id,
-            _create_revision(payload),
+            revision,
             key,
             payload=payload,
             label=req.deployment_name,
@@ -369,9 +373,24 @@ _SECRET_NAME_RE = re.compile(
     r"private_?key|credential|salt)",
     re.IGNORECASE,
 )
-#: A value that is already a REFERENCE to a secret store is safe to persist.
-_SECRET_REF_PREFIXES = ("arn:aws:secretsmanager:", "arn:aws:ssm:")
+#: REFERENCE FIELDS — the only fields whose value may be persisted although the name
+#: mentions a secret. Both halves must hold: the NAME is a declared reference field and
+#: the VALUE is a complete Secrets Manager secret ARN or SSM parameter ARN. A raw-secret
+#: field (master_key, admin_password, client_secret, ...) is never exempted by its value,
+#: however ARN-like. Whether the actor may USE the referenced secret is lane B's check
+#: at execution, not this one.
+_SECRET_REF_NAME_RE = re.compile(r"(^|_)(secret_arn|secret_ref|secret_reference|parameter_arn)$", re.IGNORECASE)
+_SECRET_REF_VALUE_RE = re.compile(
+    r"^arn:aws(-us-gov|-cn)?:"
+    r"(secretsmanager:[a-z]{2}(-gov)?-[a-z]+-\d:\d{12}:secret:[A-Za-z0-9/_+=.@-]{1,512}"
+    r"|ssm:[a-z]{2}(-gov)?-[a-z]+-\d:\d{12}:parameter/[A-Za-z0-9/_.-]{1,2048})$"
+)
 _WRITE_ONLY = "__write_only__"
+
+
+def _is_secret_reference(name: str, value: Any) -> bool:
+    return bool(_SECRET_REF_NAME_RE.search(name)) and isinstance(value, str) \
+        and bool(_SECRET_REF_VALUE_RE.match(value))
 
 
 def _names_secret(value: Any) -> bool:
@@ -387,9 +406,11 @@ def _split_write_only(body: Dict[str, Any], template) -> "tuple[Dict[str, Any], 
     """(request safe to persist, {dotted field: secret value}) for a deploy request.
 
     Secret = a parameter the template marks `input_type: password`, or any field whose
-    name (or a nested key) looks like a credential, unless its value is a Secrets
-    Manager / SSM ARN reference. Redacted values are replaced by a marker so the stored
-    request shows that a write-only input exists without carrying it.
+    name (or ANY nested key) looks like a credential. The single exemption is a declared
+    reference field holding a well-formed secret ARN (see `_is_secret_reference`); nested
+    objects are never exempted, they are write-only whole. Redacted values are replaced
+    by a marker so the stored request shows that a write-only input exists without
+    carrying it.
     """
     password_params = {
         p.name for p in (template.metadata.parameters or [])
@@ -398,19 +419,16 @@ def _split_write_only(body: Dict[str, Any], template) -> "tuple[Dict[str, Any], 
     safe = dict(body)
     secrets: Dict[str, Any] = {}
 
-    def is_ref(v: Any) -> bool:
-        return isinstance(v, str) and v.startswith(_SECRET_REF_PREFIXES)
-
     params = dict(safe.get("parameters") or {})
     for name, value in list(params.items()):
-        if value in (None, "") or is_ref(value):
+        if value in (None, "") or (name not in password_params and _is_secret_reference(name, value)):
             continue
         if name in password_params or _SECRET_NAME_RE.search(name) or _names_secret(value):
             secrets[f"parameters.{name}"] = value
             params[name] = _WRITE_ONLY
     safe["parameters"] = params
     for name, value in list(safe.items()):
-        if name == "parameters" or value in (None, "") or is_ref(value):
+        if name == "parameters" or value in (None, "") or _is_secret_reference(name, value):
             continue
         if _SECRET_NAME_RE.search(name) or _names_secret(value):
             secrets[name] = value
@@ -438,13 +456,46 @@ def _idempotency_key(header: Optional[str]) -> str:
     return (header.strip() if isinstance(header, str) else "") or f"auto-{uuid.uuid4().hex}"
 
 
+def _template_content_digest(path: Any) -> str:
+    """sha256 over every file under the template directory (relative path + bytes).
+
+    Binds an approval to the executable template CONTENT, not its metadata version: a
+    template edited without a version bump is a different command. A missing directory
+    digests as "missing", which still changes when the directory reappears.
+    """
+    root = str(path or "")
+    if not root or not os.path.isdir(root):
+        return "missing"
+    h = hashlib.sha256()
+    # ponytail: full re-read per prepare/claim; templates are small source trees. Cache by
+    # (path, max mtime) if a large template makes this measurable.
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if d not in (".git", ".terraform", "node_modules", "__pycache__"))
+        for name in sorted(filenames):
+            full = os.path.join(dirpath, name)
+            h.update(os.path.relpath(full, root).encode() + b"\0")
+            with open(full, "rb") as fh:
+                h.update(hashlib.sha256(fh.read()).digest())
+    return h.hexdigest()
+
+
 def _create_revision(payload: Dict[str, Any]) -> str:
+    """Revision of a create: non-secret request + template content + execution config.
+
+    Execution config = the server settings the executor injects (control-plane VPC,
+    state machine) and the resolved foundation dependency outputs, read-only here.
+    """
     template = get_catalog().get_template(payload["request"]["template_id"])
     if not template:
         raise commands.RevisionMismatch("template no longer exists in the catalog")
+    deps = template.metadata.dependencies or []
+    dep_outputs = get_deploy_svc().resolve_dependencies(deps) if deps else {}
     return commands.revision_of({
         "payload": payload,
-        "template": [template.metadata.id, getattr(template.metadata, "version", "")],
+        "template": [template.metadata.id, getattr(template.metadata, "version", ""),
+                     _template_content_digest(getattr(template, "path", ""))],
+        "config": {"vpc": settings.CONTROL_PLANE_VPC_ID, "sfn": settings.STATE_MACHINE_ARN,
+                   "dependency_outputs": dep_outputs},
     })
 
 

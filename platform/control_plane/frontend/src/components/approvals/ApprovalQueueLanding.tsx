@@ -418,6 +418,11 @@ function RequestRow({
             run: {r.execution_state}{r.execution_state === 'unknown' ? ' — reconcile before retry' : ''}
           </div>
         )}
+        {r.effective_execution_state === 'awaiting_write_only_inputs' && (
+          <div className="text-[10px] mt-0.5 text-amber-700" title={`Secret inputs were not stored: ${(r.write_only_fields || []).join(', ')}`}>
+            approved — runs when {r.requested_by} resubmits the request with its secret inputs
+          </div>
+        )}
       </td>
       <td className="px-4 py-2.5 text-xs text-slate-500">{(r.created_at || '').replace('T', ' ').slice(0, 16)}</td>
       <td className={`px-4 py-2.5 text-xs ${slaTone}`}>{remaining}</td>

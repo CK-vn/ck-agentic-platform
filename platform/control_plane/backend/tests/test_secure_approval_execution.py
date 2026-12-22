@@ -410,12 +410,15 @@ SECRETS = {
     "client_secret": "cs-raw-Otter-55",
     "db_pass": "typed-password-Heron-3",  # flagged by the template's input_type, not its name
 }
-SECRET_REF = "arn:aws:secretsmanager:us-east-1:000000000000:secret:gw-master"
+SECRET_REF = "arn:aws:secretsmanager:us-east-1:000000000000:secret:gw-master-AbCdEf"
 
 
 def _secret_template():
     t = _template()
-    t.metadata.parameters = [SimpleNamespace(name="db_pass", required=False, input_type="password")]
+    t.metadata.parameters = [
+        SimpleNamespace(name="db_pass", required=False, input_type="password"),
+        SimpleNamespace(name="ui_password_secret_arn", required=False, input_type="password"),
+    ]
     return t
 
 
@@ -493,3 +496,64 @@ def test_execute_endpoint_cannot_run_a_secret_bearing_intent_without_the_inputs(
     assert r.status_code == 409 and r.json()["detail"]["code"] == "write_only_inputs_required"
     assert env.gate.table.rows[rid]["execution_state"] == "none"  # still runnable by resubmission
     _no_side_effects(env)
+
+
+@pytest.mark.parametrize("field, value", [
+    # raw-secret fields are never exempted by an ARN-looking value
+    ("master_key", "arn:aws:secretsmanager:hunter2"),
+    ("admin_password", "arn:aws:secretsmanager:us-east-1:000000000000:secret:x"),
+    ("client_secret", "arn:aws:ssm:raw-Otter"),
+    # reference-named fields with a malformed / prefix-only / suffixed value
+    ("secret_ref", "arn:aws:secretsmanager:"),
+    ("master_key_secret_arn", "arn:aws:secretsmanager:us-east-1:12345:secret:short-account"),
+    ("master_key_secret_arn", "arn:aws:secretsmanager:us-east-1:000000000000:secret:x pw=hunter2"),
+    ("master_key_secret_arn", "arn:aws:s3:::bucket/secret"),
+    ("master_key_secret_arn", "prefix arn:aws:secretsmanager:us-east-1:000000000000:secret:x"),
+    # password-typed parameter, even when reference-named
+    ("ui_password_secret_arn", "arn:aws:secretsmanager:us-east-1:000000000000:secret:x"),
+    # nested secret object, even if it holds a valid reference
+    ("gateway", {"master_key": "sk-nested-raw", "secret_arn": "arn:aws:secretsmanager:us-east-1:000000000000:secret:x"}),
+    ("gateway", [{"token": "tok-nested-raw"}]),
+])
+def test_write_only_classification_is_strict(field, value):
+    body = {"parameters": {field: value, "plain": "kept"}}
+    safe, secrets = deployments._split_write_only(body, _secret_template())
+    assert f"parameters.{field}" in secrets
+    assert safe["parameters"][field] == "__write_only__"
+    assert safe["parameters"]["plain"] == "kept"
+
+
+@pytest.mark.parametrize("field, value", [
+    ("secret_ref", "arn:aws:secretsmanager:us-east-1:000000000000:secret:gw-master-AbCdEf"),
+    ("master_key_secret_arn", "arn:aws-us-gov:secretsmanager:us-gov-west-1:000000000000:secret:gw/master"),
+    ("client_secret_arn", "arn:aws-cn:secretsmanager:cn-north-1:000000000000:secret:idp"),
+    ("admin_password_parameter_arn", "arn:aws:ssm:eu-west-1:000000000000:parameter/ck/admin"),
+])
+def test_declared_reference_fields_with_full_arns_are_kept(field, value):
+    safe, secrets = deployments._split_write_only({"parameters": {field: value}}, _secret_template())
+    assert secrets == {}
+    assert safe["parameters"][field] == value
+
+
+def test_template_content_change_without_version_bump_invalidates_approval(env, monkeypatch, tmp_path):
+    (tmp_path / "main.tf").write_text("resource a {}")
+    t = _template()
+    t.path = str(tmp_path)
+    monkeypatch.setattr(deployments, "get_catalog", lambda: SimpleNamespace(get_template=lambda _id: t))
+    _deploy(key="idem-content-1")
+    rid = next(iter(env.gate.table.rows))
+    (tmp_path / "main.tf").write_text("resource a { evil = true }")  # same metadata.version
+    r = _vote(_client(), rid, APPROVER_1)
+    assert r.status_code == 502 and "target changed" in r.json()["detail"]["message"]
+    _no_side_effects(env)
+
+
+def test_queue_row_says_the_run_awaits_the_requesters_resubmission(env, monkeypatch):
+    monkeypatch.setattr(deployments, "get_catalog", lambda: SimpleNamespace(get_template=lambda _id: _secret_template()))
+    _deploy(key="idem-secret-3", **SECRETS)
+    rid = next(iter(env.gate.table.rows))
+    _vote(_client(), rid, APPROVER_1)
+    row = _client(role="VIEWER").get(f"/approval-requests/{rid}").json()
+    assert row["effective_execution_state"] == "awaiting_write_only_inputs"
+    assert sorted(row["write_only_fields"]) == sorted(f"parameters.{k}" for k in SECRETS)
+    assert "command_payload" not in row

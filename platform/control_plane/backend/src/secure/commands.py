@@ -466,6 +466,12 @@ def payload_of(row: Dict[str, Any]) -> Dict[str, Any]:
 def public_row(row: Dict[str, Any]) -> Dict[str, Any]:
     """Queue row safe for VIEWER responses: the stored command payload is withheld."""
     out = {k: v for k, v in row.items() if k != "command_payload"}
+    names = write_only_fields(row) if row.get("command_payload") else []
+    if names:
+        # Names only: the queue can say the run waits for the requester's resubmission.
+        out["write_only_fields"] = names
+        if out.get("status") == APPROVED and out.get("execution_state", EXEC_NONE) == EXEC_NONE:
+            out["effective_execution_state"] = "awaiting_write_only_inputs"
     if out.get("status") == PENDING and _is_due(row, datetime.now(timezone.utc)):
         out["effective_status"] = EXPIRED
     return out

@@ -163,6 +163,10 @@ export interface ApprovalRequest {
   command_action?: string;
   /** none | claimed | succeeded | failed | unknown — exactly-once execution state. */
   execution_state?: string;
+  /** Names (never values) of secret inputs the intent did not store. */
+  write_only_fields?: string[];
+  /** 'awaiting_write_only_inputs': approved; runs when the requester resubmits. */
+  effective_execution_state?: string;
   decisions: ApprovalDecision[];
   created_at: string;
   updated_at: string;
