@@ -48,6 +48,7 @@ from botocore.exceptions import BotoCoreError, ClientError
 
 from core import aws_clients
 from core.config import settings
+from core.region_config import table_region
 from core.rbac import Role
 
 logger = logging.getLogger(__name__)
@@ -238,7 +239,7 @@ def _table():
         raise StoreUnavailable("APPROVAL_REQUESTS_TABLE_NAME is not configured; protected operations are disabled")
     return aws_clients.process_cached(
         "secure_commands:approval-requests-table",
-        lambda: aws_clients.resource("dynamodb", settings.AWS_REGION).Table(
+        lambda: aws_clients.resource("dynamodb", table_region("APPROVAL_REQUESTS")).Table(
             settings.APPROVAL_REQUESTS_TABLE_NAME
         ),
     )

@@ -37,6 +37,7 @@ import boto3
 from botocore.exceptions import ClientError
 
 from core.config import settings
+from core.region_config import table_region
 from core import aws_clients
 
 logger = logging.getLogger(__name__)
@@ -212,7 +213,7 @@ def _policies_table():
         return None
     return aws_clients.process_cached(
         "approval_policy_engine:policies-table",
-        lambda: aws_clients.resource("dynamodb", settings.AWS_REGION).Table(
+        lambda: aws_clients.resource("dynamodb", table_region("APPROVAL_POLICIES")).Table(
             settings.APPROVAL_POLICIES_TABLE_NAME
         ),
     )

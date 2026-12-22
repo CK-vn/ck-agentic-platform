@@ -30,6 +30,7 @@ from pydantic import BaseModel, Field
 
 from core import aws_clients
 from core.config import settings
+from core.region_config import table_region
 from core.rbac import Role, require_role
 
 logger = logging.getLogger(__name__)
@@ -41,7 +42,7 @@ def _table():
     # and a process-lifetime memo starts raising ExpiredToken ~50 minutes in.
     return aws_clients.process_cached(
         "approval_policies:table",
-        lambda: aws_clients.resource("dynamodb", settings.AWS_REGION).Table(
+        lambda: aws_clients.resource("dynamodb", table_region("APPROVAL_POLICIES")).Table(
             settings.APPROVAL_POLICIES_TABLE_NAME
         ),
     )

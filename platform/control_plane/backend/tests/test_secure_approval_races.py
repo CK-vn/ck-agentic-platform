@@ -273,3 +273,31 @@ def test_cas_conditions_hold_on_moto_dynamodb(monkeypatch):
         table.put_item(Item={"request_id": "legacy"})
         assert commands._cas({"request_id": "legacy"}, 0) is True
         assert commands._cas({"request_id": "legacy"}, 0) is False
+
+
+@pytest.mark.parametrize("override", [{"APPROVAL_REQUESTS_TABLE_REGION": "eu-west-1"}, {}])
+def test_gate_and_queue_resolve_the_same_approval_table_region(monkeypatch, override):
+    """A relocated approval-requests table must not split the gate from the queue."""
+    from api.routes import approval_requests, approval_policies
+    from core import aws_clients
+    from services import approval_policy_engine
+
+    regions = {}
+    monkeypatch.setattr(aws_clients, "process_cached", lambda key, build: build())
+    monkeypatch.setattr(aws_clients, "resource",
+                        lambda svc, region: type("R", (), {"Table": lambda self, name: (name, region)})())
+    monkeypatch.setattr(commands.settings, "APPROVAL_REQUESTS_TABLE_NAME", "reqs", raising=False)
+    monkeypatch.setattr(commands.settings, "APPROVAL_POLICIES_TABLE_NAME", "pols", raising=False)
+    monkeypatch.setattr(commands.settings, "CONTROL_PLANE_TABLE_REGION", "", raising=False)
+    monkeypatch.setattr(commands.settings, "AWS_REGION", "us-east-1", raising=False)
+    monkeypatch.delenv("APPROVAL_REQUESTS_TABLE_REGION", raising=False)
+    for k, v in override.items():
+        monkeypatch.setenv(k, v)
+    regions["gate"] = commands._table()[1]
+    regions["queue"] = approval_requests._table()[1]
+    expected = override.get("APPROVAL_REQUESTS_TABLE_REGION", "us-east-1")
+    assert regions == {"gate": expected, "queue": expected}
+    # Policies follow their own table key.
+    monkeypatch.setenv("APPROVAL_POLICIES_TABLE_REGION", "ap-southeast-1")
+    assert approval_policy_engine._policies_table()[1] == "ap-southeast-1"
+    assert approval_policies._table()[1] == "ap-southeast-1"
