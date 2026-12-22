@@ -84,9 +84,11 @@ PlanEntry(integration_id, action, expected_version, identity_sha256)
 | Digest or `expected_version` no longer matches (preflight) | `StaleTarget` (`written == []`) | none | 409 `requires_new_approval`; lease not succeeded |
 | Conflict on a conditional put after writes began | `StaleTarget(written, not_attempted)` | `written` only | partial, 409; do not replay |
 | Definite store failure (throttled, access denied, missing table, unreachable) on entry N | `PartialApply(written, failed=[N, code, ambiguous=False], not_attempted)` | `written` only | failed/partial with the lists; batch stopped, later entries untried |
-| Timeout or unclassified error on entry N, read-back shows it committed | none: entry counts as written, listed in `DiscoveryReport.confirmed_after_error` | all | succeeded |
-| Timeout on entry N, read-back shows it did not commit | `PartialApply` with `ambiguous=False` | `written` only | failed/partial |
-| Timeout on entry N and the read-back also fails | `PartialApply` with `ambiguous=True` (single write: `WriteOutcomeUnknown`) | unknown for N | ambiguous: reconcile N from the store; never mark succeeded |
+| Timeout or unclassified error on entry N, read-back shows exactly the intended binding (version and identity) | none: entry counts as written, listed in `DiscoveryReport.confirmed_after_error` | all | succeeded |
+| Timeout on entry N, read-back shows another writer holds this version or a newer one | `StaleTarget(written, not_attempted)` | `written` only | partial, 409: our conditional put can no longer succeed |
+| Timeout on entry N, read-back shows the old row, no row, an unparseable row, or fails | `PartialApply` with `ambiguous=True` (single write: `WriteOutcomeUnknown`) | unknown for N | ambiguous: reconcile N from the store; never failed, never succeeded, no retry |
+
+An absent or old row after a timed-out write is never evidence that the write failed: the request may still complete after the read, even a strongly consistent one. Only an exact match (written) or a row at the same or a newer version that is not ours (superseded, because the put requires `binding_version == ours - 1`) is definite. A late commit is safe against replay: the conditional put cannot apply twice, and a re-plan after it lands sees the entry as unchanged, so the approved digest no longer matches.
 
 `apply_discovery` returns only when every planned entry was written; it never reports `applied=True` with a failed entry. Failure details carry reason codes and integration ids only (`PartialApply.detail()`). There is no retry inside the registry. After any partial outcome the re-planned digest no longer matches the approved one (written entries become unchanged), so replaying the same approval is a zero-write `StaleTarget`; a new approval must be requested for the remainder. `verify`/`reconcile` single writes follow the same read-back rule.
 

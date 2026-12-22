@@ -425,24 +425,33 @@ class IntegrationRegistry:
         return binding
 
     def _confirm(self, binding: IntegrationBinding) -> str:
-        """After an ambiguous write error: is exactly this binding stored? written|not_written|unknown."""
+        """After an ambiguous write error, what the store shows: written | superseded | unknown.
+
+        An absent or older row proves nothing: a timed-out request may still complete after
+        this read, so it is `unknown`, never "not written". Only these are definite:
+        * written: the stored row is exactly the intended binding (version and identity);
+        * superseded: another writer holds this version or a newer one, so our conditional
+          put can never succeed later (it requires binding_version == ours - 1)."""
         try:
             record = self._store.get(binding.id)
         except StoreError:
             return "unknown"
         if record is None:
-            return "not_written"
+            return "unknown"
         try:
-            return "written" if self._parse(record) == binding else "not_written"
+            stored = self._parse(record)
         except (ValidationError, ValueError, KeyError, TypeError):
-            return "not_written"
+            return "unknown"
+        if stored == binding:
+            return "written"
+        return "superseded" if stored.binding_version >= binding.binding_version else "unknown"
 
     def _write(self, binding: IntegrationBinding) -> bool:
         """Conditional put. Returns True when it only succeeded by read-back after an error.
 
-        Conflict re-raises (the caller maps it to StaleTarget). An ambiguous failure is resolved
-        by reading back: committed -> success, not committed -> the original error,
-        unreadable -> WriteOutcomeUnknown. Definite failures re-raise unchanged."""
+        Conflict re-raises (the caller maps it to StaleTarget). After an ambiguous failure the
+        store is read back: exactly our binding -> success; someone else holds the version ->
+        store_conflict; anything else -> WriteOutcomeUnknown (no definitive failure, no retry)."""
         try:
             self._save(binding)
             return False
@@ -452,8 +461,8 @@ class IntegrationRegistry:
             outcome = self._confirm(binding)
             if outcome == "written":
                 return True
-            if outcome == "not_written":
-                raise
+            if outcome == "superseded":
+                raise StoreError("store_conflict") from None
             raise WriteOutcomeUnknown(exc.code) from None
 
     def _save_expected(self, updated: IntegrationBinding) -> None:

@@ -106,6 +106,7 @@ class FakeStore:
         self.fail, self.puts, self.reads, self.race = fail, [], 0, None
         self.put_script: List[Dict[str, Any]] = []  # per-put fault injection: {commit, error, reads_fail}
         self.put_calls: List[str] = []
+        self.late_commits: Dict[str, IntegrationBinding] = {}
 
     def read_page(self, *, after: Optional[str], limit: int) -> List[Mapping[str, Any]]:
         self.reads += 1
@@ -117,7 +118,12 @@ class FakeStore:
     def get(self, integration_id: str):
         if self.fail:
             raise self.fail
-        return self.items.get(integration_id)
+        result = self.items.get(integration_id)
+        late = self.late_commits.pop(integration_id, None)
+        if late is not None:  # the timed-out write lands just AFTER this read observed the old state
+            self.items[integration_id] = {"id": integration_id, "binding_json": late.model_dump_json()}
+            self.puts.append(integration_id)
+        return result
 
     def put(self, binding: IntegrationBinding) -> None:
         """Mirrors DynamoIntegrationStore.put: conditional on binding_version. `race`, when set,
@@ -128,6 +134,8 @@ class FakeStore:
             hook()
         step = self.put_script.pop(0) if self.put_script else None
         if step and not step.get("commit"):
+            if step.get("late_commit"):
+                self.late_commits[binding.id] = binding
             if step.get("reads_fail"):
                 self.fail = StoreError("store_unreachable")
             raise step["error"]

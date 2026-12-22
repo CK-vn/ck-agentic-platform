@@ -60,13 +60,40 @@ def test_timeout_after_commit_is_confirmed_by_reading_back_and_counts_as_written
     assert store.puts == ids
 
 
-def test_timeout_that_did_not_commit_is_a_definite_failure_not_an_ambiguous_one():
+def test_timeout_with_an_old_or_absent_read_back_is_still_ambiguous_never_a_definite_failure():
+    """An immediate read cannot prove a timed-out write failed: the request may still complete."""
     store, reg, plan, (first, second) = staged([{"commit": False, "error": TIMEOUT}])
     with pytest.raises(PartialApply) as e:
         reg.apply_discovery(expected_digest=plan.plan_digest)
     x = e.value
-    assert x.written == [] and x.ambiguous is False and x.failed[0].code == "store_timeout" and x.failed[0].ambiguous is False
-    assert x.not_attempted == [second] and store.puts == []
+    assert x.ambiguous is True and x.failed[0].ambiguous is True and x.failed[0].code == "store_timeout"
+    assert x.written == [] and x.not_attempted == [second] and store.put_calls == [first]
+
+
+def test_read_old_then_late_commit_is_never_retried_or_reported_failed():
+    store, reg, plan, (first, second) = staged([{"commit": False, "error": TIMEOUT, "late_commit": True}])
+    with pytest.raises(PartialApply) as e:
+        reg.apply_discovery(expected_digest=plan.plan_digest)
+    x = e.value
+    assert x.ambiguous is True and x.written == [] and x.not_attempted == [second]
+    assert store.put_calls == [first]  # no retry, and the second entry was never attempted
+    # the late commit then lands: the row exists although the batch reported nothing written
+    assert first in store.items and store.puts == [first]
+    # replaying the same approval is refused before any write: the plan moved (first is now unchanged)
+    calls = len(store.put_calls)
+    with pytest.raises(StaleTarget) as again:
+        reg.apply_discovery(expected_digest=plan.plan_digest)
+    assert again.value.written == [] and len(store.put_calls) == calls
+
+
+def test_a_read_back_matching_the_version_but_not_the_intended_identity_is_a_conflict_not_a_confirmation():
+    store, reg, plan, (first, second) = staged([{"commit": False, "error": TIMEOUT}])
+    other = discover_reg([record("gw-alpha", host="gw-alpha.other.example.com"), record("gw-beta", "us-west-2")]).plan_discovery().bindings[first]
+    assert other.binding_version == plan.bindings[first].binding_version and other != plan.bindings[first]
+    store.race = lambda: store.items.update({first: {"id": first, "binding_json": other.model_dump_json()}})  # another writer won with the same version
+    with pytest.raises(StaleTarget) as e:
+        reg.apply_discovery(expected_digest=plan.plan_digest)
+    assert e.value.written == [] and e.value.not_attempted == [second]
 
 
 @pytest.mark.parametrize("commit", [True, False])
@@ -127,13 +154,23 @@ def test_verify_timeout_after_commit_is_confirmed_and_returned():
     assert out.binding_version == 2 and IntegrationBinding.model_validate_json(store.items[A.id]["binding_json"]).binding_version == 2
 
 
-def test_verify_timeout_that_did_not_commit_raises_the_store_error():
+def test_verify_timeout_with_an_old_read_back_is_unknown_and_a_late_commit_is_not_retried():
     store = FakeStore(A)
-    store.put_script = [{"commit": False, "error": TIMEOUT}]
-    with pytest.raises(StoreError) as e:
+    store.put_script = [{"commit": False, "error": TIMEOUT, "late_commit": True}]
+    with pytest.raises(WriteOutcomeUnknown) as e:
         registry(store, client_factory=Probes()).verify(A.id, expected_version=1)
-    assert e.value.code == "store_timeout" and not isinstance(e.value, WriteOutcomeUnknown)
-    assert store.puts == []
+    assert e.value.cause_code == "store_timeout" and store.put_calls == [A.id]
+    assert IntegrationBinding.model_validate_json(store.items[A.id]["binding_json"]).binding_version == 2  # landed late
+
+
+def test_verify_timeout_when_another_writer_took_the_version_is_stale_not_unknown():
+    store = FakeStore(A)
+    winner = A.updated(desired_revision=9, binding_version=2)
+    store.race = lambda: store.items.update({A.id: {"id": A.id, "binding_json": winner.model_dump_json()}})
+    store.put_script = [{"commit": False, "error": TIMEOUT}]
+    with pytest.raises(StaleTarget):
+        registry(store, client_factory=Probes()).verify(A.id, expected_version=1)
+    assert IntegrationBinding.model_validate_json(store.items[A.id]["binding_json"]).desired_revision == 9
 
 
 @pytest.mark.parametrize("commit", [True, False])
