@@ -400,3 +400,96 @@ def test_batch_with_any_failure_is_not_a_200(env):
     assert r.status_code == 207
     assert r.json()["failed"][0]["request_id"] == rid
     _no_side_effects(env)
+
+
+# ─── write-only secrets never enter the durable intent ────────────────────────────────
+
+SECRETS = {
+    "master_key": "sk-raw-master-Zq7Granite",
+    "admin_password": "Pw-raw-Ferret-91",
+    "client_secret": "cs-raw-Otter-55",
+    "db_pass": "typed-password-Heron-3",  # flagged by the template's input_type, not its name
+}
+SECRET_REF = "arn:aws:secretsmanager:us-east-1:000000000000:secret:gw-master"
+
+
+def _secret_template():
+    t = _template()
+    t.metadata.parameters = [SimpleNamespace(name="db_pass", required=False, input_type="password")]
+    return t
+
+
+def _stored_text(env) -> str:
+    import json
+
+    return json.dumps(env.gate.table.rows, default=str)
+
+
+def _assert_no_raw_secret(env):
+    text = _stored_text(env)
+    for value in SECRETS.values():
+        assert value not in text, f"raw secret persisted in the approval store: {value[:6]}…"
+
+
+def test_pending_approval_storage_contains_no_raw_secret(env, monkeypatch):
+    monkeypatch.setattr(deployments, "get_catalog", lambda: SimpleNamespace(get_template=lambda _id: _secret_template()))
+    resp = _deploy(key="idem-secret-1", region_note="ok", secret_ref=SECRET_REF, **SECRETS)
+    assert resp.status_code == 202
+    import json
+
+    body = json.loads(resp.body)
+    assert sorted(body["write_only_fields"]) == sorted(f"parameters.{k}" for k in SECRETS)
+    assert body["idempotency_key"] == "idem-secret-1"
+    _assert_no_raw_secret(env)
+    assert SECRET_REF in _stored_text(env), "a secret REFERENCE is safe and must be kept"
+    _no_side_effects(env)
+
+    # Approval lands, but nothing runs: the secrets are not in the store to run with.
+    rid = next(iter(env.gate.table.rows))
+    r = _vote(_client(), rid, APPROVER_1)
+    assert r.status_code == 200, r.text
+    assert r.json()["execution_state"] == "awaiting_write_only_inputs"
+    _no_side_effects(env)
+    _assert_no_raw_secret(env)
+
+    # Another principal cannot run it with their own resubmission.
+    other = _deploy(principal=APPROVER_2, key="idem-secret-1", region_note="ok", secret_ref=SECRET_REF, **SECRETS)
+    assert other.status_code == 202
+    _no_side_effects(env)
+
+    # A changed non-secret field is a different command, not this approval.
+    with pytest.raises(HTTPException) as ei:
+        _deploy(key="idem-secret-1", region_note="changed", secret_ref=SECRET_REF, **SECRETS)
+    assert ei.value.status_code == 409
+
+    # The requester resubmits the same request: it runs once, with the real values in memory.
+    done = _deploy(key="idem-secret-1", region_note="ok", secret_ref=SECRET_REF, **SECRETS)
+    assert done.deployment_id
+    assert env.sfn.start_pipeline.call_count == 1
+    delivered = env.s3.deliver_template.call_args.kwargs["parameters"]
+    assert all(delivered[k] == v for k, v in SECRETS.items())
+    assert delivered["secret_ref"] == SECRET_REF
+    _assert_no_raw_secret(env)
+
+    _deploy(key="idem-secret-1", region_note="ok", secret_ref=SECRET_REF, **SECRETS)
+    assert env.sfn.start_pipeline.call_count == 1
+
+
+def test_auto_approved_deploy_uses_secrets_without_persisting_them(env, monkeypatch):
+    env.gate.policies.policies = [policy(mode="auto_approve")]
+    monkeypatch.setattr(deployments, "get_catalog", lambda: SimpleNamespace(get_template=lambda _id: _secret_template()))
+    _deploy(key="idem-secret-auto", **SECRETS)
+    assert env.s3.deliver_template.call_args.kwargs["parameters"]["master_key"] == SECRETS["master_key"]
+    _assert_no_raw_secret(env)
+
+
+def test_execute_endpoint_cannot_run_a_secret_bearing_intent_without_the_inputs(env, monkeypatch):
+    monkeypatch.setattr(deployments, "get_catalog", lambda: SimpleNamespace(get_template=lambda _id: _secret_template()))
+    _deploy(key="idem-secret-2", **SECRETS)
+    rid = next(iter(env.gate.table.rows))
+    client = _client()
+    _vote(client, rid, APPROVER_1)
+    r = client.post(f"/approval-requests/{rid}/execute", headers={"x-test-principal": REQUESTER})
+    assert r.status_code == 409 and r.json()["detail"]["code"] == "write_only_inputs_required"
+    assert env.gate.table.rows[rid]["execution_state"] == "none"  # still runnable by resubmission
+    _no_side_effects(env)

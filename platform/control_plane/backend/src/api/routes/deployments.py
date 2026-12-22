@@ -5,6 +5,7 @@ from pydantic import BaseModel
 from typing import Optional, List, Dict, Any
 import asyncio
 import hashlib
+import re
 import logging
 import json
 import time
@@ -328,14 +329,22 @@ def create_deployment(
         if param.required and param.name not in req.parameters:
             raise HTTPException(status_code=400, detail=f"Required parameter missing: {param.name}")
 
-    payload = {"op": "create", "request": req.model_dump(mode="json")}
+    # WRITE-ONLY INPUTS NEVER ENTER THE INTENT. Secret values (master_key,
+    # admin_password, client_secret, password-typed template parameters, ...) are split
+    # out here and held in memory for this request only; the durable intent stores the
+    # field NAMES. The revision covers the non-secret request plus which secret fields are
+    # present. Auto-approved: executed now with the in-memory values. Pending: after
+    # approval the requester resubmits the same request with the same Idempotency-Key.
+    request_body, secrets = _split_write_only(req.model_dump(mode="json"), template)
+    payload = {"op": "create", "request": request_body, "write_only_fields": sorted(secrets)}
+    key = _idempotency_key(idempotency_key)
     try:
         intent = commands.prepare_command(
             commands.actor_from_request(request, _),
             _DEPLOY_ACTION,
             req.template_id,
             _create_revision(payload),
-            _idempotency_key(idempotency_key),
+            key,
             payload=payload,
             label=req.deployment_name,
             justification=f"Deploy '{req.template_id}' as '{req.deployment_name}'",
@@ -343,7 +352,7 @@ def create_deployment(
         )
     except commands.CommandError as e:
         raise _gate_http(e)
-    outcome = _run_intent(intent)
+    outcome = _run_intent(intent, transient=secrets)
     if not isinstance(outcome, Deployment):
         return outcome  # 202 pending: no deployment exists yet
     return DeploymentResponse(**outcome.dict())
@@ -353,6 +362,71 @@ def create_deployment(
 
 _DEPLOY_ACTION = "application:deploy"
 _DELETE_ACTION = "application:delete"
+
+#: Field names treated as write-only secrets wherever they appear in a request.
+_SECRET_NAME_RE = re.compile(
+    r"(secret|password|passwd|passphrase|master_?key|api_?key|access_?key|token|"
+    r"private_?key|credential|salt)",
+    re.IGNORECASE,
+)
+#: A value that is already a REFERENCE to a secret store is safe to persist.
+_SECRET_REF_PREFIXES = ("arn:aws:secretsmanager:", "arn:aws:ssm:")
+_WRITE_ONLY = "__write_only__"
+
+
+def _names_secret(value: Any) -> bool:
+    """True when any (nested) key in `value` names a secret."""
+    if isinstance(value, dict):
+        return any(_SECRET_NAME_RE.search(str(k)) or _names_secret(v) for k, v in value.items())
+    if isinstance(value, list):
+        return any(_names_secret(v) for v in value)
+    return False
+
+
+def _split_write_only(body: Dict[str, Any], template) -> "tuple[Dict[str, Any], Dict[str, Any]]":
+    """(request safe to persist, {dotted field: secret value}) for a deploy request.
+
+    Secret = a parameter the template marks `input_type: password`, or any field whose
+    name (or a nested key) looks like a credential, unless its value is a Secrets
+    Manager / SSM ARN reference. Redacted values are replaced by a marker so the stored
+    request shows that a write-only input exists without carrying it.
+    """
+    password_params = {
+        p.name for p in (template.metadata.parameters or [])
+        if str(getattr(p, "input_type", "") or "").lower() == "password"
+    }
+    safe = dict(body)
+    secrets: Dict[str, Any] = {}
+
+    def is_ref(v: Any) -> bool:
+        return isinstance(v, str) and v.startswith(_SECRET_REF_PREFIXES)
+
+    params = dict(safe.get("parameters") or {})
+    for name, value in list(params.items()):
+        if value in (None, "") or is_ref(value):
+            continue
+        if name in password_params or _SECRET_NAME_RE.search(name) or _names_secret(value):
+            secrets[f"parameters.{name}"] = value
+            params[name] = _WRITE_ONLY
+    safe["parameters"] = params
+    for name, value in list(safe.items()):
+        if name == "parameters" or value in (None, "") or is_ref(value):
+            continue
+        if _SECRET_NAME_RE.search(name) or _names_secret(value):
+            secrets[name] = value
+            safe[name] = _WRITE_ONLY
+    return safe, secrets
+
+
+def _merge_write_only(body: Dict[str, Any], transient: Dict[str, Any]) -> Dict[str, Any]:
+    out = dict(body)
+    out["parameters"] = dict(out.get("parameters") or {})
+    for field_name, value in transient.items():
+        if field_name.startswith("parameters."):
+            out["parameters"][field_name.split(".", 1)[1]] = value
+        else:
+            out[field_name] = value
+    return out
 
 
 def _gate_http(e: "commands.CommandError") -> HTTPException:
@@ -390,12 +464,13 @@ def _deployment_revision(payload: Dict[str, Any]) -> str:
     })
 
 
-def _pending_response(intent: "commands.CommandIntent"):
+def _pending_response(intent: "commands.CommandIntent", status_code: int = 202, message: str = ""):
     from fastapi.responses import JSONResponse
 
     row = intent.row
-    return JSONResponse(status_code=202, content={
-        "status": "pending_approval",
+    write_only = commands.write_only_fields(row)
+    return JSONResponse(status_code=status_code, content={
+        "status": "pending_approval" if intent.status == commands.PENDING else "awaiting_write_only_inputs",
         "approval_request_id": intent.intent_id,
         "action": intent.action,
         "target": intent.target,
@@ -405,11 +480,18 @@ def _pending_response(intent: "commands.CommandIntent"):
         "policy_id": intent.policy_id,
         "policy_name": row.get("policy_name", ""),
         "governed": intent.governed,
-        "message": "Approval required before this operation runs. Nothing has been provisioned.",
+        # Names only. Resubmit the same request with this key after approval to supply them.
+        "write_only_fields": write_only,
+        "idempotency_key": intent.idempotency_key if write_only else None,
+        "message": message or (
+            "Approval required before this operation runs. Nothing has been provisioned."
+            + (" Secret inputs were NOT stored: after approval, resubmit the same request "
+               "with this Idempotency-Key." if write_only else "")
+        ),
     })
 
 
-def _run_intent(intent: "commands.CommandIntent"):
+def _run_intent(intent: "commands.CommandIntent", transient: Optional[Dict[str, Any]] = None):
     """Execute an approved intent once, report a pending one, replay a finished one.
 
     Returns the 202 JSONResponse for a pending intent, else the `Deployment` the caller
@@ -418,8 +500,8 @@ def _run_intent(intent: "commands.CommandIntent"):
         return _pending_response(intent)
     if intent.status == commands.APPROVED and intent.execution_state == commands.EXEC_NONE:
         try:
-            result = commands.dispatch(intent.intent_id)
-        except commands.CommandError as e:
+            result = commands.dispatch(intent.intent_id, transient=transient)
+        except commands.CommandError as e:  # incl. InputsRequired (409, names the fields)
             raise _gate_http(e)
         except commands.DefinitiveFailure as e:
             raise HTTPException(status_code=e.status_code, detail=str(e))
@@ -443,7 +525,8 @@ def _with_result(exc: BaseException, deployment_id: str) -> BaseException:
 
 
 def _execute_create(lease: "commands.ExecutionLease") -> Dict[str, Any]:
-    req = DeploymentCreate(**lease.payload["request"])
+    # Secret values arrive only in-process (lease.transient), never from the stored row.
+    req = DeploymentCreate(**_merge_write_only(lease.payload["request"], lease.transient))
     template = get_catalog().get_template(req.template_id)
     if not template:
         raise commands.DefinitiveFailure(f"Template not found: {req.template_id}")

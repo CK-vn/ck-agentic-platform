@@ -40,7 +40,7 @@ import json
 import logging
 import re
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, Optional, Tuple
 
@@ -136,6 +136,11 @@ class NotDispatchable(CommandError):
     code = "not_dispatchable"
 
 
+class InputsRequired(CommandError):
+    """Approved, but write-only inputs (secrets) must be resubmitted by the requester."""
+    code = "write_only_inputs_required"
+
+
 class ConcurrentUpdate(CommandError):
     code = "concurrent_update"
 
@@ -219,6 +224,9 @@ class ExecutionLease:
     requested_by: str
     payload: Dict[str, Any]
     claimed_at: str
+    #: Write-only inputs (secret values) supplied in-process by the requester for this
+    #: execution only. NEVER persisted, logged or part of the revision.
+    transient: Dict[str, Any] = field(default_factory=dict, repr=False, compare=False)
 
 
 # ─── Store (CAS over the approval-requests table) ─────────────────────────────────────
@@ -834,13 +842,31 @@ def has_executor(action: str) -> bool:
     return action in _EXECUTORS
 
 
-def dispatch(intent_id: str) -> Dict[str, Any]:
+def write_only_fields(row: Dict[str, Any]) -> list:
+    """Names of write-only inputs this intent needs at execution (never their values)."""
+    return list(payload_of(row).get("write_only_fields") or [])
+
+
+def dispatch(intent_id: str, *, transient: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """Claim and run an approved intent exactly once; returns the executor result.
+
+    WRITE-ONLY INPUTS. An intent whose payload lists `write_only_fields` (secret values
+    the gate deliberately did not persist) is only dispatched when `transient` supplies
+    every one of them; otherwise InputsRequired is raised BEFORE the claim, so the intent
+    stays executable for the requester's resubmission and nothing runs.
 
     The executor's own exception propagates unchanged after the outcome is recorded:
     DefinitiveFailure -> `failed`; anything else -> `unknown` (reconcile, never re-run).
     """
     row = _get(intent_id)
+    transient = dict(transient or {})
+    missing = [f for f in write_only_fields(row) if f not in transient]
+    if missing:
+        raise InputsRequired(
+            "approved; the requester must resubmit the original request with the same "
+            "Idempotency-Key to supply write-only inputs",
+            write_only_fields=missing, intent_id=intent_id,
+        )
     action = row.get("command_action", "")
     if action not in _EXECUTORS:
         raise NotDispatchable(f"no executor registered for {action or 'this request'}")
@@ -851,7 +877,7 @@ def dispatch(intent_id: str) -> Dict[str, Any]:
         raise
     except Exception as e:  # noqa: BLE001 - cannot prove the target is unchanged -> do not run
         raise RevisionMismatch(f"current target revision could not be computed ({type(e).__name__})") from e
-    lease = claim_execution(intent_id, revision)
+    lease = replace(claim_execution(intent_id, revision), transient=transient)
     try:
         result = execute(lease) or {}
     except DefinitiveFailure as e:

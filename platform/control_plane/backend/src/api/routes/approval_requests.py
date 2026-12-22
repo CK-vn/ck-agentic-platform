@@ -504,6 +504,11 @@ def _record_decision(
             result = commands.dispatch(request_id)
             out["execution_state"] = commands.EXEC_SUCCEEDED
             out["execution_result"] = {k: str(v) for k, v in result.items() if not k.startswith("_")}
+        except commands.InputsRequired as e:
+            # Not an error: secrets were deliberately not stored with the intent, so the
+            # requester resubmits the original request (same Idempotency-Key) to run it.
+            out["execution_state"] = "awaiting_write_only_inputs"
+            out["write_only_fields"] = e.context.get("write_only_fields", [])
         except commands.CommandError as e:
             errors.append(f"execution not started: {e.message}")
         except HTTPException as e:
