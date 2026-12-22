@@ -214,7 +214,7 @@ def test_every_population_is_non_empty_and_derived():
     sites = _engine_call_site_kinds()
     assert sorted(sites) == [
         "a2a.py", "agents.py", "custom_resources.py", "deployments.py",
-        "identity_providers.py", "mcp.py", "skills.py",
+        "identity_providers.py", "llm_gateway.py", "mcp.py", "skills.py",
     ], (
         f"the set of route modules calling approval_policy_engine.evaluate(kind=...) "
         f"changed: {sorted(sites)}. If a module legitimately gained or lost the call, "
@@ -382,6 +382,12 @@ FORWARD_DECLARED_KINDS = {
         "'integration:<verb>' (secure/registry_gate.py), so the literal-kind scan of route modules "
         "cannot see it. It DOES fire: tests/test_secure_registry_gate.py and "
         "tests/test_secure_integration_policy_vocabulary.py drive a policy through it end to end."
+    ),
+    "guardrail": (
+        "Secure Guardrail commands (guardrail:register | update | invoke) are gated through "
+        "secure.commands in the Guardrail lane, which is not in this branch. Authorable now so the "
+        "shared vocabulary has one owner; until that evaluate() call site composes, a rule written for it "
+        "does NOT fire."
     ),
     "model": (
         "ModelApprovalPanel.tsx creates approval REQUESTS with resource_kind 'model', and "

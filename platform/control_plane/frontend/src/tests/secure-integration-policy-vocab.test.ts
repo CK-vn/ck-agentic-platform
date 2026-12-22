@@ -66,3 +66,21 @@ describe('labels and scope hint', () => {
     expect(LANDING).toContain('data-testid="kind-scope-hint"');
   });
 });
+
+describe('gateway key and guardrail vocabulary (offline fallback)', () => {
+  it('offers both kinds and the key verbs, each labelled, with a fail-closed hint', () => {
+    const { resource_kinds: kinds, action_verbs: verbs } = APPROVAL_POLICY_REFERENCE_FALLBACK;
+    for (const k of ['llm_gateway_key', 'guardrail']) {
+      expect(kinds).toContain(k);
+      expect(REQUEST_RESOURCE_KINDS).toContain(k);
+      expect(kindScopeHint(k) ?? '').toMatch(/require ADMIN approval/);
+    }
+    for (const v of ['create', 'revoke', 'rotate']) {
+      expect(verbs).toContain(v);
+      expect(actionVerbLabel(v).length).toBeGreaterThan(v.length);
+    }
+    for (const v of ['register', 'update', 'invoke']) expect(verbs).toContain(v);
+    expect(kinds[kinds.length - 1]).toBe('*');
+    expect(verbs[verbs.length - 1]).toBe('*');
+  });
+});
