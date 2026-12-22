@@ -145,19 +145,20 @@ class DeploymentService:
         # gate approval before calling it, so a denied/pending request never writes a
         # secret. `created_by` must be the verified executing actor: supplied references
         # are accepted only if they were created for that actor and input.
+        account_id = _get_current_account()
         if TEMPLATE_SECRET_INPUTS.get(req.template_id):
             if req.target_account_id:
                 raise SecretInputError(
                     "cross-account targets cannot read control-plane secret references yet"
                 )
             ext = externalize_secret_parameters(
-                req.template_id, req.parameters, owner=created_by, region=req.aws_region
+                req.template_id, req.parameters, owner=created_by, region=req.aws_region,
+                account=account_id,
             )
             req.parameters.clear()
             req.parameters.update(ext.parameters)
 
         bucket_name = _generate_bucket_name(req.template_id)
-        account_id = _get_current_account()
 
         # Create the bucket in the same account
         s3 = aws_clients.client("s3", self.region)

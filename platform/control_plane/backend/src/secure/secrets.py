@@ -111,24 +111,54 @@ def _owner_tag(owner: str) -> str:
     return (owner or "unknown")[:256]
 
 
-def verify_reference_scope(
-    arn: str, *, kind: str, owner: str, region: Optional[str] = None, client: Any = None
-) -> str:
-    """Execution-time check that a supplied reference belongs to this actor and input.
+def _partition_for(region: Optional[str]) -> str:
+    r = region or ""
+    if r.startswith("cn-"):
+        return "aws-cn"
+    if r.startswith("us-gov-"):
+        return "aws-us-gov"
+    return "aws"
 
-    The grammar check alone would let one operator point a deployment at another
-    operator's staged secret. The tags written by `_create_secret` are the scope: the
-    secret must be control-plane managed, created for this exact input kind, and owned
-    by the same verified actor that is executing. DescribeSecret only; never reads the value.
+
+def verify_reference_scope(
+    arn: str,
+    *,
+    kind: str,
+    owner: str,
+    region: Optional[str] = None,
+    account: Optional[str] = None,
+    client: Any = None,
+) -> str:
+    """Execution-time authorization of a supplied reference. Raises SecretInputError.
+
+    Grammar alone would let one operator point a deployment at another operator's (or an
+    IdP's) staged secret. A reference is accepted only when ALL of these hold:
+
+    * ARN partition/region match the deployment region and, when `account` is given,
+      the ARN account is the control-plane account;
+    * trusted metadata (DescribeSecret tags written by `_create_secret`, never the value)
+      is readable, names the same ARN, and says managed-by=control-plane, the exact input
+      kind `deployment/<template>/<field>`, and owner == the verified executing actor.
+
+    Reuse policy: same actor, same input only. There is no admin or shared override; an
+    admin who needs to redeploy with another actor's secret supplies a new value.
+    Unreadable/missing metadata is a rejection, not an allow.
     """
     validate_reference(arn)
+    parts = arn.split(":")
+    if parts[1] != _partition_for(region) or (region and parts[3] != region):
+        raise SecretInputError("secret reference is in another partition or region")
+    if account and parts[4] != account:
+        raise SecretInputError("secret reference is in another account")
     try:
-        tags = {t["Key"]: t["Value"] for t in _sm(client, region).describe_secret(SecretId=arn).get("Tags", [])}
+        desc = _sm(client, region).describe_secret(SecretId=arn)
     except Exception as exc:
         logger.error("Secret reference scope check failed: %s", type(exc).__name__)
         raise SecretInputError("secret reference could not be verified") from None
+    tags = {t.get("Key"): t.get("Value") for t in desc.get("Tags") or []}
     if (
-        tags.get("ck-secure:managed-by") != "control-plane"
+        desc.get("ARN") != arn
+        or tags.get("ck-secure:managed-by") != "control-plane"
         or tags.get("ck-secure:kind") != kind
         or tags.get("ck-secure:owner") != _owner_tag(owner)
     ):
@@ -224,6 +254,7 @@ def externalize_secret_parameters(
     *,
     owner: str,
     region: Optional[str] = None,
+    account: Optional[str] = None,
     client: Any = None,
 ) -> ExternalizedParameters:
     """Replace declared write-only inputs with backend-created references.
@@ -233,8 +264,9 @@ def externalize_secret_parameters(
     write. Raw values are write-only execution inputs: an approval binds non-secret
     parameters, explicit reference values and which secret fields are present, never the
     values. A supplied reference is accepted only if `verify_reference_scope` shows it was
-    created for this input by this same `owner` (the verified executing actor); that
-    check is a DescribeSecret read, never a write. Callers have already authorized the
+    created for this input by this same `owner` (the verified executing actor) in this
+    region/account; that check is a DescribeSecret read. Reference-only input therefore
+    makes one read per reference and no write. Callers have already authorized the
     deployment (OPERATOR) before reaching here.
     """
     declared = TEMPLATE_SECRET_INPUTS.get(template_id, {})
@@ -255,7 +287,8 @@ def externalize_secret_parameters(
             out[ref_key] = refs[name].secret_arn
         elif ref:
             arn = verify_reference_scope(
-                ref, kind=f"deployment/{template_id}/{name}", owner=owner, region=region, client=client
+                ref, kind=f"deployment/{template_id}/{name}", owner=owner, region=region,
+                account=account, client=client,
             )
             refs[name] = SecretReference(secret_arn=arn, json_field=name)
         elif (template_id, name) in GENERATED_SECRET_INPUTS:

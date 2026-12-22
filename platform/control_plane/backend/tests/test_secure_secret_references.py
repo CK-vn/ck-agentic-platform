@@ -159,6 +159,46 @@ def test_supplied_reference_must_be_scoped_to_the_executing_actor_and_input(aws,
     assert sm.created == []
 
 
+@pytest.mark.parametrize(
+    "kwargs,match",
+    [
+        ({"region": "us-west-2"}, "partition or region"),
+        ({"region": "cn-north-1"}, "partition or region"),
+        ({"account": "999999999999"}, "another account"),
+    ],
+)
+def test_supplied_reference_must_be_in_the_deployment_region_and_account(aws, kwargs, match):
+    sm, _, _ = aws
+    ref = _own_ref(sm)
+    with pytest.raises(SecretInputError, match=match):
+        externalize_secret_parameters("llm-gateway", {"master_key_secret_arn": ref}, owner="op", **kwargs)
+    # Same reference, matching region and account: accepted.
+    externalize_secret_parameters(
+        "llm-gateway", {"master_key_secret_arn": ref}, owner="op", region="us-east-1", account=ACCOUNT
+    )
+
+
+def test_reference_metadata_must_describe_the_same_arn(aws, monkeypatch):
+    sm, _, _ = aws
+    ref = _own_ref(sm)
+    real = sm.describe_secret
+    monkeypatch.setattr(sm, "describe_secret", lambda SecretId: {**real(SecretId), "ARN": _arn("other")})
+    with pytest.raises(SecretInputError, match="scoped"):
+        externalize_secret_parameters("llm-gateway", {"master_key_secret_arn": ref}, owner="op")
+
+
+def test_unreadable_reference_metadata_is_a_rejection(aws, monkeypatch):
+    sm, _, _ = aws
+    ref = _own_ref(sm)
+
+    def denied(SecretId):  # noqa: N803
+        raise RuntimeError("AccessDeniedException")
+
+    monkeypatch.setattr(sm, "describe_secret", denied)
+    with pytest.raises(SecretInputError, match="could not be verified"):
+        externalize_secret_parameters("llm-gateway", {"master_key_secret_arn": ref}, owner="op")
+
+
 def test_well_formed_but_unknown_reference_is_rejected(aws):
     with pytest.raises(SecretInputError, match="could not be verified"):
         externalize_secret_parameters("llm-gateway", {"master_key_secret_arn": _arn()}, owner="op")
