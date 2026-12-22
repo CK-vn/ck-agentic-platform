@@ -162,7 +162,9 @@ module "litellm" {
   private_subnet_ids = local.private_subnet_ids
   public_subnet_ids  = local.public_subnet_ids
 
-  master_key      = var.master_key
+  master_key            = var.master_key
+  master_key_secret_arn = var.master_key_secret_arn
+
   enabled_models  = var.enabled_models
   litellm_version = var.litellm_version
 

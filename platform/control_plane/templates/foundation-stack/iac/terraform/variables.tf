@@ -28,9 +28,21 @@ variable "langfuse_admin_email" {
 }
 
 variable "langfuse_admin_password" {
-  description = "Password for the initial Langfuse admin user"
+  description = "LEGACY raw password for the initial Langfuse admin user. New deployments pass langfuse_admin_password_secret_arn; set exactly one."
   type        = string
   sensitive   = true
+  default     = ""
+}
+
+variable "langfuse_admin_password_secret_arn" {
+  description = "Backend-created Secrets Manager reference (JSON field langfuse_admin_password) for the initial Langfuse admin user."
+  type        = string
+  default     = ""
+
+  validation {
+    condition     = var.langfuse_admin_password_secret_arn == "" || can(regex("^arn:aws[a-z-]*:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:ck-secure-input/", var.langfuse_admin_password_secret_arn))
+    error_message = "langfuse_admin_password_secret_arn must be a ck-secure-input/ Secrets Manager ARN."
+  }
 }
 
 variable "existing_vpc_id" {

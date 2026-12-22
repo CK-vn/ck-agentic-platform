@@ -20,6 +20,37 @@ locals {
   use_existing_vpc = var.existing_vpc_id != ""
 }
 
+# -----------------------------------------------------------------------------
+# Langfuse init admin password: backend-created reference, or legacy raw input.
+# The langfuse module puts this value in the ECS task environment (LANGFUSE_INIT_USER_*),
+# so it is read here and therefore IS in this stack's Terraform state. Treat that state
+# as sensitive storage (encrypted backend, restricted IAM). It is no longer passed to any
+# CloudFront/Lambda@Edge code. The CodeBuild role needs secretsmanager:GetSecretValue on
+# secret:ck-secure-input/* for this read.
+# -----------------------------------------------------------------------------
+
+data "aws_secretsmanager_secret_version" "langfuse_admin_password" {
+  count     = var.langfuse_admin_password_secret_arn != "" ? 1 : 0
+  secret_id = var.langfuse_admin_password_secret_arn
+}
+
+locals {
+  langfuse_admin_password = (
+    var.langfuse_admin_password_secret_arn != ""
+    ? jsondecode(data.aws_secretsmanager_secret_version.langfuse_admin_password[0].secret_string)["langfuse_admin_password"]
+    : var.langfuse_admin_password
+  )
+}
+
+resource "terraform_data" "langfuse_admin_password_source" {
+  lifecycle {
+    precondition {
+      condition     = (var.langfuse_admin_password == "") != (var.langfuse_admin_password_secret_arn == "")
+      error_message = "Set exactly one of langfuse_admin_password (legacy) or langfuse_admin_password_secret_arn."
+    }
+  }
+}
+
 data "aws_availability_zones" "available" {
   state = "available"
 }
@@ -200,7 +231,7 @@ module "langfuse" {
   public_subnet_ids  = local.public_subnet_ids
 
   langfuse_init_user_email    = var.langfuse_admin_email
-  langfuse_init_user_password = var.langfuse_admin_password
+  langfuse_init_user_password = local.langfuse_admin_password
 
   cognito_user_pool_id = var.cognito_user_pool_id
   cognito_region       = var.cognito_region != "" ? var.cognito_region : var.aws_region

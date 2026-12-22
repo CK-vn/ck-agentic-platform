@@ -26,6 +26,7 @@ from core import aws_clients
 from core import region_config
 from core.config import settings
 from core.rbac import Role, authenticated_principal, require_role
+from secure.secrets import REDACTED, SecretInputError, redact_secret_values
 
 if TYPE_CHECKING:  # annotations only; core.safe_fetch is imported where it is used
     from core.safe_fetch import SafeResponse
@@ -59,14 +60,19 @@ class GatewayInstance(BaseModel):
     cluster_name: Optional[str] = None
     service_name: Optional[str] = None
     audit_log_group: Optional[str] = None
-    master_key_secret_arn: Optional[str] = None
+    # Server-side only: used to resolve the master key for admin API calls. Excluded from
+    # every serialized response, so no browser sees where the master key lives.
+    master_key_secret_arn: Optional[str] = Field(default=None, exclude=True)
 
 
 class DeployRequest(BaseModel):
     project_name: str = "llm-gateway"
     aws_region: str = "us-east-1"
     environment: str = "dev"
-    master_key: str
+    # Write-only. DeploymentService swaps it for a backend-created secret reference before
+    # anything is persisted. Supply this or master_key_secret_arn, not both.
+    master_key: Optional[str] = ""
+    master_key_secret_arn: Optional[str] = ""
     enabled_models: Optional[List[str]] = None
     attach_guardrail_id: Optional[str] = ""
     attach_guardrail_version: Optional[str] = "DRAFT"
@@ -411,7 +417,7 @@ def _get_instance_by_id(gateway_id: str) -> GatewayInstance:
 # ---------------------------------------------------------------------------
 
 @router.post("/deploy")
-def deploy(req: DeployRequest, _=Depends(require_role(Role.OPERATOR))) -> Dict[str, Any]:
+def deploy(req: DeployRequest, request: Request, _=Depends(require_role(Role.OPERATOR))) -> Dict[str, Any]:
     """Kick off a deployment of the `llm-gateway` template.
 
     Delegates to the same `DeploymentService.create_deployment` path every
@@ -419,6 +425,9 @@ def deploy(req: DeployRequest, _=Depends(require_role(Role.OPERATOR))) -> Dict[s
     writes a row to the deployments DDB table and starts the CodeBuild +
     Step Functions pipeline. We just hand it the LLM Gateway template id,
     iac_type=terraform, and the user-supplied parameters."""
+    actor = authenticated_principal(request)
+    if not actor:
+        raise HTTPException(status_code=401, detail="Verified identity required")
     try:
         from models.deployment import DeploymentCreate
         from services.deployment_service import DeploymentService
@@ -432,7 +441,8 @@ def deploy(req: DeployRequest, _=Depends(require_role(Role.OPERATOR))) -> Dict[s
             "project_name": req.project_name,
             "aws_region": req.aws_region,
             "environment": req.environment,
-            "master_key": req.master_key,
+            "master_key": req.master_key or "",
+            "master_key_secret_arn": req.master_key_secret_arn or "",
             "litellm_version": req.litellm_version or DEFAULT_LITELLM_VERSION,
         }
         if req.enabled_models:
@@ -453,7 +463,7 @@ def deploy(req: DeployRequest, _=Depends(require_role(Role.OPERATOR))) -> Dict[s
             iac_type="terraform",
             aws_region=req.aws_region,
             parameters=parameters,
-        ))
+        ), created_by=actor)
         return {
             "deployment_id": deployment.deployment_id,
             "status": deployment.status,
@@ -461,6 +471,8 @@ def deploy(req: DeployRequest, _=Depends(require_role(Role.OPERATOR))) -> Dict[s
         }
     except HTTPException:
         raise
+    except SecretInputError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
     except Exception:
         # A category, not `{exc}`: a botocore error stringifies with the full table
         # name / ARN, account id included, and this detail reaches the client. The
@@ -473,8 +485,49 @@ def deploy(req: DeployRequest, _=Depends(require_role(Role.OPERATOR))) -> Dict[s
 # Config (SSM Parameter is the source of truth, ECS reads it on boot)
 # ---------------------------------------------------------------------------
 
+def _sanitize_config_yaml(text: str) -> tuple[str, bool]:
+    """Replace literal secret values in a LiteLLM config with a marker.
+
+    `os.environ/NAME` references are kept: they are how the shipped config names its
+    secrets, and they carry no value. Unchanged text is returned byte-identical so an
+    operator's formatting survives a read/edit/write round trip.
+    """
+    import re
+
+    try:
+        import yaml
+
+        parsed = yaml.safe_load(text)
+        if isinstance(parsed, (dict, list)):
+            red, changed = redact_secret_values(parsed)
+            if not changed:
+                return text, False
+            return yaml.safe_dump(red, default_flow_style=False, sort_keys=False), True
+    except Exception:
+        pass
+    # Not parseable as a mapping: redact `key: value` lines by name instead.
+    from secure.secrets import is_sensitive_name
+
+    changed = False
+    out = []
+    for line in text.splitlines(keepends=True):
+        m = re.match(r"^(\s*-?\s*)([A-Za-z0-9_]+)(\s*:\s*)(\S.*?)(\s*)$", line)
+        if m and is_sensitive_name(m.group(2)) and not m.group(4).strip("'\"").startswith("os.environ/"):
+            line = f"{m.group(1)}{m.group(2)}{m.group(3)}{REDACTED}{m.group(5)}"
+            changed = True
+        out.append(line)
+    return "".join(out), changed
+
+
 @router.get("/{gateway_id}/config")
 def get_config(gateway_id: str, _=Depends(require_role(Role.VIEWER))) -> Dict[str, Any]:
+    """Gateway config with literal secret values redacted (`redacted: true` when any were)."""
+    result = _read_config(gateway_id)
+    text, changed = _sanitize_config_yaml(str(result.get("config_yaml", "")))
+    return {**result, "config_yaml": text, "redacted": changed}
+
+
+def _read_config(gateway_id: str) -> Dict[str, Any]:
     inst = _get_instance_by_id(gateway_id)
     logger.info(
         "get_config: id=%s config_parameter_name=%r endpoint=%r",
@@ -596,6 +649,10 @@ def update_config(gateway_id: str, req: ConfigUpdate, _=Depends(require_role(Rol
     """Write a new config.yaml to SSM and trigger an ECS service redeploy
     so the proxy picks it up. This keeps the container image immutable and
     every edit lands in CloudTrail."""
+    if REDACTED in req.config_yaml:
+        # GET returns redacted values; writing that text back would replace a real secret
+        # with the marker. Reference secrets as os.environ/NAME instead.
+        raise HTTPException(status_code=400, detail="Config contains redacted secret values; use os.environ/ references")
     inst = _get_instance_by_id(gateway_id)
 
     # Primary path: write to SSM + redeploy ECS (production / Terraform-deployed)
@@ -754,7 +811,16 @@ def _filter_display_models(models: List[Dict[str, Any]]) -> List[Dict[str, Any]]
 # ---------------------------------------------------------------------------
 
 @router.post("/{gateway_id}/virtual-keys")
-def create_virtual_key(gateway_id: str, req: VirtualKeyCreate, _=Depends(require_role(Role.OPERATOR))) -> Dict[str, Any]:
+def create_virtual_key(
+    gateway_id: str,
+    req: VirtualKeyCreate,
+    request: Request,
+    _=Depends(require_role(Role.OPERATOR)),
+) -> Dict[str, Any]:
+    # Attribution from the VERIFIED token only; a client-supplied created_by is dropped.
+    actor = authenticated_principal(request)
+    if not actor:
+        raise HTTPException(status_code=401, detail="Verified identity required")
     inst = _get_instance_by_id(gateway_id)
     if not inst.endpoint:
         raise HTTPException(status_code=503, detail="Gateway endpoint unavailable")
@@ -768,6 +834,7 @@ def create_virtual_key(gateway_id: str, req: VirtualKeyCreate, _=Depends(require
         # `name`. Without this mapping the created key shows a blank alias in the UI.
         if "name" in payload:
             payload["key_alias"] = payload.pop("name")
+        payload["metadata"] = {**(payload.get("metadata") or {}), "created_by": actor}
         return _gateway_json(
             f"{inst.endpoint}/key/generate",
             method="POST",
@@ -786,8 +853,27 @@ def create_virtual_key(gateway_id: str, req: VirtualKeyCreate, _=Depends(require
         )
 
 
+_KEY_VALUE_FIELDS = ("key", "api_key", "master_key", "token")
+
+
+def _sanitize_key_record(item: Any) -> Dict[str, Any]:
+    """VIEWER-safe key metadata: no key material, hashed token reduced to a suffix."""
+    if not isinstance(item, dict):
+        return {}
+    out = {k: v for k, v in item.items() if k not in _KEY_VALUE_FIELDS}
+    token = item.get("token")
+    if isinstance(token, str) and token:
+        out["token_suffix"] = token[-6:]
+    red, _ = redact_secret_values(out)
+    return red
+
+
 @router.get("/{gateway_id}/virtual-keys")
 def list_virtual_keys(gateway_id: str, _=Depends(require_role(Role.VIEWER))) -> List[Dict[str, Any]]:
+    return [_sanitize_key_record(i) for i in _list_virtual_keys_raw(gateway_id)]
+
+
+def _list_virtual_keys_raw(gateway_id: str) -> List[Dict[str, Any]]:
     inst = _get_instance_by_id(gateway_id)
     if not inst.endpoint:
         return []
@@ -1173,6 +1259,7 @@ class PlaygroundRequest(BaseModel):
     model: str
     messages: List[Dict[str, str]]
     max_tokens: int = 600
+    # Required in practice: the playground never falls back to the gateway master key.
     virtual_key: Optional[str] = None
 
 
@@ -1185,9 +1272,10 @@ def playground(
 ) -> Dict[str, Any]:
     """Proxy a chat completion request to the LiteLLM gateway.
 
-    The browser can't reach the internal ALB directly, so this endpoint
-    relays the request using the master key (or a user-supplied virtual key)
-    for authentication.
+    The browser can't reach the internal ALB directly, so this endpoint relays the
+    request with the caller's own scoped virtual key. An omitted key is rejected; it is
+    NEVER replaced by the gateway master key, which would bypass the key's model
+    allowlist, budget and expiry.
 
     ATTRIBUTES THE SPEND TO THE PERSON WHO ASKED FOR IT. Every request through this
     proxy reaches Bedrock as the gateway's own ECS task role, so the invocation log
@@ -1201,20 +1289,16 @@ def playground(
     populated on the way in, so that column read empty. Sending `user` is the
     OpenAI-compatible spelling, which LiteLLM maps to `end_user` in its spend log.
     """
+    auth_key = (req.virtual_key or "").strip()
+    if not auth_key:
+        raise HTTPException(status_code=400, detail="A scoped virtual key is required; the master key is never used")
+    actor = authenticated_principal(request)
+    if not actor:
+        raise HTTPException(status_code=401, detail="Verified identity required")
     inst = _get_instance_by_id(gateway_id)
     endpoint = inst.endpoint or os.getenv("LITELLM_GATEWAY_URL", "")
     if not endpoint:
         raise HTTPException(status_code=503, detail="Gateway endpoint unavailable")
-
-    # Use the provided virtual key, or fall back to the gateway master key
-    # (resolved per-instance from Secrets Manager — same path key creation uses).
-    # This matches the UI hint "uses master key if empty".
-    auth_key = req.virtual_key or _resolve_master_key(inst)
-    if not auth_key:
-        raise HTTPException(
-            status_code=503,
-            detail="No virtual key provided and the gateway master key could not be resolved.",
-        )
 
     try:
         import json
@@ -1225,7 +1309,6 @@ def playground(
         # None when unauthenticated, and the key is OMITTED rather than sent empty -- an
         # empty `user` would create a nameless end-user bucket in LiteLLM's spend log that
         # looks like a real one.
-        actor = authenticated_principal(request)
         body: Dict[str, Any] = {
             "model": req.model,
             "messages": req.messages,

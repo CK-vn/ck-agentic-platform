@@ -11,6 +11,7 @@ from services.substitution_service import SubstitutionService
 from services.zip_service import ZipService
 from core import aws_clients
 from core import region_config
+from secure.secrets import TEMPLATE_SECRET_INPUTS, find_raw_secret_parameters
 
 logger = logging.getLogger(__name__)
 
@@ -90,6 +91,19 @@ class S3DeliveryService:
         s3_bucket: str,
     ) -> str:
         """Package template with selected IaC and upload to S3. Returns s3_key."""
+        # New deployments reach here with references only (DeploymentService swaps them
+        # in). A raw value here is a legacy row being redeployed or destroyed; it is
+        # packaged unchanged so that teardown still works, and named (never valued) so
+        # the row shows up for the dry-run migration in secure/secrets.py.
+        legacy_raw = [
+            n for n in find_raw_secret_parameters(parameters)
+            if n in TEMPLATE_SECRET_INPUTS.get(template_id, {})
+        ]
+        if legacy_raw:
+            logger.warning(
+                "Deployment %s packages legacy raw secret parameters %s; migrate to *_secret_arn",
+                deployment_id, legacy_raw,
+            )
         # Read files
         files = self._read_template_files(template_path, iac_path)
 

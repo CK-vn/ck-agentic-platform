@@ -39,6 +39,7 @@ resource "aws_iam_role_policy" "ecs_execution_secrets" {
       ]
       Resource = compact([
         aws_secretsmanager_secret.litellm.arn,
+        var.master_key_secret_arn,
         aws_ssm_parameter.config.arn,
         var.langfuse_public_key_secret_arn,
         var.langfuse_secret_key_secret_arn,
@@ -198,7 +199,7 @@ resource "aws_ecs_task_definition" "litellm" {
       ] : [])
 
       secrets = concat([
-        { name = "LITELLM_MASTER_KEY", valueFrom = "${aws_secretsmanager_secret.litellm.arn}:master_key::" },
+        { name = "LITELLM_MASTER_KEY", valueFrom = local.master_key_value_from },
         { name = "LITELLM_SALT_KEY", valueFrom = "${aws_secretsmanager_secret.litellm.arn}:salt::" },
         ], local.attach_lf ? [
         { name = "LANGFUSE_PUBLIC_KEY", valueFrom = var.langfuse_public_key_secret_arn },

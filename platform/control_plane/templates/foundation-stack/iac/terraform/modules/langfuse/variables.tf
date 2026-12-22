@@ -205,15 +205,15 @@ variable "cognito_region" {
 }
 
 # =============================================================================
-# AVA FSI SSO edge auth (opt-in — leave empty to keep current auto-login only)
+# AVA admin edge gate (opt-in)
 # =============================================================================
 # When fsi_app_signing_secret is non-empty, the Lambda@Edge on viewer-request
-# gates all browser paths behind an AVA-Cognito-derived HMAC handoff token
-# BEFORE performing shared-credential auto-login. Agent OTEL traffic to
-# /api/public/* is bypassed unchanged. See lambda_auto_login.js for the flow.
+# gates all browser paths behind an AVA handoff token with aud="langfuse-admin"
+# (minted for ADMIN only). There is no shared-credential auto-login any more.
+# Agent OTEL traffic to /api/public/* is bypassed unchanged.
 
 variable "fsi_app_signing_secret" {
-  description = "Shared HMAC secret with AVA backend. Empty disables AVA SSO gating (auto-login-anyone behavior preserved)."
+  description = "Shared HMAC secret with AVA backend. Empty disables the AVA admin gate (Langfuse login still applies; no auto-login)."
   type        = string
   default     = ""
   sensitive   = true

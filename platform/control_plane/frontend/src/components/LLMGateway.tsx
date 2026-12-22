@@ -2,7 +2,9 @@ import { useState, useEffect } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { llmGatewayApi, type GatewayInstance } from '../api/llmGateway';
 import { deploymentsApi } from '../api/client';
-import { openFsiApp, withAvaToken } from '../lib/fsiAppLink';
+import { openVendorAdminConsole } from '../lib/fsiAppLink';
+import { useCallerRole } from './govern/useCallerRole';
+import { ROLE } from './govern/rbacGate';
 
 // Cross-region inference profile IDs (us.*) — AWS auto-routes across
 // us-east-1/us-east-2/us-west-2 for higher throughput + automatic failover.
@@ -20,28 +22,27 @@ const DEFAULT_MODELS = [
   'us.amazon.nova-lite-v1:0',
 ];
 
-// Full-replacement page: shows the LiteLLM admin UI (served at
-// <cloudfront>/ui) inside an iframe, gated by the AVA SSO CloudFront
-// Function. Mirrors Observability.tsx's Langfuse embed. The custom
-// TypeScript tabs (Overview, Config, Models, Virtual Keys, Spend, Audit,
-// Playground) were retired — LiteLLM's own admin UI covers all of that.
+// CK connection view of the LLM Gateway. The embedded LiteLLM admin UI is gone: it ran
+// on a shared proxy_admin session minted from the master key at the edge. Until the CK
+// gateway screens (T06) land, this page shows connection state only. An ADMIN can open
+// the LiteLLM console in a new tab and sign in there personally.
 
 export default function LLMGateway(_props?: { initialTab?: string }) {
   const navigate = useNavigate();
   const [loading, setLoading] = useState(true);
   const [instance, setInstance] = useState<GatewayInstance | null>(null);
   const [serverReachable, setServerReachable] = useState<boolean | null>(null);
-  const [iframeError, setIframeError] = useState(false);
-  // Admin UI URL with AVA SSO handoff token appended. Null until minted
-  // (or when auth isn't configured → falls back to the raw admin_ui_url).
-  const [iframeUrl, setIframeUrl] = useState<string | null>(null);
+  const { roleLevel } = useCallerRole();
+  const isAdmin = roleLevel !== null && roleLevel >= ROLE.ADMIN;
+  const [consoleError, setConsoleError] = useState<string | null>(null);
 
   // Deploy form state — restored from the historical GatewayOverview.tsx
   // (git b7f1362a rewrote LLMGateway.tsx into an iframe-only page and
   // dropped this form; ported back so the empty state can actually kick
   // off a deploy without dropping to CLI).
+  // No master key field: the backend generates it straight into Secrets Manager, so the
+  // browser never holds it.
   const [showForm, setShowForm] = useState(false);
-  const [masterKey, setMasterKey] = useState('');
   const [region, setRegion] = useState('us-east-1');
   const [guardrailId, setGuardrailId] = useState('');
   const [langfuseHost, setLangfuseHost] = useState('');
@@ -66,24 +67,7 @@ export default function LLMGateway(_props?: { initialTab?: string }) {
   const toggleModel = (m: string) =>
     setModels((prev) => (prev.includes(m) ? prev.filter((x) => x !== m) : [...prev, m]));
 
-  const generateKey = async () => {
-    const buf = new Uint8Array(32);
-    crypto.getRandomValues(buf);
-    const hex = Array.from(buf).map((b) => b.toString(16).padStart(2, '0')).join('');
-    const key = `sk-${hex}`;
-    setMasterKey(key);
-    try {
-      await navigator.clipboard.writeText(key);
-    } catch {
-      /* clipboard write not permitted — fine, the field is populated */
-    }
-  };
-
   const handleDeploy = async () => {
-    if (!masterKey) {
-      setDeployError('Master key is required');
-      return;
-    }
     setDeployError(null);
     setDeploying(true);
     try {
@@ -91,7 +75,6 @@ export default function LLMGateway(_props?: { initialTab?: string }) {
         project_name: 'llm-gateway',
         aws_region: region,
         environment: 'dev',
-        master_key: masterKey,
         enabled_models: models,
       };
       if (guardrailId) {
@@ -116,32 +99,17 @@ export default function LLMGateway(_props?: { initialTab?: string }) {
     }
   };
 
-  // Mint the AVA handoff token and append it as ?ava_token=... so the
-  // CloudFront Function accepts the iframe load and drops the LiteLLM
-  // session cookie. Falls back to the raw URL when auth is disabled.
-  //
-  // The trailing slash on /ui/ matters: LiteLLM's /ui handler emits a 307
-  // to http://<domain>/ui/ (missing the trailing slash and downgrading
-  // scheme because the ALB-→-ECS hop is HTTP). CloudFront then 301s the
-  // HTTP URL back to HTTPS. That HTTP intermediate step trips mixed-
-  // content blocking inside HTTPS iframes and leaves the frame blank.
-  // Requesting /ui/ directly skips the whole redirect chain.
-  useEffect(() => {
+  const openConsole = async () => {
+    setConsoleError(null);
     const raw = instance?.admin_ui_url;
-    if (!raw) { setIframeUrl(null); return; }
-    const url = raw.endsWith('/') ? raw : raw + '/';
-    let cancelled = false;
-    withAvaToken(url).then((withToken) => {
-      if (!cancelled) setIframeUrl(withToken ?? url);
-    }).catch(() => {
-      if (!cancelled) setIframeUrl(url);
-    });
-    return () => { cancelled = true; };
-  }, [instance?.admin_ui_url]);
+    if (!raw) return;
+    // Trailing slash: LiteLLM's /ui handler otherwise 307s through an http:// URL.
+    const ok = await openVendorAdminConsole(raw.endsWith('/') ? raw : raw + '/', 'litellm-admin');
+    if (!ok) setConsoleError('Could not open the LiteLLM console. Admin role and SSO are required.');
+  };
 
   // Reachability probe — if the CloudFront distribution is down or the ECS
-  // service isn't up yet, don't render the iframe (it would just show a
-  // spinner forever).
+  // service isn't up yet, show the empty state instead of a dead connection view.
   useEffect(() => {
     const url = instance?.admin_ui_url;
     if (!url) { setServerReachable(null); return; }
@@ -211,74 +179,34 @@ export default function LLMGateway(_props?: { initialTab?: string }) {
                     </div>
                   </div>
                 </div>
-                <a
-                  href={instance.admin_ui_url}
-                  onClick={(e) => {
-                    e.preventDefault();
-                    const raw = instance.admin_ui_url;
-                    openFsiApp(raw.endsWith('/') ? raw : raw + '/');
-                  }}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-flex items-center gap-2 px-5 py-2.5 bg-slate-800 hover:bg-slate-900 text-white text-sm font-medium rounded-lg transition-colors flex-shrink-0"
-                >
-                  Open in New Tab
-                  <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
-                    <path strokeLinecap="round" strokeLinejoin="round" d="M13.5 6H5.25A2.25 2.25 0 003 8.25v10.5A2.25 2.25 0 005.25 21h10.5A2.25 2.25 0 0018 18.75V10.5m-10.5 6L21 3m0 0h-5.25M21 3v5.25" />
-                  </svg>
-                </a>
+                {isAdmin && (
+                  <button
+                    type="button"
+                    onClick={openConsole}
+                    className="inline-flex items-center gap-2 px-5 py-2.5 bg-slate-800 hover:bg-slate-900 text-white text-sm font-medium rounded-lg transition-colors flex-shrink-0"
+                  >
+                    Open LiteLLM console
+                    <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
+                      <path strokeLinecap="round" strokeLinejoin="round" d="M13.5 6H5.25A2.25 2.25 0 003 8.25v10.5A2.25 2.25 0 005.25 21h10.5A2.25 2.25 0 0018 18.75V10.5m-10.5 6L21 3m0 0h-5.25M21 3v5.25" />
+                    </svg>
+                  </button>
+                )}
               </div>
             </div>
 
-            {/* Embedded LiteLLM admin UI. Do NOT set iframe src until
-                iframeUrl (with the ?ava_token=... handoff) is ready — the
-                CF SSO gate 302s any request without a valid ava_session to
-                the AVA login URL, and the browser follows the redirect
-                inside the iframe, ending up displaying the AVA UI's own
-                bootstrap HTML instead of the admin console. */}
-            {!iframeError ? (
-              <div className="rounded-xl border border-slate-200 overflow-hidden bg-white" style={{ height: 'calc(100vh - 20rem)' }}>
-                {iframeUrl ? (
-                  <iframe
-                    src={iframeUrl}
-                    className="w-full h-full border-0"
-                    title="LLM Gateway Admin UI"
-                    onError={() => setIframeError(true)}
-                    onLoad={(e) => {
-                      try {
-                        const iframe = e.target as HTMLIFrameElement;
-                        if (iframe.contentWindow?.location.href === 'about:blank') {
-                          setIframeError(true);
-                        }
-                      } catch {
-                        // Cross-origin access denied = iframe loaded successfully
-                      }
-                    }}
-                  />
-                ) : (
-                  <div className="w-full h-full flex items-center justify-center">
-                    <div className="flex items-center gap-3 text-sm text-slate-500">
-                      <div className="w-5 h-5 border-2 border-slate-300 border-t-slate-600 rounded-full animate-spin"></div>
-                      Signing in to LLM Gateway…
-                    </div>
-                  </div>
-                )}
-              </div>
-            ) : (
-              <div className="card border-amber-200 bg-amber-50/30">
-                <div className="flex items-start gap-3">
-                  <svg className="w-5 h-5 text-amber-600 flex-shrink-0 mt-0.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1.5}>
-                    <path strokeLinecap="round" strokeLinejoin="round" d="M12 9v3.75m9-.75a9 9 0 11-18 0 9 9 0 0118 0zm-9 3.75h.008v.008H12v-.008z" />
-                  </svg>
-                  <div>
-                    <p className="text-sm font-medium text-amber-900">Unable to embed the LLM Gateway admin UI</p>
-                    <p className="text-sm text-amber-700/80 mt-1">
-                      Use the "Open in New Tab" button above to access it directly.
-                    </p>
-                  </div>
-                </div>
-              </div>
-            )}
+            <div className="card border-slate-200" data-testid="gateway-connection-view">
+              <h3 className="text-base font-semibold text-slate-900 mb-1">Gateway management</h3>
+              <p className="text-sm text-slate-500">
+                Not connected yet. Keys, spend, models and audit will appear here as CK screens backed by the
+                gateway API. The shared LiteLLM admin session that used to be embedded here has been removed.
+              </p>
+              <p className="text-sm text-slate-500 mt-2">
+                {isAdmin
+                  ? 'Administrators can open the LiteLLM console in a new tab and sign in there with their own account.'
+                  : 'Opening the LiteLLM console requires the admin role and a personal sign-in.'}
+              </p>
+              {consoleError && <p className="text-xs text-red-600 mt-2">{consoleError}</p>}
+            </div>
           </>
         ) : (
           <div className="card border-slate-200 bg-slate-50/50">
@@ -307,27 +235,10 @@ export default function LLMGateway(_props?: { initialTab?: string }) {
                   </button>
                 ) : (
                   <div className="mt-4 p-4 bg-white border border-slate-200 rounded-xl max-w-xl space-y-3">
-                    <div>
-                      <label className="block text-xs font-medium text-slate-600 mb-1">Master key *</label>
-                      <div className="flex gap-2">
-                        <input
-                          type="password"
-                          value={masterKey}
-                          onChange={(e) => setMasterKey(e.target.value)}
-                          className="flex-1 px-3 py-2 border border-slate-200 rounded-lg text-sm font-mono"
-                          placeholder="sk-…"
-                        />
-                        <button
-                          type="button"
-                          onClick={generateKey}
-                          className="px-3 py-2 text-xs font-medium text-rose-700 bg-rose-50 border border-rose-200 rounded-lg hover:bg-rose-100"
-                          title="Generate strong random key + copy to clipboard"
-                        >
-                          Generate
-                        </button>
-                      </div>
-                      <p className="text-[11px] text-slate-400 mt-1">Stored in Secrets Manager. Save it now — never echoed back.</p>
-                    </div>
+                    <p className="text-[11px] text-slate-400">
+                      The master key is generated by the backend straight into Secrets Manager. It is never shown in the
+                      browser.
+                    </p>
 
                     <div>
                       <label className="block text-xs font-medium text-slate-600 mb-1">AWS Region</label>
@@ -394,7 +305,7 @@ export default function LLMGateway(_props?: { initialTab?: string }) {
 
                     <div className="flex gap-2 pt-1">
                       <button
-                        disabled={deploying || !masterKey}
+                        disabled={deploying}
                         onClick={handleDeploy}
                         className="flex-1 px-3 py-2 bg-rose-600 hover:bg-rose-700 disabled:opacity-50 text-white text-sm font-medium rounded-lg"
                       >

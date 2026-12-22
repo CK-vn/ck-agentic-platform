@@ -259,68 +259,77 @@ def test_create_virtual_key_maps_name_to_key_alias(monkeypatch):
     captured = {}
     _fake_fetch_internal(monkeypatch, captured, {"key": "sk-new", "key_alias": "my-key"})
 
-    req = mod.VirtualKeyCreate(name="my-key", budget_duration="30d")
-    mod.create_virtual_key("g", req)
+    monkeypatch.setattr(mod, "authenticated_principal", lambda _r: "someone@example.test")
+    req = mod.VirtualKeyCreate(name="my-key", budget_duration="30d", metadata={"created_by": "spoofed"})
+    mod.create_virtual_key("g", req, object())
 
     assert captured["url"].endswith("/key/generate")
     assert captured["method"] == "POST"
     assert captured["body"].get("key_alias") == "my-key"
     assert "name" not in captured["body"]
+    # Attribution comes from the verified actor; a client-supplied created_by is dropped.
+    assert captured["body"]["metadata"]["created_by"] == "someone@example.test"
 
 
-def test_playground_falls_back_to_master_key_when_no_virtual_key(monkeypatch):
-    """Empty virtual key in the Playground must use the resolved gateway master
-    key (the UI hint says "uses master key if empty")."""
-    import asyncio
-
+def _playground_harness(monkeypatch):
     mod = _load_module(monkeypatch)
-
     inst = mod.GatewayInstance(
         id="g", name="g", endpoint="http://gw", admin_ui_url="", status="DEPLOYED",
         region="us-east-1", environment="dev",
         master_key_secret_arn="arn:aws:secretsmanager:us-east-1:1:secret:llm-gateway-x",
     )
+    monkeypatch.setattr(mod, "_get_instance_by_id", lambda gateway_id: inst)
+    resolved = []
 
-    def fake_get_instance(gateway_id):
-        return inst
+    def _must_not_resolve(i):
+        resolved.append(i)
+        return "sk-master-resolved"
 
-    monkeypatch.setattr(mod, "_get_instance_by_id", fake_get_instance)
-    monkeypatch.setattr(mod, "_resolve_master_key", lambda i: "sk-master-resolved")
-
+    monkeypatch.setattr(mod, "_resolve_master_key", _must_not_resolve)
+    monkeypatch.setattr(mod, "authenticated_principal", lambda _r: "someone@example.test")
     captured = {}
     _fake_fetch_internal(monkeypatch, captured, {"choices": [{"message": {"content": "hi"}}]})
+    return mod, captured, resolved
 
-    req = mod.PlaygroundRequest(model="m", messages=[{"role": "user", "content": "hi"}], virtual_key=None)
-    # `request` became a required parameter when the handler started ATTRIBUTING SPEND to
-    # the caller: it reads `authenticated_principal(request)` and sends the result as the
-    # OpenAI-compatible `user` field, which LiteLLM maps to `end_user` in its spend log.
-    # Passing a sentinel rather than a real Starlette Request because the stubbed
-    # `authenticated_principal` on the fake `core.rbac` never inspects it - the point is to
-    # satisfy the signature and then PIN the attribution, below, so a handler that silently
-    # stopped sending `user` fails here instead of quietly re-creating the nameless
-    # end-user bucket the docstring describes.
-    # PATCHED ON `mod`, NOT ON `core.rbac`. The route does
-    # `from core.rbac import authenticated_principal` at module level, so it holds its OWN
-    # binding and re-pointing the source module afterwards does nothing - I tried that
-    # first and the assertion below failed with `KeyError: 'user'`, which is the route
-    # correctly omitting the field for a falsy actor. `raising=True` is the default and is
-    # wanted: if the route ever stops importing this name, patching a non-existent
-    # attribute should fail loudly rather than become a silent no-op that reads as a
-    # precaution.
-    monkeypatch.setattr(mod, "authenticated_principal", lambda _r: "someone@example.test")
+
+@pytest.mark.parametrize("omitted", [None, "", "   "])
+def test_playground_rejects_an_omitted_virtual_key_and_never_promotes_the_master(monkeypatch, omitted):
+    """SEC-03: an omitted key used to be silently replaced by the gateway master key,
+    which bypasses the key's model allowlist, budget and expiry. Now it is a 400 and the
+    master key is not even resolved."""
+    mod, captured, resolved = _playground_harness(monkeypatch)
+    req = mod.PlaygroundRequest(model="m", messages=[{"role": "user", "content": "hi"}], virtual_key=omitted)
+
+    with pytest.raises(mod.HTTPException) as excinfo:
+        mod.playground("g", req, object())
+
+    assert excinfo.value.status_code == 400
+    assert resolved == [], "the master key was resolved for a playground call"
+    assert captured == {}, "the gateway was called without a scoped key"
+
+
+def test_playground_uses_the_callers_scoped_key_and_attributes_spend(monkeypatch):
+    mod, captured, resolved = _playground_harness(monkeypatch)
+    req = mod.PlaygroundRequest(model="m", messages=[{"role": "user", "content": "hi"}], virtual_key="sk-scoped")
+
     out = mod.playground("g", req, object())
 
-    assert captured["headers"].get("Authorization") == "Bearer sk-master-resolved"
+    assert captured["headers"].get("Authorization") == "Bearer sk-scoped"
+    assert resolved == []
     assert out == {"choices": [{"message": {"content": "hi"}}]}
-    # THE ATTRIBUTION IS THE REASON `request` EXISTS, so assert it rather than just
-    # tolerating the extra argument. Measured on the reference account 2026-11-23: the
-    # gateway's own task role accounted for 58 of ~90 logged Bedrock calls, and no
-    # caller-attribution work on the Bedrock side can split that back out - the identity is
-    # gone before the call is made. This field is the only place it survives.
-    assert captured["body"]["user"] == "someone@example.test", (
-        "the playground stopped attributing spend to the caller; LiteLLM's spend log will "
-        "show one nameless end-user bucket for everybody"
-    )
+    assert captured["body"]["user"] == "someone@example.test"
+
+
+def test_playground_refuses_an_unverified_caller(monkeypatch):
+    mod, captured, _ = _playground_harness(monkeypatch)
+    monkeypatch.setattr(mod, "authenticated_principal", lambda _r: None)
+    req = mod.PlaygroundRequest(model="m", messages=[{"role": "user", "content": "hi"}], virtual_key="sk-scoped")
+
+    with pytest.raises(mod.HTTPException) as excinfo:
+        mod.playground("g", req, object())
+
+    assert excinfo.value.status_code == 401
+    assert captured == {}
 
 
 if __name__ == "__main__":

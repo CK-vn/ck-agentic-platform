@@ -1,6 +1,6 @@
 # -----------------------------------------------------------------------------
-# Lambda@Edge for auto-login to Langfuse
-# Authenticates users transparently using the init admin credentials
+# Lambda@Edge viewer-request gate for Langfuse (formerly auto-login).
+# Admin-audience AVA handoff only; it never receives or uses the init admin credentials.
 # -----------------------------------------------------------------------------
 
 data "archive_file" "auto_login" {
@@ -9,10 +9,8 @@ data "archive_file" "auto_login" {
 
   source {
     content = templatefile("${path.module}/lambda_auto_login.js", {
-      langfuse_email    = var.langfuse_init_user_email
-      langfuse_password = var.langfuse_init_user_password
-      signing_secret    = var.fsi_app_signing_secret
-      login_url         = var.ava_ui_login_url
+      signing_secret = var.fsi_app_signing_secret
+      login_url      = var.ava_ui_login_url
     })
     filename = "index.js"
   }

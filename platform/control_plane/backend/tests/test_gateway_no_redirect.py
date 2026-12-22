@@ -45,6 +45,8 @@ from services.llm_gateway_provisioning import LLMGatewayProvisioningService
 # Deliberately not shaped like any real provider's key, so the secret scanner has
 # nothing to flag and a reader cannot mistake it for a live credential.
 MASTER_TOKEN = "test-master-token-not-a-secret"
+# The caller's own scoped virtual key. The playground never substitutes the master key.
+SCOPED_KEY = "test-scoped-virtual-key-not-a-secret"
 
 
 @contextlib.contextmanager
@@ -203,10 +205,10 @@ def test_playground_refuses_the_redirect_and_leaks_no_target(monkeypatch):
         with _serving(_redirect_to(f"{attacker.url}/v1/chat/completions")) as gateway:
             _patch_instance(monkeypatch, gateway.url)
             req = routes.PlaygroundRequest(
-                model="m", messages=[{"role": "user", "content": "hi"}]
+                model="m", messages=[{"role": "user", "content": "hi"}], virtual_key=SCOPED_KEY
             )
             with pytest.raises(HTTPException) as excinfo:
-                routes.playground("g", req, _anon_request())
+                routes.playground("g", req, _authed_request(monkeypatch))
 
     assert attacker.received == []
     # Reason only. The host and the resolved address stay in the logs: echoing them
@@ -228,20 +230,31 @@ def _anon_request():
     return _StarletteRequest({"type": "http", "headers": [], "method": "POST", "path": "/"})
 
 
+def _authed_request(monkeypatch):
+    """A dev-auth caller with an identity, so the playground/key routes accept it."""
+    from starlette.requests import Request as _StarletteRequest
+
+    monkeypatch.setattr(routes.settings, "USE_DEV_AUTH", True, raising=False)
+    return _StarletteRequest({
+        "type": "http", "method": "POST", "path": "/",
+        "headers": [(b"x-user-email", b"engineer@example.com")],
+    })
+
+
 def test_playground_relays_a_normal_completion(monkeypatch):
     answer = {"choices": [{"message": {"role": "assistant", "content": "hi"}}]}
     with _serving(_json_ok(answer)) as gateway:
         _patch_instance(monkeypatch, gateway.url)
         req = routes.PlaygroundRequest(
-            model="m", messages=[{"role": "user", "content": "hi"}], max_tokens=42
+            model="m", messages=[{"role": "user", "content": "hi"}], virtual_key=SCOPED_KEY, max_tokens=42
         )
-        out = routes.playground("g", req, _anon_request())
+        out = routes.playground("g", req, _authed_request(monkeypatch))
 
     assert out == answer
     sent = gateway.received[0]
     assert sent["method"] == "POST"
     assert sent["path"] == "/v1/chat/completions"
-    assert sent["headers"]["authorization"] == f"Bearer {MASTER_TOKEN}"
+    assert sent["headers"]["authorization"] == f"Bearer {SCOPED_KEY}"
     assert json.loads(sent["body"])["max_tokens"] == 42
 
 
@@ -259,10 +272,10 @@ def test_playground_still_relays_the_gateway_error_body(monkeypatch):
     with _serving(lambda h: (400, {"Content-Type": "application/json"}, body)) as gateway:
         _patch_instance(monkeypatch, gateway.url)
         req = routes.PlaygroundRequest(
-            model="nope", messages=[{"role": "user", "content": "hi"}]
+            model="nope", messages=[{"role": "user", "content": "hi"}], virtual_key=SCOPED_KEY
         )
         with pytest.raises(HTTPException) as excinfo:
-            routes.playground("g", req, _anon_request())
+            routes.playground("g", req, _authed_request(monkeypatch))
 
     assert excinfo.value.status_code == 502
     assert excinfo.value.detail == "Gateway request failed: model not found"
@@ -278,10 +291,10 @@ def test_playground_bounds_a_non_json_error_body(monkeypatch):
     with _serving(lambda h: (502, {"Content-Type": "text/html"}, body)) as gateway:
         _patch_instance(monkeypatch, gateway.url)
         req = routes.PlaygroundRequest(
-            model="m", messages=[{"role": "user", "content": "hi"}]
+            model="m", messages=[{"role": "user", "content": "hi"}], virtual_key=SCOPED_KEY
         )
         with pytest.raises(HTTPException) as excinfo:
-            routes.playground("g", req, _anon_request())
+            routes.playground("g", req, _authed_request(monkeypatch))
 
     relayed = excinfo.value.detail.removeprefix("Gateway request failed: ")
     assert len(relayed) == routes._ERROR_SNIPPET_CHARS
@@ -294,7 +307,7 @@ def test_create_virtual_key_refuses_the_redirect(monkeypatch):
             _patch_instance(monkeypatch, gateway.url)
             req = routes.VirtualKeyCreate(name="my-key")
             with pytest.raises(HTTPException) as excinfo:
-                routes.create_virtual_key("g", req)
+                routes.create_virtual_key("g", req, _authed_request(monkeypatch))
 
     assert attacker.received == []
     assert excinfo.value.detail == "LiteLLM /key/generate failed: too_many_redirects"
@@ -304,7 +317,7 @@ def test_create_virtual_key_still_mints_on_200(monkeypatch):
     with _serving(_json_ok({"key": "vk-minted", "key_alias": "my-key"})) as gateway:
         _patch_instance(monkeypatch, gateway.url)
         req = routes.VirtualKeyCreate(name="my-key", budget_duration="30d")
-        out = routes.create_virtual_key("g", req)
+        out = routes.create_virtual_key("g", req, _authed_request(monkeypatch))
 
     assert out == {"key": "vk-minted", "key_alias": "my-key"}
     sent = gateway.received[0]
@@ -662,7 +675,7 @@ def test_the_playground_attributes_spend_to_the_authenticated_person(monkeypatch
     with _serving(_json_ok(answer)) as gateway:
         _patch_instance(monkeypatch, gateway.url)
         req = routes.PlaygroundRequest(
-            model="m", messages=[{"role": "user", "content": "hi"}], max_tokens=5
+            model="m", messages=[{"role": "user", "content": "hi"}], max_tokens=5, virtual_key=SCOPED_KEY
         )
         routes.playground("g", req, authed)
 
@@ -685,24 +698,21 @@ def test_the_playground_attributes_spend_to_the_authenticated_person(monkeypatch
     )
 
 
-def test_an_unauthenticated_playground_call_omits_user_rather_than_sending_an_empty_one(
-    monkeypatch,
-):
-    """An empty `user` would create a nameless end-user bucket that LOOKS like a person.
+def test_an_unauthenticated_playground_call_is_refused_and_sends_nothing(monkeypatch):
+    """No verified identity means no relay at all.
 
-    LiteLLM groups spend by the string it is given, so `""` becomes a row in the per-user
-    report indistinguishable from a real one with a blank name. Omitting the key leaves
-    the spend unattributed, which is the honest state.
+    This used to relay with `user` omitted. A request nobody can be held to is now
+    refused before the gateway is contacted, so no unattributed spend is created.
     """
+    monkeypatch.setattr(routes.settings, "USE_DEV_AUTH", False, raising=False)
     answer = {"choices": [{"message": {"role": "assistant", "content": "hi"}}]}
     with _serving(_json_ok(answer)) as gateway:
         _patch_instance(monkeypatch, gateway.url)
         req = routes.PlaygroundRequest(
-            model="m", messages=[{"role": "user", "content": "hi"}], max_tokens=5
+            model="m", messages=[{"role": "user", "content": "hi"}], max_tokens=5, virtual_key=SCOPED_KEY
         )
-        routes.playground("g", req, _anon_request())
+        with pytest.raises(HTTPException) as excinfo:
+            routes.playground("g", req, _anon_request())
 
-    body = json.loads(gateway.received[0]["body"])
-    assert "user" not in body, (
-        f"an unattributable call must omit the key, not send a blank: {body.get('user')!r}"
-    )
+    assert excinfo.value.status_code == 401
+    assert gateway.received == []

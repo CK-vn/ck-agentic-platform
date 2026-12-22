@@ -31,7 +31,7 @@ output "origin_verify_secret" {
 
 output "master_key_secret_arn" {
   description = "Secrets Manager ARN holding the LiteLLM master key"
-  value       = aws_secretsmanager_secret.litellm.arn
+  value       = local.master_key_secret_arn
 }
 
 output "config_parameter_name" {

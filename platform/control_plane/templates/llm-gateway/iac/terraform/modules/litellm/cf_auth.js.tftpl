@@ -1,45 +1,24 @@
-// AVA LLM Gateway SSO — CloudFront Function (viewer-request).
+// AVA LLM Gateway admin edge gate — CloudFront Function (viewer-request).
 //
-// Mirrors the FSI Foundry pattern (applications/fsi_foundry/.../jwt_auth.js.tftpl):
-// the AVA backend RS256-verifies the caller's Cognito id_token, then mints a
-// short-lived HMAC-signed handoff token. This function re-computes the HMAC
-// and, on success, ALSO mints the LiteLLM admin UI session cookie so the
-// browser lands on /ui/ already authenticated.
+// The AVA backend RS256-verifies the caller's Cognito id_token and, for an ADMIN only,
+// mints a short-lived HMAC handoff token with aud="litellm-admin". This function checks
+// that HMAC, expiry AND audience before letting a browser reach the LiteLLM admin UI.
+// A generic FSI app token (aud="fsi-app", or no aud at all) is rejected here.
 //
-// Direct-mint of the LiteLLM cookie is possible because empirical inspection
-// of POST /login showed LiteLLM emits a plain HS256 JWT signed with the
-// master key — no server-side session state, no DB lookup required.
+// It no longer mints a LiteLLM session. The old version signed a proxy_admin cookie
+// with the master key, which put the master key into a browser-readable cookie and gave
+// every caller one shared admin identity. Past the gate the admin signs in to LiteLLM
+// with their own supported credentials (LiteLLM SSO/user login). The master key is not
+// a template input of this function any more.
 //
 // Template placeholders substituted at terraform plan time:
-//   ${signing_secret}, ${login_url}, ${litellm_master_key}
+//   signing_secret, login_url (no master key)
 
 import crypto from 'crypto';
 
 var SIGNING_SECRET = "${signing_secret}";
 var LOGIN_URL = "${login_url}";
-var LITELLM_MASTER_KEY = "${litellm_master_key}";
-
-// LiteLLM admin UI cookie payload. Critical: `key` MUST be a real key
-// LiteLLM's own auth accepts as a Bearer token — the admin UI JS decodes
-// the JWT, extracts `key`, and sends it as `Authorization: Bearer` on
-// every XHR. A fake key here makes every UI XHR 401 and the UI bounces to
-// the login page. Using the master key gives the admin console
-// proxy_admin-level access, which matches the intent of "admin UI in AVA".
-//
-// Static header keeps the encoded string identical across requests so
-// the mint is deterministic and cheap.
-var LITELLM_JWT_HEADER_B64 = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9';  // {"alg":"HS256","typ":"JWT"}
-var LITELLM_JWT_PAYLOAD = {
-    user_id: 'default_user_id',
-    key: LITELLM_MASTER_KEY,
-    user_email: null,
-    user_role: 'proxy_admin',
-    login_method: 'ava_sso',
-    premium_user: false,
-    auth_header_name: 'Authorization',
-    disabled_non_admin_personal_key_creation: false,
-    server_root_path: '',
-};
+var REQUIRED_AUDIENCE = 'litellm-admin';
 
 // Path prefixes that MUST bypass the SSO gate. These are the API surfaces
 // the 34 FSI Foundry apps + AgentCore Runtimes hit with Bearer virtual keys
@@ -108,19 +87,7 @@ function verifyAvaToken(token) {
     var payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString());
     var now = Math.floor(Date.now() / 1000);
     if (!payload.exp || payload.exp < now) throw new Error('expired');
-}
-
-// Mint the LiteLLM admin UI session JWT. LiteLLM verifies the HMAC using
-// LITELLM_MASTER_KEY; no db lookup, no other server-side state. The token
-// stays valid until the master key rotates.
-function mintLitellmToken() {
-    var payloadB64 = Buffer.from(JSON.stringify(LITELLM_JWT_PAYLOAD)).toString('base64url');
-    var signingInput = LITELLM_JWT_HEADER_B64 + '.' + payloadB64;
-    var sig = crypto
-        .createHmac('sha256', LITELLM_MASTER_KEY)
-        .update(signingInput)
-        .digest('base64url');
-    return signingInput + '.' + sig;
+    if (payload.aud !== REQUIRED_AUDIENCE) throw new Error('wrong_audience');
 }
 
 function readCookies(request) {
@@ -152,11 +119,9 @@ function handler(event) {
             keep.push(k + '=' + qs[k].value);
         }
         var cleanUrl = uri + (keep.length ? '?' + keep.join('&') : '');
-        var litellmToken = mintLitellmToken();
-        // Two cookies:
-        //   ava_session → this gate's own auth (verified on every request)
-        //   token       → LiteLLM's admin UI auth (verified by LiteLLM itself)
-        // SameSite=None is required for the iframe embed in the AVA console.
+        // ava_session → this gate's own auth (verified on every request).
+        // token=; Max-Age=0 → expire any shared master-key cookie an older version of
+        // this function set. LiteLLM's own login sets a fresh `token` afterwards.
         return {
             statusCode: 302,
             statusDescription: 'Found',
@@ -169,8 +134,8 @@ function handler(event) {
                     attributes: 'Path=/; Secure; HttpOnly; SameSite=None; Max-Age=3600',
                 },
                 'token': {
-                    value: litellmToken,
-                    attributes: 'Path=/; Secure; SameSite=None',
+                    value: '',
+                    attributes: 'Path=/; Secure; SameSite=None; Max-Age=0',
                 },
             },
         };

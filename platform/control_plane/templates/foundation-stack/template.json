@@ -70,9 +70,15 @@
     {
       "name": "langfuse_admin_password",
       "type": "string",
-      "description": "Langfuse admin password",
-      "required": true,
+      "description": "Langfuse admin password (write-only). The backend stores it in Secrets Manager and keeps only langfuse_admin_password_secret_arn. Supply this or the reference.",
+      "required": false,
       "input_type": "password"
+    },
+    {
+      "name": "langfuse_admin_password_secret_arn",
+      "type": "string",
+      "description": "Existing backend-created ck-secure-input/ secret reference for the Langfuse admin password. Leave empty when typing the password.",
+      "required": false
     },
     {
       "name": "environment",
