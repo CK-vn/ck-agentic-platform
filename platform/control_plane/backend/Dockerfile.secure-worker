@@ -33,4 +33,10 @@ RUN pip install --no-cache-dir ${REQUIRE_HASHES} -r /opt/requirements.txt --targ
 # Source only: no tests, no caches. This is exactly what the offline package check copies.
 COPY platform/control_plane/backend/src/ ${LAMBDA_TASK_ROOT}/
 
+# core.config.Settings derives repo paths from where core/config.py lives (backend_dir.parents[2]), which does not exist at /var/task/core and
+# makes `import core.config` raise IndexError, i.e. every cold start. An absolute value skips that derivation. Nothing in the worker reads a
+# reference implementation: the path is a placeholder that is never opened. (Found by building the image; the offline package probe runs from a
+# deeper directory and could not see it.)
+ENV REFERENCE_IMPLEMENTATIONS_DIR=/var/task/.unused-reference-implementations
+
 CMD ["secure.worker.handler"]
