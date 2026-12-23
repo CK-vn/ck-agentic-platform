@@ -258,5 +258,8 @@ def test_the_worker_image_definition_matches_the_backend_runtime_and_the_lock():
     assert "public.ecr.aws/lambda/python:3.11" in text and "python:3.12" not in text  # the backend image is python:3.11-slim
     backend = (CP / "backend" / "Dockerfile").read_text()
     assert "FROM python:3.11-slim" in backend
-    assert "ARG REQUIREMENTS=" in text and "--require-hashes" in text  # a hashed lock is installed as soon as one exists
+    # The hashed CI lock is the only install path: no build arg can switch to unhashed requirements (the earlier ARG REQUIREMENTS default is gone).
+    assert "ARG REQUIREMENTS" not in text
+    assert "COPY platform/control_plane/backend/requirements.lock /opt/requirements.lock" in text
+    assert "pip install --no-cache-dir --require-hashes -r /opt/requirements.lock" in text
     assert "NOT BUILT, PUSHED OR DEPLOYED" in text

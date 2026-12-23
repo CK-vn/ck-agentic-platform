@@ -46,8 +46,10 @@ def _default_service() -> Any:
     def build() -> Any:
         return GovernAuditService(table_name=settings.GOVERN_AUDIT_TABLE_NAME, region=region_config.table_region("GOVERN_AUDIT"))
 
-    # Same cache key as api.routes.govern_audit.get_service: one shared instance.
-    return aws_clients.process_cached("govern_audit:get_service", build)
+    # Own key: process_cached keys must be unique across the backend (test_credential_lifetime_boundaries), so this
+    # does not share a slot with api.routes.govern_audit.get_service. Same table and region; the strict path reads
+    # was_buffered() on this instance, so it needs no state from the route's instance.
+    return aws_clients.process_cached("secure_audit:strict_service", build)
 
 
 #: Replaceable in tests. Production resolves the shared GovernAuditService.
