@@ -45,6 +45,11 @@
       "Type": "String",
       "Default": ""
     },
+    "SecureGovernedRegions": {
+      "Type": "CommaDelimitedList",
+      "Default": "us-east-1",
+      "Description": "Regions where Bedrock guardrail and Automated Reasoning writes are allowed. Must include the configured GOVERN_AWS_REGION"
+    },
     "SecureGatewaySecretArns": {
       "Type": "CommaDelimitedList",
       "Default": "",
@@ -369,7 +374,7 @@
                   "Condition": {
                     "StringEquals": {
                       "aws:RequestedRegion": {
-                        "Ref": "AWS::Region"
+                        "Ref": "SecureGovernedRegions"
                       }
                     }
                   }
@@ -382,7 +387,14 @@
                     "bedrock:DeleteGuardrail"
                   ],
                   "Resource": {
-                    "Fn::Sub": "arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:guardrail/*"
+                    "Fn::Sub": "arn:${AWS::Partition}:bedrock:*:${AWS::AccountId}:guardrail/*"
+                  },
+                  "Condition": {
+                    "StringEquals": {
+                      "aws:RequestedRegion": {
+                        "Ref": "SecureGovernedRegions"
+                      }
+                    }
                   }
                 }
               ]
@@ -581,8 +593,52 @@
                   "Condition": {
                     "StringEquals": {
                       "aws:RequestedRegion": {
-                        "Ref": "AWS::Region"
-                      }
+                        "Ref": "SecureGovernedRegions"
+                      },
+                      "aws:RequestTag/managed-by": "control-plane",
+                      "aws:RequestTag/ck:owner": "secure-guardrails",
+                      "aws:RequestTag/ck:purpose": "automated-reasoning-authoring"
+                    },
+                    "Null": {
+                      "aws:RequestTag/ck:requested-by": "false"
+                    },
+                    "ForAllValues:StringEquals": {
+                      "aws:TagKeys": [
+                        "ck:owner",
+                        "ck:purpose",
+                        "ck:requested-by",
+                        "managed-by"
+                      ]
+                    }
+                  }
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "bedrock:TagResource"
+                  ],
+                  "Resource": {
+                    "Fn::Sub": "arn:${AWS::Partition}:bedrock:*:${AWS::AccountId}:automated-reasoning-policy/*"
+                  },
+                  "Condition": {
+                    "StringEquals": {
+                      "aws:RequestedRegion": {
+                        "Ref": "SecureGovernedRegions"
+                      },
+                      "aws:RequestTag/managed-by": "control-plane",
+                      "aws:RequestTag/ck:owner": "secure-guardrails",
+                      "aws:RequestTag/ck:purpose": "automated-reasoning-authoring"
+                    },
+                    "Null": {
+                      "aws:RequestTag/ck:requested-by": "false"
+                    },
+                    "ForAllValues:StringEquals": {
+                      "aws:TagKeys": [
+                        "ck:owner",
+                        "ck:purpose",
+                        "ck:requested-by",
+                        "managed-by"
+                      ]
                     }
                   }
                 },
@@ -592,7 +648,37 @@
                     "bedrock:StartAutomatedReasoningPolicyBuildWorkflow"
                   ],
                   "Resource": {
-                    "Fn::Sub": "arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:automated-reasoning-policy/*"
+                    "Fn::Sub": "arn:${AWS::Partition}:bedrock:*:${AWS::AccountId}:automated-reasoning-policy/*"
+                  },
+                  "Condition": {
+                    "StringEquals": {
+                      "aws:RequestedRegion": {
+                        "Ref": "SecureGovernedRegions"
+                      },
+                      "aws:ResourceTag/managed-by": "control-plane",
+                      "aws:ResourceTag/ck:owner": "secure-guardrails",
+                      "aws:ResourceTag/ck:purpose": "automated-reasoning-authoring"
+                    }
+                  }
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "bedrock:StartAutomatedReasoningPolicyTestWorkflow",
+                    "bedrock:InvokeAutomatedReasoningPolicy"
+                  ],
+                  "Resource": {
+                    "Fn::Sub": "arn:${AWS::Partition}:bedrock:*:${AWS::AccountId}:automated-reasoning-policy/*"
+                  },
+                  "Condition": {
+                    "StringEquals": {
+                      "aws:RequestedRegion": {
+                        "Ref": "SecureGovernedRegions"
+                      },
+                      "aws:ResourceTag/managed-by": "control-plane",
+                      "aws:ResourceTag/ck:owner": "secure-guardrails",
+                      "aws:ResourceTag/ck:purpose": "automated-reasoning-authoring"
+                    }
                   }
                 }
               ]

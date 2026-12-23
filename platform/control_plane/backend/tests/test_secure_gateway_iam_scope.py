@@ -88,72 +88,122 @@ def test_no_statement_reads_ssm_parameters_on_a_wildcard():
 
 # --------------------------------------------------------------------------- Automated Reasoning
 #
-# Lane F (`services/guardrail_tools_service.py`) calls, on the governed-region `bedrock` client:
-#   list_automated_reasoning_policies(maxResults=1)        capability probe (read)
-#   create_automated_reasoning_policy(name, token, [description])      no tags passed
-#   start_automated_reasoning_policy_build_workflow(policyArn=...)
-#   get_automated_reasoning_policy_build_workflow(policyArn=..., buildWorkflowId=...)   (read)
-# (its test-workflow adapters are not confirmed, so no test action is granted). Reads are already covered by `bedrock:List*` /
-# `bedrock:Get*`; only the writes below need a grant.
+# CONTRACT (lane F, final): create sends server-side tags managed-by=control-plane,
+# ck:owner=secure-guardrails, ck:purpose=automated-reasoning-authoring and ck:requested-by=<principal>;
+# aws:TagKeys is exactly those four. Build/test execution first validates the account, partition and
+# governed region and reads the policy and its tags (GetAutomatedReasoningPolicy, ListTagsForResource,
+# sts:GetCallerIdentity: all reads already granted). Exact writes: CreateAutomatedReasoningPolicy,
+# StartAutomatedReasoningPolicyBuildWorkflow, StartAutomatedReasoningPolicyTestWorkflow.
 #
-# OFFICIAL SCOPING (AWS machine-readable service reference for `bedrock`, retrieved 2026-12-23):
-#   CreateAutomatedReasoningPolicy             resource types: none; conditions: aws:RequestTag, aws:TagKeys
-#   StartAutomatedReasoningPolicyBuildWorkflow resource type automated-reasoning-policy; no action conditions
-#   automated-reasoning-policy ARN: arn:${Partition}:bedrock:${Region}:${Account}:automated-reasoning-policy/${Id}
-OFFICIAL = {
-    "bedrock:CreateAutomatedReasoningPolicy": None,
-    "bedrock:StartAutomatedReasoningPolicyBuildWorkflow": "automated-reasoning-policy",
-}
-# Official actions that exist but are deliberately NOT granted: lane F has not confirmed it calls them.
-NOT_YET = ("bedrock:StartAutomatedReasoningPolicyTestWorkflow", "bedrock:CreateAutomatedReasoningPolicyTestCase",
-           "bedrock:UpdateAutomatedReasoningPolicyTestCase", "bedrock:DeleteAutomatedReasoningPolicy")
-AR_ARN = {"Fn::Sub": "arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:automated-reasoning-policy/*"}
+# OFFICIAL SUPPORT (AWS machine-readable service reference for `bedrock`, retrieved 2026-12-23):
+#   CreateAutomatedReasoningPolicy   no resource type; action conditions aws:RequestTag/${TagKey}, aws:TagKeys;
+#                                    dependent actions (operation table): TagResource
+#   TagResource                      resource type automated-reasoning-policy among others;
+#                                    action conditions aws:RequestTag/${TagKey}, aws:TagKeys
+#   Start...BuildWorkflow, Start...TestWorkflow   resource type automated-reasoning-policy;
+#                                    that resource type supports aws:ResourceTag/${TagKey}
+#   StartAutomatedReasoningPolicyTestWorkflow     dependent action: InvokeAutomatedReasoningPolicy (read;
+#                                    resource types automated-reasoning-policy and ...-version)
+#   automated-reasoning-policy ARN:  arn:${Partition}:bedrock:${Region}:${Account}:automated-reasoning-policy/${Id}
+OWNERSHIP = {"managed-by": "control-plane", "ck:owner": "secure-guardrails", "ck:purpose": "automated-reasoning-authoring"}
+TAG_KEYS = ["ck:owner", "ck:purpose", "ck:requested-by", "managed-by"]
+CREATE, TAG, BUILD, TEST, INVOKE = (f"bedrock:{n}" for n in (
+    "CreateAutomatedReasoningPolicy", "TagResource", "StartAutomatedReasoningPolicyBuildWorkflow",
+    "StartAutomatedReasoningPolicyTestWorkflow", "InvokeAutomatedReasoningPolicy"))
+AR_ARN = {"Fn::Sub": "arn:${AWS::Partition}:bedrock:*:${AWS::AccountId}:automated-reasoning-policy/*"}
+GOVERNED = {"Ref": "SecureGovernedRegions"}
+REGION_CONDITION = {"aws:RequestedRegion": GOVERNED}
+# Official actions that exist but are deliberately NOT granted (not used by the confirmed contract).
+NOT_GRANTED = (
+    "bedrock:CreateAutomatedReasoningPolicyTestCase", "bedrock:UpdateAutomatedReasoningPolicyTestCase",
+    "bedrock:DeleteAutomatedReasoningPolicyTestCase", "bedrock:CreateAutomatedReasoningPolicyVersion",
+    "bedrock:UpdateAutomatedReasoningPolicy", "bedrock:UpdateAutomatedReasoningPolicyAnnotations",
+    "bedrock:DeleteAutomatedReasoningPolicy", "bedrock:DeleteAutomatedReasoningPolicyBuildWorkflow",
+    "bedrock:CancelAutomatedReasoningPolicyBuildWorkflow", "bedrock:ExportAutomatedReasoningPolicyVersion",
+    "bedrock:CallWithBearerToken",
+)
 
 
-def _ar_statements():
-    return [(c, st) for n, c, st in _all_statements() if n == "BedrockAutomatedReasoningAuthoring"]
+def _ar():
+    return [st for n, _c, st in _all_statements() if n == "BedrockAutomatedReasoningAuthoring"]
 
 
-def test_automated_reasoning_authoring_grants_only_the_calls_lane_f_makes():
-    sts = _ar_statements()
-    assert sts, "BedrockAutomatedReasoningAuthoring is missing"
-    actions = {a for _c, st in sts for a in st["Action"]}
-    assert actions == set(OFFICIAL)
-    assert not any("*" in a for a in actions)
-    # nothing destructive or invoke-capable: no delete/update/cancel/export/invoke/tag
-    assert not any(any(v in a for v in ("Delete", "Update", "Cancel", "Export", "Invoke", "Tag")) for a in actions)
+def _by_action(action):
+    hits = [st for st in _ar() if action in st["Action"]]
+    assert len(hits) == 1, f"expected exactly one {action} statement, found {len(hits)}"
+    return hits[0]
 
 
-def test_every_resource_scoped_action_is_limited_to_this_accounts_policies_in_this_region():
-    assert _ar_statements(), "BedrockAutomatedReasoningAuthoring is missing"
-    for _c, st in _ar_statements():
-        for a in st["Action"]:
-            if OFFICIAL[a] is not None:
-                assert st["Resource"] == AR_ARN, f"{a} must use the automated-reasoning-policy ARN, not {st['Resource']!r}"
+def test_exactly_the_confirmed_writes_and_their_dependent_actions_are_granted():
+    assert _ar(), "BedrockAutomatedReasoningAuthoring is missing"
+    assert {a for st in _ar() for a in st["Action"]} == {CREATE, TAG, BUILD, TEST, INVOKE}
+    for a in NOT_GRANTED:
+        for name, _c, st in _all_statements():
+            assert a not in (st["Action"] if isinstance(st["Action"], list) else [st["Action"]]), f"{name} grants {a}"
+    assert all("Fn::If" not in str(st) for st in _ar()), "no switch: every grant is unconditional on a parameter"
 
 
-def test_create_has_no_resource_type_so_it_is_region_conditioned_not_open():
-    (create,) = [st for _c, st in _ar_statements() if "bedrock:CreateAutomatedReasoningPolicy" in st["Action"]]
-    assert create["Action"] == ["bedrock:CreateAutomatedReasoningPolicy"]
-    assert create["Resource"] == "*"  # the action supports no resource type
-    assert create["Condition"] == {"StringEquals": {"aws:RequestedRegion": {"Ref": "AWS::Region"}}}
+def test_create_requires_the_exact_ownership_tags_the_exact_key_set_and_a_governed_region():
+    st = _by_action(CREATE)
+    assert st["Action"] == [CREATE] and st["Resource"] == "*"  # the action supports no resource type
+    cond = st["Condition"]
+    assert cond["StringEquals"] == {**REGION_CONDITION, **{f"aws:RequestTag/{k}": v for k, v in OWNERSHIP.items()}}
+    assert cond["Null"] == {"aws:RequestTag/ck:requested-by": "false"}  # present; its value is per principal
+    assert cond["ForAllValues:StringEquals"] == {"aws:TagKeys": TAG_KEYS}
+    assert set(cond) == {"StringEquals", "Null", "ForAllValues:StringEquals"}
 
 
-def test_no_unconfirmed_test_workflow_action_is_granted_even_behind_a_parameter():
-    """Granted only after the guardrail tools lane confirms its exact SDK call list."""
+def test_the_dependent_tag_action_carries_the_same_request_tag_conditions_on_policy_arns_only():
+    st = _by_action(TAG)
+    assert st["Action"] == [TAG] and st["Resource"] == AR_ARN
+    assert st["Condition"] == _by_action(CREATE)["Condition"]
+
+
+@pytest.mark.parametrize("action", [BUILD, TEST])
+def test_build_and_test_are_limited_to_owned_policies_in_this_account_and_governed_regions(action):
+    st = _by_action(action) if action == BUILD else next(s for s in _ar() if TEST in s["Action"])
+    assert st["Resource"] == AR_ARN
+    assert st["Condition"] == {"StringEquals": {**REGION_CONDITION, **{f"aws:ResourceTag/{k}": v for k, v in OWNERSHIP.items()}}}
+
+
+def test_the_test_workflow_pairs_with_its_read_only_dependent_invoke_and_build_does_not():
+    st = next(s for s in _ar() if TEST in s["Action"])
+    assert sorted(st["Action"]) == sorted([TEST, INVOKE])
+    assert BUILD not in st["Action"] and INVOKE not in _by_action(BUILD)["Action"]
+
+
+def test_resources_pin_account_and_partition_and_never_use_a_bare_wildcard():
+    for st in _ar():
+        res = st["Resource"]
+        if res == "*":
+            assert st["Action"] == [CREATE]
+        else:
+            assert res == AR_ARN  # account and partition are exact; the region segment is bounded by the condition
+            assert "aws:RequestedRegion" in st["Condition"]["StringEquals"]
+
+
+def test_governed_regions_are_one_explicit_parameter_defaulting_to_the_configured_region():
     svc = _service()
-    assert "SecureAutomatedReasoningTestWorkflow" not in svc["Parameters"] and "ArTestWorkflowEnabled" not in svc.get("Conditions", {})
-    for name, _c, st in _all_statements():
-        for a in st["Action"] if isinstance(st["Action"], list) else [st["Action"]]:
-            assert a not in NOT_YET, f"{name} grants {a}, which no confirmed caller uses"
-    assert all(c is None for c, _st in _ar_statements())  # nothing in the policy is conditional on a switch
+    p = svc["Parameters"]["SecureGovernedRegions"]
+    configured = [e["Value"] for e in svc["Resources"]["Task"]["Properties"]["ContainerDefinitions"][0]["Environment"] if e["Name"] == "GOVERN_AWS_REGION"]
+    assert p["Type"] == "CommaDelimitedList" and configured == ["us-east-1"] and p["Default"] == configured[0]
+
+
+def test_the_existing_guardrail_writes_use_the_governed_regions_not_the_stack_region():
+    pol = next(p for p in _service()["Resources"]["TaskRole"]["Properties"]["Policies"] if p.get("PolicyName") == "BedrockGuardrailManagement")
+    create, manage = pol["PolicyDocument"]["Statement"]
+    assert create["Action"] == ["bedrock:CreateGuardrail"] and create["Condition"] == {"StringEquals": REGION_CONDITION}
+    assert sorted(manage["Action"]) == ["bedrock:CreateGuardrailVersion", "bedrock:DeleteGuardrail", "bedrock:UpdateGuardrail"]
+    assert manage["Resource"] == {"Fn::Sub": "arn:${AWS::Partition}:bedrock:*:${AWS::AccountId}:guardrail/*"}
+    assert manage["Condition"] == {"StringEquals": REGION_CONDITION}
+    assert "AWS::Region" not in json.dumps(pol)
 
 
 @pytest.mark.parametrize(
     "action",
-    ["bedrock:ListAutomatedReasoningPolicies", "bedrock:GetAutomatedReasoningPolicyBuildWorkflow",
-     "bedrock:GetAutomatedReasoningPolicyTestResult", "bedrock:ListAutomatedReasoningPolicyTestCases"],
+    ["bedrock:GetAutomatedReasoningPolicy", "bedrock:ListTagsForResource", "bedrock:GetAutomatedReasoningPolicyBuildWorkflow",
+     "bedrock:ListAutomatedReasoningPolicyTestResults", "bedrock:ListAutomatedReasoningPolicies", "sts:GetCallerIdentity"],
 )
-def test_the_reads_lane_f_needs_are_already_granted_so_no_new_read_statement_is_added(action):
+def test_the_execution_time_ownership_and_result_reads_are_already_granted(action):
     assert any(n != "BedrockAutomatedReasoningAuthoring" for n, _c, _st in _grants(action))
-    assert action not in {a for _c, st in _ar_statements() for a in st["Action"]}
+    assert action not in {a for st in _ar() for a in st["Action"]}

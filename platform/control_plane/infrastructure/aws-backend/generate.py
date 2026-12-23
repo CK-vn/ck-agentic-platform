@@ -123,6 +123,12 @@ print(f'Generated core stack: {len(r)} resources, {len(table_keys)+1} DynamoDB t
 # Runtime stack is separate so durable data can be provisioned while the image builds.
 params={name:{'Type': 'String'} for name in ['VpcId','PublicSubnets','PrivateSubnets','TaskSecurityGroup','AlbSecurityGroup','LinkSecurityGroup','DatabaseHost','DatabaseSecretArn','SigningSecretArn','ArtifactsBucket','UserPoolId','UserClientId','ImageUri']}
 params['DeploymentStateMachineArn']={'Type':'String','Default':''}
+# Governed regions: where guardrail and Automated Reasoning writes are allowed. Defaults to the configured
+# GOVERN_AWS_REGION (below). It may differ from the stack region, so the bedrock write policies bound
+# aws:RequestedRegion with this list instead of AWS::Region. An explicit allowlist, never a wildcard.
+GOVERNED_REGION='us-east-1'
+params['SecureGovernedRegions']={'Type':'CommaDelimitedList','Default':GOVERNED_REGION,'Description':'Regions where Bedrock guardrail and Automated Reasoning writes are allowed. Must include the configured GOVERN_AWS_REGION'}
+GOVERNED=ref('SecureGovernedRegions')
 # Exact-ARN grants for the Secure integration adapters. Empty by default = no grant. Each list is
 # supplied per managed gateway from the registry/inventory; nothing here widens the role to every secret.
 for name, text in [
@@ -146,12 +152,14 @@ secret_arns=[ref('DatabaseSecretArn'),ref('SigningSecretArn')]
 r['ExecutionRole']=resource('IAM::Role',AssumeRolePolicyDocument=trust('ecs-tasks.amazonaws.com'),ManagedPolicyArns=['arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy'],Policies=[{'PolicyName':'RuntimeSecrets','PolicyDocument':policy([stmt(['secretsmanager:GetSecretValue'],secret_arns)])}])
 read_actions=['bedrock:List*','bedrock:Get*','bedrock:InvokeModel','bedrock:InvokeModelWithResponseStream','bedrock:ApplyGuardrail','bedrock-agentcore:List*','bedrock-agentcore:Get*','cloudwatch:Get*','cloudwatch:List*','cloudwatch:Describe*','logs:Describe*','logs:FilterLogEvents','logs:GetLogEvents','cloudtrail:LookupEvents','cloudtrail:List*','cloudtrail:Get*','ce:Get*','ce:List*','ec2:Describe*','ecs:List*','ecs:Describe*','sagemaker:List*','sagemaker:Describe*','servicequotas:List*','servicequotas:Get*','iam:List*','iam:Get*','config:Describe*','config:Get*','guardduty:List*','guardduty:Get*','securityhub:Describe*','securityhub:Get*','securityhub:List*','access-analyzer:List*','access-analyzer:Get*','sts:GetCallerIdentity','tag:GetResources','tag:GetTagKeys','backup:List*','backup:Describe*','macie2:List*','macie2:Get*','xray:Get*','xray:BatchGet*']
 r['TaskRole']=resource('IAM::Role',AssumeRolePolicyDocument=trust('ecs-tasks.amazonaws.com'),Policies=[{'PolicyName':'ControlPlaneStores','PolicyDocument':policy([stmt(['dynamodb:GetItem','dynamodb:PutItem','dynamodb:UpdateItem','dynamodb:DeleteItem','dynamodb:Query','dynamodb:Scan','dynamodb:BatchGetItem','dynamodb:BatchWriteItem','dynamodb:DescribeTable'],[sub('arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/ck-agentic-platform-*')]),stmt(['s3:ListBucket','s3:GetBucketLocation'],sub('arn:${AWS::Partition}:s3:::${ArtifactsBucket}')),stmt(['s3:GetObject','s3:PutObject','s3:DeleteObject'],sub('arn:${AWS::Partition}:s3:::${ArtifactsBucket}/*'))])},{'PolicyName':'GovernanceReadsAndInference','PolicyDocument':policy([stmt(read_actions),{**stmt(['cloudwatch:PutMetricData']),'Condition':{'StringLike':{'cloudwatch:namespace':'AVA/*'}}}])}])
-# Guardrail CRUD is exposed to authenticated operators by the backend. Creation
-# has no existing guardrail ARN; limit it to this stack's region. Subsequent
-# writes target guardrails in this account and region only.
+# Guardrail CRUD is exposed to authenticated operators by the backend. Creation has no existing guardrail
+# ARN; limit it to the governed regions (not the stack region, which may differ). Subsequent writes target
+# guardrails in this account only, in a governed region: the ARN's region segment is a wildcard bounded by
+# the same aws:RequestedRegion allowlist, because a CommaDelimitedList cannot be expanded into ARNs.
+GOVERNED_ONLY={'StringEquals':{'aws:RequestedRegion':GOVERNED}}
 r['TaskRole']['Properties']['Policies'].append({'PolicyName':'BedrockGuardrailManagement','PolicyDocument':policy([
-    {**stmt(['bedrock:CreateGuardrail']), 'Condition':{'StringEquals':{'aws:RequestedRegion':ref('AWS::Region')}}},
-    stmt(['bedrock:UpdateGuardrail','bedrock:CreateGuardrailVersion','bedrock:DeleteGuardrail'], sub('arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:guardrail/*'))
+    {**stmt(['bedrock:CreateGuardrail']), 'Condition':GOVERNED_ONLY},
+    {**stmt(['bedrock:UpdateGuardrail','bedrock:CreateGuardrailVersion','bedrock:DeleteGuardrail'], sub('arn:${AWS::Partition}:bedrock:*:${AWS::AccountId}:guardrail/*')), 'Condition':GOVERNED_ONLY}
 ])})
 # The API can deliver only platform deployment archives and invoke this pipeline.
 r['TaskRole']['Properties']['Policies'].append({'PolicyName':'InfrastructureDeploymentPipeline','PolicyDocument':policy([
@@ -181,18 +189,31 @@ r['TaskRole']['Properties']['Policies'].append({'PolicyName':'SecureInputSecrets
     {**stmt(['secretsmanager:CreateSecret','secretsmanager:TagResource'], INPUT_SECRETS),'Condition':{'StringEquals':{'aws:RequestTag/ck-secure:managed-by':'control-plane'},'ForAllValues:StringEquals':{'aws:TagKeys':['ck-secure:kind','ck-secure:managed-by','ck-secure:owner']}}},
     {**stmt(['secretsmanager:GetSecretValue','secretsmanager:DescribeSecret'], INPUT_SECRETS),'Condition':{'StringEquals':{'aws:ResourceTag/ck-secure:managed-by':'control-plane'}}},
 ])})
-# Automated Reasoning authoring (lane F, services/guardrail_tools_service.py). Scoping follows the AWS
-# machine-readable service reference for `bedrock`: CreateAutomatedReasoningPolicy supports no resource
-# type (only RequestTag/TagKeys), so it is `*` pinned to this stack's region with aws:RequestedRegion;
-# the build/test actions are resource-level on the automated-reasoning-policy ARN, which is limited here
-# to this account and region (policy ids are server-generated, so the id segment is the only wildcard).
-# Reads (List/Get*) are already granted by bedrock:List*/Get*. No delete/update/cancel/export/invoke/tag:
-# F passes no tags on create. Test-workflow actions are NOT granted: they are added only after the guardrail
-# tools lane confirms its exact SDK call list. Tag conditions wait for F's tagging contract.
-AR_POLICY=sub('arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:automated-reasoning-policy/*')
+# Automated Reasoning authoring (lane F, services/guardrail_tools_service.py), contract confirmed by F and
+# checked against the AWS machine-readable service reference for `bedrock` (2026-12-23):
+#  * create sends tags managed-by=control-plane, ck:owner=secure-guardrails,
+#    ck:purpose=automated-reasoning-authoring (constants) and ck:requested-by=<principal> (any value);
+#    aws:TagKeys is exactly those four. CreateAutomatedReasoningPolicy supports no resource type (`*`) and
+#    the action conditions aws:RequestTag/${TagKey} and aws:TagKeys; its dependent action bedrock:TagResource
+#    (operation table) takes the same conditions and is limited to automated-reasoning-policy ARNs.
+#  * StartAutomatedReasoningPolicyBuildWorkflow / ...TestWorkflow are resource-level on the
+#    automated-reasoning-policy ARN, whose resource type supports aws:ResourceTag, so they require the three
+#    constant ownership tags on the policy. The test workflow's dependent InvokeAutomatedReasoningPolicy (read)
+#    gets the same limits. F also validates STS account/partition, the governed region and the three tags
+#    (GetAutomatedReasoningPolicy, ListTagsForResource, sts:GetCallerIdentity: reads already granted).
+#  * ARNs pin partition and account; the region segment is a wildcard bounded by the governed-region allowlist
+#    (aws:RequestedRegion). Policy ids are server-generated, hence the trailing wildcard.
+# Not granted: test cases, versions, update, delete, cancel, export, bearer-token calls.
+AR_POLICY=sub('arn:${AWS::Partition}:bedrock:*:${AWS::AccountId}:automated-reasoning-policy/*')
+AR_OWNER={'managed-by':'control-plane','ck:owner':'secure-guardrails','ck:purpose':'automated-reasoning-authoring'}
+AR_TAG_KEYS=['ck:owner','ck:purpose','ck:requested-by','managed-by']
+AR_REQUEST_TAGS={'StringEquals':{'aws:RequestedRegion':GOVERNED,**{f'aws:RequestTag/{k}':v for k,v in AR_OWNER.items()}},'Null':{'aws:RequestTag/ck:requested-by':'false'},'ForAllValues:StringEquals':{'aws:TagKeys':AR_TAG_KEYS}}
+AR_OWNED={'StringEquals':{'aws:RequestedRegion':GOVERNED,**{f'aws:ResourceTag/{k}':v for k,v in AR_OWNER.items()}}}
 r['TaskRole']['Properties']['Policies'].append({'PolicyName':'BedrockAutomatedReasoningAuthoring','PolicyDocument':policy([
-    {**stmt(['bedrock:CreateAutomatedReasoningPolicy']),'Condition':{'StringEquals':{'aws:RequestedRegion':ref('AWS::Region')}}},
-    stmt(['bedrock:StartAutomatedReasoningPolicyBuildWorkflow'], AR_POLICY),
+    {**stmt(['bedrock:CreateAutomatedReasoningPolicy']),'Condition':AR_REQUEST_TAGS},
+    {**stmt(['bedrock:TagResource'], AR_POLICY),'Condition':AR_REQUEST_TAGS},
+    {**stmt(['bedrock:StartAutomatedReasoningPolicyBuildWorkflow'], AR_POLICY),'Condition':AR_OWNED},
+    {**stmt(['bedrock:StartAutomatedReasoningPolicyTestWorkflow','bedrock:InvokeAutomatedReasoningPolicy'], AR_POLICY),'Condition':AR_OWNED},
 ])})
 # Gateway model-availability probe (secure/gateway.py `bedrock_access`). Per the AWS Service
 # Authorization Reference, bedrock:GetFoundationModelAvailability has no resource type and no
@@ -211,7 +232,7 @@ r['TaskRole']['Properties']['Policies'].append(iff('HasSecureRollout',{'PolicyNa
     iff('HasSecureRolloutParams', stmt(['ssm:PutParameter'], ref('SecureRolloutParameterArns'))),
     iff('HasSecureRolloutServices', stmt(['ecs:UpdateService'], ref('SecureRolloutServiceArns'))),
 ])}))
-env={**env_tables,'ENVIRONMENT':'production','USE_DEV_AUTH':'false','DEBUG':'false','EXPOSE_FASTAPI_DOCS':'false','AWS_REGION':'us-east-1','AWS_DEFAULT_REGION':'us-east-1','GOVERN_AWS_REGION':'us-east-1','CONTROL_PLANE_TABLE_REGION':'us-east-1','REGION_TIERS_EXPECTED':'control=us-east-1,governed=us-east-1','COGNITO_REGION':'us-east-1','COGNITO_USER_POOL_ID':ref('UserPoolId'),'COGNITO_CLIENT_ID':ref('UserClientId'),'DB_HOST':ref('DatabaseHost'),'CORS_ORIGINS':json.dumps([SITE]),'S3_BUCKET_NAME':ref('ArtifactsBucket'),'PROJECT_ARCHIVES_BUCKET':ref('ArtifactsBucket'),'S3_DELIVERY_BUCKET':ref('ArtifactsBucket'),'ADVPO_BUCKET':ref('ArtifactsBucket'),'SERVICE_APPROVAL_BUCKET':ref('ArtifactsBucket'),'HARNESS_AUDIT_BUCKET':ref('ArtifactsBucket'),'STATE_MACHINE_ARN':ref('DeploymentStateMachineArn'),'CONTROL_PLANE_VPC_ID':''}
+env={**env_tables,'ENVIRONMENT':'production','USE_DEV_AUTH':'false','DEBUG':'false','EXPOSE_FASTAPI_DOCS':'false','AWS_REGION':'us-east-1','AWS_DEFAULT_REGION':'us-east-1','GOVERN_AWS_REGION':GOVERNED_REGION,'CONTROL_PLANE_TABLE_REGION':'us-east-1','REGION_TIERS_EXPECTED':'control=us-east-1,governed=us-east-1','COGNITO_REGION':'us-east-1','COGNITO_USER_POOL_ID':ref('UserPoolId'),'COGNITO_CLIENT_ID':ref('UserClientId'),'DB_HOST':ref('DatabaseHost'),'CORS_ORIGINS':json.dumps([SITE]),'S3_BUCKET_NAME':ref('ArtifactsBucket'),'PROJECT_ARCHIVES_BUCKET':ref('ArtifactsBucket'),'S3_DELIVERY_BUCKET':ref('ArtifactsBucket'),'ADVPO_BUCKET':ref('ArtifactsBucket'),'SERVICE_APPROVAL_BUCKET':ref('ArtifactsBucket'),'HARNESS_AUDIT_BUCKET':ref('ArtifactsBucket'),'STATE_MACHINE_ARN':ref('DeploymentStateMachineArn'),'CONTROL_PLANE_VPC_ID':''}
 r['Task']=resource('ECS::TaskDefinition',Family=PREFIX,RequiresCompatibilities=['FARGATE'],NetworkMode='awsvpc',Cpu='1024',Memory='3072',ExecutionRoleArn=get('ExecutionRole'),TaskRoleArn=get('TaskRole'),RuntimePlatform={'CpuArchitecture':'X86_64','OperatingSystemFamily':'LINUX'},ContainerDefinitions=[{'Name':'backend','Image':ref('ImageUri'),'Essential':True,'PortMappings':[{'ContainerPort':8000,'Protocol':'tcp'}],'Command':['python','/app/src/deployment_start.py'],'Environment':[{'Name':k,'Value':v} for k,v in env.items()],'Secrets':[{'Name':'DB_USERNAME','ValueFrom':{'Fn::Join':['',[ref('DatabaseSecretArn'),':username::']]}},{'Name':'DB_PASSWORD','ValueFrom':{'Fn::Join':['',[ref('DatabaseSecretArn'),':password::']]}},{'Name':'FSI_APP_SIGNING_SECRET','ValueFrom':ref('SigningSecretArn')}],'LogConfiguration':{'LogDriver':'awslogs','Options':{'awslogs-group':ref('Logs'),'awslogs-region':ref('AWS::Region'),'awslogs-stream-prefix':'backend'}},'HealthCheck':{'Command':['CMD-SHELL','curl -fsS http://localhost:8000/ping || exit 1'],'Interval':30,'Timeout':5,'Retries':3,'StartPeriod':120}}])
 r['Alb']=resource('ElasticLoadBalancingV2::LoadBalancer',Scheme='internal',Subnets=split('PrivateSubnets'),SecurityGroups=[ref('AlbSecurityGroup')],Type='application')
 r['TargetGroup']=resource('ElasticLoadBalancingV2::TargetGroup',VpcId=ref('VpcId'),Port=8000,Protocol='HTTP',TargetType='ip',HealthCheckPath='/ping',HealthCheckIntervalSeconds=30,HealthyThresholdCount=2,UnhealthyThresholdCount=3,TargetGroupAttributes=[{'Key':'deregistration_delay.timeout_seconds','Value':'30'}])

@@ -105,14 +105,22 @@ so there is no wildcard and no `GetParametersByPath`. A binding whose ARN is not
 Service Authorization Reference, so `SecureGatewayModelAvailability` grants exactly that one read-only action
 on `*` (the older `bedrock:Get*` statement already covered it).
 
-Automated Reasoning authoring (guardrail tools lane): `BedrockAutomatedReasoningAuthoring` grants
-`bedrock:CreateAutomatedReasoningPolicy` (no resource type exists for it, so `*` pinned to the stack
-region with `aws:RequestedRegion`) and `bedrock:StartAutomatedReasoningPolicyBuildWorkflow` on
-`automated-reasoning-policy/*` in this account and region. Reads are already covered by `bedrock:List*`
-and `bedrock:Get*`. No test-workflow, delete, update, cancel, export, invoke or tag action is granted; test-workflow
-actions are added only once the guardrail tools lane confirms its exact SDK call list. The
-grant covers every Automated Reasoning policy in the account and region, not only ones this platform created
-(policy ids are server-generated; tag-based scoping needs the create call to tag its policies first).
+Governed regions: `SecureGovernedRegions` (CommaDelimitedList, default `us-east-1`, which must include the
+configured `GOVERN_AWS_REGION`) is the allowlist for Bedrock guardrail and Automated Reasoning writes. It replaces
+the stack region in `aws:RequestedRegion`, because the governed region may differ from the stack region. ARNs for
+those writes pin partition and account and use a region wildcard bounded by this condition (a list parameter cannot
+be expanded into ARNs). `BedrockGuardrailManagement` now uses it for create, update, version and delete.
+
+Automated Reasoning authoring (guardrail tools lane), `BedrockAutomatedReasoningAuthoring`:
+- `bedrock:CreateAutomatedReasoningPolicy` and its dependent `bedrock:TagResource` require the request tags
+  `managed-by=control-plane`, `ck:owner=secure-guardrails`, `ck:purpose=automated-reasoning-authoring` and a present
+  `ck:requested-by`, with `aws:TagKeys` exactly those four. Create has no resource type (`*`); TagResource is limited to
+  automated-reasoning-policy ARNs.
+- `StartAutomatedReasoningPolicyBuildWorkflow`, `StartAutomatedReasoningPolicyTestWorkflow` and its dependent read
+  `InvokeAutomatedReasoningPolicy` apply only to automated-reasoning-policy ARNs whose resource tags carry the three
+  constant ownership tags.
+- Reads (`GetAutomatedReasoningPolicy`, `ListTagsForResource`, test results, `sts:GetCallerIdentity`) were already
+  granted. No test-case, version, update, delete, cancel, export or bearer-token action is granted.
 
 The older `fdn-*-langfuse*`,
 `ck-gw-litellm-*-secrets-*` and `ecs:UpdateService` wildcard statements under
