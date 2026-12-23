@@ -1,0 +1,255 @@
+# Checks for the control plane. "CI required" is the one check to require on main: it
+# always reports, and is green only if every job this change needs has passed.
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  # A new push to a PR replaces its older run. Runs on main never cancel each other: the
+  # deploy gate needs a finished run for the exact commit being released.
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash # adds pipefail, which the default shell lacks
+
+env:
+  NODE_VERSION: "24"
+  PYTHON_VERSION: "3.11" # matches backend/Dockerfile
+  UV_VERSION: "0.11.23"
+
+jobs:
+  scope:
+    name: Detect scope
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      frontend: ${{ steps.detect.outputs.frontend }}
+      backend: ${{ steps.detect.outputs.backend }}
+      image: ${{ steps.detect.outputs.image }}
+      infra: ${{ steps.detect.outputs.infra }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2 # a PR's merge commit and its parents
+          persist-credentials: false
+      - id: detect
+        run: python3 .github/scripts/ci_scope.py detect
+
+  pipeline:
+    name: Pipeline scripts
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      ACTIONLINT_VERSION: "1.7.12"
+      ACTIONLINT_SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Test the pipeline scripts
+        working-directory: .github/scripts/tests
+        run: python3 -m unittest -v
+      - name: Lint workflows and shell
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/actionlint.tar.gz" \
+            "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          echo "$ACTIONLINT_SHA256  $RUNNER_TEMP/actionlint.tar.gz" | sha256sum --check
+          tar -xzf "$RUNNER_TEMP/actionlint.tar.gz" -C "$RUNNER_TEMP" actionlint
+          "$RUNNER_TEMP/actionlint" -color
+          shellcheck .github/scripts/*.sh
+
+  frontend:
+    name: Frontend
+    needs: scope
+    if: needs.scope.outputs.frontend == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+        working-directory: platform/control_plane/frontend
+    env:
+      PUPPETEER_SKIP_DOWNLOAD: "true" # only the diagram script needs a browser
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: platform/control_plane/frontend/package-lock.json
+      - run: npm ci --no-audit --no-fund
+      - run: npm run typecheck
+      - name: Test
+        run: |
+          # test_assessment_signal_absence expects a 1ms timer to beat a call to a backend on
+          # port 8000. With nothing there, "connection refused" often wins the race. Listen
+          # and never answer, so the timeout under test is what happens.
+          python3 -c 'import signal, socket; s = socket.create_server(("127.0.0.1", 8000), backlog=1024); signal.pause()' &
+          trap 'kill %1' EXIT
+          status=0
+          npx vitest --run --reporter=default --reporter=junit \
+            --outputFile.junit="$RUNNER_TEMP/frontend.xml" 2>&1 | tee "$RUNNER_TEMP/frontend.log" || status=$?
+          python3 "$GITHUB_WORKSPACE/.github/scripts/known_failures.py" --suite frontend \
+            --junit "$RUNNER_TEMP/frontend.xml" --exit-code "$status" \
+            --log "$RUNNER_TEMP/frontend.log" --forbid "Unhandled Error"
+      - name: Build
+        if: ${{ !cancelled() }}
+        env: # public, made-up values: enough to compile the signed-in code path
+          VITE_COGNITO_USER_POOL_ID: us-east-1_ciDummy
+          VITE_COGNITO_CLIENT_ID: cidummyclientid0000000000
+        run: npm run build
+      - name: Upload the test report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: frontend-test-report
+          path: ${{ runner.temp }}/frontend.xml
+          retention-days: 7
+
+  backend:
+    name: Backend
+    needs: scope
+    if: needs.scope.outputs.backend == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: bash
+        working-directory: platform/control_plane/backend
+    env:
+      # Made-up credentials and no way to find real ones. A few tests still send requests;
+      # AWS rejects them. Scripts and tests that need a live account are not collected.
+      AWS_ACCESS_KEY_ID: testing
+      AWS_SECRET_ACCESS_KEY: testing
+      AWS_SESSION_TOKEN: testing
+      AWS_CONFIG_FILE: /dev/null
+      AWS_SHARED_CREDENTIALS_FILE: /dev/null
+      AWS_EC2_METADATA_DISABLED: "true"
+      AWS_REGION: us-east-1
+      AWS_DEFAULT_REGION: us-east-1
+      STATE_MACHINE_ARN: arn:aws:states:us-east-1:000000000000:stateMachine:ci-dummy
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: platform/control_plane/backend/requirements.lock
+      - name: Check that the lock matches requirements.txt
+        run: |
+          pip install --quiet "uv==$UV_VERSION"
+          "$GITHUB_WORKSPACE/.github/scripts/lock-backend.sh" --check
+      - run: pip install --quiet --require-hashes -r requirements.lock
+      - name: Test
+        run: |
+          # test_route_handler_census_is_current finds the repository root by this file,
+          # which .gitignore keeps out of every checkout. Without it, 13 checks never run.
+          touch "$GITHUB_WORKSPACE/CLAUDE.md"
+          status=0
+          python -m pytest -q --junitxml="$RUNNER_TEMP/backend.xml" || status=$?
+          python "$GITHUB_WORKSPACE/.github/scripts/known_failures.py" --suite backend \
+            --junit "$RUNNER_TEMP/backend.xml" --exit-code "$status"
+      - name: Upload the test report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: backend-test-report
+          path: ${{ runner.temp }}/backend.xml
+          retention-days: 7
+
+  image:
+    name: Backend image
+    needs: scope
+    if: needs.scope.outputs.image == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build
+        run: |
+          docker buildx build --platform linux/amd64 --load --tag backend:ci \
+            --file platform/control_plane/backend/Dockerfile .
+      - name: Start it and wait for /ping
+        run: |
+          docker run --detach --name backend --publish 127.0.0.1:8000:8000 \
+            --env ENVIRONMENT=test --env AWS_EC2_METADATA_DISABLED=true --env AWS_REGION=us-east-1 \
+            --env AWS_ACCESS_KEY_ID=testing --env AWS_SECRET_ACCESS_KEY=testing backend:ci
+          for _ in $(seq 60); do
+            if curl -fsS --max-time 5 http://127.0.0.1:8000/ping 2>/dev/null | grep '"pong"'; then exit 0; fi
+            sleep 2
+          done
+          docker logs --tail 100 backend
+          echo "::error::The image did not answer /ping within two minutes"
+          exit 1
+
+  infra:
+    name: Infrastructure
+    needs: scope
+    if: needs.scope.outputs.infra == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+        working-directory: platform/control_plane/infrastructure
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: "1.15.3"
+          terraform_wrapper: false
+      - name: Lint the CloudFormation templates
+        run: |
+          pip install --quiet cfn-lint==1.64.0 python-hcl2==8.3.0
+          cfn-lint aws-backend/core.json aws-backend/service.json \
+            frontend-preview/cloudformation.json github-oidc/release-role.yaml
+      - name: Check that the backend templates match their generator
+        run: |
+          python aws-backend/generate.py --site-url https://frontend.example.com
+          git diff --exit-code --stat -- aws-backend || {
+            echo "::error::Run aws-backend/generate.py and commit the regenerated templates"
+            exit 1
+          }
+      - name: Validate Terraform (no backend, no credentials)
+        run: |
+          for root in aws-backend/pipeline .; do
+            echo "::group::$root"
+            terraform -chdir="$root" init -backend=false -input=false -no-color
+            terraform -chdir="$root" validate -no-color
+            echo "::endgroup::"
+          done
+
+  required:
+    name: CI required
+    if: always()
+    needs: [scope, pipeline, frontend, backend, image, infra]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: python3 .github/scripts/ci_scope.py verify

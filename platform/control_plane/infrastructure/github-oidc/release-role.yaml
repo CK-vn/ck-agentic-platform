@@ -1,0 +1,175 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Role that the GitHub Actions production workflows assume to release the control plane.
+  It can replace the backend image and the frontend files of the existing stacks, and
+  nothing else.
+
+Parameters:
+  GitHubOwner:
+    Type: String
+    Default: CK-vn
+  GitHubRepository:
+    Type: String
+    Default: ck-agentic-platform
+  GitHubOwnerId:
+    Type: String
+    AllowedPattern: "[0-9]+"
+    Description: "gh api repos/OWNER/REPO --jq .owner.id"
+  GitHubRepositoryId:
+    Type: String
+    AllowedPattern: "[0-9]+"
+    Description: "gh api repos/OWNER/REPO --jq .id"
+  GitHubEnvironment:
+    Type: String
+    Default: production
+  ExistingOidcProviderArn:
+    Type: String
+    Default: ""
+    Description: >-
+      ARN of the account's token.actions.githubusercontent.com provider. An account can
+      have only one, so leave this empty only if it does not exist yet.
+  EcrRepository:
+    Type: String
+    Default: ck-agentic-platform-backend
+  EcsCluster:
+    Type: String
+    Default: ck-agentic-platform
+  EcsService:
+    Type: String
+    Default: backend
+  TaskFamily:
+    Type: String
+    Default: ck-agentic-platform
+  TaskRoleArn:
+    Type: String
+    Description: taskRoleArn of the running task definition
+  ExecutionRoleArn:
+    Type: String
+    Description: executionRoleArn of the running task definition
+  FrontendBucket:
+    Type: String
+    Description: BucketName output of the frontend stack
+  DistributionId:
+    Type: String
+    Description: DistributionId output of the frontend stack
+
+Conditions:
+  CreateProvider: !Equals [!Ref ExistingOidcProviderArn, ""]
+
+Resources:
+  GitHubProvider:
+    Type: AWS::IAM::OIDCProvider
+    Condition: CreateProvider
+    # Other roles in the account may come to rely on it.
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Url: https://token.actions.githubusercontent.com
+      ClientIdList: [sts.amazonaws.com]
+
+  ReleaseRole:
+    Type: AWS::IAM::Role
+    Properties:
+      Description: GitHub Actions release of the control plane from main
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Federated: !If [CreateProvider, !Ref GitHubProvider, !Ref ExistingOidcProviderArn]
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                token.actions.githubusercontent.com:aud: sts.amazonaws.com
+                # This repository uses GitHub's immutable subject format, which includes the
+                # numeric IDs. The older repo:OWNER/REPO:... form never matches its tokens.
+                token.actions.githubusercontent.com:sub: !Sub "repo:${GitHubOwner}@${GitHubOwnerId}/${GitHubRepository}@${GitHubRepositoryId}:environment:${GitHubEnvironment}"
+                token.actions.githubusercontent.com:repository_id: !Ref GitHubRepositoryId
+                # With an environment, `sub` no longer names the branch. This keeps the role
+                # main-only even if the environment's own branch rule is removed.
+                token.actions.githubusercontent.com:ref: refs/heads/main
+      Policies:
+        - PolicyName: release-control-plane
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: RegistryLogin
+                Effect: Allow
+                Action: ecr:GetAuthorizationToken
+                Resource: "*" # has no resource-level permissions
+              - Sid: PushBackendImage
+                Effect: Allow
+                Action:
+                  - ecr:BatchCheckLayerAvailability
+                  - ecr:BatchGetImage
+                  - ecr:CompleteLayerUpload
+                  - ecr:DescribeImages
+                  - ecr:GetDownloadUrlForLayer
+                  - ecr:InitiateLayerUpload
+                  - ecr:PutImage
+                  - ecr:UploadLayerPart
+                Resource: !Sub "arn:${AWS::Partition}:ecr:${AWS::Region}:${AWS::AccountId}:repository/${EcrRepository}"
+              - Sid: ReadTaskDefinitions
+                Effect: Allow
+                Action: ecs:DescribeTaskDefinition
+                Resource: "*" # has no resource-level permissions
+              - Sid: RegisterRevisions
+                Effect: Allow
+                Action:
+                  - ecs:RegisterTaskDefinition
+                  - ecs:TagResource
+                Resource: !Sub "arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:task-definition/${TaskFamily}:*"
+              - Sid: PassTheExistingTaskRoles
+                Effect: Allow
+                Action: iam:PassRole
+                Resource: [!Ref TaskRoleArn, !Ref ExecutionRoleArn]
+                Condition:
+                  StringEquals:
+                    iam:PassedToService: ecs-tasks.amazonaws.com
+              - Sid: ReadService
+                Effect: Allow
+                Action: ecs:DescribeServices
+                Resource: !Sub "arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:service/${EcsCluster}/${EcsService}"
+              - Sid: SwitchServiceRevision
+                Effect: Allow
+                Action: ecs:UpdateService
+                Resource: !Sub "arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:service/${EcsCluster}/${EcsService}"
+                Condition:
+                  ArnLike:
+                    ecs:task-definition: !Sub "arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:task-definition/${TaskFamily}:*"
+              - Sid: ReadTasks
+                Effect: Allow
+                Action:
+                  - ecs:ListTasks
+                  - ecs:DescribeTasks
+                Resource: "*" # ListTasks has no service-level resource; the cluster is the limit
+                Condition:
+                  ArnEquals:
+                    ecs:cluster: !Sub "arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:cluster/${EcsCluster}"
+              - Sid: ReadFrontendBucket
+                Effect: Allow
+                Action:
+                  - s3:GetBucketVersioning
+                  - s3:ListBucket
+                  - s3:ListBucketVersions
+                Resource: !Sub "arn:${AWS::Partition}:s3:::${FrontendBucket}"
+              # No delete: releases only add versions, which is what makes rollback possible.
+              - Sid: PublishFrontendFiles
+                Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:GetObjectVersion
+                  - s3:PutObject
+                Resource: !Sub "arn:${AWS::Partition}:s3:::${FrontendBucket}/*"
+              - Sid: InvalidateFrontend
+                Effect: Allow
+                Action:
+                  - cloudfront:CreateInvalidation
+                  - cloudfront:GetInvalidation
+                Resource: !Sub "arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${DistributionId}"
+
+Outputs:
+  ReleaseRoleArn:
+    Description: Value for the AWS_RELEASE_ROLE_ARN environment secret
+    Value: !GetAtt ReleaseRole.Arn

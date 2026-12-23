@@ -47,7 +47,9 @@ from __future__ import annotations
 import logging
 
 import pytest
+from botocore.awsrequest import AWSResponse, HeadersDict
 from botocore.config import MAX_POOL_CONNECTIONS, Config
+from botocore.exceptions import ClientError
 
 from core import aws_clients, threadpool
 from core.config import settings
@@ -209,7 +211,41 @@ def test_a_caller_supplied_config_is_used_verbatim_and_keeps_botocores_pool(monk
     built = aws_clients.client("glue", REGION, config=mine)
     assert built.meta.config.max_pool_connections == MAX_POOL_CONNECTIONS
     assert built.meta.config.read_timeout == 8
-    assert built.meta.config.retries == {"total_max_attempts": 3, "mode": "legacy"}
+    # The mode is botocore's default, `standard` as of the locked 1.45.6.
+    assert built.meta.config.retries == {"total_max_attempts": 3, "mode": "standard"}
+
+
+@pytest.mark.parametrize(
+    "config, attempts",
+    [(None, 3), (Config(retries={"max_attempts": 2}), 3), (Config(retries={"max_attempts": 1}), 2)],
+)
+def test_a_throttled_call_is_sent_this_many_times(monkeypatch, config, attempts):
+    """Counted on the wire, because the setting's name and the default both mislead.
+
+    An SDK bump can change the unconfigured case without any change here: botocore 1.43.118
+    sent 5. Production runs 3.
+    """
+    monkeypatch.setattr(settings, "AVA_GOVERN_ROLE_ARN", "")
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "testing")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "testing")
+    monkeypatch.setattr("botocore.endpoint.time.sleep", lambda _seconds: None)
+    sent = []
+
+    def throttle(request, **_):
+        sent.append(request.url)
+        body = b'{"__type": "ThrottlingException", "message": "slow down"}'
+        response = AWSResponse(request.url, 400, HeadersDict(), None)
+        response._content = body
+        return response
+
+    client = aws_clients.client("glue", REGION, config=config)
+    client.meta.events.register("before-send.glue", throttle)
+    try:
+        with pytest.raises(ClientError, match="ThrottlingException"):
+            client.get_databases()
+    finally:
+        client.meta.events.unregister("before-send.glue", throttle)
+    assert len(sent) == attempts
 
 
 def test_a_caller_supplied_pool_size_survives(monkeypatch):

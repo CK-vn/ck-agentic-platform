@@ -8,9 +8,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     gcc \
     && rm -rf /var/lib/apt/lists/*
 
-# Copy requirements and install dependencies
-COPY platform/control_plane/backend/requirements.txt .
-RUN pip install --no-cache-dir --user -r requirements.txt
+# Install dependencies from the hashed lock, so an image contains exactly the versions CI tested
+COPY platform/control_plane/backend/requirements.lock .
+RUN pip install --no-cache-dir --user --require-hashes -r requirements.lock
 
 # Runtime stage
 FROM python:3.11-slim
