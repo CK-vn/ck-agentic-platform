@@ -116,6 +116,26 @@ class TestBuildUpdatePayload:
         for field in NON_SETTABLE_FIELDS:
             assert field not in out, f"{field} is not accepted by UpdateAgentRuntime"
 
+    def test_a_quarantined_runtime_keeps_its_newer_settings(self, current, model, allowed):
+        """Fields an older SDK would not even return, so a hardening update would erase them.
+
+        `quarantineStatus` is the opposite case: AWS reports it and refuses it on update.
+        """
+        newer = {
+            "allowedPorts", "cpuConfigurations", "hooksConfiguration",
+            "resourceConfigurations", "workloadIdentityTemplateArn",
+        }
+        returned = set(model.operation_model("GetAgentRuntime").output_shape.members)
+        assert newer | {"quarantineStatus"} <= returned, "the installed SDK drops these on read"
+
+        current |= {field: {"set": field} for field in newer}
+        current["quarantineStatus"] = {"set": "quarantineStatus"}
+        out = build_update_payload(current, {"description": "hardened"}, "demo-ABC", allowed)
+        assert {k: out.get(k) for k in newer} == {k: current[k] for k in newer}
+        assert out["description"] == "hardened"
+        assert "quarantineStatus" not in out
+        assert current["quarantineStatus"] == {"set": "quarantineStatus"}, "still readable"
+
     def test_an_override_replaces(self, current, allowed):
         out = build_update_payload(
             current, {"networkConfiguration": quarantine_network(["subnet-1"], ["sg-1"])},

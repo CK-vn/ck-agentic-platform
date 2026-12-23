@@ -1,5 +1,8 @@
 # AVA CI/CD Pipeline Architecture
 
+> This page covers how the platform deploys *applications*. For how the control plane itself is
+> tested and released, see [GitHub Actions CI/CD](github-actions-cicd.md).
+
 The AVA platform uses AWS CodeBuild orchestrated by Step Functions to automate the full deployment lifecycle for agent applications.
 
 ## Pipeline Overview

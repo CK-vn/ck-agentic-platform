@@ -245,6 +245,10 @@ NOT_REALLY_CALLED = {
         "AMBIG twin of the AgentCore runtime-ARN tag read in govern_agentcore_service.py:1395",
     ("logs", "ListTagsForResource"): "AMBIG twin of the same call",
     ("xray", "ListTagsForResource"): "AMBIG twin of the same call",
+    ("continuum", "ListPentests"):
+        "AMBIG twin as of botocore 1.45.6; govern_continuum_service calls securityagent",
+    ("continuum", "ListTargetDomains"):
+        "AMBIG twin as of botocore 1.45.6; govern_continuum_service calls securityagent",
     ("dynamodb", "TagResource"):
         "deployment_service tags an AgentCore runtime, not a table",
 }

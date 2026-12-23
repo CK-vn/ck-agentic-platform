@@ -408,7 +408,8 @@ def test_a_callers_own_config_is_used_verbatim(clean_factory, monkeypatch):
     # botocore NORMALIZES this: `max_attempts: 2` becomes `total_max_attempts: 3`, which
     # is the "max_attempts means retries, not attempts" trap in its most literal form.
     # Asserted in the normalized form so the test states what botocore actually does.
-    assert c.meta.config.retries == {"total_max_attempts": 3, "mode": "legacy"}
+    # The mode is botocore's default, `standard` as of the locked 1.45.6.
+    assert c.meta.config.retries == {"total_max_attempts": 3, "mode": "standard"}
 
 
 # ---------------------------------------------------------------------------

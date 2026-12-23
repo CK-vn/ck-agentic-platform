@@ -1,0 +1,81 @@
+# Restore the backend revision and frontend files that were live before a deployment.
+# See platform/docs/architecture/github-actions-cicd.md
+name: Roll back control plane
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: Id of the deployment run to undo (from its URL or summary)
+        required: true
+        type: string
+      attempt:
+        description: Attempt of that run to undo
+        required: true
+        default: "1"
+        type: string
+
+run-name: Roll back deployment ${{ inputs.run_id }}
+
+permissions: {}
+
+jobs:
+  gate:
+    name: Check the deployment run
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.run_id }}
+        run: python3 .github/scripts/release_gate.py rollback --run-id "$RUN_ID"
+
+  rollback:
+    name: Roll back
+    needs: gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    environment: production
+    concurrency:
+      group: control-plane-production
+      cancel-in-progress: false
+      queue: max
+    permissions:
+      contents: read
+      actions: read # the other run's artifact
+      id-token: write
+    env:
+      AWS_REGION: ${{ vars.AWS_REGION }}
+      ECR_REPOSITORY: ${{ vars.ECR_REPOSITORY }}
+      ECS_CLUSTER: ${{ vars.ECS_CLUSTER }}
+      ECS_SERVICE: ${{ vars.ECS_SERVICE }}
+      AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
+      FRONTEND_BUCKET: ${{ secrets.FRONTEND_BUCKET }}
+      CLOUDFRONT_DISTRIBUTION_ID: ${{ secrets.CLOUDFRONT_DISTRIBUTION_ID }}
+      SITE_URL: ${{ secrets.SITE_URL }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-state-${{ inputs.attempt }}
+          run-id: ${{ inputs.run_id }}
+          github-token: ${{ github.token }}
+          path: state
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ secrets.AWS_RELEASE_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+          allowed-account-ids: ${{ secrets.AWS_ACCOUNT_ID }}
+          mask-aws-account-id: true
+          role-session-name: rollback-${{ github.run_id }}
+          role-duration-seconds: 3600
+      - name: Restore the previous release
+        run: python3 .github/scripts/release.py rollback --state state/release-state.json

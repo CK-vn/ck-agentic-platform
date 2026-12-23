@@ -602,6 +602,28 @@ class TestErrorHandling:
         resolved = basic_jail.jail("")
         assert resolved == temp_jail_root
 
+    def test_unexaminable_path_is_a_violation_not_a_crash(
+        self, basic_jail: PathJail, monkeypatch: pytest.MonkeyPatch
+    ):
+        """lstat below an unsearchable directory raises; is_allowed() must still answer."""
+        real = Path.is_symlink
+
+        def is_symlink(self: Path) -> bool:
+            if self.name == ".bashrc":
+                raise PermissionError(13, "Permission denied", str(self))
+            return real(self)
+
+        monkeypatch.setattr(Path, "is_symlink", is_symlink)
+        for path in ("/root/.bashrc", "src/.bashrc"):
+            with pytest.raises(PathJailViolation, match="Cannot examine path"):
+                basic_jail.jail(path)
+            assert basic_jail.is_allowed(path) is False
+            allowed, violation = basic_jail.check(path)
+            assert allowed is False
+            assert violation.violation_type is PathJailViolationType.NOT_ALLOWED
+            assert basic_jail.filter_paths([path, "src/main.py"]) == ["src/main.py"]
+            assert [p for p, _ in basic_jail.filter_paths_with_violations([path])[1]] == [path]
+
     def test_violation_has_correct_attributes(self, basic_jail: PathJail):
         """PathJailViolation should have all expected attributes."""
         try:

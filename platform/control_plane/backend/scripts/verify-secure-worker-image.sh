@@ -1,21 +1,33 @@
 #!/usr/bin/env bash
-# Build backend/Dockerfile.secure-worker and run the import-closure and cold-start probe INSIDE the image.
+# Build backend/Dockerfile.secure-worker from an IMMUTABLE git ref and verify the image: the import-closure/cold-start probe inside it,
+# and both handlers through the REAL Lambda entrypoint (runtime interface emulator).
 #
-# Exit codes (nothing is masked by a pipe or by `|| true`, and a step that did not run is never a pass):
-#   0  the image built and the probe passed inside it
-#   1  the build, or the probe in the image, failed
-#   2  the check could not be set up (not run from a git checkout, an input is missing)
-#   3  PENDING: there is no Docker daemon. NOTHING WAS VERIFIED. This is not success.
+# Isolation: the build context is `git archive <ref>` of only the files the Dockerfile copies (no working tree, no .kiro/.git/.env), the
+# probe goes in with `docker cp` (no bind mount), containers run with `--network none` and NO inherited environment, credentials, volumes
+# or auth profiles. Nothing is pushed. No ECR, no AWS, no vendor call: the AWS endpoints in the smoke are unreachable by construction.
 #
-# Usage (any directory):  backend/scripts/verify-secure-worker-image.sh [extra docker build args...]
+# Exit codes (nothing is masked by a pipe or `|| true`, and a step that did not run is never a pass):
+#   0  the image built, the probe passed inside it, and both handlers answered through the Lambda entrypoint
+#   1  the build, the probe, or a handler smoke failed
+#   2  the check could not be set up (not in a git checkout, an input is missing, the ref does not exist)
+#   3  PENDING: no Docker daemon. NOTHING was verified.
+#
+# Usage:  scripts/verify-secure-worker-image.sh [extra docker build args...]
+# Env:    REF (default HEAD)  PLATFORM (default linux/amd64, the Lambda architecture of the stack)  DOCKER  KEEP_IMAGE=1
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo="$(git -C "$here" rev-parse --show-toplevel 2>/dev/null)" || { echo "setup error: not inside a git checkout" >&2; exit 2; }
-dockerfile="platform/control_plane/backend/Dockerfile.secure-worker"
+ref="${REF:-HEAD}"
+sha="$(git -C "$repo" rev-parse --verify "$ref^{commit}" 2>/dev/null)" || { echo "setup error: $ref is not a commit" >&2; exit 2; }
+platform="${PLATFORM:-linux/amd64}"
+be="platform/control_plane/backend"
 probe="$here/verify_secure_worker_package.py"
-[ -f "$repo/$dockerfile" ] || { echo "setup error: $dockerfile is missing" >&2; exit 2; }
-[ -f "$probe" ] || { echo "setup error: $probe is missing" >&2; exit 2; }
+# Exact base image (Lambda Python 3.11, amd64 index), not a moving tag. Override with BASE_IMAGE only to verify a newer pin.
+base="${BASE_IMAGE:-public.ecr.aws/lambda/python:3.11@sha256:0140f355eecd3de698dac44b989644e37ac1eb0638859eb1183f77763f6b2157}"
+smoke="$here/lambda_runtime_smoke.py"
+for f in "$probe" "$smoke"; do [ -f "$f" ] || { echo "setup error: $f is missing" >&2; exit 2; }; done
+git -C "$repo" cat-file -e "$sha:$be/Dockerfile.secure-worker" 2>/dev/null || { echo "setup error: $ref has no $be/Dockerfile.secure-worker" >&2; exit 2; }
 
 DOCKER="${DOCKER:-docker}"
 if ! "$DOCKER" info >/dev/null 2>&1; then
@@ -24,15 +36,57 @@ if ! "$DOCKER" info >/dev/null 2>&1; then
   exit 3
 fi
 
-tag="secure-worker-verify:$(git -C "$repo" rev-parse --short=12 HEAD)"
-"$DOCKER" build --platform linux/amd64 -f "$repo/$dockerfile" -t "$tag" "$@" "$repo" || { echo "FAILED: the image did not build" >&2; exit 1; }
+ctx="$(mktemp -d)"
+cleanup() { rm -rf "$ctx"; for c in ${containers:-}; do "$DOCKER" rm -f "$c" >/dev/null 2>&1 || true; done; [ "${KEEP_IMAGE:-}" = 1 ] || "$DOCKER" rmi -f "$tag" >/dev/null 2>&1 || true; }
+tag="secure-worker-verify:$(printf %.12s "$sha")"
+containers=""
+trap cleanup EXIT
 
-# The same probe, in the image, with the image's own interpreter and the task root the image was built with. The names of src/ tell
-# the probe which modules are the project's and which were installed next to them in /var/task.
-names="$(cd "$repo/platform/control_plane/backend/src" && find . -mindepth 1 -maxdepth 1 \( -type d -o -name '*.py' \) ! -name __pycache__ | sed 's|^\./||; s|\.py$||' | sort | paste -sd, -)"
-if ! "$DOCKER" run --rm --entrypoint /var/lang/bin/python -v "$probe:/probe/verify_secure_worker_package.py:ro" "$tag" \
-    /probe/verify_secure_worker_package.py --python /var/lang/bin/python --in-image /var/task --local-names "$names" --requirements /opt/requirements.txt; then
-  echo "FAILED: the probe failed inside the image" >&2
-  exit 1
-fi
-echo "OK: the image built and the probe passed inside it"
+# The worker installs the hashed lock only; a ref without it cannot be verified (never fall back to an unhashed file).
+git -C "$repo" cat-file -e "$sha:$be/requirements.lock" 2>/dev/null || { echo "setup error: $ref has no $be/requirements.lock; the worker image requires the hashed lock" >&2; exit 2; }
+files=("$be/Dockerfile.secure-worker" "$be/requirements.lock" "$be/src")
+git -C "$repo" archive "$sha" "${files[@]}" | tar -x -C "$ctx"
+echo "ref $ref = $sha"
+echo "base image $base"
+for f in "${files[@]}"; do echo "tree  $f = $(git -C "$repo" rev-parse "$sha:$f")"; done
+
+"$DOCKER" build --platform "$platform" -f "$ctx/$be/Dockerfile.secure-worker" --build-arg BASE_IMAGE="$base" --build-arg AVA_BUILD_COMMIT="$sha" -t "$tag" "$@" "$ctx" \
+  || { echo "FAILED: the image did not build" >&2; exit 1; }
+echo "image $("$DOCKER" image inspect --format 'id={{.Id}} os/arch={{.Os}}/{{.Architecture}} size={{.Size}}' "$tag")"
+echo "base  $("$DOCKER" image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$tag") (revision label)"
+
+# Names of src/ (the project's modules, to tell them from packages installed next to them in /var/task).
+names="$(cd "$ctx/$be/src" && find . -mindepth 1 -maxdepth 1 \( -type d -o -name '*.py' \) ! -name __pycache__ | sed 's|^\./||; s|\.py$||' | sort | paste -sd, -)"
+
+# 1. The package probe, with the image's own interpreter. No bind mount, no network, no inherited environment.
+c="$("$DOCKER" create --platform "$platform" --network none --entrypoint /var/lang/bin/python "$tag" \
+      /verify_secure_worker_package.py --python /var/lang/bin/python --in-image /var/task --local-names "$names" --requirements /opt/requirements.lock)"
+containers="$c"
+"$DOCKER" cp "$probe" "$c:/verify_secure_worker_package.py" >/dev/null
+if ! "$DOCKER" start -a "$c"; then echo "FAILED: the package probe failed inside the image" >&2; exit 1; fi
+"$DOCKER" rm -f "$c" >/dev/null; containers=""
+
+# 2. Both handlers through the real Lambda entrypoint (the base image's runtime interface emulator resolves `secure.worker.<name>` itself).
+run_smoke() {  # <handler command> <smoke mode>
+  local cmd="$1" mode="$2" name
+  name="$("$DOCKER" create --platform "$platform" --network none \
+      -e AWS_ACCESS_KEY_ID=probe -e AWS_SECRET_ACCESS_KEY=probe -e AWS_REGION=us-east-1 -e AWS_DEFAULT_REGION=us-east-1 -e AWS_MAX_ATTEMPTS=1 \
+      -e AWS_EC2_METADATA_DISABLED=true -e ENVIRONMENT=production -e USE_DEV_AUTH=false \
+      -e SECURE_OPERATIONS_TABLE_NAME=t-ops -e SECURE_INTEGRATIONS_TABLE_NAME=t-int -e GUARDRAILS_TABLE_NAME=t-gr \
+      -e SECURE_JOBS_WORKER_ENABLED=true -e SECURE_JOBS_BUCKET=probe-bucket \
+      -e SECURE_JOBS_QUEUE_URL=https://sqs.us-east-1.amazonaws.com/111111111111/probe -e SECURE_JOBS_DLQ_URL=https://sqs.us-east-1.amazonaws.com/111111111111/probe-dlq \
+      "$tag" "$cmd")"
+  containers="$name"
+  "$DOCKER" cp "$smoke" "$name:/lambda_runtime_smoke.py" >/dev/null
+  "$DOCKER" start "$name" >/dev/null
+  if ! "$DOCKER" exec "$name" /var/lang/bin/python /lambda_runtime_smoke.py "$mode"; then
+    echo "FAILED: $cmd did not behave through the Lambda entrypoint ($mode)" >&2
+    "$DOCKER" logs --tail 40 "$name" >&2 || true
+    exit 1
+  fi
+  "$DOCKER" rm -f "$name" >/dev/null; containers=""
+}
+run_smoke secure.worker.handler jobs
+run_smoke secure.worker.maintenance_handler maintenance
+
+echo "OK: the image built and the probe and both Lambda handlers passed inside it ($sha, $platform)"

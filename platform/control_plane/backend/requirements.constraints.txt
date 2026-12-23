@@ -1,0 +1,6 @@
+# AWS SDK version the lock pins; requirements.txt only sets a floor. 1.45.6 is what the
+# production image already runs, so locking it changes no behaviour. An SDK bump can change
+# the default retry mode and which AgentCore fields survive a read-modify-write, so raise both
+# together, in a PR, with the test suite as evidence.
+boto3==1.45.6
+botocore==1.45.6
