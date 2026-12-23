@@ -27,12 +27,13 @@ import asyncio
 import logging
 import time
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Request
 
 from core import region_scope
 from core.config import settings
 from core.rbac import Role, require_role
 from services import govern_data_source_probes as probes
+from secure import commands, guardrail_audit
 from services.guardrail_service import GuardrailService
 
 logger = logging.getLogger(__name__)
@@ -82,7 +83,7 @@ async def get_data_sources_status(_=Depends(require_role(Role.VIEWER))):
 # other request in the process. FastAPI runs a plain `def` handler in its threadpool.
 # Measurements and the regression gate: tests/test_api_route_handlers_are_sync.py.
 @router.post("/refresh")
-def refresh_all_sources(_=Depends(require_role(Role.OPERATOR))):
+def refresh_all_sources(request: Request, role=Depends(require_role(Role.OPERATOR))):
     """Force a refresh of all data source caches and re-probe on the next read.
 
     Note this clears the probe cache too, so the following /status call re-runs
@@ -104,8 +105,8 @@ def refresh_all_sources(_=Depends(require_role(Role.OPERATOR))):
             table_name=settings.GUARDRAILS_TABLE_NAME,
             auto_sync=False,
         )
-        sync_result = svc.discover_aws_guardrails() or {}
-    except Exception as exc:  # noqa: BLE001
+        sync_result = guardrail_audit.audited_discovery(svc, commands.actor_from_request(request, role).principal)
+    except Exception as exc:  # noqa: BLE001 - incl. audit unavailable and no verified actor: nothing imported
         # Report the failure instead of returning success with a silent 0.
         logger.warning("Guardrail sync during refresh failed: %s", exc)
         return {
