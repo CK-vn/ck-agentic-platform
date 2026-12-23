@@ -16,9 +16,9 @@ URL = "http://127.0.0.1:8080/2015-03-31/functions/function/invocations"
 JOB = "job-" + "a" * 24
 
 
-def invoke(event, tries=60):
+def invoke(event, tries=300):
     last = None
-    for _ in range(tries):  # the emulator needs a moment to listen
+    for _ in range(tries):  # the emulator needs a moment to listen (minutes under amd64 emulation on a busy VM)
         try:
             req = urllib.request.Request(URL, data=json.dumps(event).encode(), method="POST")
             with urllib.request.urlopen(req, timeout=120) as resp:
