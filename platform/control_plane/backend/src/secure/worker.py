@@ -32,6 +32,9 @@ from . import jobs
 
 logger = logging.getLogger(__name__)
 
+#: The constant input of the maintenance schedule (infrastructure/aws-backend/generate.py `SecureMaintenanceSchedule`).
+SCHEDULE_SOURCE = "aws.events"
+SCHEDULE_DETAIL_TYPE = "Scheduled Event"
 _JOB_ID = re.compile(r"^job-[a-f0-9]{24}$")
 #: Stop starting new cases this long before the function's hard timeout, so the run can be finalized.
 FINALIZE_MARGIN_S = 25.0
@@ -117,6 +120,8 @@ def reconcile() -> Dict[str, Any]:
 
 def maintenance_handler(event: Dict[str, Any], context: Any = None) -> Dict[str, Any]:
     """The maintenance function: the 5-minute schedule only."""
-    if event.get("source") != "aws.events" and event.get("detail-type") != "Scheduled Event":
+    # BOTH markers, exactly as the EventBridge rule's constant input sends them. One marker, a different value or a record
+    # batch is somebody else's invocation: refused before any duty runs or any dependency is built.
+    if not (isinstance(event, dict) and event.get("source") == SCHEDULE_SOURCE and event.get("detail-type") == SCHEDULE_DETAIL_TYPE):
         return {"error": "not_a_schedule_event"}
     return {"reconcile": reconcile()}

@@ -166,3 +166,13 @@ def test_in_image_mode_needs_its_inputs():
     r = subprocess.run([sys.executable, str(SCRIPT), "--python", sys.executable, "--allow-python-mismatch", "--in-image", str(BACKEND / "src")],
                        capture_output=True, text=True, cwd="/")
     assert r.returncode == 2 and "--local-names" in r.stderr
+
+
+def test_a_maintenance_function_that_accepts_one_marker_is_refused_by_the_package_check(src_copy):
+    worker = src_copy / "secure" / "worker.py"
+    text = worker.read_text()
+    guard = 'if not (isinstance(event, dict) and event.get("source") == SCHEDULE_SOURCE and event.get("detail-type") == SCHEDULE_DETAIL_TYPE):'
+    assert guard in text
+    worker.write_text(text.replace(guard, 'if event.get("source") != SCHEDULE_SOURCE and event.get("detail-type") != SCHEDULE_DETAIL_TYPE:'))
+    r = harness(src=src_copy)
+    assert r.returncode == 1 and "accepted" in r.stdout
