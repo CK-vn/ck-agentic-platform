@@ -35,6 +35,8 @@ import types
 import urllib.request
 
 import pytest
+
+from secure_gate_fakes import admit_deploy, end_admission
 from fastapi import HTTPException
 
 from api.routes import llm_gateway as routes
@@ -697,3 +699,12 @@ def test_an_unauthenticated_playground_call_is_refused_and_sends_nothing(monkeyp
 
     assert excinfo.value.status_code == 401
     assert gateway.received == []
+
+
+@pytest.fixture(autouse=True)
+def _admitted_deploy(monkeypatch):
+    """Secure F1: these exercise the deploy EXECUTION (DeploymentService / gateway key
+    provisioning), which now runs only under a claimed approval lease."""
+    admit_deploy(monkeypatch)
+    yield
+    end_admission()

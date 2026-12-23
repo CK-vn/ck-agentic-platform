@@ -20,7 +20,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 
 from core import aws_clients
@@ -392,17 +392,34 @@ def _get_instance_by_id(gateway_id: str) -> GatewayInstance:
 # ---------------------------------------------------------------------------
 
 @router.post("/deploy")
-def deploy(req: DeployRequest, request: Request, _=Depends(require_role(Role.OPERATOR))) -> Dict[str, Any]:
-    """Kick off a deployment of the `llm-gateway` template.
+def deploy(
+    req: DeployRequest,
+    request: Request,
+    role=Depends(require_role(Role.OPERATOR)),
+    idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
+) -> Any:
+    """Deploy the `llm-gateway` template — only as an approved `application:deploy`
+    command (F1). Pending approval answers 202 and writes nothing: no Secrets Manager
+    secret, bucket, deployment row or pipeline. The master key is a write-only input: it
+    is never stored with the request; after approval the requester resubmits it with the
+    same Idempotency-Key."""
+    from api.routes import deployments as gate
+    from models.deployment import Deployment
 
-    Delegates to the same `DeploymentService.create_deployment` path every
-    other AVA template uses (Foundation Stack, Guardrails, etc.) — which
-    writes a row to the deployments DDB table and starts the CodeBuild +
-    Step Functions pipeline. We just hand it the LLM Gateway template id,
-    iac_type=terraform, and the user-supplied parameters."""
-    actor = authenticated_principal(request)
-    if not actor:
-        raise HTTPException(status_code=401, detail="Verified identity required")
+    if req.attach_guardrail_id and not re.fullmatch(r"[1-9][0-9]{0,7}", req.attach_guardrail_version or ""):
+        raise HTTPException(status_code=400, detail="attach_guardrail_version must be a published numeric version; DRAFT is never bound to gateway traffic")
+    outcome = gate.gated_deploy(
+        request, role, idempotency_key, op="llm_gateway", target="llm-gateway",
+        request_body=req.model_dump(mode="json"), label=req.project_name,
+        justification=f"Deploy LLM Gateway '{req.project_name}'",
+    )
+    if not isinstance(outcome, Deployment):
+        return outcome
+    return {"deployment_id": outcome.deployment_id, "status": outcome.status, "project_name": req.project_name}
+
+
+def _deploy_gateway_now(req: "DeployRequest", created_by: str):
+    """The deploy itself: only reachable from the admitted `application:deploy` executor."""
     try:
         from models.deployment import DeploymentCreate
         from services.deployment_service import DeploymentService
@@ -435,28 +452,45 @@ def deploy(req: DeployRequest, request: Request, _=Depends(require_role(Role.OPE
         if req.cognito_user_pool_id:
             parameters["cognito_user_pool_id"] = req.cognito_user_pool_id
 
-        deployment = svc.create_deployment(DeploymentCreate(
+        return svc.create_deployment(DeploymentCreate(
             deployment_name=req.project_name,
             template_id="llm-gateway",
             iac_type="terraform",
             aws_region=req.aws_region,
             parameters=parameters,
-        ), created_by=actor)
-        return {
-            "deployment_id": deployment.deployment_id,
-            "status": deployment.status,
-            "project_name": req.project_name,
-        }
-    except HTTPException:
-        raise
+        ), created_by=created_by)
     except SecretInputError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
-    except Exception:
-        # A category, not `{exc}`: a botocore error stringifies with the full table
-        # name / ARN, account id included, and this detail reaches the client. The
-        # logger.exception above already carries the whole traceback.
-        logger.exception("Failed to submit LLM Gateway deploy")
-        raise HTTPException(status_code=500, detail="Deploy submission failed")
+        # Raised by the externalization before any write: definitive, sanitized.
+        from secure import commands as _commands
+
+        raise _commands.DefinitiveFailure("Invalid secret input", status_code=400) from exc
+
+
+def _execute_gateway_deploy(lease) -> Dict[str, Any]:
+    from api.routes.deployments import _merge_write_only
+
+    req = DeployRequest(**_merge_write_only(lease.payload["request"], lease.transient))
+    deployment = _deploy_gateway_now(req, lease.requested_by)
+    return {"deployment_id": deployment.deployment_id, "execution_arn": deployment.execution_arn or "",
+            "_deployment": deployment}
+
+
+def _gateway_deploy_revision(payload: Dict[str, Any]) -> str:
+    from api.routes.deployments import request_revision
+
+    return request_revision(payload)
+
+
+def _register_gateway_deploy() -> None:
+    from secure import deploy_admission
+
+    deploy_admission.register_op("llm_gateway", _execute_gateway_deploy, _gateway_deploy_revision)
+
+
+# Only the canonical module registers: a second copy of this file loaded under another
+# name (as one test does with stubbed settings) must not replace the production executor.
+if __name__ == "api.routes.llm_gateway":
+    _register_gateway_deploy()
 
 
 # ---------------------------------------------------------------------------

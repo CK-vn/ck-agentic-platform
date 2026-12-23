@@ -191,3 +191,32 @@ def route_gate(monkeypatch, table, principal: str = "approver@example.com",
     wrapped = _LegacyCas(table)
     monkeypatch.setattr(commands, "_table", lambda: wrapped)
     return gate
+
+
+def admit_deploy(monkeypatch, action: str = "application:deploy", requested_by: str = "operator@example.com"):
+    """Run the rest of a test under a REAL claimed approval lease (secure.deploy_admission).
+
+    For tests of what a deploy executor DOES (anchors, error masking, secret references),
+    not of the admission itself (tests/test_secure_deploy_admission.py). The lease row is
+    a genuine claimed approval in an in-memory approval table, so `deploy_admission.require`
+    runs its real durable check against it; nothing about admission is stubbed."""
+    from core.config import settings
+    from secure import commands, deploy_admission
+
+    table = CasTable([{
+        "request_id": "cmd-test-admitted", "status": "approved", "execution_state": "claimed",
+        "lease_id": "lease-test-admitted", "command_action": action, "requested_by": requested_by,
+        "identity_semantics_version": 2, "version": 1,
+    }])
+    monkeypatch.setattr(commands, "_table", lambda: table)
+    monkeypatch.setattr(settings, "APPROVAL_REQUESTS_TABLE_NAME", "test-approval-requests", raising=False)
+    deploy_admission._current.set(
+        deploy_admission._Admission("cmd-test-admitted", "lease-test-admitted", action))
+    return table
+
+
+def end_admission() -> None:
+    """Teardown for `admit_deploy` (the admission context is a ContextVar, not a patch)."""
+    from secure import deploy_admission
+
+    deploy_admission._current.set(None)

@@ -11,16 +11,17 @@ from pathlib import Path
 
 import boto3
 from botocore.exceptions import ClientError
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, Header, HTTPException, Request
 
 from core.rbac import require_role, Role
 from pydantic import BaseModel
-from typing import Optional
+from typing import Any, Dict, Optional
 
 from core import aws_clients
 from core import region_config
 from core.config import settings
-from models.deployment import DeploymentCreate, DeploymentResponse, DeploymentStatus
+from models.deployment import Deployment, DeploymentCreate, DeploymentResponse, DeploymentStatus
+from secure import commands, deploy_admission
 from services.deployment_service import DeploymentService
 from services.pipeline_service import PipelineService
 from services.pipeline_inputs import AppFactoryPipelineInput
@@ -465,7 +466,52 @@ def create_submission(body: AppFactorySubmission, _=Depends(require_role(Role.OP
 
 
 @router.post("/submissions/{submission_id}/deploy", status_code=201)
-def deploy_submission(submission_id: str, _=Depends(require_role(Role.OPERATOR))):
+def deploy_submission(
+    submission_id: str,
+    request: Request,
+    role=Depends(require_role(Role.OPERATOR)),
+    idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
+):
+    """Gate, then deploy (F1). 202 while approval is pending; nothing is written before."""
+    from api.routes import deployments as gate
+
+    item = _read_submission(submission_id)
+    outcome = gate.gated_deploy(
+        request, role, idempotency_key, op="app_factory", target=f"app-factory-{_use_case_name(item)}",
+        request_body={"submission_id": submission_id}, label=f"app-factory-{_use_case_name(item)}",
+        justification=f"Deploy App Factory submission {submission_id}",
+    )
+    if isinstance(outcome, Deployment):
+        return DeploymentResponse(**outcome.dict())
+    return outcome
+
+
+def _read_submission(submission_id: str) -> Dict[str, Any]:
+    response = get_table().get_item(Key={"pk": f"SUBMISSION#{submission_id}", "sk": "META"})
+    item = response.get("Item")
+    if not item:
+        raise HTTPException(status_code=404, detail=f"Submission {submission_id} not found")
+    return item
+
+
+def _use_case_name(item: Dict[str, Any]) -> str:
+    return item["use_case_name"].strip().replace("-", "_").replace(" ", "_").lower().strip("_")
+
+
+def _submission_revision(payload: Dict[str, Any]) -> str:
+    """Binds the approval to the submission content (not its deploy bookkeeping)."""
+    item = _read_submission(payload["request"]["submission_id"])
+    content = {k: v for k, v in item.items() if k not in ("status", "deployment_id", "updated_at")}
+    return commands.revision_of({"payload": payload, "submission": content, "sfn": settings.STATE_MACHINE_ARN})
+
+
+def _execute_submission(lease) -> Dict[str, Any]:
+    deployment = _deploy_submission_now(lease.payload["request"]["submission_id"], lease.requested_by)
+    return {"deployment_id": deployment.deployment_id, "execution_arn": deployment.execution_arn or "",
+            "_deployment": deployment}
+
+
+def _deploy_submission_now(submission_id: str, created_by: str) -> Deployment:
     """Trigger code generation + deployment for an App Factory submission.
 
     Creates a deployment record (same as other deployments), packages the
@@ -502,7 +548,7 @@ def deploy_submission(submission_id: str, _=Depends(require_role(Role.OPERATOR))
     )
 
     svc = get_deploy_svc()
-    deployment = svc.create_deployment(deploy_req)
+    deployment = svc.create_deployment(deploy_req, created_by=created_by)
 
     # Package the App Factory builder + FSI Foundry source into a zip
     try:
@@ -626,7 +672,10 @@ def deploy_submission(submission_id: str, _=Depends(require_role(Role.OPERATOR))
     except Exception:
         logger.warning(f"Failed to update submission {submission_id} with deployment_id")
 
-    return DeploymentResponse(**deployment.dict())
+    return deployment
+
+
+deploy_admission.register_op("app_factory", _execute_submission, _submission_revision)
 
 
 @router.get("/submissions")

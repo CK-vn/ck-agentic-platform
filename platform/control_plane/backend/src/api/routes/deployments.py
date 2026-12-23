@@ -43,6 +43,7 @@ from core import aws_clients
 from core.security_utils import mask_aws_error
 from core.deployment_outputs import mask_outputs
 from secure import commands
+from secure import deploy_admission
 from secure import secrets as secure_secrets
 
 logger = logging.getLogger(__name__)
@@ -624,6 +625,8 @@ def _execute_create(lease: "commands.ExecutionLease") -> Dict[str, Any]:
     template = get_catalog().get_template(req.template_id)
     if not template:
         raise commands.DefinitiveFailure(f"Template not found: {req.template_id}")
+    # Langfuse project, bucket, row, archive and pipeline below: claimed lease only (F1).
+    deploy_admission.require((deploy_admission.ACTION_DEPLOY,))
 
     # Auto-inject control plane VPC for foundation stack
     if template.metadata.type == "foundation" and settings.CONTROL_PLANE_VPC_ID:
@@ -849,8 +852,57 @@ def _execute_create(lease: "commands.ExecutionLease") -> Dict[str, Any]:
     }
 
 
-commands.register_executor(_DEPLOY_ACTION, lambda lease: _EXECUTORS_BY_OP[lease.payload["op"]](lease),
-                           lambda payload: _REVISIONS_BY_OP[payload["op"]](payload))
+def gated_deploy(
+    request: Request,
+    role: Any,
+    idempotency_key: Optional[str],
+    *,
+    op: str,
+    target: str,
+    request_body: Dict[str, Any],
+    label: str,
+    justification: str,
+    scope_use_case_id: Optional[str] = None,
+    secret_template: Any = None,
+):
+    """The one admission path for every deploy route (F1).
+
+    Splits write-only inputs out of `request_body` (names stored, values in memory only),
+    persists the `application:deploy` intent with `payload["op"] == op` BEFORE any side
+    effect, and runs it only through `commands.dispatch` -> the admitted executor
+    registered for `op` in `secure.deploy_admission`. Returns the pending 202 response or
+    the executed/replayed `Deployment`."""
+    body, secrets = _split_write_only(request_body, secret_template)
+    payload = {"op": op, "request": body, "write_only_fields": sorted(secrets)}
+    try:
+        revision = deploy_admission.op_revision(payload)
+    except HTTPException:
+        raise
+    except Exception:  # noqa: BLE001 - the target could not be described: refuse, write nothing
+        raise HTTPException(status_code=503, detail="Deployment target could not be read; nothing was written")
+    try:
+        intent = commands.prepare_command(
+            commands.actor_from_request(request, role),
+            _DEPLOY_ACTION,
+            target,
+            revision,
+            _idempotency_key(idempotency_key),
+            payload=payload,
+            label=label,
+            justification=justification,
+            scope_use_case_id=scope_use_case_id,
+        )
+    except commands.CommandError as e:
+        raise _gate_http(e)
+    return _run_intent(intent, transient=secrets)
+
+
+def request_revision(payload: Dict[str, Any]) -> str:
+    """Revision for routes whose command is fully described by its (secret-free) request."""
+    return commands.revision_of({"payload": payload, "config": {"sfn": settings.STATE_MACHINE_ARN}})
+
+
+deploy_admission.register_op("create", _execute_create, _create_revision)
 
 
 @router.get("", response_model=List[DeploymentResponse])
@@ -1166,6 +1218,7 @@ def _execute_destroy(lease: "commands.ExecutionLease") -> Dict[str, Any]:
 def _destroy_now(deployment_id: str) -> Deployment:
     """The teardown itself. Only reachable through a claimed `application:delete` lease,
     after `_destroy_preflight` re-ran its read-only checks."""
+    deploy_admission.require()
     svc = get_deploy_svc()
     deployment = svc.get_deployment(deployment_id)
     if not deployment:
@@ -1344,6 +1397,7 @@ def _execute_redeploy(lease: "commands.ExecutionLease") -> Dict[str, Any]:
         deployment, template = _redeploy_preflight(deployment_id)
     except HTTPException as e:
         raise commands.DefinitiveFailure(str(e.detail), status_code=e.status_code)
+    deploy_admission.require()  # repackaging + pipeline start: claimed lease only
     return redeploy_now(deployment, template)
 
 
@@ -1399,9 +1453,8 @@ def redeploy_now(deployment, template) -> Dict[str, Any]:
     return {"deployment_id": deployment_id, "execution_arn": deployment.execution_arn or "", "_deployment": deployment}
 
 
-_EXECUTORS_BY_OP = {"create": _execute_create, "redeploy": _execute_redeploy}
-_REVISIONS_BY_OP = {"create": _create_revision, "redeploy": _deployment_revision}
-commands.register_executor(_DELETE_ACTION, _execute_destroy, _deployment_revision)
+deploy_admission.register_op("redeploy", _execute_redeploy, _deployment_revision)
+deploy_admission.register_delete(_execute_destroy, _deployment_revision)
 
 
 class TestDeploymentRequest(BaseModel):

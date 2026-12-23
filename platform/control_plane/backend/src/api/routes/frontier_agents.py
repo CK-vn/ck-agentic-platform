@@ -17,7 +17,7 @@ import zipfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter, HTTPException, Request, Depends as RBACDepends
+from fastapi import APIRouter, Header, HTTPException, Request, Depends as RBACDepends
 from pydantic import BaseModel, Field
 
 from core import aws_clients
@@ -28,7 +28,8 @@ from models.govern_control_audit import ControlAuditReceipt
 from services.govern_control_audit_service import GovernControlAuditService
 from core.safe_fetch import SafeFetchError, is_allowlistable_refusal
 from core.security_utils import mask_arn, mask_aws_error
-from models.deployment import DeploymentCreate, DeploymentResponse, DeploymentStatus
+from models.deployment import Deployment, DeploymentCreate, DeploymentResponse, DeploymentStatus
+from secure import deploy_admission
 from services.deployment_service import DeploymentService
 from services.pipeline_service import PipelineService
 
@@ -216,8 +217,42 @@ def get_frontier_agent(agent_id: str, _=RBACDepends(require_role(Role.VIEWER))):
 @router.post("/deploy", status_code=201, response_model=DeploymentResponse)
 def deploy_frontier_agent(
     req: FrontierAgentDeployRequest,
-    _=RBACDepends(require_role(Role.OPERATOR)),
+    request: Request,
+    role=RBACDepends(require_role(Role.OPERATOR)),
+    idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
 ):
+    """Gate, then deploy (F1). 202 while approval is pending; nothing is written before."""
+    from api.routes import deployments as gate
+
+    agent = _find_agent(req.agent_id)
+    if req.iac_type not in agent.get("supported_iac_types", []):
+        raise HTTPException(status_code=400, detail=f"IaC type '{req.iac_type}' not supported for {req.agent_id}.")
+    outcome = gate.gated_deploy(
+        request, role, idempotency_key, op="frontier", target=f"frontier-agents-{req.agent_id}",
+        request_body=req.model_dump(mode="json"), label=req.deployment_name,
+        justification=f"Deploy Frontier Agent '{req.agent_id}' as '{req.deployment_name}'",
+    )
+    if isinstance(outcome, Deployment):
+        return DeploymentResponse(**outcome.dict())
+    return outcome
+
+
+def _execute_frontier(lease) -> Dict[str, Any]:
+    from api.routes.deployments import _merge_write_only
+
+    req = FrontierAgentDeployRequest(**_merge_write_only(lease.payload["request"], lease.transient))
+    deployment = _deploy_frontier_now(req, lease.requested_by)
+    return {"deployment_id": deployment.deployment_id, "execution_arn": deployment.execution_arn or "",
+            "_deployment": deployment}
+
+
+def _frontier_revision(payload: Dict[str, Any]) -> str:
+    from api.routes.deployments import request_revision
+
+    return request_revision({"payload": payload, "agent": _find_agent(payload["request"]["agent_id"])})
+
+
+def _deploy_frontier_now(req: "FrontierAgentDeployRequest", created_by: str) -> Deployment:
     """Deploy a Frontier Agent into the control-plane AWS account.
 
     Packages the agent's IaC directory (aaas/frontier_agents/{id}/iac/{iac_type}/)
@@ -309,7 +344,7 @@ def deploy_frontier_agent(
         aws_region=req.aws_region,
         parameters=parameters,
     )
-    deployment = deploy_svc.create_deployment(deploy_req)
+    deployment = deploy_svc.create_deployment(deploy_req, created_by=created_by)
 
     # Zip the IaC folder and upload to the deployment bucket.
     try:
@@ -383,7 +418,7 @@ def deploy_frontier_agent(
             ),
         )
 
-    return DeploymentResponse(**deployment.dict())
+    return deployment
 
 
 # ─── Operator app federation ────────────────────────────────────────────────
@@ -624,3 +659,6 @@ def federate_operator_app(
         expires_in_seconds=3600,
         audit=audit,
     )
+
+
+deploy_admission.register_op("frontier", _execute_frontier, _frontier_revision)

@@ -137,6 +137,12 @@ class DeploymentService:
         return Deployment(**item)
 
     def create_deployment(self, req: DeploymentCreate, created_by: str = "system") -> Deployment:
+        # ADMISSION FIRST (F1): Secrets Manager, the bucket and the deployment row are all
+        # protected effects. Only an executor running under a claimed approval lease
+        # (secure.deploy_admission) may pass; a caller "having checked" is not enough.
+        from secure import deploy_admission
+
+        deploy_admission.require((deploy_admission.ACTION_DEPLOY,))
         # Write-only secret inputs (LiteLLM master key, Langfuse admin password) become
         # backend-created Secrets Manager references BEFORE anything is persisted. The
         # swap is IN PLACE on req.parameters on purpose: the route hands that same dict
