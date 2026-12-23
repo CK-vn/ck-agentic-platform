@@ -41,6 +41,15 @@ describe('secureGuardrailsApi', () => {
     expect(post.mock.calls[0][2]).toEqual({ headers: { 'Idempotency-Key': 'k-00000001' } });
   });
 
+  it('rollout and legacy create are gated: no client parameters, 202 is pending', async () => {
+    post.mockResolvedValue({ status: 202, data: { approval_request_id: 'cmd-3' } });
+    expect((await secureGuardrailsApi.rollout('int-1', 'k-00000003')).kind).toBe('pending');
+    expect(post.mock.calls[0][0]).toBe('/api/v1/secure/integrations/int-1/guardrail-binding/rollout');
+    expect(post.mock.calls[0][1]).toEqual({});
+    expect((await secureGuardrailsApi.create({ name: 'g' }, 'k-00000004')).kind).toBe('pending');
+    expect(post.mock.calls[1][2]).toEqual({ headers: { 'Idempotency-Key': 'k-00000004' } });
+  });
+
   it('legacy delete goes through the gate: 202 is pending, 200 is done', async () => {
     del.mockResolvedValueOnce({ status: 202, data: { approval_request_id: 'cmd-2' } });
     expect((await secureGuardrailsApi.remove('t1', 'k-00000002')).kind).toBe('pending');
@@ -61,6 +70,7 @@ describe('outcome and state wording', () => {
     expect(OUTCOME_TEXT.anonymized).not.toMatch(/block/i);
     expect(OUTCOME_TEXT.error).not.toMatch(/allow/i);
     for (const t of Object.values(STATE_TEXT)) expect(t).not.toMatch(/\benforced\b/i);
+    expect(STATE_TEXT.rollout_failed).toMatch(/failed|different image/);
   });
 });
 

@@ -242,20 +242,6 @@ def test_effective_binding_compares_registry_runtime_config_and_rollout(desired,
     assert eff["enforcement"] != "enforced"  # declared is never reported as proven
 
 
-def test_effective_binding_route_reads_the_gateway_config(world, monkeypatch):
-    class Ssm:
-        def get_parameter(self, Name):  # noqa: N803
-            return {"Parameter": {"Type": "String", "Version": 4, "Value": yaml.safe_dump(_config())}}
-
-    b = make_binding(guardrail_bindings=[_gb()], desired_revision=4, observed_revision=4)
-    world.store.items[b.id] = {"id": b.id, "binding_json": b.model_dump_json()}
-    monkeypatch.setattr(sv, "_ssm", lambda region: Ssm())
-    r = world.http.get(f"/secure/integrations/{b.id}/guardrail-binding", headers=_auth("tok-viewer"))
-    assert r.status_code == 200 and r.json()["state"] == "live"
-    assert r.json()["data"]["state"] == "configured"
-    assert r.json()["data"]["template_parameters"]["attach_guardrail_version"] == "3"
-
-
 # ----------------------------------------------------------------------------- legacy delete
 
 
@@ -286,13 +272,6 @@ def test_unbound_delete_waits_for_approval_then_runs_once(world):
     assert GID not in world.bedrock.guardrails
 
 
-def test_publish_is_strictly_audited_before_bedrock(world):
-    world.audit.raise_on.add("requested")
-    r = world.http.post(f"/guardrails/{world.template.template_id}/publish", headers=op())
-    assert r.status_code == 503
-    assert not any(c[0] == "create_guardrail_version" for c in world.bedrock.calls)
-
-
 # ----------------------------------------------------------------------------- govern check
 
 
@@ -308,3 +287,341 @@ def test_govern_check_refuses_draft_and_reports_anonymized_not_block(world):
     out = svc.check(t.template_id, "mail a@b.co")
     assert out["outcome"] == "anonymized"
     assert world.audit.events[-1].action == "anonymized"
+
+
+# ============================================================================ legacy create / update / publish gate
+
+
+CREATE_BODY = {"name": "new-guard", "denied_topics": [{"name": "Insider", "definition": "mnpi", "examples": []}]}
+
+
+def create(w, key="create-key-001", body=None, tok="tok-operator"):
+    h = {**_auth(tok), "Idempotency-Key": key}
+    return w.http.post("/guardrails", json=body or CREATE_BODY, headers=h)
+
+
+def bedrock_writes(w):
+    return [c[0] for c in w.bedrock.writes()]
+
+
+def test_legacy_create_is_pending_with_zero_aws_or_table_writes_then_runs_once(world):
+    puts = world.table.puts
+    r = create(world)
+    assert r.status_code == 202, r.text
+    assert bedrock_writes(world) == [] and world.table.puts == puts
+    approve(r.json()["approval_request_id"])
+    r = create(world)
+    assert r.status_code == 200, r.text
+    assert bedrock_writes(world) == ["create_guardrail"]
+    tid = r.json()["result"]["template_id"]
+    assert world.svc.get_template(tid).created_by == "operator@example.com"  # the verified requester
+    again = create(world)  # replay: recorded result, never a second Bedrock create
+    assert again.json().get("replayed") is True and bedrock_writes(world) == ["create_guardrail"]
+
+
+def test_legacy_create_needs_an_idempotency_key(world):
+    r = world.http.post("/guardrails", json=CREATE_BODY, headers=_auth("tok-operator"))
+    assert r.status_code == 400 and bedrock_writes(world) == []
+
+
+@pytest.mark.parametrize("failure", ["deny", "unreadable", "requested_audit", "started_audit", "expired"])
+def test_legacy_create_failures_write_nothing(world, failure):
+    from datetime import datetime, timedelta, timezone
+
+    puts = world.table.puts
+    if failure == "deny":
+        world.gate.policies.policies[:] = [dict(p, mode="deny") if p["resource_kind"] == "guardrail" else p
+                                           for p in world.gate.policies.policies]
+        assert create(world).status_code == 403
+    elif failure == "unreadable":
+        world.gate.policies.read_ok = False
+        assert create(world).status_code == 503
+    elif failure == "requested_audit":
+        world.audit.raise_on.add("requested")
+        assert create(world).status_code == 503
+        (row,) = world.gate.table.rows.values()
+        assert row["status"] == "cancelled"  # withdrawn, not left pending
+    elif failure == "started_audit":
+        approve(create(world).json()["approval_request_id"])
+        world.audit.raise_on.add("started")
+        assert create(world).status_code == 503
+    else:
+        rid = create(world).json()["approval_request_id"]
+        world.gate.table.rows[rid]["expires_at"] = (datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat()
+        approve_failed = False
+        try:
+            approve(rid)
+        except commands.CommandError:
+            approve_failed = True
+        assert approve_failed
+        assert create(world).status_code in (403, 409, 410)
+    assert bedrock_writes(world) == [] and world.table.puts == puts
+
+
+def test_a_failed_bedrock_create_is_unknown_and_never_retried(world):
+    world.bedrock.fail["create_guardrail"] = client_error("InternalServerException", "CreateGuardrail")
+    approve(create(world).json()["approval_request_id"])
+    r = create(world)
+    assert r.status_code == 502 and r.json()["detail"]["code"] == "command_outcome_unknown"
+    del world.bedrock.fail["create_guardrail"]
+    assert create(world).status_code == 409  # unknown: reconcile, not run again
+    assert bedrock_writes(world) == ["create_guardrail"]
+
+
+def update(w, key="update-key-001", body=None):
+    return w.http.put(f"/guardrails/{w.full.template_id}", json=body or {"description": "edited in CK"},
+                      headers={**_auth("tok-operator"), "Idempotency-Key": key})
+
+
+@pytest.fixture
+def full(world):
+    from secure_guardrail_world import full_template
+
+    world.full = full_template(world)
+    return world
+
+
+def test_legacy_update_waits_for_approval_and_stays_lossless(full):
+    w = full
+    r = update(w)
+    assert r.status_code == 202 and bedrock_writes(w) == []
+    approve(r.json()["approval_request_id"])
+    r = update(w)
+    assert r.status_code == 200, r.text
+    (_, sent), = [c for c in w.bedrock.calls if c[0] == "update_guardrail"]
+    assert sent["description"] == "edited in CK"
+    assert sent["kmsKeyId"] == RICH["kmsKeyId"] and sent["crossRegionConfig"] == RICH["crossRegionConfig"]
+    assert sent["automatedReasoningPolicyConfig"] == RICH["automatedReasoningPolicyConfig"]
+
+
+def test_a_draft_changed_after_approval_needs_a_new_approval(full):
+    w = full
+    approve(update(w).json()["approval_request_id"])
+    w.bedrock.guardrails[GID]["DRAFT"]["description"] = "changed in the console"
+    r = update(w)
+    assert r.status_code == 409 and bedrock_writes(w) == []
+
+
+def test_legacy_publish_is_gated_and_publishes_once(world):
+    h = {**_auth("tok-operator"), "Idempotency-Key": "publish-key-01"}
+    r = world.http.post(f"/guardrails/{world.template.template_id}/publish", headers=h)
+    assert r.status_code == 202 and bedrock_writes(world) == []
+    approve(r.json()["approval_request_id"])
+    r = world.http.post(f"/guardrails/{world.template.template_id}/publish", headers=h)
+    assert r.status_code == 200 and bedrock_writes(world) == ["create_guardrail_version"]
+    assert r.json()["result"]["guardrail_version"] == "4"
+
+
+def test_viewer_cannot_create_update_or_publish(world):
+    h = {**_auth("tok-viewer"), "Idempotency-Key": "viewer-key-01"}
+    assert world.http.post("/guardrails", json=CREATE_BODY, headers=h).status_code == 403
+    assert world.http.post(f"/guardrails/{world.template.template_id}/publish", headers=h).status_code == 403
+    assert world.gate.table.rows == {} and bedrock_writes(world) == []
+
+
+# ============================================================================ rollout (apply the binding)
+
+from pathlib import Path  # noqa: E402
+from types import SimpleNamespace  # noqa: E402
+from unittest.mock import MagicMock  # noqa: E402
+
+from models.deployment import Deployment, DeploymentStatus, StatusHistoryEntry  # noqa: E402
+
+TEMPLATE_DIR = Path(__file__).resolve().parents[2] / "templates" / "llm-gateway"
+
+
+class DeploySvc:
+    def __init__(self, *records):
+        self.records = {d.deployment_id: d for d in records}
+        self.table = MagicMock()
+        self.table.put_item.side_effect = lambda Item: self.saved.append(Item)  # noqa: N803
+        self.saved = []
+
+    def get_deployment(self, deployment_id):
+        return self.records.get(deployment_id)
+
+    def _to_item(self, d):
+        return {"pk": d.deployment_id, "parameters": dict(d.parameters), "status": str(d.status)}
+
+
+@pytest.fixture
+def rollout(world, monkeypatch):
+    from api.routes import deployments
+
+    w = world
+    b = make_binding(guardrail_bindings=[_gb(numeric_version=3, revision=2)])
+    w.store.items[b.id] = {"id": b.id, "binding_json": b.model_dump_json()}
+    w.binding = b
+    w.dep = Deployment(deployment_id=b.gateway_id, deployment_name="gw", template_id="llm-gateway", iac_type="terraform",
+                       aws_region=b.region, status=DeploymentStatus.DEPLOYED, s3_bucket="bucket",
+                       parameters={"project_name": "gw", "litellm_version": "v1.106.6", "attach_guardrail_id": GID,
+                                   "attach_guardrail_version": "DRAFT", "master_key_secret_arn": b.master_secret_arn},
+                       status_history=[StatusHistoryEntry(status="deployed", timestamp="t")])
+    w.deploy_svc = DeploySvc(w.dep)
+    w.s3, w.sfn = MagicMock(), MagicMock()
+    w.s3.deliver_template.return_value = "bundles/gw.zip"
+    w.sfn.start_pipeline.return_value = "arn:aws:states:us-east-1:111111111111:execution:x:1"
+    template = SimpleNamespace(metadata=SimpleNamespace(id="llm-gateway", version="1", type="infrastructure", parameters=[],
+                                                        dependencies=None),
+                               path=str(TEMPLATE_DIR), get_deployment_pattern=lambda iac: SimpleNamespace(path="iac/terraform"))
+    monkeypatch.setattr(deployments, "get_deploy_svc", lambda: w.deploy_svc)
+    monkeypatch.setattr(deployments, "get_s3_svc", lambda: w.s3)
+    monkeypatch.setattr(deployments, "get_pipeline_svc", lambda: w.sfn)
+    monkeypatch.setattr(deployments, "get_catalog", lambda: SimpleNamespace(get_template=lambda _id: template))
+    monkeypatch.setattr(deployments.settings, "STATE_MACHINE_ARN", "arn:aws:states:us-east-1:111111111111:stateMachine:x")
+    return w
+
+
+def roll(w, key="rollout-key-01", body=None):
+    return w.http.post(f"/secure/integrations/{w.binding.id}/guardrail-binding/rollout", json=body or {},
+                       headers={**_auth("tok-operator"), "Idempotency-Key": key})
+
+
+def no_rollout_side_effects(w):
+    w.s3.deliver_template.assert_not_called()
+    w.sfn.start_pipeline.assert_not_called()
+    assert w.deploy_svc.saved == []
+
+
+def test_rollout_is_pending_with_zero_packaging_or_pipeline_calls(rollout):
+    r = roll(rollout)
+    assert r.status_code == 202, r.text
+    no_rollout_side_effects(rollout)
+
+
+def test_approved_rollout_redeploys_once_with_server_derived_parameters_only(rollout):
+    w = rollout
+    approve(roll(w).json()["approval_request_id"])
+    r = roll(w, body={"image": "evil:latest", "config_yaml": "guardrails: []", "service_arn": "arn:aws:ecs:x",
+                      "attach_guardrail_version": "DRAFT"})
+    assert r.status_code == 200, r.text
+    res = r.json()["result"]
+    assert res["code"] == "rollout_started" and res["enforcement"] == "pending_readback"
+    params = w.s3.deliver_template.call_args.kwargs["parameters"]
+    assert params["attach_guardrail_id"] == GID and params["attach_guardrail_version"] == "3"
+    assert params["guardrail_binding_revision"] == 2 and params["guardrail_mode"] == "enforce"
+    assert params["require_mandatory_guardrail"] is True
+    assert "image" not in params and "config_yaml" not in params and "service_arn" not in params
+    assert w.sfn.start_pipeline.call_count == 1
+    assert res["image_tag"] == sg.expected_image_tag(str(TEMPLATE_DIR), "v1.106.6")
+    assert w.store.put_calls == []  # the registry is not rewritten by a rollout
+
+
+def test_rollout_without_a_desired_binding_is_refused(rollout):
+    w = rollout
+    b = w.binding.updated(guardrail_bindings=[])
+    w.store.items[b.id] = {"id": b.id, "binding_json": b.model_dump_json()}
+    r = roll(w)
+    assert r.status_code == 409 and r.json()["detail"]["code"] == "nothing_to_roll_out"
+    assert w.gate.table.rows == {}
+    no_rollout_side_effects(w)
+
+
+@pytest.mark.parametrize("change", ["binding", "deployment", "template_mismatch", "version_deleted"])
+def test_rollout_target_changed_after_approval_writes_nothing(rollout, change):
+    w = rollout
+    approve(roll(w).json()["approval_request_id"])
+    if change == "binding":
+        b = w.binding.updated(guardrail_bindings=[_gb(numeric_version=2, revision=3)], binding_version=w.binding.binding_version + 1)
+        w.store.items[b.id] = {"id": b.id, "binding_json": b.model_dump_json()}
+    elif change == "deployment":
+        w.dep.status_history.append(StatusHistoryEntry(status="deployed", timestamp="t2"))
+    elif change == "template_mismatch":
+        w.dep.template_id = "agent-x"
+    else:
+        del w.bedrock.guardrails[GID]["3"]
+    r = roll(w)
+    assert r.status_code in (404, 409), r.text
+    no_rollout_side_effects(w)
+
+
+def test_a_failed_pipeline_start_is_unknown_and_never_retried(rollout):
+    w = rollout
+    w.sfn.start_pipeline.side_effect = RuntimeError("timeout")
+    approve(roll(w).json()["approval_request_id"])
+    r = roll(w)
+    assert r.status_code == 502 and r.json()["detail"]["code"] == "command_outcome_unknown"
+    assert roll(w).status_code == 409  # reconcile through the approval queue, never re-run
+    assert w.sfn.start_pipeline.call_count == 1
+
+
+def test_rollback_is_a_new_revision_and_keeps_the_mandatory_control(rollout):
+    w = rollout
+    b = w.binding.updated(guardrail_bindings=[_gb(numeric_version=2, revision=3)], binding_version=w.binding.binding_version + 1)
+    w.store.items[b.id] = {"id": b.id, "binding_json": b.model_dump_json()}
+    approve(roll(w).json()["approval_request_id"])
+    assert roll(w).status_code == 200
+    params = w.s3.deliver_template.call_args.kwargs["parameters"]
+    assert (params["attach_guardrail_version"], params["guardrail_binding_revision"]) == ("2", 3)
+    assert params["require_mandatory_guardrail"] is True
+
+
+def test_image_tag_matches_the_terraform_formula_over_the_runtime_files():
+    import hashlib
+
+    rt = TEMPLATE_DIR / "runtime"
+    inner = "".join(hashlib.sha256((rt / f).read_bytes()).hexdigest() for f in ("Dockerfile", "ck_secure_guardrails.py"))
+    assert sg.expected_image_tag(str(TEMPLATE_DIR), "v1.106.6") == f"v1.106.6-ck-{hashlib.sha256(inner.encode()).hexdigest()[:12]}"
+    ecr = (TEMPLATE_DIR / "iac/terraform/modules/litellm/ecr.tf").read_text()
+    assert 'filesha256("${local.runtime_dir}/Dockerfile")' in ecr and 'filesha256("${local.runtime_dir}/ck_secure_guardrails.py")' in ecr
+    assert 'image_tag = "${var.litellm_version}-ck-${local.runtime_sha}"' in ecr
+
+
+# ----------------------------------------------------------------------------- readback
+
+
+class Ecs:
+    def __init__(self, image_tag, state="COMPLETED", running=2, fail=False, created=NOW):
+        self.image_tag, self.state, self.running, self.fail, self.created = image_tag, state, running, fail, created
+
+    def describe_services(self, **kw):
+        if self.fail:
+            raise client_error("AccessDeniedException", "DescribeServices")
+        return {"services": [{"deployments": [{"status": "PRIMARY", "taskDefinition": "td:1", "rolloutState": self.state,
+                                               "runningCount": self.running, "desiredCount": 2, "createdAt": self.created}]}]}
+
+    def describe_task_definition(self, **kw):
+        return {"taskDefinition": {"containerDefinitions": [{"name": "litellm", "image": f"repo:{self.image_tag}"}]}}
+
+
+def readback(w, monkeypatch, ecs, config=None):
+    from datetime import timedelta
+
+    class Ssm:
+        def get_parameter(self, Name):  # noqa: N803
+            return {"Parameter": {"Type": "String", "Version": 4, "LastModifiedDate": NOW - timedelta(minutes=5),
+                                  "Value": yaml.safe_dump(config or _config(version="3", revision=2))}}
+
+    b = w.binding.updated(desired_revision=4, observed_revision=4)
+    w.store.items[b.id] = {"id": b.id, "binding_json": b.model_dump_json()}
+    monkeypatch.setattr(sv, "_ssm", lambda region: Ssm())
+    monkeypatch.setattr(sv, "_ecs", lambda region: ecs)
+    r = w.http.get(f"/secure/integrations/{b.id}/guardrail-binding", headers=_auth("tok-viewer"))
+    assert r.status_code == 200 and r.json()["state"] == "live", r.text
+    return r.json()["data"]
+
+
+def test_readback_is_configured_only_when_config_image_and_rollout_all_match(rollout, monkeypatch):
+    tag = sg.expected_image_tag(str(TEMPLATE_DIR), "v1.106.6")
+    d = readback(rollout, monkeypatch, Ecs(tag))
+    assert d["state"] == "configured" and d["enforcement"] == "unverified"
+    assert d["runtime_image"]["image"] == "matches"
+
+
+@pytest.mark.parametrize("ecs,state", [
+    (lambda tag: Ecs(tag, state="IN_PROGRESS"), "rollout_pending"),
+    (lambda tag: Ecs(tag, running=1), "rollout_pending"),
+    (lambda tag: Ecs(tag, state="FAILED"), "rollout_failed"),
+    (lambda tag: Ecs("v1.106.6"), "rollout_failed"),  # the stock image: no mandatory guardrail module
+    (lambda tag: Ecs(tag, fail=True), "rollout_pending"),  # unreadable is never a match
+], ids=["in-progress", "not-all-running", "failed", "stock-image", "ecs-unreadable"])
+def test_readback_stays_pending_or_failed_until_confirmed(rollout, monkeypatch, ecs, state):
+    tag = sg.expected_image_tag(str(TEMPLATE_DIR), "v1.106.6")
+    d = readback(rollout, monkeypatch, ecs(tag))
+    assert d["state"] == state and d["enforcement"] == "unverified"
+
+
+def test_readback_before_the_config_changed_is_pending(rollout, monkeypatch):
+    tag = sg.expected_image_tag(str(TEMPLATE_DIR), "v1.106.6")
+    d = readback(rollout, monkeypatch, Ecs(tag), config=_config(version="2", revision=1))
+    assert d["state"] == "pending" and d["template_parameters"]["attach_guardrail_version"] == "3"

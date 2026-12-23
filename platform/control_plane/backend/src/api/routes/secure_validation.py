@@ -2,7 +2,8 @@
 
     POST /secure/guardrails/evaluate                              OPERATOR, strict audit, paid test traffic
     GET  /secure/integrations/{id}/guardrail-binding              VIEWER, SourceResult of the effective binding
-    POST /secure/integrations/{id}/guardrail-binding              OPERATOR, approval gate `guardrail:deploy`
+    POST /secure/integrations/{id}/guardrail-binding              OPERATOR, approval gate `guardrail:deploy` (record)
+    POST /secure/integrations/{id}/guardrail-binding/rollout      OPERATOR, approval gate `guardrail:deploy` (apply)
 
 `evaluate` is a standalone ApplyGuardrail call (the Playground). Its answer says
 `gateway_enforcement_proof: false`: it shows what one guardrail version does to one text, not
@@ -11,9 +12,14 @@ that gateway inference is protected.
 The binding POST never writes on the request path. It verifies the version is published and
 READY, persists an approval intent (desired state, server-derived revision) and a strict
 `requested` audit event, and returns 202. After approval the requester resubmits with the same
-Idempotency-Key; the executor writes only the registry. The gateway enforces after a redeploy
-with the template parameters returned by the GET; until the config read back matches, the
-state is `pending`.
+Idempotency-Key; the executor writes only the registry.
+
+The rollout POST applies that desired binding to the running gateway through the existing
+deployment pipeline (repackage + Step Functions, `deployments.redeploy_now`) with server-derived
+template parameters only; its body is empty, so no YAML, ARN, image or parameter comes from the
+client. Starting the pipeline is not enforcement: the GET stays `pending` / `rollout_pending`
+until the gateway's own config, the running task image tag and the ECS rollout all match, and
+`enforcement` stays `unverified` until a canary.
 
 H (durable validation jobs) will add job routes here; this module holds no queue or worker.
 """
@@ -60,6 +66,10 @@ def _runtime_client(region: str):
 
 def _ssm(region: str):
     return aws_clients.client("ssm", region)
+
+
+def _ecs(region: str):
+    return aws_clients.client("ecs", region)
 
 
 def _http(e: sg.GuardrailError) -> HTTPException:
@@ -130,7 +140,24 @@ def get_guardrail_binding(integration_id: str, _=Depends(require_role(Role.VIEWE
         config, version = gw.read_config(binding, _ssm)
     except VendorFailure as exc:
         return unavailable(meta, exc.code)
-    return live(sg.effective_binding(binding, config, version), meta.model_copy(update={"last_success_at": _now()}))
+    eff = sg.effective_binding(binding, config, version)
+    tag, obs, reason = None, None, None
+    if eff["desired"]:
+        try:
+            _b, _d, _dep, _t, tag = sg._rollout_target(integration_id)
+        except sg.GuardrailError as e:
+            reason = e.code  # the expected image cannot be derived: never reported as a match
+        modified = _config_modified(binding)
+        obs = sg.runtime_observation(_ecs(binding.region), binding, tag, modified)
+    data = {**sg.with_observation(eff, obs, tag), "rollout_target_issue": reason}
+    return live(data, meta.model_copy(update={"last_success_at": _now()}))
+
+
+def _config_modified(binding):
+    try:
+        return _ssm(binding.region).get_parameter(Name=binding.config_parameter_arn)["Parameter"].get("LastModifiedDate")
+    except Exception:  # noqa: BLE001 - unknown: the observation then cannot confirm "after"
+        return None
 
 
 # --------------------------------------------------------------------------- bind
@@ -180,3 +207,40 @@ def bind_guardrail(
                                                          "message": "The request could not be audited. Nothing was done."}) from None
     return gr_route._run_intent(intent, extra={"binding_revision": payload["binding"]["revision"],
                                                "rollout": "registry only; redeploy the gateway to enforce"})
+
+
+@router.post("/integrations/{integration_id}/guardrail-binding/rollout")
+def rollout_guardrail_binding(
+    integration_id: str, request: Request,
+    idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
+    role=Depends(require_role(Role.OPERATOR)),
+) -> JSONResponse:
+    """Apply the integration's desired binding to its gateway (approval-gated redeploy).
+
+    No body is read. Everything the rollout writes is derived on the server from the registry
+    binding, the gateway's own deployment record and the template."""
+    actor = gr_route._actor(request, role)
+    key = gr_route._idem(idempotency_key)
+    svc = gr_route.get_service()
+    try:
+        intent, payload = sg.plan_guardrail_rollout(actor, integration_id, idempotency_key=key, bedrock=svc.bedrock_client)
+    except sg.GuardrailError as e:
+        raise _http(e)
+    except commands.CommandError as e:
+        raise gr_route._gate_http(e)
+    if intent.created:
+        try:
+            audit.record(audit.REQUESTED, actor=actor.principal, intent_id=intent.intent_id, action=sg.ACT_DEPLOY,
+                         target=integration_id, details={"op": "rollout", "revision": intent.revision, "status": intent.status,
+                                                         "deployment_id": payload["deployment_id"],
+                                                         "binding_revision": payload["binding"]["revision"],
+                                                         "image_tag": payload["image_tag"]})
+        except audit.AuditUnavailable as exc:
+            try:
+                commands.cancel_command(actor, intent.intent_id, comment="audit unavailable")
+            except commands.CommandError:
+                logger.error("could not withdraw intent %s after an audit failure", intent.intent_id)
+            raise HTTPException(status_code=503, detail={"code": "audit_unavailable", "reason": exc.code,
+                                                         "message": "The request could not be audited. Nothing was done."}) from None
+    return gr_route._run_intent(intent, extra={"binding_revision": payload["binding"]["revision"],
+                                               "enforcement": "pending_readback"})

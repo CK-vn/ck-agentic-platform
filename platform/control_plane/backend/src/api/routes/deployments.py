@@ -1344,6 +1344,16 @@ def _execute_redeploy(lease: "commands.ExecutionLease") -> Dict[str, Any]:
         deployment, template = _redeploy_preflight(deployment_id)
     except HTTPException as e:
         raise commands.DefinitiveFailure(str(e.detail), status_code=e.status_code)
+    return redeploy_now(deployment, template)
+
+
+def redeploy_now(deployment, template) -> Dict[str, Any]:
+    """Repackage `deployment` (with its CURRENT `parameters`) and start the pipeline.
+
+    Shared by the approved redeploy and the approved guardrail rollout
+    (secure.guardrails, `guardrail:deploy` op=rollout), so both go through one packaging and
+    pipeline path. Callers run their own approval and preflight first."""
+    deployment_id = deployment.deployment_id
     svc = get_deploy_svc()
 
     # Re-package template to S3

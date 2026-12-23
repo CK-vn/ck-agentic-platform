@@ -297,19 +297,23 @@ def get_store_status(_=Depends(require_role(Role.VIEWER))):
 
 # --- CRUD ---
 
-@router.post("", response_model=GuardrailTemplate, status_code=201)
+@router.post("", status_code=201)
 def create_guardrail(
     req: GuardrailTemplateCreate,
     request: Request,
-    x_user_email: Optional[str] = Header(default=None, alias="x-user-email"),
-    _=Depends(require_role(Role.OPERATOR)),
+    idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
+    role=Depends(require_role(Role.OPERATOR)),
 ):
-    """Create a new guardrail template and provision it in Bedrock
+    """Create a guardrail template and its Bedrock resource, behind the approval gate.
 
-    `created_by` comes from the VERIFIED token's `email` claim, falling back to the
-    `x-user-email` header (which only carries an identity under the dev-auth bypass),
-    then `"unknown"` - `require_role` returns only a Role, never a principal.
+    `guardrail:register` (op legacy_create), the same action an import create uses, so a
+    configured register policy applies here too. Nothing is created before approval: the
+    first answer is 202, and after approval the requester resubmits the same body with the same
+    Idempotency-Key. `created_by` is the verified requester. A Bedrock failure is recorded
+    `unknown` (the service cannot tell a rejected call from a timed-out one), never re-run.
     """
+    from secure import guardrails as sg
+
     # Bedrock requires at least one policy — fail fast with a clear message
     # instead of a 502 from the CreateGuardrail call (and avoid orphan records).
     has_word_filter = bool(
@@ -335,21 +339,10 @@ def create_guardrail(
                        f"(a short description of what to block).",
             )
 
-    svc = get_service()
-    actor = _actor(request, _)
-    op_id = _legacy_op_id("create", req.name)
-    _audit_503(audit.REQUESTED, actor, op_id, gate.ACT_REGISTER, f"new:{req.name}", is_test=False, details={"op": "legacy_create"})
-    # Not the literal "user": created_by="user" reads like a real principal, so a
-    # guardrail template with no captured author looked fully attributed.
-    template = svc.create_template(req, created_by=audit_actor(request, x_user_email))
-    _audit_done(audit.FAILED if template.status == GuardrailStatus.FAILED else audit.SUCCEEDED, actor, op_id,
-                gate.ACT_REGISTER, template.template_id, is_test=False, details={"op": "legacy_create", "status": str(template.status.value)})
-    if template.status == GuardrailStatus.FAILED:
-        raise HTTPException(
-            status_code=502,
-            detail=f"Guardrail creation failed: {template.status_history[-1].message if template.status_history else 'Unknown error'}"
-        )
-    return _mask_egress(template)
+    key = _idem(idempotency_key)
+    payload = {"op": sg.LEGACY_CREATE, "request": req.model_dump(mode="json")}
+    return _submit(request, role, gate.ACT_REGISTER, f"new:{req.name}", sg.legacy_revision(payload), key, payload,
+                   label=f"create guardrail {req.name}", justification="create a guardrail and its Bedrock resource")
 
 
 def _mask_egress(template: GuardrailTemplate) -> GuardrailTemplate:
@@ -416,37 +409,30 @@ def get_guardrail(template_id: str, _=Depends(require_role(Role.VIEWER))):
     return _mask_egress(template)
 
 
-@router.put("/{template_id}", response_model=GuardrailTemplate)
-def update_guardrail(template_id: str, req: GuardrailTemplateUpdate, request: Request, role=Depends(require_role(Role.OPERATOR))):
-    """Update a guardrail template configuration.
+@router.put("/{template_id}")
+def update_guardrail(
+    template_id: str, req: GuardrailTemplateUpdate, request: Request,
+    idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
+    role=Depends(require_role(Role.OPERATOR)),
+):
+    """Update a guardrail's DRAFT, behind the approval gate (`guardrail:update`, op legacy_update).
 
-    A FAILED Bedrock update is a 502, matching `create_guardrail`. It used to be a 200
-    carrying `status: "failed"` in the body, which mattered more than it sounds: until
-    `_update_bedrock_guardrail` was fixed, EVERY call down this path raised
-    ParamValidationError, and this route reported each one as success. A caller had to
-    read `status_history[-1].message` to discover the update had not happened.
+    The revision binds the stored row, the live Bedrock DRAFT and the update body, so a DRAFT
+    changed after approval needs a new approval. The update itself is the lossless
+    `GuardrailService.update_template` (settings this control plane does not model are kept).
+    A FAILED Bedrock update is recorded `unknown` and reconciled, never re-run.
     """
-    svc = get_service()
-    actor = _actor(request, role)
-    op_id = _legacy_op_id("update", template_id)
-    # Updates change the DRAFT only. A published numeric version, which is all a gateway can
-    # bind (secure.guardrails), is immutable in Bedrock, so no bound request changes here.
-    _audit_503(audit.REQUESTED, actor, op_id, gate.ACT_UPDATE, template_id, is_test=False, details={"op": "legacy_update_draft"})
-    template = svc.update_template(template_id, req)
-    if template:
-        _audit_done(audit.FAILED if template.status == GuardrailStatus.FAILED else audit.SUCCEEDED, actor, op_id,
-                    gate.ACT_UPDATE, template_id, is_test=False, details={"op": "legacy_update_draft", "status": str(template.status.value)})
-    if not template:
-        raise HTTPException(status_code=404, detail="Guardrail template not found")
-    if template.status == GuardrailStatus.FAILED:
-        raise HTTPException(
-            status_code=502,
-            detail=(
-                "Guardrail update failed: "
-                f"{template.status_history[-1].message if template.status_history else 'Unknown error'}"
-            ),
-        )
-    return _mask_egress(template)
+    from secure import guardrails as sg
+
+    _tracked_any(get_service(), template_id)
+    key = _idem(idempotency_key)
+    payload = {"op": sg.LEGACY_UPDATE, "template_id": template_id, "update": req.model_dump(mode="json", exclude_none=True)}
+    try:
+        revision = sg.legacy_revision(payload)
+    except ToolError as e:
+        raise _tool_http(e)
+    return _submit(request, role, gate.ACT_UPDATE, template_id, revision, key, payload,
+                   label=f"update guardrail {template_id}", justification="update the guardrail DRAFT")
 
 
 @router.delete("/{template_id}")
@@ -488,28 +474,37 @@ def delete_guardrail(
                    label=f"delete guardrail {template.name}", justification="delete guardrail and all its versions")
 
 
-@router.post("/{template_id}/publish", response_model=GuardrailTemplate)
-def publish_guardrail(template_id: str, request: Request, role=Depends(require_role(Role.OPERATOR))):
-    """Publish a new numeric version in Bedrock. Strictly audited before the call. Publishing
-    adds a version and changes no bound one, so it does not need approval; binding the new
-    version to a gateway does (`guardrail:deploy`)."""
-    svc = get_service()
-    actor = _actor(request, role)
-    op_id = _legacy_op_id("publish", template_id)
-    _audit_503(audit.REQUESTED, actor, op_id, gate.ACT_UPDATE, template_id, is_test=False, details={"op": "legacy_publish"})
-    template = svc.publish_version(template_id)
+@router.post("/{template_id}/publish")
+def publish_guardrail(
+    template_id: str, request: Request,
+    idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
+    role=Depends(require_role(Role.OPERATOR)),
+):
+    """Publish a new numeric version, behind the approval gate (`guardrail:update`, op
+    legacy_publish). The revision binds the live DRAFT being published. Binding the new version
+    to a gateway is a separate `guardrail:deploy` command."""
+    from secure import guardrails as sg
+
+    template = _tracked(get_service(), template_id)
+    key = _idem(idempotency_key)
+    payload = {"op": sg.LEGACY_PUBLISH, "template_id": template_id}
+    try:
+        revision = sg.legacy_revision(payload)
+    except ToolError as e:
+        raise _tool_http(e)
+    return _submit(request, role, gate.ACT_UPDATE, template_id, revision, key, payload,
+                   label=f"publish guardrail {template.name}", justification="publish a new guardrail version")
+
+
+def _tracked_any(svc: GuardrailService, template_id: str):
+    """The template row, with or without a Bedrock resource; 503 when the store is unreadable."""
+    template = svc.get_template(template_id)
     if not template:
-        _audit_done(audit.FAILED, actor, op_id, gate.ACT_UPDATE, template_id, is_test=False, details={"op": "legacy_publish", "code": "not_found"})
-        raise HTTPException(status_code=404, detail="Guardrail template not found or has no Bedrock resource")
-    _audit_done(audit.FAILED if template.status == GuardrailStatus.FAILED else audit.SUCCEEDED, actor, op_id, gate.ACT_UPDATE,
-                template_id, is_test=False, details={"op": "legacy_publish", "version": template.guardrail_version or ""})
-    return _mask_egress(template)
-
-
-def _legacy_op_id(op: str, ref: str) -> str:
-    import uuid
-
-    return f"gr-{op}-{uuid.uuid4().hex[:16]}"
+        unreadable = _store_unreadable_detail(svc)
+        if unreadable:
+            raise HTTPException(status_code=503, detail=unreadable)
+        raise HTTPException(status_code=404, detail="Guardrail template not found")
+    return template
 
 
 # --- Observability ---
@@ -554,9 +549,10 @@ def get_guardrail_metrics(template_id: str, hours: int = Query(default=24, ge=1,
 #   POST {id}/sync-from-aws                 OPERATOR, strict audit (writes only this control plane's row)
 #   POST temp-drafts/reconcile              OPERATOR, strict audit (deletes only ledgered ck-tmp-* guardrails)
 #
-# CRUD routes (Secure T07): DELETE /{id} is approval-gated `guardrail:delete` and refused while
-# any gateway binds the guardrail; POST "", PUT /{id} (DRAFT only) and /{id}/publish keep their
-# OPERATOR floor with a strict audit before the Bedrock call. PUT still preserves settings
+# CRUD routes (Secure T07) use the same gate as their import equivalents: POST "" is
+# `guardrail:register`, PUT /{id} (DRAFT) and /{id}/publish are `guardrail:update`, DELETE /{id}
+# is `guardrail:delete` and refused while any gateway binds the guardrail. Each needs an
+# Idempotency-Key: 202 pending, resubmit after approval. PUT still preserves settings
 # (see `GuardrailService._update_bedrock_guardrail`).
 
 

@@ -140,7 +140,14 @@ def revision_draft_test(kind: str, draft_digest: str, cases_digest: str, labels:
                                  "cases_digest": cases_digest, "labels": labels})
 
 
+_LEGACY_OPS = ("legacy_create", "legacy_update", "legacy_publish")  # secure.guardrails (T07 legacy CRUD gate)
+
+
 def _revision_register(payload: Dict[str, Any]) -> str:
+    if payload.get("op") in _LEGACY_OPS:
+        from . import guardrails
+
+        return guardrails.legacy_revision(payload)
     if payload.get("op") == "import_create":
         return revision_import_create(payload["config_digest"])
     if payload.get("op") == "ar_create":
@@ -149,6 +156,10 @@ def _revision_register(payload: Dict[str, Any]) -> str:
 
 
 def _revision_update(payload: Dict[str, Any]) -> str:
+    if payload.get("op") in _LEGACY_OPS:
+        from . import guardrails
+
+        return guardrails.legacy_revision(payload)
     if payload.get("op") == "import_replace":
         return revision_import_replace(payload["guardrail_id"], _live_draft_digest(payload), payload["config_digest"])
     if payload.get("op") == "ar_build":
@@ -176,6 +187,10 @@ def _check_config_digest(payload: Dict[str, Any]) -> None:
 
 
 def _execute_register(lease: "commands.ExecutionLease") -> Dict[str, Any]:
+    if lease.payload.get("op") in _LEGACY_OPS:
+        from . import guardrails
+
+        return guardrails._execute_legacy(lease)
     p, tools = lease.payload, tools_provider()
     if p.get("op") == "import_create":
         _check_config_digest(p)
@@ -185,6 +200,10 @@ def _execute_register(lease: "commands.ExecutionLease") -> Dict[str, Any]:
 
 
 def _execute_update(lease: "commands.ExecutionLease") -> Dict[str, Any]:
+    if lease.payload.get("op") in _LEGACY_OPS:
+        from . import guardrails
+
+        return guardrails._execute_legacy(lease)
     p, tools = lease.payload, tools_provider()
     if p.get("op") == "import_replace":
         _check_config_digest(p)

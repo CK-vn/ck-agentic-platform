@@ -49,7 +49,7 @@ export interface DesiredBinding {
   revision: number;
 }
 
-export type EffectiveState = 'unbound' | 'unmanaged' | 'invalid' | 'pending' | 'rollout_pending' | 'configured';
+export type EffectiveState = 'unbound' | 'unmanaged' | 'invalid' | 'pending' | 'rollout_pending' | 'rollout_failed' | 'configured';
 
 export interface EffectiveBinding {
   state: EffectiveState;
@@ -64,6 +64,10 @@ export interface EffectiveBinding {
   supported_paths: string[];
   streaming: 'buffered_full_scan' | 'not_applicable';
   template_parameters: Record<string, unknown> | null;
+  /** What ECS actually runs. `unknown` when it could not be read: never a match. */
+  runtime_image?: { image: 'matches' | 'mismatch' | 'unknown'; rollout: 'completed' | 'in_progress' | 'failed' | 'unknown'; image_tag: string | null } | null;
+  expected_image_tag?: string | null;
+  rollout_target_issue?: string | null;
 }
 
 export interface BindRequest {
@@ -97,6 +101,20 @@ export const secureGuardrailsApi = {
     return gated(r.status, r.data);
   },
 
+  /** Apply the desired binding: an approval-gated redeploy of the gateway. No body: the server
+   *  derives every parameter. Done means the pipeline STARTED, not that enforcement is proven. */
+  rollout: async (integrationId: string, key: string): Promise<GatedOutcome> => {
+    const r = await client.post(`/api/v1/secure/integrations/${encodeURIComponent(integrationId)}/guardrail-binding/rollout`, {},
+      { headers: { 'Idempotency-Key': key } });
+    return gated(r.status, r.data);
+  },
+
+  /** Legacy create, now `guardrail:register`: 202 pending, resubmit with the same key after approval. */
+  create: async (body: Record<string, unknown>, key: string): Promise<GatedOutcome> => {
+    const r = await client.post('/api/v1/guardrails', body, { headers: { 'Idempotency-Key': key } });
+    return gated(r.status, r.data);
+  },
+
   /** Legacy delete, now `guardrail:delete`: refused (409) while a gateway binds the guardrail. */
   remove: async (templateId: string, key: string): Promise<GatedOutcome> => {
     const r = await client.delete(`/api/v1/guardrails/${encodeURIComponent(templateId)}`, { headers: { 'Idempotency-Key': key } });
@@ -116,7 +134,8 @@ export const STATE_TEXT: Record<EffectiveState, string> = {
   unbound: 'No guardrail is bound to this gateway.',
   unmanaged: 'The gateway config declares a guardrail the registry did not ask for.',
   invalid: 'The gateway config is invalid for a mandatory guardrail; its startup check refuses to serve.',
-  pending: 'The registry binding is not yet in the gateway config. Redeploy the gateway with the parameters below.',
-  rollout_pending: 'The gateway config matches; the ECS rollout of that config is not confirmed yet.',
-  configured: 'The gateway config and its rollout match the registry binding.',
+  pending: 'The registry binding is not yet in the gateway config. Request a rollout to apply it.',
+  rollout_pending: 'The gateway config matches; the running image or ECS rollout is not confirmed yet.',
+  rollout_failed: 'The rollout failed or the gateway runs a different image; the previous task keeps serving.',
+  configured: 'The gateway config, running image and rollout match the registry binding.',
 };

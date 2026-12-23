@@ -377,9 +377,6 @@ def _execute_deploy(lease: "commands.ExecutionLease") -> Dict[str, Any]:
                               work=work)
 
 
-commands.register_executor(ACT_DEPLOY, _execute_deploy, _revision_deploy)
-
-
 # --------------------------------------------------------------------------- legacy delete gate
 
 
@@ -442,3 +439,238 @@ def _execute_delete(lease: "commands.ExecutionLease") -> Dict[str, Any]:
 
 
 commands.register_executor(ACT_DELETE, _execute_delete, _revision_delete)
+
+
+# --------------------------------------------------------------------------- legacy create / update / publish
+#
+# The original CRUD routes go through the same gate as their T08 import equivalents:
+# `guardrail:register` (create) and `guardrail:update` (DRAFT update, publish a version). A
+# configured policy for register/update therefore applies however the guardrail is changed.
+# The definitions are not secrets, so the approved request body is the payload (like
+# import_create's config); the revision binds its digest and the live state it acts on.
+
+LEGACY_CREATE, LEGACY_UPDATE, LEGACY_PUBLISH = "legacy_create", "legacy_update", "legacy_publish"
+ACT_REGISTER, ACT_UPDATE = "guardrail:register", "guardrail:update"
+
+
+def _digest(obj: Any) -> str:
+    from . import guardrail_gate
+
+    return guardrail_gate.digest(obj)
+
+
+def _live_state(template_id: str) -> Dict[str, Any]:
+    """What an update or publish acts on: the stored row and, when one exists, the live DRAFT."""
+    from . import guardrail_gate
+
+    t = service_provider().get_template(template_id)
+    if t is None:
+        raise commands.NotFound("guardrail template not found")
+    row = t.model_dump(mode="json", exclude={"status_history", "updated_at"})
+    draft = guardrail_gate.tools_provider().live_draft_digest(t.guardrail_id) if t.guardrail_id else None
+    return {"row": _digest(row), "draft": draft, "version": t.guardrail_version, "status": str(getattr(t.status, "value", t.status))}
+
+
+def legacy_revision(payload: Dict[str, Any]) -> str:
+    op = payload["op"]
+    if op == LEGACY_CREATE:
+        return commands.revision_of({"op": op, "request": _digest(payload["request"])})
+    state = _live_state(payload["template_id"])
+    body = _digest(payload.get("update")) if op == LEGACY_UPDATE else None
+    return commands.revision_of({"op": op, "template_id": payload["template_id"], "state": state, "update": body})
+
+
+def _ambiguous_failed(t: Any, op: str) -> None:
+    """GuardrailService swallows the Bedrock exception into status FAILED. It cannot tell a
+    rejected call from a timed-out one, so the outcome is unknown (reconcile), never re-run."""
+    from . import guardrail_gate
+
+    if t is not None and str(getattr(t.status, "value", t.status)) == "failed":
+        msg = (t.status_history[-1].message if t.status_history else "") or ""
+        raise guardrail_gate.GuardrailCommandUnknown(f"{op}_outcome_unknown", {"status": "failed", "reason": msg[:120]})
+
+
+def _execute_legacy(lease: "commands.ExecutionLease") -> Dict[str, Any]:
+    from models.guardrail import GuardrailTemplateCreate, GuardrailTemplateUpdate
+
+    from . import guardrail_gate
+
+    p, svc = lease.payload, service_provider()
+
+    def work() -> Dict[str, Any]:
+        if p["op"] == LEGACY_CREATE:
+            t = svc.create_template(GuardrailTemplateCreate(**p["request"]), created_by=lease.requested_by)
+        elif p["op"] == LEGACY_UPDATE:
+            t = svc.update_template(p["template_id"], GuardrailTemplateUpdate(**p["update"]))
+        else:
+            t = svc.publish_version(p["template_id"])
+        if t is None:
+            raise commands.DefinitiveFailure("not_found", {"code": "not_found", "written": ""}, 404)
+        _ambiguous_failed(t, p["op"])
+        return {"code": "applied", "op": p["op"], "template_id": t.template_id, "guardrail_id": t.guardrail_id or "",
+                "guardrail_version": t.guardrail_version or "", "status": str(getattr(t.status, "value", t.status))}
+
+    return guardrail_gate.run(lease, is_test=False, details={"op": p["op"], "template_id": p.get("template_id", "")}, work=work)
+
+
+# --------------------------------------------------------------------------- rollout (apply a binding)
+#
+# `guardrail:deploy` op=rollout applies the registry's desired binding to the running gateway
+# through the EXISTING deployment pipeline: the gateway's own deployment record (id =
+# binding.gateway_id, template llm-gateway, same region) gets exactly the server-derived
+# template parameters (`template_parameters`) and is repackaged and redeployed by
+# `deployments.redeploy_now`, the same path an approved redeploy uses. The client supplies no
+# YAML, ARN, image or parameter: the request body is empty. The rendered config, the
+# overlay image tag (from the template's runtime files) and the startup/readiness checks come
+# from the template. A pipeline start is NOT enforcement: readback (`effective_binding` with
+# `runtime_observation`) stays pending/unverified until the config, image and ECS rollout match.
+
+ROLLOUT = "rollout"
+GATEWAY_TEMPLATE = "llm-gateway"
+
+
+def expected_image_tag(template_path: str, litellm_version: str) -> str:
+    """The overlay tag Terraform computes in modules/litellm/ecr.tf (`local.image_tag`)."""
+    import hashlib
+    from pathlib import Path
+
+    runtime = Path(template_path) / "runtime"
+    files = "".join(hashlib.sha256((runtime / f).read_bytes()).hexdigest() for f in ("Dockerfile", "ck_secure_guardrails.py"))
+    return f"{litellm_version}-ck-{hashlib.sha256(files.encode()).hexdigest()[:12]}"
+
+
+def _deployments():
+    from api.routes import deployments
+
+    return deployments
+
+
+#: Replaceable in tests.
+deployments_provider: Callable[[], Any] = _deployments
+
+
+def _rollout_target(integration_id: str, expected_version: Optional[int] = None):
+    """(binding, desired, deployment, template, expected_tag). Raises GuardrailError; reads only."""
+    from fastapi import HTTPException
+
+    from .registry import RegistryError
+
+    try:
+        binding = registry_provider().get_binding(integration_id)
+    except RegistryError as exc:
+        raise GuardrailError(404 if exc.code == "binding_not_found" else 503, exc.code, "the integration binding cannot be read") from None
+    if expected_version is not None and binding.binding_version != expected_version:
+        raise GuardrailError(409, "requires_new_approval", "the registry binding changed since this rollout was approved")
+    desired = _binding_for_scope(binding)
+    if desired is None:
+        raise GuardrailError(409, "nothing_to_roll_out", "this integration has no desired guardrail binding; bind a version first")
+    d = deployments_provider()
+    try:
+        deployment, template = d._redeploy_preflight(binding.gateway_id)
+    except HTTPException as e:
+        detail = e.detail if isinstance(e.detail, str) else (e.detail or {}).get("code", "preflight_failed")
+        raise GuardrailError(e.status_code, "deployment_not_redeployable", str(detail)) from None
+    if deployment.template_id != GATEWAY_TEMPLATE or (deployment.aws_region and deployment.aws_region != binding.region):
+        raise GuardrailError(409, "deployment_mismatch", "the integration's deployment record is not an llm-gateway in its region")
+    version = str((deployment.parameters or {}).get("litellm_version") or "v1.106.6")
+    try:
+        tag = expected_image_tag(template.path, version)
+    except OSError:
+        raise GuardrailError(503, "runtime_overlay_missing", "the template's runtime overlay files cannot be read") from None
+    return binding, desired, deployment, template, tag
+
+
+def _binding_for_scope(binding: IntegrationBinding) -> Optional[GuardrailBinding]:
+    return next((g for g in binding.guardrail_bindings if g.scope == "global"), None)
+
+
+def rollout_revision(integration_id: str, expected_version: Optional[int] = None) -> str:
+    binding, desired, deployment, _t, tag = _rollout_target(integration_id, expected_version)
+    dep_rev = deployments_provider()._deployment_revision({"op": "redeploy", "deployment_id": deployment.deployment_id})
+    return commands.revision_of({"op": ROLLOUT, "integration_id": binding.id, "binding_version": binding.binding_version,
+                                 "binding": desired.model_dump(), "deployment_revision": dep_rev, "image_tag": tag})
+
+
+def plan_guardrail_rollout(actor: Any, integration_id: str, *, idempotency_key: str, bedrock: Any
+                           ) -> Tuple["commands.CommandIntent", Dict[str, Any]]:
+    binding, desired, deployment, _t, tag = _rollout_target(integration_id)
+    published_ready(bedrock, desired.guardrail_id, desired.numeric_version)
+    payload = {"op": ROLLOUT, "integration_id": binding.id, "expected_version": binding.binding_version,
+               "deployment_id": deployment.deployment_id, "binding": desired.model_dump(), "image_tag": tag}
+    intent = commands.prepare_command(
+        actor, ACT_DEPLOY, integration_id, rollout_revision(integration_id), idempotency_key, payload=payload,
+        label=f"roll out {desired.guardrail_id} v{desired.numeric_version} r{desired.revision} to {binding.gateway_id}",
+        justification="redeploy the gateway with its mandatory guardrail binding")
+    return intent, payload
+
+
+def _execute_rollout(lease: "commands.ExecutionLease") -> Dict[str, Any]:
+    from . import guardrail_gate
+
+    p = lease.payload
+
+    def work() -> Dict[str, Any]:
+        try:
+            binding, desired, deployment, template, tag = _rollout_target(p["integration_id"], int(p["expected_version"]))
+        except GuardrailError as e:  # read-only preflight: nothing written
+            raise commands.DefinitiveFailure(e.code, {"code": e.code, "written": ""}, e.status) from None
+        if desired.model_dump() != p["binding"] or tag != p["image_tag"]:
+            raise commands.DefinitiveFailure("requires_new_approval", {"code": "requires_new_approval", "written": ""}, 409)
+        params = template_parameters(desired)
+        deployment.parameters = {**(deployment.parameters or {}), **params}
+        out = deployments_provider().redeploy_now(deployment, template)  # any failure: unknown, reconcile
+        return {"code": "rollout_started", "integration_id": binding.id, "deployment_id": deployment.deployment_id,
+                "execution_arn": out.get("execution_arn", ""), "guardrail_id": desired.guardrail_id,
+                "numeric_version": desired.numeric_version, "binding_revision": desired.revision, "image_tag": tag,
+                "enforcement": "pending_readback"}
+
+    return guardrail_gate.run(lease, is_test=False, details={"op": ROLLOUT, "integration_id": p["integration_id"],
+                                                             "deployment_id": p["deployment_id"],
+                                                             "binding_revision": p["binding"]["revision"]}, work=work)
+
+
+def runtime_observation(ecs: Any, binding: IntegrationBinding, expected_tag: Optional[str],
+                        config_modified: Optional[datetime]) -> Dict[str, Any]:
+    """Read-only ECS view of what actually runs: image tag and primary rollout. Any read
+    failure is `unknown`, never a match."""
+    try:
+        svc = ecs.describe_services(cluster=binding.cluster_arn, services=[binding.service_arn])["services"][0]
+        primary = next(d for d in svc.get("deployments", []) if d.get("status") == "PRIMARY")
+        td = ecs.describe_task_definition(taskDefinition=primary["taskDefinition"])["taskDefinition"]
+        images = [c.get("image", "") for c in td.get("containerDefinitions", []) if c.get("name") == "litellm"]
+    except Exception:  # noqa: BLE001
+        return {"image": "unknown", "rollout": "unknown", "image_tag": None}
+    tag = images[0].rsplit(":", 1)[-1] if images and ":" in images[0] else None
+    state = str(primary.get("rolloutState") or "").upper()
+    after = config_modified is None or (primary.get("createdAt") is not None and primary["createdAt"] >= config_modified)
+    rollout = ("failed" if state == "FAILED" else
+               "completed" if state == "COMPLETED" and after and primary.get("runningCount") == primary.get("desiredCount") else
+               "in_progress")
+    image = "unknown" if not expected_tag or tag is None else ("matches" if tag == expected_tag else "mismatch")
+    return {"image": image, "rollout": rollout, "image_tag": tag}
+
+
+def with_observation(eff: Dict[str, Any], obs: Optional[Dict[str, Any]], expected_tag: Optional[str]) -> Dict[str, Any]:
+    """Fold the ECS observation into the effective state. `configured` needs config, image and
+    rollout to match; anything less stays pending. Enforcement is still unverified (canary)."""
+    eff = {**eff, "runtime_image": obs, "expected_image_tag": expected_tag}
+    if eff["state"] not in ("configured", "rollout_pending"):
+        return eff
+    if obs is None or obs["image"] != "matches" or obs["rollout"] != "completed":
+        eff["state"] = "rollout_failed" if obs and (obs["rollout"] == "failed" or obs["image"] == "mismatch") else "rollout_pending"
+    else:
+        eff["state"] = "configured"
+    return eff
+
+
+def _execute_deploy_any(lease: "commands.ExecutionLease") -> Dict[str, Any]:
+    return _execute_rollout(lease) if lease.payload.get("op") == ROLLOUT else _execute_deploy(lease)
+
+
+def _revision_deploy_any(payload: Dict[str, Any]) -> str:
+    if payload.get("op") == ROLLOUT:
+        return rollout_revision(payload["integration_id"], int(payload["expected_version"]))
+    return _revision_deploy(payload)
+
+
+commands.register_executor(ACT_DEPLOY, _execute_deploy_any, _revision_deploy_any)

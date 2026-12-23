@@ -1,5 +1,6 @@
-import { useState, useEffect } from 'react';
-import { guardrailsApi } from '../../api/client';
+import { useState, useEffect, useRef } from 'react';
+import { guardrailsApi, newIdempotencyKey } from '../../api/client';
+import { secureGuardrailsApi } from '../../api/secureGuardrails';
 import type { GuardrailTemplateCreate, ContentFilterConfig, PiiEntityConfig, DeniedTopic, WordFilterConfig, ContextualGroundingConfig, GuardrailFilterType } from '../../types';
 import ContentFilterPanel from './ContentFilterPanel';
 import PiiDetectionPanel from './PiiDetectionPanel';
@@ -29,6 +30,9 @@ export default function GuardrailBuilder({ onComplete, initialFSITemplate }: Pro
   const [step, setStep] = useState<Step>(initialFSITemplate ? 'configure' : 'preset');
   const [creating, setCreating] = useState(false);
   const [error, setError] = useState('');
+  // Create is approval-gated (Secure T07): same body -> same key, so a resubmission after approval runs it once.
+  const createKey = useRef<{ sig: string; key: string } | null>(null);
+  const [pendingNotice, setPendingNotice] = useState('');
   const [expandedSection, setExpandedSection] = useState<string | null>('content');
   const [fromFSITemplate, setFromFSITemplate] = useState<string | null>(initialFSITemplate?.name || null);
 
@@ -108,10 +112,18 @@ export default function GuardrailBuilder({ onComplete, initialFSITemplate }: Pro
         word_filter: wordFilter,
         contextual_grounding: contextualGrounding,
       };
-      await guardrailsApi.create(payload);
+      const sig = JSON.stringify(payload);
+      if (createKey.current?.sig !== sig) createKey.current = { sig, key: newIdempotencyKey() };
+      const out = await secureGuardrailsApi.create(payload as unknown as Record<string, unknown>, createKey.current.key);
+      if (out.kind === 'pending') {
+        setPendingNotice(`${out.message} Click Create again after it is approved.`);
+        return;
+      }
+      createKey.current = null;
+      setPendingNotice('');
       onComplete();
     } catch (e: any) {
-      setError(e?.response?.data?.detail || 'Failed to create guardrail');
+      setError(e?.message || 'Failed to create guardrail');
     } finally {
       setCreating(false);
     }
@@ -693,6 +705,9 @@ export default function GuardrailBuilder({ onComplete, initialFSITemplate }: Pro
         <button onClick={() => setStep('configure')} className="btn-secondary text-sm">Back to Configure</button>
       </div>
 
+      {pendingNotice && (
+        <div role="status" className="p-3 bg-amber-50 border border-amber-200 rounded-xl text-sm text-amber-800">{pendingNotice}</div>
+      )}
       {error && (
         <div className="p-3 bg-red-50 border border-red-200 rounded-xl text-sm text-red-700">{error}</div>
       )}

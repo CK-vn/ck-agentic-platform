@@ -7,10 +7,12 @@
  * disagree, and when they do the state says so. Nothing here is shown as "enforced": declared
  * config is not proof, and observe mode does not enforce.
  *
- * Write side: binding is `guardrail:deploy`, approval-gated. Only a published numeric version
- * can be bound; scope is global only (gateway keys are actor-scoped, there is no verified team
- * source). Approval records the desired binding; the gateway enforces it after a redeploy with
- * the template parameters shown.
+ * Write side, two approval-gated `guardrail:deploy` commands:
+ *  - bind: record the desired binding (published numeric version only, global scope only:
+ *    gateway keys are actor-scoped and there is no verified team source);
+ *  - rollout: redeploy the gateway through the existing deployment pipeline with
+ *    server-derived parameters (no body). A started pipeline is not enforcement: the state
+ *    stays pending until the gateway config, the running image and the ECS rollout match.
  */
 import { useEffect, useRef, useState } from 'react';
 import { newIdempotencyKey } from '../../api/client';
@@ -32,6 +34,8 @@ export default function GuardrailAssignmentView() {
   const [notice, setNotice] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const key = useRef<{ sig: string; key: string } | null>(null);
+  const rolloutKey = useRef<{ sig: string; key: string } | null>(null);
+  const [rolloutNotice, setRolloutNotice] = useState<string | null>(null);
 
   useEffect(() => {
     setEff(null);
@@ -64,11 +68,32 @@ export default function GuardrailAssignmentView() {
         setNotice(`${out.message} Submit again after it is approved.`);
       } else {
         key.current = null;
-        setNotice('Desired binding recorded. The gateway enforces it after a redeploy with the parameters shown above.');
+        setNotice('Desired binding recorded. Nothing changed on the gateway yet: request a rollout to apply it.');
         setReload((n) => n + 1);
       }
     } catch (e) {
       setNotice(`Not submitted: ${toolErrorMessage(e)}`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const rollout = async () => {
+    if (!selected) return;
+    const sig = JSON.stringify([selected.id, d?.desired]);
+    if (rolloutKey.current?.sig !== sig) rolloutKey.current = { sig, key: newIdempotencyKey() };
+    setBusy(true); setRolloutNotice(null);
+    try {
+      const out = await secureGuardrailsApi.rollout(selected.id, rolloutKey.current.key);
+      if (out.kind === 'pending') {
+        setRolloutNotice(`${out.message} Submit the rollout again after it is approved.`);
+      } else {
+        rolloutKey.current = null;
+        setRolloutNotice('The gateway redeploy started. Enforcement is not confirmed until the state below reads configured.');
+        setReload((n) => n + 1);
+      }
+    } catch (e) {
+      setRolloutNotice(`Rollout not started: ${toolErrorMessage(e)}`);
     } finally {
       setBusy(false);
     }
@@ -100,14 +125,25 @@ export default function GuardrailAssignmentView() {
             <dd>{d.runtime ? `${d.runtime.guardrail_id} v${d.runtime.version}, ${d.runtime.mode}, revision ${d.runtime.revision}` : 'none'}</dd>
             <dt>Rollout</dt>
             <dd>{d.rollout_state} (config v{d.config_parameter_version ?? '?'}, observed {d.observed_revision ?? 'unknown'})</dd>
+            <dt>Running image</dt>
+            <dd>{d.runtime_image ? `${d.runtime_image.image_tag ?? 'unknown'} (${d.runtime_image.image}, rollout ${d.runtime_image.rollout})` : 'not read'}
+              {d.expected_image_tag ? `; expected ${d.expected_image_tag}` : ''}</dd>
             <dt>Enforcement</dt>
             <dd>{d.enforcement === 'not_enforced' ? 'Observe mode: records would-block, does not enforce' : 'Unverified until a gateway canary proves it'}</dd>
             {d.supported_paths.length > 0 && (<><dt>Scanned routes</dt><dd>{d.supported_paths.join(', ')}; every other route is refused. Streams are buffered and scanned before release.</dd></>)}
           </dl>
           {d.runtime_issues.length > 0 && <p className="text-xs text-red-700">Config issues: {d.runtime_issues.join(', ')}</p>}
+          {d.rollout_target_issue && <p className="text-xs text-red-700">Rollout target: {d.rollout_target_issue}</p>}
           {d.template_parameters && d.state !== 'configured' && (
-            <pre className="text-xs bg-slate-50 rounded p-2" data-testid="template-parameters">{JSON.stringify(d.template_parameters, null, 2)}</pre>
+            <>
+              <pre className="text-xs bg-slate-50 rounded p-2" data-testid="template-parameters">{JSON.stringify(d.template_parameters, null, 2)}</pre>
+              <button type="button" onClick={rollout} disabled={busy} data-testid="rollout-submit"
+                className="px-4 py-2 rounded-lg border border-slate-300 text-sm disabled:opacity-50">
+                {busy ? 'Submitting…' : 'Request rollout (gateway redeploy)'}
+              </button>
+            </>
           )}
+          {rolloutNotice && <p role="status" className="text-sm text-slate-800" data-testid="rollout-notice">{rolloutNotice}</p>}
         </div>
       )}
 

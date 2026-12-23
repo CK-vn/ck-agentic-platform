@@ -14,7 +14,6 @@ import type {
   TestStartResponse,
   TestDeploymentResponse,
   GuardrailTemplate,
-  GuardrailTemplateCreate,
   GuardrailPreset,
   GuardrailMetrics,
   ServiceApprovalRun,
@@ -879,30 +878,8 @@ export const guardrailsApi = {
     return response.data;
   },
 
-  create: async (data: GuardrailTemplateCreate): Promise<GuardrailTemplate> => {
-    const response = await client.post<GuardrailTemplate>("/api/v1/guardrails", data);
-    return response.data;
-  },
-
-  update: async (
-    templateId: string,
-    data: Partial<GuardrailTemplateCreate>,
-  ): Promise<GuardrailTemplate> => {
-    const response = await client.put<GuardrailTemplate>(`/api/v1/guardrails/${templateId}`, data);
-    return response.data;
-  },
-
-  delete: async (templateId: string): Promise<GuardrailTemplate> => {
-    const response = await client.delete<GuardrailTemplate>(`/api/v1/guardrails/${templateId}`);
-    return response.data;
-  },
-
-  publish: async (templateId: string): Promise<GuardrailTemplate> => {
-    const response = await client.post<GuardrailTemplate>(
-      `/api/v1/guardrails/${templateId}/publish`,
-    );
-    return response.data;
-  },
+  // create / update / delete / publish are approval-gated (Secure T07) and live in
+  // api/secureGuardrails.ts: a 202 there is "waiting for approval", never success.
 
   /**
    * Per-template CloudWatch metrics.
