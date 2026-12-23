@@ -363,8 +363,8 @@ def proxy_checks():
         f"c = Cache(type='local'); keys = set()\nfor rev in ({REV}, {REV + 1}, {REV}):\n"
         "    data = {'model': 'm', 'messages': [{'role': 'user', 'content': 'x'}], 'cache': {'namespace': 'attacker'}, 'metadata': {}}\n"
         f"    ck._pin_cache_namespace(data, ck.cache_namespace('{GID}', '{VER}', rev)); keys.add(c.get_cache_key(**data))\n"
-        f"print(len(keys), all(k.startswith('ck-gr:{GID}:v{VER}:r') for k in keys))")], env={"PATH": ENV["PATH"], "HOME": "/tmp"}, timeout=240)
-    check("the cache key is partitioned by binding revision and a rollback returns to the earlier partition", rc == 0 and out.strip().endswith("2 True"), out[-200:])
+        f"print(len(keys), all(k.startswith('ck-gr:{GID}:v{VER}:r') for k in keys))")], env={"PATH": ENV["PATH"], "HOME": "/tmp", "LITELLM_LOCAL_MODEL_COST_MAP": "True"}, timeout=240)
+    check("the cache key is partitioned by binding revision and a rollback returns to the earlier partition", rc == 0 and "2 True" in out.splitlines(), out[-200:])
 
 
 def main():
