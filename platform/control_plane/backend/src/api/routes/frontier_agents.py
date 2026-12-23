@@ -247,9 +247,12 @@ def _execute_frontier(lease) -> Dict[str, Any]:
 
 
 def _frontier_revision(payload: Dict[str, Any]) -> str:
-    from api.routes.deployments import request_revision
+    from api.routes.deployments import bound_revision
 
-    return request_revision({"payload": payload, "agent": _find_agent(payload["request"]["agent_id"])})
+    req = payload["request"]
+    agent = _find_agent(req["agent_id"])
+    iac_dir = Path(settings.FRONTIER_AGENTS_PATH).parent / str(agent.get("iac_path") or "") / str(req.get("iac_type") or "")
+    return bound_revision(payload, paths=[str(iac_dir)], extra={"agent": agent})
 
 
 def _deploy_frontier_now(req: "FrontierAgentDeployRequest", created_by: str) -> Deployment:

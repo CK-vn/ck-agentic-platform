@@ -864,6 +864,7 @@ def gated_deploy(
     justification: str,
     scope_use_case_id: Optional[str] = None,
     secret_template: Any = None,
+    server_fields: Optional[Dict[str, Any]] = None,
 ):
     """The one admission path for every deploy route (F1).
 
@@ -874,6 +875,10 @@ def gated_deploy(
     the executed/replayed `Deployment`."""
     body, secrets = _split_write_only(request_body, secret_template)
     payload = {"op": op, "request": body, "write_only_fields": sorted(secrets)}
+    if server_fields:
+        # Server-derived, never client-supplied (e.g. the resolved commit a git deploy is
+        # pinned to). Part of the approved payload and of its revision.
+        payload["server"] = dict(server_fields)
     try:
         revision = deploy_admission.op_revision(payload)
     except HTTPException:
@@ -897,9 +902,28 @@ def gated_deploy(
     return _run_intent(intent, transient=secrets)
 
 
-def request_revision(payload: Dict[str, Any]) -> str:
-    """Revision for routes whose command is fully described by its (secret-free) request."""
-    return commands.revision_of({"payload": payload, "config": {"sfn": settings.STATE_MACHINE_ARN}})
+def execution_config() -> Dict[str, Any]:
+    """Server execution configuration an approved deploy runs with."""
+    return {"sfn": settings.STATE_MACHINE_ARN, "region": settings.AWS_REGION, "vpc": settings.CONTROL_PLANE_VPC_ID}
+
+
+def bound_revision(payload: Dict[str, Any], *, paths: Any = (), extra: Optional[Dict[str, Any]] = None) -> str:
+    """Revision of an alternative-route deploy (F1 review): the secret-free request PLUS
+    the current CONTENT of every source directory the executor packages or deploys
+    (`paths`, sha256 per file via `_template_content_digest`), the server execution
+    config and route-specific facts (`extra`, e.g. a pinned commit, foundation outputs,
+    a catalog entry). Recomputed at claim time: any change means a new approval and no
+    side effect."""
+    return commands.revision_of({
+        "payload": payload, "config": execution_config(),
+        "content": {str(p): _template_content_digest(p) for p in paths},
+        **(extra or {}),
+    })
+
+
+def redacted_outputs(outputs: Dict[str, Any]) -> Dict[str, Any]:
+    """Dependency outputs with secret values removed, safe to hash into a stored revision."""
+    return _split_write_only({"parameters": dict(outputs or {})}, None)[0]["parameters"]
 
 
 deploy_admission.register_op("create", _execute_create, _create_revision)
@@ -1218,7 +1242,7 @@ def _execute_destroy(lease: "commands.ExecutionLease") -> Dict[str, Any]:
 def _destroy_now(deployment_id: str) -> Deployment:
     """The teardown itself. Only reachable through a claimed `application:delete` lease,
     after `_destroy_preflight` re-ran its read-only checks."""
-    deploy_admission.require()
+    deploy_admission.require((deploy_admission.ACTION_DELETE,), deployment_id=deployment_id)
     svc = get_deploy_svc()
     deployment = svc.get_deployment(deployment_id)
     if not deployment:
@@ -1397,8 +1421,7 @@ def _execute_redeploy(lease: "commands.ExecutionLease") -> Dict[str, Any]:
         deployment, template = _redeploy_preflight(deployment_id)
     except HTTPException as e:
         raise commands.DefinitiveFailure(str(e.detail), status_code=e.status_code)
-    deploy_admission.require()  # repackaging + pipeline start: claimed lease only
-    return redeploy_now(deployment, template)
+    return redeploy_now(deployment, template)  # requires the claimed lease for this deployment
 
 
 def redeploy_now(deployment, template) -> Dict[str, Any]:
@@ -1406,8 +1429,13 @@ def redeploy_now(deployment, template) -> Dict[str, Any]:
 
     Shared by the approved redeploy and the approved guardrail rollout
     (secure.guardrails, `guardrail:deploy` op=rollout), so both go through one packaging and
-    pipeline path. Callers run their own approval and preflight first."""
+    pipeline path. Callers run their own approval and preflight first.
+
+    Admission (F1): repackaging and the pipeline start need a claimed lease that covers
+    THIS deployment: an application redeploy, or a guardrail rollout admitted through
+    `deploy_admission.rollout` for exactly this deployment id."""
     deployment_id = deployment.deployment_id
+    deploy_admission.require(deploy_admission.REDEPLOY_ACTIONS, deployment_id=deployment_id)
     svc = get_deploy_svc()
 
     # Re-package template to S3

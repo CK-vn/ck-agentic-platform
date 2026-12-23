@@ -618,7 +618,10 @@ def _execute_rollout(lease: "commands.ExecutionLease") -> Dict[str, Any]:
             raise commands.DefinitiveFailure("requires_new_approval", {"code": "requires_new_approval", "written": ""}, 409)
         params = template_parameters(desired)
         deployment.parameters = {**(deployment.parameters or {}), **params}
-        out = deployments_provider().redeploy_now(deployment, template)  # any failure: unknown, reconcile
+        from . import deploy_admission  # F1: admitted for exactly this claimed rollout and deployment
+
+        with deploy_admission.rollout(lease, deployment.deployment_id):
+            out = deployments_provider().redeploy_now(deployment, template)  # any failure: unknown, reconcile
         return {"code": "rollout_started", "integration_id": binding.id, "deployment_id": deployment.deployment_id,
                 "execution_arn": out.get("execution_arn", ""), "guardrail_id": desired.guardrail_id,
                 "numeric_version": desired.numeric_version, "binding_revision": desired.revision, "image_tag": tag,

@@ -498,11 +498,24 @@ def _use_case_name(item: Dict[str, Any]) -> str:
     return item["use_case_name"].strip().replace("-", "_").replace(" ", "_").lower().strip("_")
 
 
+def _package_sources() -> list:
+    """Every source directory `_deploy_submission_now` packages (keep in step with it)."""
+    fsi_root = Path(settings.FOUNDRY_IAC_PATH).parent.parent
+    docker_app_factory = Path("/app/applications/app_factory")
+    app_factory_dir = docker_app_factory if docker_app_factory.is_dir() else fsi_root.parent.parent / "applications" / "app_factory"
+    return [str(app_factory_dir), os.path.join(settings.FOUNDRY_IAC_PATH, "agentcore"),
+            os.path.join(settings.FOUNDRY_IAC_PATH, "shared"), settings.FOUNDRY_DOCKER_PATH, settings.FOUNDRY_SRC_PATH,
+            os.path.join(settings.FOUNDRY_USE_CASES_PATH, "customer_service", "src"), str(fsi_root / "data")]
+
+
 def _submission_revision(payload: Dict[str, Any]) -> str:
-    """Binds the approval to the submission content (not its deploy bookkeeping)."""
+    """Binds the approval to the submission content, the packaged sources and server config."""
+    from api.routes.deployments import bound_revision
+
     item = _read_submission(payload["request"]["submission_id"])
     content = {k: v for k, v in item.items() if k not in ("status", "deployment_id", "updated_at")}
-    return commands.revision_of({"payload": payload, "submission": content, "sfn": settings.STATE_MACHINE_ARN})
+    return bound_revision(payload, paths=_package_sources(),
+                          extra={"submission": content, "table": settings.APP_FACTORY_TABLE_NAME})
 
 
 def _execute_submission(lease) -> Dict[str, Any]:

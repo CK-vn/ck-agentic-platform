@@ -176,11 +176,15 @@ def _gate_foundry(op: str, req, request: Request, role, idempotency_key: Optiona
     from api.routes import deployments as gate
 
     _check_use_case(req)
+    server = None
+    if op == "foundry_git":
+        # Pin the approval to the commit the branch points at NOW, never the mutable branch.
+        server = {"codecommit_commit": _resolve_commit(req.codecommit_repo, req.codecommit_branch)}
     outcome = gate.gated_deploy(
         request, role, idempotency_key, op=op, target=f"foundry-{req.use_case_name}",
         request_body=req.model_dump(mode="json"), label=req.deployment_name,
         justification=f"Deploy Foundry use case '{req.use_case_name}' as '{req.deployment_name}'",
-        scope_use_case_id=req.scope_use_case_id,
+        scope_use_case_id=req.scope_use_case_id, server_fields=server,
     )
     if isinstance(outcome, Deployment):
         return DeploymentResponse(**outcome.dict())
@@ -443,7 +447,20 @@ def deploy_foundry_from_git(
     return _gate_foundry("foundry_git", req, request, role, idempotency_key)
 
 
-def _deploy_foundry_from_git_now(req: FoundryDeployFromGitRequest, created_by: str) -> Deployment:
+def _resolve_commit(repo: str, branch: str) -> str:
+    """The commit `branch` points at now (read-only). Raises HTTPException when unreadable."""
+    try:
+        cc = aws_clients.client("codecommit", settings.AWS_REGION)
+        commit = str(cc.get_branch(repositoryName=repo, branchName=branch)["branch"]["commitId"])
+    except Exception as e:  # noqa: BLE001 - an unresolvable branch cannot be pinned: refuse
+        raise HTTPException(status_code=503, detail=f"CodeCommit branch could not be resolved ({type(e).__name__})") from None
+    if not commit:
+        raise HTTPException(status_code=503, detail="CodeCommit branch has no commit")
+    return commit
+
+
+def _deploy_foundry_from_git_now(req: FoundryDeployFromGitRequest, created_by: str,
+                                 approved_commit: Optional[str] = None) -> Deployment:
     """Deploy an FSI Foundry use case from a pre-seeded CodeCommit repository.
 
     Skips S3 packaging entirely. CodeBuild clones from CodeCommit directly.
@@ -467,6 +484,10 @@ def _deploy_foundry_from_git_now(req: FoundryDeployFromGitRequest, created_by: s
         raise HTTPException(status_code=404, detail=f"CodeCommit repo not found: {req.codecommit_repo}")
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"CodeCommit verification failed: {e}")
+    # The branch must still point at the APPROVED commit; otherwise nothing runs (no write
+    # has happened yet, so this is a definitive refusal).
+    if approved_commit is None or _resolve_commit(req.codecommit_repo, req.codecommit_branch) != approved_commit:
+        raise HTTPException(status_code=409, detail="The branch moved since approval; request a new approval")
 
     git_params = {
         **req.parameters,
@@ -543,6 +564,9 @@ def _deploy_foundry_from_git_now(req: FoundryDeployFromGitRequest, created_by: s
             "aws_region": req.aws_region,
             "codecommit_repo": req.codecommit_repo,
             "codecommit_branch": req.codecommit_branch,
+            # The approved commit. CodeBuild clones the branch; the executor verified the
+            # branch still pointed here immediately before this start.
+            "codecommit_commit": approved_commit,
             "parameters": FoundryPipelineInput.from_dict(deploy_req.parameters).to_sfn_parameters(),
             "target_account_id": None,
             "target_role_arn": None,
@@ -580,12 +604,51 @@ def _foundry_executor(model, run):
     return execute
 
 
-def _foundry_revision(payload: Dict[str, Any]) -> str:
-    from api.routes.deployments import request_revision
+def _foundry_package_sources(req: Dict[str, Any]) -> list:
+    """Every source directory `_deploy_foundry_now` packages (keep in step with it)."""
+    uc, pattern = req["use_case_name"], req.get("deployment_pattern") or "agentcore"
+    iac = settings.FOUNDRY_IAC_PATH
+    return [os.path.join(iac, pattern), os.path.join(iac, "shared"), settings.FOUNDRY_DOCKER_PATH, settings.FOUNDRY_SRC_PATH,
+            os.path.join(settings.FOUNDRY_USE_CASES_PATH, uc, "src"), str(Path(iac).parent.parent / "data" / "samples"),
+            os.path.join(settings.FOUNDRY_UI_PATH, uc), os.path.join(iac, pattern, "ui")]
 
-    return request_revision(payload)
+
+def _foundation_outputs() -> Dict[str, Any]:
+    from api.routes.deployments import redacted_outputs
+
+    try:
+        return redacted_outputs(get_deploy_svc().resolve_dependencies(["foundation-stack"]))
+    except ValueError:
+        return {}
+
+
+def _foundry_revision(payload: Dict[str, Any]) -> str:
+    """S3 deploy: request + packaged source contents + foundation outputs + server config."""
+    from api.routes.deployments import bound_revision
+
+    return bound_revision(payload, paths=_foundry_package_sources(payload["request"]),
+                          extra={"foundation": _foundation_outputs()})
+
+
+def _foundry_git_revision(payload: Dict[str, Any]) -> str:
+    """Git deploy: request + the branch's CURRENT commit (must equal the approved one) +
+    server config. A moved branch is a different revision: a new approval is required."""
+    from api.routes.deployments import bound_revision
+
+    req = payload["request"]
+    current = _resolve_commit(req["codecommit_repo"], req.get("codecommit_branch") or "main")
+    return bound_revision(payload, extra={"commit": current, "foundation": _foundation_outputs()})
+
+
+def _execute_foundry_git(lease) -> Dict[str, Any]:
+    from api.routes.deployments import _merge_write_only
+
+    req = FoundryDeployFromGitRequest(**_merge_write_only(lease.payload["request"], lease.transient))
+    commit = (lease.payload.get("server") or {}).get("codecommit_commit")
+    deployment = _deploy_foundry_from_git_now(req, lease.requested_by, approved_commit=commit)
+    return {"deployment_id": deployment.deployment_id, "execution_arn": deployment.execution_arn or "",
+            "_deployment": deployment}
 
 
 deploy_admission.register_op("foundry", _foundry_executor(FoundryDeployRequest, _deploy_foundry_now), _foundry_revision)
-deploy_admission.register_op("foundry_git", _foundry_executor(FoundryDeployFromGitRequest, _deploy_foundry_from_git_now),
-                             _foundry_revision)
+deploy_admission.register_op("foundry_git", _execute_foundry_git, _foundry_git_revision)

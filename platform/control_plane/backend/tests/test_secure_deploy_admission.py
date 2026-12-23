@@ -43,6 +43,7 @@ class _Client:
                 "get_caller_identity": {"Account": "000000000000"},
                 "start_execution": {"executionArn": "arn:aws:states:us-east-1:000000000000:execution:x:1"},
                 "list_resources": {"ResourceDescriptions": []},
+                "get_branch": {"branch": {"commitId": self.world.commit}},
             }.get(name, {})
         return call
 
@@ -74,6 +75,7 @@ class _Table:
 class World:
     def __init__(self):
         self.calls = []
+        self.commit = "c0ffee01"
 
     def writes(self):
         return [c for c in self.calls if c[1] in WRITE_CALLS]
@@ -212,7 +214,7 @@ def test_gateway_key_provisioning_refuses_without_a_lease(world):
 @pytest.mark.parametrize("call", [
     lambda: applications._deploy_foundry_now(applications.FoundryDeployRequest(deployment_name="d", use_case_name="kyc"), REQUESTER),
     lambda: applications._deploy_foundry_from_git_now(applications.FoundryDeployFromGitRequest(
-        deployment_name="d", use_case_name="kyc", codecommit_repo="r"), REQUESTER),
+        deployment_name="d", use_case_name="kyc", codecommit_repo="r"), REQUESTER, approved_commit="c0ffee01"),
     lambda: app_factory._deploy_submission_now("sub-1", REQUESTER),
     lambda: frontier_agents._deploy_frontier_now(frontier_agents.FrontierAgentDeployRequest(
         deployment_name="d", agent_id="aws-security"), REQUESTER),
@@ -246,3 +248,154 @@ def test_forged_or_stale_admission_is_refused(world):
     finally:
         deploy_admission._current.reset(token)
     assert world.writes() == []
+
+
+# ─── review fixes: rollout admission, post-write recheck, bound deployments ───────────
+
+
+def _claimed(world, action, payload, *, target="t", revision="rev-1", lease="lease-1", rid="cmd-x"):
+    world.gate.table.rows[rid] = {
+        "request_id": rid, "status": "approved", "execution_state": "claimed", "lease_id": lease,
+        "command_action": action, "command_revision": revision, "resource_id": target,
+        "command_payload": __import__("json").dumps(payload), "requested_by": REQUESTER,
+        "identity_semantics_version": 2, "version": 1,
+    }
+    return commands.ExecutionLease(intent_id=rid, lease_id=lease, action=action, target=target, revision=revision,
+                                   requested_by=REQUESTER, payload=payload, claimed_at="t")
+
+
+def _existing_dep():
+    from models.deployment import Deployment, DeploymentStatus
+
+    return Deployment(deployment_id="gw-1", deployment_name="gw", template_id="llm-gateway", status=DeploymentStatus.DEPLOYED,
+                      s3_bucket="b")
+
+
+def _template():
+    return SimpleNamespace(metadata=SimpleNamespace(id="llm-gateway"), path="/nope",
+                           get_deployment_pattern=lambda iac: SimpleNamespace(path="iac/terraform"))
+
+
+def test_redeploy_now_without_a_claim_writes_nothing(world):
+    with pytest.raises(deploy_admission.NotAdmitted):
+        deployments.redeploy_now(_existing_dep(), _template())
+    assert world.writes() == []
+
+
+def test_guardrail_rollout_is_admitted_only_for_its_claimed_deployment(world, monkeypatch):
+    payload = {"op": "rollout", "integration_id": "sec-1", "deployment_id": "gw-1"}
+    lease = _claimed(world, "guardrail:deploy", payload, target="sec-1")
+    delivered = []
+    monkeypatch.setattr(deployments, "get_s3_svc", lambda: SimpleNamespace(
+        deliver_template=lambda **kw: delivered.append(kw["deployment_id"]) or "k"))
+    monkeypatch.setattr(deployments, "get_pipeline_svc", lambda: SimpleNamespace(start_pipeline=lambda d, t: "arn:x"))
+    monkeypatch.setattr(deployments, "get_deploy_svc", lambda: SimpleNamespace(
+        table=SimpleNamespace(put_item=lambda **k: None), _to_item=lambda d: {}))
+    with deploy_admission.rollout(lease, "gw-1"):
+        deployments.redeploy_now(_existing_dep(), _template())  # the approved rollout works
+    assert delivered == ["gw-1"]
+
+    other = _existing_dep()
+    other.deployment_id = "someone-else"
+    with pytest.raises(commands.DefinitiveFailure):  # before any effect: definitive
+        with deploy_admission.rollout(lease, "gw-1"):
+            deployments.redeploy_now(other, _template())
+    with pytest.raises(commands.DefinitiveFailure):  # a lease for another deployment
+        with deploy_admission.rollout(lease, "someone-else"):
+            pass
+    with pytest.raises(commands.DefinitiveFailure):  # forged lease id
+        forged = commands.ExecutionLease(**{**lease.__dict__, "lease_id": "guessed"})
+        with deploy_admission.rollout(forged, "gw-1"):
+            pass
+    with pytest.raises(commands.DefinitiveFailure):  # a rollout lease cannot create deployments
+        with deploy_admission.rollout(lease, "gw-1"):
+            llm_gateway._deploy_gateway_now(llm_gateway.DeployRequest(master_key=RAW_MASTER), REQUESTER)
+    assert delivered == ["gw-1"] and world.writes() == []
+
+
+def test_a_create_lease_cannot_touch_an_existing_deployment(world):
+    lease = _claimed(world, "application:deploy", {"op": "llm_gateway", "request": {}})
+    token = deploy_admission._current.set(deploy_admission._Admission(lease.intent_id, lease.lease_id, lease.action,
+                                                                      revision=lease.revision))
+    try:
+        with pytest.raises(deploy_admission.NotAdmitted):
+            deployments.redeploy_now(_existing_dep(), _template())
+        with pytest.raises(deploy_admission.NotAdmitted):
+            deployments._destroy_now("gw-1")
+    finally:
+        deploy_admission._current.reset(token)
+    assert world.writes() == []
+
+
+def test_a_failed_recheck_after_an_earlier_write_is_unknown_not_no_write(world, monkeypatch):
+    world.gate.policies.policies = [policy(mode="auto_approve")]
+    wrote = []
+
+    def execute(lease):
+        deploy_admission.require((deploy_admission.ACTION_DEPLOY,))
+        wrote.append("first write")
+        world.gate.table.get_item = lambda **kw: (_ for _ in ()).throw(TimeoutError("store outage"))
+        deploy_admission.require((deploy_admission.ACTION_DEPLOY,))  # durable recheck fails
+        wrote.append("second write")
+        return {}
+
+    deploy_admission.register_op("test_sequential", execute, lambda payload: "rev-seq")
+    try:
+        intent = commands.prepare_command(commands.Actor(REQUESTER, Role.OPERATOR), "application:deploy", "x",
+                                          "rev-seq", "idem-f1-seq-0001", payload={"op": "test_sequential"})
+        with pytest.raises(Exception) as ei:
+            commands.dispatch(intent.intent_id)
+        assert not isinstance(ei.value, commands.DefinitiveFailure)
+        assert wrote == ["first write"]
+        del world.gate.table.get_item  # restore the real method
+        assert world.gate.table.rows[intent.intent_id]["execution_state"] != "failed"
+    finally:
+        deploy_admission._OPS.pop("test_sequential", None)
+
+
+
+# ─── stale approvals: changed content / moved branch -> zero effects ──────────────────
+
+
+def test_foundry_git_approval_is_pinned_to_the_commit(world):
+    r = _post(world, "foundry_git")
+    assert r.status_code == 202
+    (rid,) = list(world.gate.table.rows)
+    assert world.gate.table.rows[rid]["command_payload"].count("c0ffee01") == 1
+    world.commit = "deadbeef"  # someone pushed to the branch after the request
+    r = world.client.post(f"/approval-requests/{rid}/approve", json={}, headers={"x-test-principal": APPROVER})
+    assert r.status_code == 502 and "target changed" in r.text
+    assert world.writes() == [] and ("litellm", "find_active_gateway") not in world.calls
+
+
+def test_foundry_s3_approval_binds_the_packaged_sources(world, monkeypatch, tmp_path):
+    from core.config import settings
+
+    iac = tmp_path / "iac"
+    (iac / "agentcore").mkdir(parents=True)
+    (iac / "agentcore" / "main.tf").write_text("resource a {}")
+    monkeypatch.setattr(settings, "FOUNDRY_IAC_PATH", str(iac), raising=False)
+    assert _post(world, "foundry").status_code == 202
+    (rid,) = list(world.gate.table.rows)
+    (iac / "agentcore" / "main.tf").write_text("resource a { evil = true }")
+    r = world.client.post(f"/approval-requests/{rid}/approve", json={}, headers={"x-test-principal": APPROVER})
+    assert r.status_code == 502 and "target changed" in r.text
+    assert world.writes() == []
+
+
+def test_frontier_approval_binds_the_iac_directory(world, tmp_path):
+    assert _post(world, "frontier").status_code == 202
+    (rid,) = list(world.gate.table.rows)
+    (tmp_path / "nope" / "terraform" / "main.tf").write_text("changed")
+    r = world.client.post(f"/approval-requests/{rid}/approve", json={}, headers={"x-test-principal": APPROVER})
+    assert r.status_code == 502 and world.writes() == []
+
+
+def test_server_execution_config_is_bound(world, monkeypatch):
+    from core.config import settings
+
+    assert _post(world, "frontier").status_code == 202  # no write-only inputs: the vote dispatches
+    (rid,) = list(world.gate.table.rows)
+    monkeypatch.setattr(settings, "STATE_MACHINE_ARN", "arn:aws:states:us-east-1:000000000000:stateMachine:other")
+    r = world.client.post(f"/approval-requests/{rid}/approve", json={}, headers={"x-test-principal": APPROVER})
+    assert r.status_code == 502 and world.writes() == []

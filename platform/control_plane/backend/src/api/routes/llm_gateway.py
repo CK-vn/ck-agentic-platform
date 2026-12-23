@@ -476,9 +476,13 @@ def _execute_gateway_deploy(lease) -> Dict[str, Any]:
 
 
 def _gateway_deploy_revision(payload: Dict[str, Any]) -> str:
-    from api.routes.deployments import request_revision
+    from api.routes import deployments
 
-    return request_revision(payload)
+    template = deployments.get_catalog().get_template("llm-gateway")
+    if not template:
+        raise HTTPException(status_code=404, detail="llm-gateway template not found")
+    return deployments.bound_revision(payload, paths=[template.path],
+                                      extra={"template": [template.metadata.id, getattr(template.metadata, "version", "")]})
 
 
 def _register_gateway_deploy() -> None:

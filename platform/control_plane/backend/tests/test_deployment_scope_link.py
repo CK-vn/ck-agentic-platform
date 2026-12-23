@@ -435,8 +435,10 @@ def _run_route(coro_fn, req):
 # functions, which are reachable only under a claimed approval lease (`admit_deploy`).
 ROUTES = [
     (applications._deploy_foundry_now, applications.FoundryDeployRequest, {}),
-    (applications._deploy_foundry_from_git_now, applications.FoundryDeployFromGitRequest,
-     {"codecommit_repo": "kyc-repo"}),
+    # Git deploys run only against the commit the approval pinned (Secure F1 review).
+    (lambda req, actor: applications._deploy_foundry_from_git_now(
+        req, actor, approved_commit=applications._resolve_commit(req.codecommit_repo, req.codecommit_branch)),
+     applications.FoundryDeployFromGitRequest, {"codecommit_repo": "kyc-repo"}),
 ]
 
 

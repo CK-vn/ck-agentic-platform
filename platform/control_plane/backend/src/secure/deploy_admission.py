@@ -24,6 +24,7 @@ executor BEFORE the first `require()` is a definitive no-write failure (recorded
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, Optional, Tuple
@@ -35,6 +36,13 @@ from . import commands
 ACTION_DEPLOY = "application:deploy"
 ACTION_DELETE = "application:delete"
 DEPLOYMENT_ACTIONS = (ACTION_DEPLOY, ACTION_DELETE)
+#: The guardrail rollout redeploys the gateway's EXISTING deployment (secure.guardrails,
+#: `guardrail:deploy` op=rollout). It is admitted only for that one deployment, never as a
+#: general deploy permission: see `rollout()`.
+ACTION_GUARDRAIL_DEPLOY = "guardrail:deploy"
+ROLLOUT_OP = "rollout"
+#: Who may repackage an existing deployment and start its pipeline (`redeploy_now`).
+REDEPLOY_ACTIONS = (ACTION_DEPLOY, ACTION_GUARDRAIL_DEPLOY)
 
 
 class NotAdmitted(RuntimeError):
@@ -47,12 +55,17 @@ class _Admission:
     lease_id: str
     action: str
     effects: bool = False
+    #: When set, the claimed command names exactly this existing deployment and no other
+    #: deployment may be touched under it (redeploy, destroy, guardrail rollout).
+    deployment_id: Optional[str] = None
+    revision: str = ""
 
 
 _current: ContextVar[Optional[_Admission]] = ContextVar("ck_deployment_admission", default=None)
 
 
-def _verify(intent_id: str, lease_id: str, action: str) -> None:
+def _verify(intent_id: str, lease_id: str, action: str, *, deployment_id: Optional[str] = None,
+            revision: str = "") -> dict:
     try:
         row = commands.get_intent(intent_id).row
     except commands.CommandError as exc:
@@ -63,16 +76,28 @@ def _verify(intent_id: str, lease_id: str, action: str) -> None:
         or not lease_id
         or row.get("lease_id") != lease_id
         or row.get("command_action") != action
+        or (revision and row.get("command_revision") != revision)
     ):
         raise NotAdmitted("no claimed approval lease covers this deployment side effect")
+    if deployment_id is not None and commands.payload_of(row).get("deployment_id") != deployment_id:
+        raise NotAdmitted("the claimed approval lease is for a different deployment")
+    return row
 
 
-def require(actions: Tuple[str, ...] = DEPLOYMENT_ACTIONS) -> None:
-    """Raise NotAdmitted unless the current call runs under a claimed lease for `actions`."""
+def require(actions: Tuple[str, ...] = DEPLOYMENT_ACTIONS, *, deployment_id: Optional[str] = None) -> None:
+    """Raise NotAdmitted unless the current call runs under a claimed lease for `actions`.
+
+    `deployment_id`: the existing deployment this side effect touches. When the admitted
+    command is bound to one deployment (redeploy, destroy, guardrail rollout), any other
+    deployment is refused."""
     adm = _current.get()
     if adm is None or adm.action not in actions:
         raise NotAdmitted("deployment side effects require a claimed approval lease")
-    _verify(adm.intent_id, adm.lease_id, adm.action)
+    if deployment_id is not None and deployment_id != adm.deployment_id:
+        # Touching an EXISTING deployment needs a command bound to exactly that one: a
+        # create (unbound) or another deployment's lease is not enough.
+        raise NotAdmitted("the claimed approval lease is not for this deployment")
+    _verify(adm.intent_id, adm.lease_id, adm.action, deployment_id=adm.deployment_id, revision=adm.revision)
     adm.effects = True
 
 
@@ -85,7 +110,9 @@ def _admitted(execute: Executor) -> Executor:
             _verify(lease.intent_id, lease.lease_id, lease.action)
         except NotAdmitted as exc:
             raise commands.DefinitiveFailure(str(exc), status_code=409) from None
-        adm = _Admission(lease.intent_id, lease.lease_id, lease.action)
+        bound = (lease.payload or {}).get("deployment_id")
+        adm = _Admission(lease.intent_id, lease.lease_id, lease.action,
+                         deployment_id=str(bound) if bound else None, revision=lease.revision)
         token = _current.set(adm)
         try:
             return execute(lease)
@@ -94,11 +121,48 @@ def _admitted(execute: Executor) -> Executor:
                 raise commands.DefinitiveFailure(str(exc.detail), status_code=exc.status_code) from None
             raise
         except NotAdmitted as exc:
-            raise commands.DefinitiveFailure(str(exc), status_code=409) from None
+            if not adm.effects:
+                raise commands.DefinitiveFailure(str(exc), status_code=409) from None
+            # A LATER re-check failed after an earlier write: the outcome is unknown (dispatch
+            # records `unknown`; reconcile, never re-run). Never reported as "nothing written".
+            raise
         finally:
             _current.reset(token)
 
     return run
+
+
+@contextmanager
+def rollout(lease: "commands.ExecutionLease", deployment_id: str):
+    """Admit ONE guardrail rollout redeploy of `deployment_id` (secure.guardrails).
+
+    Narrow by construction: the durable row must be a claimed `guardrail:deploy` with
+    `payload.op == "rollout"`, the same lease and revision, target == the payload's
+    integration id, and `payload.deployment_id == deployment_id`. Inside, only
+    `redeploy_now` for that deployment passes `require`; creating a deployment, keys or
+    any other deployment is refused. NotAdmitted before the first effect becomes a
+    definitive no-write failure; after it, it propagates (unknown)."""
+    if lease.action != ACTION_GUARDRAIL_DEPLOY or (lease.payload or {}).get("op") != ROLLOUT_OP:
+        raise commands.DefinitiveFailure("not a guardrail rollout lease", status_code=409)
+    try:
+        row = _verify(lease.intent_id, lease.lease_id, ACTION_GUARDRAIL_DEPLOY, deployment_id=deployment_id,
+                      revision=lease.revision)
+        payload = commands.payload_of(row)
+        if payload.get("op") != ROLLOUT_OP or row.get("resource_id") != payload.get("integration_id"):
+            raise NotAdmitted("the claimed lease does not describe this rollout")
+    except NotAdmitted as exc:
+        raise commands.DefinitiveFailure(str(exc), status_code=409) from None
+    adm = _Admission(lease.intent_id, lease.lease_id, ACTION_GUARDRAIL_DEPLOY, deployment_id=deployment_id,
+                     revision=lease.revision)
+    token = _current.set(adm)
+    try:
+        yield adm
+    except NotAdmitted as exc:
+        if not adm.effects:
+            raise commands.DefinitiveFailure(str(exc), status_code=409) from None
+        raise
+    finally:
+        _current.reset(token)
 
 
 RevisionFn = Callable[[Dict[str, Any]], str]
