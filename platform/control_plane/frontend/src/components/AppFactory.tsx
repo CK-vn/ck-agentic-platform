@@ -1,6 +1,7 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
-import { appFactoryApi } from '../api/client';
+import { appFactoryApi, newIdempotencyKey, type DeployApprovalPending } from '../api/client';
+import ApprovalPendingNotice from './deployments/ApprovalPendingNotice';
 
 const STEPS = [
   { id: 'problem', label: 'The Problem' },
@@ -81,6 +82,9 @@ export default function AppFactory() {
   const [deploying, setDeploying] = useState(false);
   const [submitted, setSubmitted] = useState(false);
   const [error, setError] = useState('');
+  // Secure F1: approval-gated deploy. Same key for retries of this submission's deploy.
+  const [deployPending, setDeployPending] = useState<DeployApprovalPending | null>(null);
+  const deployKey = useRef<string>(newIdempotencyKey());
   const [submissionId, setSubmissionId] = useState('');
   const [catalogId, setCatalogId] = useState('');
   const navigate = useNavigate();
@@ -126,9 +130,14 @@ export default function AppFactory() {
     setDeploying(true);
     setError('');
     try {
-      const deployment = await appFactoryApi.deploy(submissionId);
+      const outcome = await appFactoryApi.deploy(submissionId, deployKey.current);
+      if (outcome.kind === 'pending_approval') {
+        setDeployPending(outcome.pending);
+        setDeploying(false);
+        return;
+      }
       // Navigate to the deployment detail page (same UI as all other deployments)
-      navigate(`/deployments/${deployment.deployment_id}`);
+      navigate(`/deployments/${outcome.deployment.deployment_id}`);
     } catch (err: any) {
       setError(err.message || 'Failed to start deployment. Please try again.');
       setDeploying(false);
@@ -152,6 +161,7 @@ export default function AppFactory() {
         )}
         <p className="text-xs text-slate-400 font-mono mb-8">{submissionId}</p>
 
+        {deployPending && <div className="mb-6 text-left"><ApprovalPendingNotice pending={deployPending} /></div>}
         {error && (
           <div className="p-3 bg-red-50 border border-red-200 rounded-lg text-sm text-red-700 mb-6">{error}</div>
         )}

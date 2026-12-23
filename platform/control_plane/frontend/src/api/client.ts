@@ -731,12 +731,11 @@ export const appFactoryApi = {
     return response.data;
   },
 
-  deploy: async (submissionId: string): Promise<Deployment> => {
-    const response = await client.post<Deployment>(
-      `/api/v1/app-factory/submissions/${submissionId}/deploy`,
-    );
-    return response.data;
-  },
+  /** Gated (Secure F1): 202 while approval is pending, nothing written before. */
+  deploy: async (submissionId: string, idempotencyKey: string): Promise<DeployOutcome> =>
+    deployOutcome(await client.post(
+      `/api/v1/app-factory/submissions/${submissionId}/deploy`, undefined, idemHeaders(idempotencyKey),
+    )),
 
   get: async (submissionId: string): Promise<Record<string, any>> => {
     const response = await client.get<Record<string, any>>(
@@ -765,10 +764,8 @@ export const applicationsApi = {
     deployment_pattern: string;
     aws_region: string;
     parameters?: Record<string, any>;
-  }): Promise<Deployment> => {
-    const response = await client.post<Deployment>("/api/v1/applications/foundry/deploy", data);
-    return response.data;
-  },
+  }, idempotencyKey: string): Promise<DeployOutcome> =>
+    deployOutcome(await client.post("/api/v1/applications/foundry/deploy", data, idemHeaders(idempotencyKey))),
 
   deployFoundryFromGit: async (data: {
     deployment_name: string;
@@ -779,13 +776,8 @@ export const applicationsApi = {
     deployment_pattern: string;
     aws_region: string;
     parameters?: Record<string, any>;
-  }): Promise<Deployment> => {
-    const response = await client.post<Deployment>(
-      "/api/v1/applications/foundry/deploy-from-git",
-      data,
-    );
-    return response.data;
-  },
+  }, idempotencyKey: string): Promise<DeployOutcome> =>
+    deployOutcome(await client.post("/api/v1/applications/foundry/deploy-from-git", data, idemHeaders(idempotencyKey))),
 };
 
 // Frontier Agents API (Agent-as-a-Service)
@@ -830,10 +822,8 @@ export const frontierAgentsApi = {
     iac_type: string;
     aws_region: string;
     parameters?: Record<string, any>;
-  }): Promise<Deployment> => {
-    const response = await client.post<Deployment>("/api/v1/frontier-agents/deploy", data);
-    return response.data;
-  },
+  }, idempotencyKey: string): Promise<DeployOutcome> =>
+    deployOutcome(await client.post("/api/v1/frontier-agents/deploy", data, idemHeaders(idempotencyKey))),
 
   federate: async (data: {
     agent_id: string;
