@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import pytest
 
+from secure_gate_fakes import gated_create_policy, gated_update_policy
+
 from test_secure_integration_policy_vocabulary import MemTable, bootstrap, policies_route, table  # noqa: F401
 
 from api.routes import llm_gateway
@@ -24,7 +26,7 @@ CASES = [(k, v) for k, verbs in KINDS.items() for v in verbs]
 def create(kind, verb, **over):
     fields = dict(name=f"{kind} {verb}", resource_kind=kind, action_pattern=verb, required_role="ADMIN", quorum=2, sla_hours=6)
     fields.update(over)
-    return policies_route.create_policy(policies_route.PolicyCreate(**fields))
+    return gated_create_policy(**fields)
 
 
 def req(kind, verb):
@@ -52,7 +54,7 @@ def test_authorable_matchable_previewable_and_movable(table, kind, verb):  # noq
     v = policies_route.preview_verdict(req(kind, verb))
     assert (v["writes"], v["governed"], v["policy_id"], v["quorum"], v["mode"]) == (False, True, item["policy_id"], 2, "require_approval")
     other = next(x for x in KINDS[kind] if x != verb)
-    policies_route.update_policy(item["policy_id"], policies_route.PolicyUpdate(action_pattern=other, quorum=3))
+    gated_update_policy(item["policy_id"], action_pattern=other, quorum=3)
     assert policies_route.preview_verdict(req(kind, verb))["governed"] is False
     moved = policies_route.preview_verdict(req(kind, other))
     assert moved["governed"] is True and moved["quorum"] == 3

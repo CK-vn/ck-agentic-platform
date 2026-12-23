@@ -13,6 +13,10 @@ import importlib
 from typing import Any, Dict, List
 
 import pytest
+
+from secure_gate_fakes import POLICY_AUTHOR, fake_request, gated_create_policy, gated_update_policy, policy_gate_env
+
+from core.rbac import Role
 from fastapi import HTTPException
 
 from secure import registry_gate
@@ -48,12 +52,17 @@ class MemTable:
     def scan(self, **kw):
         return {"Items": [dict(i) for i in self.items.values()]}
 
+    def get_item(self, Key, **kw):  # noqa: N803
+        item = self.items.get(Key["policy_id"])
+        return {"Item": dict(item)} if item else {}
+
 
 @pytest.fixture
 def table(monkeypatch) -> MemTable:
     t = MemTable()
     monkeypatch.setattr(policies_route, "_table", lambda: t)
     monkeypatch.setattr(policies_route.settings, "APPROVAL_POLICIES_TABLE_NAME", "mem-policies")
+    policy_gate_env(monkeypatch)  # Secure F4: authoring is an approved command
     state = {"ok": True}
     t.state = state  # type: ignore[attr-defined]
     monkeypatch.setattr(
@@ -66,7 +75,7 @@ def table(monkeypatch) -> MemTable:
 def create(verb: str, **over) -> Dict[str, Any]:
     fields = dict(name=f"Registry {verb}", resource_kind=KIND, action_pattern=verb, required_role="ADMIN", quorum=2, sla_hours=6)
     fields.update(over)
-    return policies_route.create_policy(policies_route.PolicyCreate(**fields))
+    return gated_create_policy(**fields)
 
 
 def preview(verb: str, kind: str = KIND, rid: str = ""):
@@ -115,7 +124,7 @@ def test_a_policy_for_each_registry_action_is_authorable_matchable_and_previewab
 def test_updating_the_action_moves_the_policy_to_the_new_verb(table, verb):
     item = create(verb)
     target = next(v for v in VERBS if v != verb)
-    policies_route.update_policy(item["policy_id"], policies_route.PolicyUpdate(action_pattern=target, quorum=3))
+    gated_update_policy(item["policy_id"], action_pattern=target, quorum=3)
     assert preview(verb)["governed"] is False
     moved = preview(target)
     assert moved["governed"] is True and moved["quorum"] == 3 and moved["policy_id"] == item["policy_id"]
@@ -135,7 +144,8 @@ def test_an_action_pattern_outside_the_vocabulary_is_refused_on_create_and_updat
     item = create("verify")
     writes = table.writes
     with pytest.raises(HTTPException) as e:
-        policies_route.update_policy(item["policy_id"], policies_route.PolicyUpdate(action_pattern=pattern))
+        policies_route.update_policy(item["policy_id"], policies_route.PolicyUpdate(action_pattern=pattern),
+                                     fake_request(POLICY_AUTHOR), Role.ADMIN, None)
     assert e.value.status_code == 400 and table.writes == writes and table.items[item["policy_id"]]["action_pattern"] == "verify"
 
 

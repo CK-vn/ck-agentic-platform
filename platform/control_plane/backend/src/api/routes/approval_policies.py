@@ -25,13 +25,15 @@ from typing import Any, Dict, List, Optional
 
 import boto3
 from botocore.exceptions import ClientError
-from fastapi import APIRouter, HTTPException, Depends as RBACDepends
+from fastapi import APIRouter, Header, HTTPException, Request, Depends as RBACDepends
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from core import aws_clients
 from core.config import settings
 from core.region_config import table_region
 from core.rbac import Role, require_role
+from secure import commands, policy_gate
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/approval-policies", tags=["approval-policies"])
@@ -205,18 +207,77 @@ def get_policy(policy_id: str, _=RBACDepends(require_role(Role.VIEWER))):
         raise HTTPException(status_code=500, detail=str(e))
 
 
-@router.post("", status_code=201)
-def create_policy(req: PolicyCreate, _=RBACDepends(require_role(Role.ADMIN))):
+# ─── Policy changes are approval-gated commands (F4, secure/policy_gate.py) ─────────────
+#
+# create / update (including disable) / delete never write here. They persist a
+# server-defined `approval_policy:<op>` intent and answer 202; the write happens only
+# when ANOTHER admin approves it (POST /approval-requests/{id}/approve dispatches the
+# executor). Reads are unchanged.
+
+policy_gate.table_provider = lambda: _table()
+
+
+def _gate_error(e: "commands.CommandError") -> HTTPException:
+    return HTTPException(status_code=e.status_code, detail=e.to_detail())
+
+
+def _policy_command(request: Request, role: Any, idempotency_key: Optional[str], op: str, policy_id: str,
+                    before: Optional[Dict[str, Any]], after: Optional[Dict[str, Any]], label: str):
+    if not settings.APPROVAL_POLICIES_TABLE_NAME:
+        raise HTTPException(status_code=503, detail="APPROVAL_POLICIES_TABLE_NAME not configured")
+    try:
+        actor = commands.actor_from_request(request, role)
+        intent = policy_gate.submit(actor, op, policy_id, before, after,
+                                    (idempotency_key or "").strip() or f"policy-{uuid.uuid4().hex}", label)
+    except commands.CommandError as e:
+        raise _gate_error(e) from None
+    if intent.status == commands.PENDING:
+        return JSONResponse(status_code=202, content={
+            "status": "pending_approval", "approval_request_id": intent.intent_id, "action": intent.action,
+            "target": intent.target, "policy_id": policy_id, "op": op,
+            "required_role": intent.required_role, "quorum": intent.quorum, "expires_at": intent.expires_at,
+            "message": "Policy change requested. It takes effect only after another ADMIN approves it; "
+                       "nothing has been written.",
+        })
+    if intent.execution_state == commands.EXEC_SUCCEEDED:
+        return {"status": "executed", "replayed": True, "approval_request_id": intent.intent_id, "policy_id": policy_id}
+    raise HTTPException(status_code=409, detail={
+        "code": "intent_not_executable", "approval_request_id": intent.intent_id,
+        "message": f"policy change request is {intent.status} with execution {intent.execution_state}",
+    })
+
+
+def _read_or_404(policy_id: str) -> Dict[str, Any]:
+    try:
+        row = policy_gate.read_current(policy_id)
+    except commands.CommandError as e:
+        raise _gate_error(e) from None
+    if not row:
+        raise HTTPException(status_code=404, detail=f"Approval policy {policy_id} not found")
+    return row
+
+
+@router.post("", status_code=202)
+def create_policy(
+    req: PolicyCreate,
+    request: Request,
+    role=RBACDepends(require_role(Role.ADMIN)),
+    idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
+):
+    """Request a NEW policy (202). `mode` cannot be supplied: an authored policy is always
+    require_approval at the stated role/quorum."""
     if req.resource_kind not in RESOURCE_KINDS:
         raise HTTPException(status_code=400, detail=f"resource_kind must be one of {RESOURCE_KINDS}")
     if req.required_role not in AVA_ROLES:
         raise HTTPException(status_code=400, detail=f"required_role must be one of {AVA_ROLES}")
     _check_action_pattern((req.action_pattern or "").strip())  # the model default is "*"; an explicit "" is refused, as on update
-    if not settings.APPROVAL_POLICIES_TABLE_NAME:
-        raise HTTPException(status_code=503, detail="APPROVAL_POLICIES_TABLE_NAME not configured")
-    now = datetime.now(timezone.utc).isoformat()
-    item: Dict[str, Any] = {
-        "policy_id": str(uuid.uuid4()),
+    key = (idempotency_key or "").strip() or f"policy-{uuid.uuid4().hex}"
+    try:
+        policy_id = policy_gate.policy_id_for(commands.actor_from_request(request, role).principal, key)
+    except commands.CommandError as e:
+        raise _gate_error(e) from None
+    after: Dict[str, Any] = {
+        "policy_id": policy_id,
         "name": req.name.strip(),
         "description": (req.description or "").strip(),
         "resource_kind": req.resource_kind,
@@ -226,18 +287,21 @@ def create_policy(req: PolicyCreate, _=RBACDepends(require_role(Role.ADMIN))):
         "quorum": req.quorum,
         "sla_hours": req.sla_hours,
         "status": "active",
-        "created_at": now,
-        "updated_at": now,
     }
-    try:
-        _table().put_item(Item=item)
-        return item
-    except ClientError as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    # A create is bound to "absent" (revision before=None) so a replay of the same key
+    # after it ran still matches; the executor's write is conditional on absence.
+    return _policy_command(request, role, key, "create", policy_id, None, after, after["name"])
 
 
 @router.patch("/{policy_id}")
-def update_policy(policy_id: str, req: PolicyUpdate, _=RBACDepends(require_role(Role.ADMIN))):
+def update_policy(
+    policy_id: str,
+    req: PolicyUpdate,
+    request: Request,
+    role=RBACDepends(require_role(Role.ADMIN)),
+    idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
+):
+    """Request a change (202), including disable. Bound to the row as it is now."""
     updates = {k: v for k, v in req.model_dump().items() if v is not None}
     if not updates:
         raise HTTPException(status_code=400, detail="No fields to update")
@@ -249,29 +313,23 @@ def update_policy(policy_id: str, req: PolicyUpdate, _=RBACDepends(require_role(
         _check_action_pattern(str(updates["action_pattern"]).strip())
     if "status" in updates and updates["status"] not in ("active", "disabled"):
         raise HTTPException(status_code=400, detail="status must be 'active' or 'disabled'")
-    updates["updated_at"] = datetime.now(timezone.utc).isoformat()
-    expr_names = {f"#{k}": k for k in updates}
-    expr_values = {f":{k}": v for k, v in updates.items()}
-    set_clause = ", ".join(f"#{k} = :{k}" for k in updates)
-    try:
-        resp = _table().update_item(
-            Key={"policy_id": policy_id},
-            UpdateExpression=f"SET {set_clause}",
-            ExpressionAttributeNames=expr_names,
-            ExpressionAttributeValues=expr_values,
-            ReturnValues="ALL_NEW",
-        )
-        return resp.get("Attributes") or {}
-    except ClientError as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    before = _read_or_404(policy_id)
+    after = {**(policy_gate.content(before) or {}), **updates, "policy_id": policy_id}
+    return _policy_command(request, role, idempotency_key, "update", policy_id, before, after,
+                           str(after.get("name") or policy_id))
 
 
-@router.delete("/{policy_id}", status_code=204)
-def delete_policy(policy_id: str, _=RBACDepends(require_role(Role.ADMIN))):
-    try:
-        _table().delete_item(Key={"policy_id": policy_id})
-    except ClientError as e:
-        raise HTTPException(status_code=500, detail=str(e))
+@router.delete("/{policy_id}", status_code=202)
+def delete_policy(
+    policy_id: str,
+    request: Request,
+    role=RBACDepends(require_role(Role.ADMIN)),
+    idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
+):
+    """Request deletion (202). Bound to the row as it is now."""
+    before = _read_or_404(policy_id)
+    return _policy_command(request, role, idempotency_key, "delete", policy_id, before, None,
+                           str(before.get("name") or policy_id))
 
 
 @router.post("/match")
