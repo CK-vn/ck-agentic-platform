@@ -1462,7 +1462,7 @@ def _run(intent: "commands.CommandIntent", transient: Optional[Dict[str, Any]] =
         except RotationIncomplete as e:
             raise HTTPException(status_code=502, detail={
                 "code": "rotation_incomplete", "approval_request_id": intent.intent_id, "ledger": e.result,
-                "message": "The old key was not confirmed revoked, so the replacement was withheld and revoked. Reconcile; do not retry."})
+                "message": _rotation_message(e.result)})
         except Exception:
             # The executor's outcome is recorded as `unknown`; it is never retried blindly.
             raise HTTPException(status_code=502, detail={"code": "outcome_unknown", "approval_request_id": intent.intent_id,
@@ -1608,6 +1608,15 @@ class RotationIncomplete(RuntimeError):
     def __init__(self, result: Dict[str, Any]):
         super().__init__(result["code"])
         self.result = result
+
+
+def _rotation_message(ledger: Dict[str, Any]) -> str:
+    """What actually happened to the withheld replacement, from the read-back ledger."""
+    if ledger.get("replacement_revoked") is True:
+        return ("The old key was not confirmed revoked, so the replacement was withheld; its revocation was "
+                "confirmed by read-back. Reconcile the old key; do not retry.")
+    return ("The old key was not confirmed revoked, so the replacement was withheld. Revoking the replacement was "
+            "attempted but NOT confirmed: it may still be active. Reconcile both keys; do not retry.")
 
 
 def _revoked(admin: "gw.GatewayAdmin", key_id: str) -> bool:

@@ -429,6 +429,8 @@ def test_rotate_withholds_the_replacement_when_the_old_key_cannot_be_revoked(env
         _rotate(env, h)
     ledger = _rotation_withheld(env, h, e)
     assert ledger["replacement_revoked"] is False  # the cleanup delete failed too: reconcile
+    msg = e.value.detail["message"]
+    assert "NOT confirmed" in msg and "may still be active" in msg and "withheld and revoked" not in msg
     assert env.audit.kinds()[-1] == "unknown"
     with pytest.raises(HTTPException) as again:  # never blindly retried
         _rotate(env, h)
@@ -443,6 +445,7 @@ def test_rotate_believes_the_read_back_not_the_delete_response(env):
         _rotate(env, h)
     ledger = _rotation_withheld(env, h, e)
     assert ledger["replacement_revoked"] is True and ledger["replacement_key_id"] in env.lite.deleted
+    assert "revocation was confirmed" in e.value.detail["message"]
     assert h in env.lite.keys  # old key untouched; only the withheld replacement was removed
 
 
