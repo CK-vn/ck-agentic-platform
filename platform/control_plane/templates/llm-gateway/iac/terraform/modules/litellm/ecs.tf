@@ -202,8 +202,11 @@ resource "aws_ecs_task_definition" "litellm" {
         { name = "LITELLM_MASTER_KEY", valueFrom = local.master_key_value_from },
         { name = "LITELLM_SALT_KEY", valueFrom = "${aws_secretsmanager_secret.litellm.arn}:salt::" },
         ], local.attach_lf ? [
-        { name = "LANGFUSE_PUBLIC_KEY", valueFrom = var.langfuse_public_key_secret_arn },
-        { name = "LANGFUSE_SECRET_KEY", valueFrom = var.langfuse_secret_key_secret_arn },
+        # The secrets are JSON ({"langfuse_public_key": ..., "langfuse_secret_key": ...}, the
+        # shape the Secure registry reads). Select the field: a bare ARN would inject the
+        # whole JSON document as the key.
+        { name = "LANGFUSE_PUBLIC_KEY", valueFrom = "${var.langfuse_public_key_secret_arn}:langfuse_public_key::" },
+        { name = "LANGFUSE_SECRET_KEY", valueFrom = "${var.langfuse_secret_key_secret_arn}:langfuse_secret_key::" },
       ] : [])
 
       # The litellm-database image is wolfi-based and does not ship curl, so a

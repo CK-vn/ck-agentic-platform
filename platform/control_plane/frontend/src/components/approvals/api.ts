@@ -78,8 +78,8 @@ export interface ApprovalPolicyReference {
 // imports the Python lists and parses THIS declaration, asserting both ordered and exact.
 // Adding a kind on either side fails until it is added on the other.
 export const APPROVAL_POLICY_REFERENCE_FALLBACK: ApprovalPolicyReference = {
-  resource_kinds: ['application', 'harness', 'memory', 'mcp', 'a2a', 'identity', 'model', 'agent', 'skill', 'custom', 'integration', '*'],
-  action_verbs:   ['deploy', 'delete', 'invoke', 'update', 'register', 'discover', 'verify', 'reconcile', '*'],
+  resource_kinds: ['application', 'harness', 'memory', 'mcp', 'a2a', 'identity', 'model', 'agent', 'skill', 'custom', 'integration', 'llm_gateway_key', 'guardrail', '*'],
+  action_verbs:   ['deploy', 'delete', 'invoke', 'update', 'register', 'discover', 'verify', 'reconcile', 'create', 'revoke', 'rotate', '*'],
   ava_roles:      ['ADMIN', 'OPERATOR'],
 };
 
@@ -89,6 +89,9 @@ export const ACTION_VERB_LABELS: Record<string, string> = {
   discover: 'discover (apply integration discovery)',
   verify: 'verify (probe and record an integration)',
   reconcile: 'reconcile (refresh an integration\'s config revision)',
+  create: 'create (issue a gateway virtual key)',
+  revoke: 'revoke (delete a gateway virtual key)',
+  rotate: 'rotate (replace a gateway virtual key)',
 };
 
 // What a policy for a kind actually governs, shown beside the form. Only kinds whose scope is
@@ -98,6 +101,13 @@ export const KIND_SCOPE_HINTS: Record<string, string> = {
   integration:
     'Secure integration registry changes. discover applies a previewed plan (resource id "integration-registry"); ' +
     'verify and reconcile act on one integration (resource id "sec-…"). With no matching policy these actions still ' +
+    'require ADMIN approval; a policy here can only change the role, quorum or SLA, or set auto_approve on purpose.',
+  llm_gateway_key:
+    'LLM Gateway virtual keys: create, revoke and rotate (resource id "sec-…" for create, "sec-…/<key hash>" for ' +
+    'revoke and rotate). With no matching policy these actions still require ADMIN approval; a policy here can only ' +
+    'change the role, quorum or SLA, or set auto_approve on purpose.',
+  guardrail:
+    'Secure Guardrail commands: register, update and invoke (test drafts). With no matching policy these actions still ' +
     'require ADMIN approval; a policy here can only change the role, quorum or SLA, or set auto_approve on purpose.',
 };
 

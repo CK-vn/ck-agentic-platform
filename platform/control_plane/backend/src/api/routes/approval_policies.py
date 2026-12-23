@@ -88,16 +88,22 @@ AVA_ROLES = ["ADMIN", "OPERATOR"]  # VIEWER can't approve anything
 # (`secure/registry_gate.py`: integration:discover | verify | reconcile). Nothing is seeded for
 # it and nothing may be: an unmatched action is fail-closed `require_approval` (ADMIN) in the
 # engine, so the kind needs no policy to be safe, and a policy is only ever authored here.
+# `llm_gateway_key` ADDED 2026-12-23 for Secure gateway virtual keys
+# (`api/routes/llm_gateway.py`: llm_gateway_key:create | revoke | rotate) and `guardrail` for
+# Secure Guardrail commands (register | update | invoke, existing verbs). Same rule as
+# `integration`: nothing is seeded, an unmatched action is fail-closed ADMIN approval.
 RESOURCE_KINDS = [
     "application", "harness", "memory", "mcp", "a2a", "identity", "model",
-    "agent", "skill", "custom", "integration", "*",
+    "agent", "skill", "custom", "integration", "llm_gateway_key", "guardrail", "*",
 ]
 
 # Coarse action verbs. Enforcement code turns its own operation into one of
 # these when checking a policy. Everything not listed here today is
 # authored as `*` (matches anything).
 # `discover`, `verify`, `reconcile` are the integration-registry verbs (kind `integration`).
-ACTION_VERBS = ["deploy", "delete", "invoke", "update", "register", "discover", "verify", "reconcile", "*"]
+# `create`, `revoke`, `rotate` are the gateway virtual-key verbs (kind `llm_gateway_key`).
+ACTION_VERBS = ["deploy", "delete", "invoke", "update", "register", "discover", "verify", "reconcile",
+                "create", "revoke", "rotate", "*"]
 
 _GLOB_CHARS = frozenset("*?[")
 
