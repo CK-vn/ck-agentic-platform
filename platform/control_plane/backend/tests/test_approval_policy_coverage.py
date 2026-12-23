@@ -84,7 +84,11 @@ SEED = getattr(bootstrap, "_DEFAULTS", None)
 #: choose a role and mode, and the only safe default needs no row at all, because an unmatched
 #: integration action is fail-closed `require_approval` (ADMIN). Nothing may seed `auto_approve`
 #: for it; see tests/test_secure_integration_policy_vocabulary.py.
-UNSEEDED_KINDS = {"harness", "memory", "integration"}
+#:
+#: `llm_gateway_key` (gateway virtual keys) and `guardrail` (Secure Guardrail commands) are
+#: unseeded for the same reason: unmatched is fail-closed ADMIN approval, and nothing may seed
+#: `auto_approve` for them (tests/test_secure_key_lifecycle.py checks the round trip).
+UNSEEDED_KINDS = {"harness", "memory", "integration", "llm_gateway_key", "guardrail"}
 
 
 def _verdict(kind: str, action: str, rows):

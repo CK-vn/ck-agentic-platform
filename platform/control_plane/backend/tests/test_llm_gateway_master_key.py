@@ -237,38 +237,17 @@ def _fake_fetch_internal(monkeypatch, captured, payload):
     monkeypatch.setattr(safe_fetch, "fetch_internal", fake)
 
 
-def test_create_virtual_key_maps_name_to_key_alias(monkeypatch):
-    """The create payload must send LiteLLM's `key_alias`, not `name`,
-    otherwise created keys show a blank alias in the UI."""
-    import asyncio
-
+def test_legacy_create_virtual_key_is_closed(monkeypatch):
+    """The legacy route minted unbounded keys with the master key and no approval. It now
+    refuses before resolving the master key or calling the gateway."""
     mod = _load_module(monkeypatch)
-
-    inst = mod.GatewayInstance(
-        id="g", name="g", endpoint="http://gw", admin_ui_url="", status="DEPLOYED",
-        region="us-east-1", environment="dev",
-        master_key_secret_arn="arn:aws:secretsmanager:us-east-1:1:secret:llm-gateway-x",
-    )
-
-    def fake_get_instance(gateway_id):
-        return inst
-
-    monkeypatch.setattr(mod, "_get_instance_by_id", fake_get_instance)
-    monkeypatch.setattr(mod, "_resolve_master_key", lambda i: "sk-master")
-
+    resolved = []
+    monkeypatch.setattr(mod, "_resolve_master_key", lambda i: resolved.append(i) or "sk-master")
     captured = {}
-    _fake_fetch_internal(monkeypatch, captured, {"key": "sk-new", "key_alias": "my-key"})
-
-    monkeypatch.setattr(mod, "authenticated_principal", lambda _r: "someone@example.test")
-    req = mod.VirtualKeyCreate(name="my-key", budget_duration="30d", metadata={"created_by": "spoofed"})
-    mod.create_virtual_key("g", req, object())
-
-    assert captured["url"].endswith("/key/generate")
-    assert captured["method"] == "POST"
-    assert captured["body"].get("key_alias") == "my-key"
-    assert "name" not in captured["body"]
-    # Attribution comes from the verified actor; a client-supplied created_by is dropped.
-    assert captured["body"]["metadata"]["created_by"] == "someone@example.test"
+    _fake_fetch_internal(monkeypatch, captured, {"key": "sk-new"})
+    with pytest.raises(mod.HTTPException) as excinfo:
+        mod.create_virtual_key("g", mod.VirtualKeyCreate(name="my-key"), object())
+    assert excinfo.value.status_code == 503 and resolved == [] and captured == {}
 
 
 def _playground_harness(monkeypatch):

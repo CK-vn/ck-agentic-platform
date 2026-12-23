@@ -362,41 +362,14 @@ def _list_instances_internal() -> List[GatewayInstance]:
                 master_key_secret_arn=str(outputs.get("master_key_secret_arn", "")) or None,
             ))
 
-        # If no instances found but gateway is reachable, auto-register it
-        if not out:
-            endpoint = os.getenv("LLM_GATEWAY_ENDPOINT", "") or os.getenv("LITELLM_GATEWAY_URL", "")
-            if endpoint:
-                try:
-                    if _gateway_fetch(f"{endpoint}/health", timeout=5).status == 200:
-                        table.put_item(Item={
-                            "pk": "DEPLOYMENT#llm-gateway-auto",
-                            "sk": "METADATA",
-                            "deployment_id": "llm-gateway-auto",
-                            "project_name": "llm-gateway",
-                            "template_id": "llm-gateway",
-                            "status": "DEPLOYED",
-                            "region": _aws_region(),
-                            "created_at": __import__("datetime").datetime.utcnow().isoformat() + "Z",
-                            "parameters": {
-                                "environment": os.getenv("ENVIRONMENT", "dev"),
-                                "enabled_models": [],
-                            },
-                            "outputs": {
-                                "gateway_endpoint": endpoint,
-                                "cluster_name": os.getenv("LITELLM_ECS_CLUSTER", ""),
-                                "service_name": os.getenv("LITELLM_ECS_SERVICE", ""),
-                            },
-                        })
-                        logger.info("Auto-registered LLM gateway at %s", endpoint)
-                        return _list_instances_internal()
-                except Exception as reg_exc:
-                    logger.debug("Auto-registration failed: %s", _fetch_log_detail(reg_exc))
-
+        # GET is read-only: an empty table is reported as empty. The auto-registration that
+        # used to write a synthetic deployment row here is gone (Secure DATA-02); bindings
+        # come from explicit registry discovery instead.
         return out
-    except Exception as exc:
-        logger.warning("Falling back to stub instance list: %s", exc)
-        gid = _gateway_id_from_settings()
-        return [_stub_instance(gid)] if gid else []
+    except Exception:
+        # A failed read is not "a stub gateway": say it failed.
+        logger.exception("LLM gateway instance read failed")
+        raise HTTPException(status_code=503, detail="gateway_inventory_unavailable")
 
 
 @router.get("/instances/{gateway_id}", response_model=GatewayInstance)
@@ -648,103 +621,16 @@ def _read_config(gateway_id: str) -> Dict[str, Any]:
 def update_config(gateway_id: str, req: ConfigUpdate, _=Depends(require_role(Role.OPERATOR))) -> Dict[str, Any]:
     """Write a new config.yaml to SSM and trigger an ECS service redeploy
     so the proxy picks it up. This keeps the container image immutable and
-    every edit lands in CloudTrail."""
-    if REDACTED in req.config_yaml:
-        # GET returns redacted values; writing that text back would replace a real secret
-        # with the marker. Reference secrets as os.environ/NAME instead.
-        raise HTTPException(status_code=400, detail="Config contains redacted secret values; use os.environ/ references")
-    inst = _get_instance_by_id(gateway_id)
+    every edit lands in CloudTrail.
 
-    # Primary path: write to SSM + redeploy ECS (production / Terraform-deployed)
-    if inst.config_parameter_name:
-        try:
-            ssm = aws_clients.client("ssm", _aws_region())
-            ssm.put_parameter(
-                Name=inst.config_parameter_name,
-                Value=req.config_yaml,
-                Overwrite=True,
-                Type="String",
-                Tier="Advanced",
-            )
-
-            ecs = aws_clients.client("ecs", _aws_region())
-            if inst.cluster_name and inst.service_name:
-                ecs.update_service(
-                    cluster=inst.cluster_name,
-                    service=inst.service_name,
-                    forceNewDeployment=True,
-                )
-
-            return {"status": "ok", "rollout": "ECS forceNewDeployment triggered"}
-        except Exception:
-            # As in get_config: the boto3 text names the parameter, the cluster and
-            # the account. The traceback is in the log, not in the response.
-            logger.exception("Failed to update LLM Gateway config")
-            raise HTTPException(status_code=500, detail="Config update failed")
-
-    # Fallback: push config via the gateway admin API (local dev / docker-compose)
-    endpoint = inst.endpoint or os.getenv("LITELLM_GATEWAY_URL", "")
-    master_key = os.getenv("LITELLM_MASTER_KEY", "")
-    s3_bucket = os.getenv("LITELLM_CONFIG_S3_BUCKET", "")
-    s3_prefix = os.getenv("LITELLM_CONFIG_S3_PREFIX", "litellm")
-
-    # Write to S3 + trigger ECS redeploy (AWS deployment without SSM)
-    if s3_bucket:
-        try:
-            s3 = aws_clients.client("s3", _aws_region())
-            s3_key = f"{s3_prefix}/config-latest.yaml"
-            version = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-            versioned_key = f"{s3_prefix}/config-{version}.yaml"
-
-            # Write both latest and versioned copy
-            s3.put_object(Bucket=s3_bucket, Key=s3_key, Body=req.config_yaml.encode())
-            s3.put_object(Bucket=s3_bucket, Key=versioned_key, Body=req.config_yaml.encode())
-            logger.info("Config written to s3://%s/%s", s3_bucket, s3_key)
-
-            # Trigger ECS rolling update so the gateway picks up the new config
-            ecs_cluster = inst.cluster_name or os.getenv("LITELLM_ECS_CLUSTER", "")
-            ecs_service = inst.service_name or os.getenv("LITELLM_ECS_SERVICE", "")
-            if ecs_cluster and ecs_service:
-                ecs = aws_clients.client("ecs", _aws_region())
-                ecs.update_service(
-                    cluster=ecs_cluster,
-                    service=ecs_service,
-                    forceNewDeployment=True,
-                )
-                return {"status": "ok", "rollout": "Config saved to S3 + ECS forceNewDeployment triggered"}
-            return {"status": "ok", "rollout": "Config saved to S3 (no ECS service to redeploy)"}
-        except Exception:
-            # The bucket name and the account id live in the boto3 message; keep both
-            # out of the response body.
-            logger.exception("S3 config update failed")
-            raise HTTPException(status_code=500, detail="Config update to S3 failed")
-
-    # Local dev fallback: push via gateway admin API
-    if endpoint:
-        try:
-            import json
-
-            # The response body is deliberately unread: this path only cares that the
-            # gateway accepted the push, which _gateway_fetch's status check asserts.
-            _gateway_fetch(
-                f"{endpoint}/config/update",
-                method="POST",
-                body=json.dumps({"config_yaml": req.config_yaml}),
-                headers={
-                    "Content-Type": "application/json",
-                    **({"Authorization": f"Bearer {master_key}"} if master_key else {}),
-                },
-                timeout=10,
-            )
-            return {"status": "ok", "rollout": "Config pushed to gateway (local dev)"}
-        except Exception as exc:
-            logger.warning("Fallback config update via gateway failed: %s", _fetch_log_detail(exc))
-            raise HTTPException(
-                status_code=500,
-                detail=f"Config update failed (fallback): {_fetch_reason(exc)}",
-            )
-
-    raise HTTPException(status_code=404, detail="Config parameter unknown for this gateway and gateway unreachable")
+    CLOSED: an arbitrary-YAML write plus forceNewDeployment is a protected production change
+    with no approval, no validated config and no audit. It answers 503 before any SSM, S3,
+    ECS or gateway call until a gated, validated config command exists. Config changes go
+    through a reviewed template deploy (approval-gated) instead."""
+    raise HTTPException(status_code=503, detail={
+        "code": "approval_gate_not_configured", "action": "llm_gateway.config.update",
+        "message": "Gateway config writes are unavailable here. Change config through a reviewed, approval-gated deploy.",
+    })
 
 
 # ---------------------------------------------------------------------------
@@ -817,40 +703,12 @@ def create_virtual_key(
     request: Request,
     _=Depends(require_role(Role.OPERATOR)),
 ) -> Dict[str, Any]:
-    # Attribution from the VERIFIED token only; a client-supplied created_by is dropped.
-    actor = authenticated_principal(request)
-    if not actor:
-        raise HTTPException(status_code=401, detail="Verified identity required")
-    inst = _get_instance_by_id(gateway_id)
-    if not inst.endpoint:
-        raise HTTPException(status_code=503, detail="Gateway endpoint unavailable")
-
-    master_key = _resolve_master_key(inst)
-    try:
-        import json
-
-        payload = req.model_dump(exclude_none=True)
-        # LiteLLM /key/generate names the human-readable label `key_alias`, not
-        # `name`. Without this mapping the created key shows a blank alias in the UI.
-        if "name" in payload:
-            payload["key_alias"] = payload.pop("name")
-        payload["metadata"] = {**(payload.get("metadata") or {}), "created_by": actor}
-        return _gateway_json(
-            f"{inst.endpoint}/key/generate",
-            method="POST",
-            body=json.dumps(payload),
-            headers={
-                "Authorization": f"Bearer {master_key}",
-                "Content-Type": "application/json",
-            },
-            timeout=15,
-        )
-    except Exception as exc:
-        logger.exception("Virtual key create failed: %s", _fetch_log_detail(exc))
-        raise HTTPException(
-            status_code=502,
-            detail=f"LiteLLM /key/generate failed: {_fetch_reason(exc)}",
-        )
+    # CLOSED: this minted an unbounded key with the master key and no approval. Keys are
+    # issued only by POST /integrations/{id}/virtual-keys (bounded, gated, audited).
+    raise HTTPException(status_code=503, detail={
+        "code": "approval_gate_not_configured", "action": "llm_gateway.key.create.legacy",
+        "message": "Use /llm-gateway/integrations/{integration_id}/virtual-keys: keys are bounded and approval-gated.",
+    })
 
 
 _KEY_VALUE_FIELDS = ("key", "api_key", "master_key", "token")
@@ -1348,3 +1206,648 @@ def playground(
     except Exception as exc:
         logger.warning("Playground request failed: %s", _fetch_log_detail(exc))
         raise HTTPException(status_code=502, detail=f"Gateway request failed: {_fetch_reason(exc)}")
+
+
+# ===========================================================================
+# Registry-bound gateway API (Secure T03/T05/T06)
+#
+# `/integrations/{integration_id}/...` resolves ONE verified registry binding and talks
+# only to that binding's endpoint with that binding's own master-key secret. Reads return
+# SourceResult (a failed read is `unavailable`, never "no keys" / "no models" / $0). Key
+# create, revoke and rotate are protected commands: verified actor -> approval gate
+# (`secure.commands`) -> single-use executor. The legacy `/{gateway_id}/...` routes above
+# are kept for existing callers; the CK gateway screens use only these.
+# ===========================================================================
+
+from dataclasses import dataclass  # noqa: E402
+from typing import Callable  # noqa: E402
+
+from fastapi import Header  # noqa: E402
+from fastapi.responses import JSONResponse  # noqa: E402
+
+from secure import audit  # noqa: E402
+from secure import commands  # noqa: E402
+from secure import gateway as gw  # noqa: E402
+from secure.access import same_principal  # noqa: E402
+from secure.clients import VendorFailure  # noqa: E402
+from secure.contracts import IntegrationBinding, SourceMeta, empty, live, not_configured, partial, unavailable  # noqa: E402
+from secure.registry import BindingInvalid, BindingNotFound, RegistryError, StoreNotConfigured  # noqa: E402
+from secure.telemetry import correlate_usage  # noqa: E402
+
+KEY_CREATE_ACTION = "llm_gateway_key:create"
+KEY_REVOKE_ACTION = "llm_gateway_key:revoke"
+KEY_ROTATE_ACTION = "llm_gateway_key:rotate"
+#: Not a secret: a marker that only the requester's own (re)submission supplies, so a key
+#: minted after approval is shown once to the person who asked for it, never to the
+#: approver whose vote triggered the dispatch.
+KEY_RECIPIENT = "key_recipient_session"
+
+
+@dataclass
+class GatewayRuntime:
+    """Factories for one request. Tests replace `_runtime`; production builds AWS clients."""
+
+    admin: Callable[[IntegrationBinding], "gw.GatewayAdmin"]
+    litellm: Callable[[IntegrationBinding], Any]
+    langfuse: Callable[[IntegrationBinding], Any]
+    ssm: Callable[[str], Any]
+    bedrock: Callable[[str], Any]
+    now: Callable[[], datetime]
+
+
+def _default_runtime() -> GatewayRuntime:
+    from secure.clients import AwsSecretResolver
+    from secure.clients.langfuse import LangfuseClient
+    from secure.clients.litellm import LiteLLMClient
+
+    resolver = AwsSecretResolver()
+    return GatewayRuntime(
+        admin=lambda b: gw.GatewayAdmin(b, resolve_secret=resolver),
+        litellm=lambda b: LiteLLMClient(b, resolve_secret=resolver),
+        langfuse=lambda b: LangfuseClient(b, resolve_secret=resolver),
+        ssm=lambda region: aws_clients.client("ssm", region),
+        bedrock=lambda region: aws_clients.client("bedrock", region),
+        now=lambda: datetime.now(timezone.utc),
+    )
+
+
+_runtime: Callable[[], GatewayRuntime] = _default_runtime
+
+
+def _registry():
+    from api.routes.secure_integrations import get_registry
+
+    return get_registry()
+
+
+def _read_binding(integration_id: str, rt: GatewayRuntime):
+    """(binding, None) or (None, SourceResult explaining why not). For read routes."""
+    meta = SourceMeta(system="ck-integration-registry", region=_aws_region(), fetched_at=rt.now(), complete=True)
+    try:
+        return _registry().get_binding(integration_id), None
+    except BindingNotFound:
+        raise HTTPException(status_code=404, detail="integration_not_found")
+    except StoreNotConfigured:
+        return None, not_configured(meta, "table_not_configured")
+    except BindingInvalid:
+        return None, unavailable(meta, "binding_invalid")
+    except RegistryError as exc:
+        return None, unavailable(meta, exc.code)
+
+
+def _write_binding(integration_id: str) -> IntegrationBinding:
+    try:
+        return _registry().get_binding(integration_id)
+    except BindingNotFound:
+        raise HTTPException(status_code=404, detail="integration_not_found")
+    except BindingInvalid:
+        raise HTTPException(status_code=422, detail="binding_invalid")
+    except RegistryError as exc:
+        raise HTTPException(status_code=503, detail=exc.code)
+
+
+def _meta(binding: IntegrationBinding, rt: GatewayRuntime, system: str = "litellm", **kw: Any) -> SourceMeta:
+    return SourceMeta(system=system, gateway_id=binding.gateway_id, region=binding.region, fetched_at=rt.now(), complete=True, **kw)
+
+
+# --------------------------------------------------------------------------- reads
+
+
+@router.get("/integrations/{integration_id}/virtual-keys")
+def list_binding_keys(
+    integration_id: str,
+    request: Request,
+    cursor: Optional[str] = Query(default=None, max_length=8),
+    role: Role = Depends(require_role(Role.VIEWER)),
+) -> Any:
+    """SourceResult[list[KeyView]]. VIEWER sees alias, masked suffix, bounds and state only."""
+    rt = _runtime()
+    binding, failed = _read_binding(integration_id, rt)
+    if failed:
+        return failed
+    res = rt.admin(binding).list_keys(cursor)
+    if res.data is None:
+        return res
+    now = rt.now()
+    privileged = role >= Role.OPERATOR
+    views = [gw.view_of(r, now=now, key_id=r.get("token"), privileged=privileged) for r in res.data]
+    return res.model_copy(update={"data": views})
+
+
+@router.get("/integrations/{integration_id}/models")
+def list_binding_models(integration_id: str, _=Depends(require_role(Role.VIEWER))) -> Any:
+    """SourceResult[list[ModelStatus]]: configured (SSM config), served (/v1/models) and
+    Bedrock access (read-only availability; an agreement is never accepted here)."""
+    rt = _runtime()
+    binding, failed = _read_binding(integration_id, rt)
+    if failed:
+        return failed
+    try:
+        config, _version = gw.read_config(binding, rt.ssm)
+    except VendorFailure as exc:
+        return unavailable(_meta(binding, rt, "ssm"), exc.code)
+    served = rt.litellm(binding).list_models()
+    served_ids = set(served.data) if served.data is not None else None
+    configured = {m["model_name"]: (m.get("litellm_params") or {}).get("model") for m in config.get("model_list") or []
+                  if isinstance(m, dict) and isinstance(m.get("model_name"), str)}
+    names = sorted(set(configured) | (served_ids or set()))[:50]  # ponytail: one availability call per model, bounded
+    bedrock = rt.bedrock(binding.region)
+    rows = []
+    for name in names:
+        fm = gw.foundation_model_id(configured.get(name) or "")
+        access, reason = gw.bedrock_access(bedrock, fm) if fm else ("unverified", "not_a_bedrock_model")
+        is_served = None if served_ids is None else name in served_ids
+        rows.append(gw.ModelStatus(
+            model=name, configured=name in configured, served=is_served, bedrock_model_id=fm,
+            access=access, access_reason=reason, state=gw.model_state(name in configured, is_served, access),
+        ))
+    meta = _meta(binding, rt, last_success_at=rt.now())
+    if served_ids is None:
+        return partial(rows, meta, f"served_models_{served.source.reason or 'unavailable'}"[:80])
+    if not rows:
+        return empty(rows, meta)
+    return live(rows, meta)
+
+
+@router.get("/integrations/{integration_id}/usage")
+def get_binding_usage(
+    integration_id: str,
+    days: int = Query(default=7, ge=1, le=30),
+    _=Depends(require_role(Role.VIEWER)),
+) -> Any:
+    """SourceResult[UsageSummary]: LiteLLM owns usage/spend, Langfuse only trace coverage."""
+    rt = _runtime()
+    binding, failed = _read_binding(integration_id, rt)
+    if failed:
+        return failed
+    start, end = gw.window(days, rt.now())
+    lite = rt.litellm(binding).list_usage(start, end)
+    lf = rt.langfuse(binding).list_observations(start, end) if binding.langfuse_endpoint else None
+    return correlate_usage(lite, lf, now=rt.now())
+
+
+@router.get("/integrations/{integration_id}/telemetry")
+def get_binding_telemetry(integration_id: str, _=Depends(require_role(Role.VIEWER))) -> Any:
+    """SourceResult: what the stored config declares for callbacks/redaction, plus rollout.
+
+    `desired_revision` is the SSM parameter version read now; `observed_revision` is what
+    the registry last reconciled from the running ECS deployment. Declared is not
+    delivered: tracing stays unverified until the end-to-end canary."""
+    rt = _runtime()
+    binding, failed = _read_binding(integration_id, rt)
+    if failed:
+        return failed
+    try:
+        config, version = gw.read_config(binding, rt.ssm)
+    except VendorFailure as exc:
+        return unavailable(_meta(binding, rt, "ssm"), exc.code)
+    posture = gw.posture_of(config, version)
+    observed = binding.observed_revision
+    data = {
+        **posture.model_dump(),
+        "desired_revision": version,
+        "observed_revision": observed,
+        "rollout_state": "unknown" if version is None or observed is None else ("in_sync" if version == observed else "pending"),
+        "langfuse_project_id": binding.langfuse_project_id,
+        "tracing": "unverified",
+    }
+    return live(data, _meta(binding, rt, "ssm", project_id=binding.langfuse_project_id, last_success_at=rt.now()))
+
+
+# --------------------------------------------------------------------------- key commands
+
+
+class BindingKeyCreate(gw.KeySpec):
+    """Body for key creation. extra=forbid: team_id, metadata, guardrails, key... are refused."""
+
+
+def _gate(e: "commands.CommandError") -> HTTPException:
+    return HTTPException(status_code=e.status_code, detail=e.to_detail())
+
+
+def _require_key(header: Optional[str]) -> str:
+    key = (header or "").strip()
+    if not key:
+        raise HTTPException(status_code=400, detail="Idempotency-Key header is required for key commands")
+    return key
+
+
+def _pending(intent: "commands.CommandIntent") -> JSONResponse:
+    write_only = commands.write_only_fields(intent.row)
+    return JSONResponse(status_code=202, content={
+        "status": "pending_approval" if intent.status == commands.PENDING else "awaiting_write_only_inputs",
+        "approval_request_id": intent.intent_id, "action": intent.action, "target": intent.target,
+        "required_role": intent.required_role, "quorum": intent.quorum, "expires_at": intent.expires_at,
+        "policy_id": intent.policy_id, "policy_name": intent.row.get("policy_name", ""), "governed": intent.governed,
+        "write_only_fields": write_only, "idempotency_key": intent.idempotency_key if write_only else None,
+        "message": "Approval required before this key operation runs. No key has been issued or changed."
+        + (" After approval, resubmit the same request with this Idempotency-Key to receive the key." if write_only else ""),
+    })
+
+
+def _run(intent: "commands.CommandIntent", transient: Optional[Dict[str, Any]] = None) -> Any:
+    if intent.status == commands.PENDING:
+        return _pending(intent)
+    if intent.status == commands.APPROVED and intent.execution_state == commands.EXEC_NONE:
+        try:
+            result = commands.dispatch(intent.intent_id, transient=transient)
+        except commands.CommandError as e:
+            raise _gate(e)
+        except commands.DefinitiveFailure as e:
+            raise HTTPException(status_code=e.status_code, detail={
+                "code": e.result.get("code") or str(e)[:80], "message": str(e), "approval_request_id": intent.intent_id,
+                "audit": e.result.get("audit"), "written": False})
+        except HTTPException:
+            raise
+        except RotationIncomplete as e:
+            raise HTTPException(status_code=502, detail={
+                "code": "rotation_incomplete", "approval_request_id": intent.intent_id, "ledger": e.result,
+                "message": _rotation_message(e.result)})
+        except Exception:
+            # The executor's outcome is recorded as `unknown`; it is never retried blindly.
+            raise HTTPException(status_code=502, detail={"code": "outcome_unknown", "approval_request_id": intent.intent_id,
+                                                         "message": "The gateway call did not confirm; reconcile before retrying."})
+        return {k: v for k, v in result.items() if k != "_key"} | ({"key": result["_key"], "show_once": True} if "_key" in result else {})
+    if intent.execution_state == commands.EXEC_SUCCEEDED:
+        # Replay of a finished command. The plaintext key was shown once and is not kept.
+        return {"status": "already_executed", "approval_request_id": intent.intent_id,
+                "result": dict(intent.row.get("execution_result") or {})}
+    raise HTTPException(status_code=409, detail={
+        "code": "intent_not_executable", "approval_request_id": intent.intent_id,
+        "message": f"approval request is {intent.status} with execution {intent.execution_state}",
+    })
+
+
+def _key_fingerprint(info: Dict[str, Any]) -> Dict[str, Any]:
+    """Approval-relevant key state. Spend is excluded: it moves on every request."""
+    md = gw.metadata_of(info)
+    return {k: info.get(k) for k in ("key_alias", "models", "max_budget", "budget_duration", "rpm_limit", "tpm_limit",
+                                       "expires", "blocked", "status")} | {
+        "owner": md.get(gw.CK_OWNER), "integration": md.get(gw.CK_INTEGRATION)}
+
+
+def _create_revision(payload: Dict[str, Any]) -> str:
+    b = _write_binding(payload["integration_id"])
+    return commands.revision_of({"binding_version": b.binding_version, "spec": payload["spec"], "owner": payload["owner"]})
+
+
+def _key_revision(payload: Dict[str, Any]) -> str:
+    b = _write_binding(payload["integration_id"])
+    info = _runtime().admin(b).key_info(payload["key_id"])
+    if info is None:
+        raise commands.RevisionMismatch("the key no longer exists")
+    return commands.revision_of({"binding_version": b.binding_version, "key_id": payload["key_id"], "key": _key_fingerprint(info)})
+
+
+# --------------------------------------------------------------------------- strict audit
+#
+# Every key command is durably audited (secure.audit.append_strict): REQUESTED after the
+# intent is stored (unauditable -> intent withdrawn, 503, nothing issued), STARTED before
+# the first LiteLLM call (unauditable -> definite failure, nothing written), then
+# SUCCEEDED / FAILED / UNKNOWN. A final event that cannot be made durable cannot undo the
+# gateway write, so it is reported as `audit: incomplete`, never by repeating the command.
+# Context carries ids and reason codes only: never a key, endpoint, ARN or vendor text.
+
+KEY_AUDIT_SOURCE = "ck-llm-gateway"
+KEY_REQUESTED = "secure.gateway.key.requested"
+KEY_STARTED = "secure.gateway.key.started"
+KEY_SUCCEEDED = "secure.gateway.key.succeeded"
+KEY_FAILED = "secure.gateway.key.failed"
+KEY_UNKNOWN = "secure.gateway.key.unknown"
+
+
+def _key_audit(event: str, *, actor: str, intent_id: str, action: str, target: str, details: Dict[str, Any]) -> None:
+    import json
+
+    from models.govern_audit import AuditCategory, AuditEventCreate, AuditSeverity
+
+    context = {"source": KEY_AUDIT_SOURCE, "intent_id": intent_id, "command": action, "target": target,
+               "is_test": False, **details}
+    audit.append_strict(AuditEventCreate(
+        category=AuditCategory.CONFIG, severity=AuditSeverity.MEDIUM, actor=(actor or "unknown")[:240],
+        summary=f"{event} {action}"[:500], action=event, evidence=intent_id[:500],
+        decision_context=json.dumps(context, sort_keys=True, default=str)[:4000],
+    ), created_by=actor or "unknown")
+
+
+def _final(event: str, lease: "commands.ExecutionLease", details: Dict[str, Any]) -> str:
+    try:
+        _key_audit(event, actor=lease.requested_by, intent_id=lease.intent_id, action=lease.action,
+                   target=lease.target, details=details)
+        return "recorded"
+    except audit.AuditUnavailable:
+        logger.error("final key audit %s for %s was not durable", event, lease.intent_id)
+        return "incomplete"
+
+
+def _audited(execute: Callable[["commands.ExecutionLease"], Dict[str, Any]]):
+    def run(lease: "commands.ExecutionLease") -> Dict[str, Any]:
+        try:
+            _key_audit(KEY_STARTED, actor=lease.requested_by, intent_id=lease.intent_id, action=lease.action,
+                       target=lease.target, details={"revision": lease.revision, "lease_id": lease.lease_id})
+        except audit.AuditUnavailable as exc:
+            raise commands.DefinitiveFailure("audit_unavailable", {"code": "audit_unavailable", "reason": exc.code}, 503) from None
+        try:
+            result = execute(lease)
+        except commands.DefinitiveFailure as exc:
+            exc.result["audit"] = _final(KEY_FAILED, lease, {"outcome": "no_write", "code": str(exc)[:80]})
+            raise
+        except BaseException as exc:
+            ledger = {k: v for k, v in (getattr(exc, "result", None) or {}).items() if k != "_key"}
+            _final(KEY_UNKNOWN, lease, {"outcome": "unknown", "code": type(exc).__name__, **ledger})
+            raise
+        safe = {k: v for k, v in result.items() if k in ("status", "key_id", "old_key_id", "old_key_revoked")}
+        result["audit"] = _final(KEY_SUCCEEDED, lease, {"outcome": "succeeded", **safe})
+        return result
+
+    return run
+
+
+def _definitive(exc: VendorFailure) -> bool:
+    """A 4xx (other than 408/429) is LiteLLM refusing: nothing was written."""
+    return exc.status is not None and 400 <= exc.status < 500 and exc.status not in (408, 429)
+
+
+def _revalidate(rt: GatewayRuntime, binding: IntegrationBinding, spec_fields: Dict[str, Any]) -> "gw.KeySpec":
+    """Bounds and model allowlist checked again at execution, not only before approval:
+    a model withdrawn from the gateway while the request waited is refused, not issued."""
+    try:
+        spec = gw.KeySpec(**spec_fields)
+    except Exception:
+        raise commands.DefinitiveFailure("key bounds no longer valid", {"code": "bounds_invalid"}, 409) from None
+    served = rt.litellm(binding).list_models()
+    if served.data is None:
+        raise commands.DefinitiveFailure("served models unavailable", {"code": "models_unavailable"}, 503)
+    if set(spec.models) - set(served.data):
+        raise commands.DefinitiveFailure("a requested model is no longer served", {"code": "model_not_served"}, 409)
+    return spec
+
+
+def _execute_create(lease: "commands.ExecutionLease") -> Dict[str, Any]:
+    p = lease.payload
+    rt = _runtime()
+    binding = _write_binding(p["integration_id"])
+    spec = _revalidate(rt, binding, p["spec"])
+    try:
+        out = rt.admin(binding).generate(spec, owner=p["owner"])
+    except VendorFailure as exc:
+        if _definitive(exc):
+            raise commands.DefinitiveFailure(f"LiteLLM refused the key: {exc.code}", status_code=502)
+        raise
+    view = gw.view_of({**out, "key_name": out.get("key_name") or f"sk-...{out['key'][-4:]}"}, now=rt.now(),
+                      key_id=out["token_id"], privileged=True)
+    # scope=actor: no verified principal->team/use-case source exists, so a key is owned by
+    # its requester only and never claims team or use-case authorization.
+    return {"status": "created", "key_id": out["token_id"], "scope": "actor", "key_view": view.model_dump(), "_key": out["key"]}
+
+
+class RotationIncomplete(RuntimeError):
+    """Rotation stopped with the old key not confirmed revoked. Recorded `unknown` (reconcile),
+    never retried; the replacement's plaintext is never returned."""
+
+    def __init__(self, result: Dict[str, Any]):
+        super().__init__(result["code"])
+        self.result = result
+
+
+def _rotation_message(ledger: Dict[str, Any]) -> str:
+    """What actually happened to the withheld replacement, from the read-back ledger."""
+    if ledger.get("replacement_revoked") is True:
+        return ("The old key was not confirmed revoked, so the replacement was withheld; its revocation was "
+                "confirmed by read-back. Reconcile the old key; do not retry.")
+    return ("The old key was not confirmed revoked, so the replacement was withheld. Revoking the replacement was "
+            "attempted but NOT confirmed: it may still be active. Reconcile both keys; do not retry.")
+
+
+def _revoked(admin: "gw.GatewayAdmin", key_id: str) -> bool:
+    """Delete, then believe only the read-back: True when LiteLLM now reports it deleted."""
+    try:
+        admin.delete(key_id)
+    except VendorFailure:
+        pass
+    try:
+        info = admin.key_info(key_id)
+    except VendorFailure:
+        return False
+    return info is None or info.get("status") == "deleted"
+
+
+def _execute_revoke(lease: "commands.ExecutionLease") -> Dict[str, Any]:
+    p = lease.payload
+    admin = _runtime().admin(_write_binding(p["integration_id"]))
+    try:
+        admin.delete(p["key_id"])
+    except VendorFailure as exc:
+        if _definitive(exc):
+            raise commands.DefinitiveFailure(f"LiteLLM refused the revoke: {exc.code}", status_code=502)
+        raise
+    info = admin.key_info(p["key_id"])  # read-back: the outcome is what the gateway now says
+    if info is not None and info.get("status") != "deleted":
+        raise RuntimeError("revoke_not_confirmed")  # recorded as unknown; reconcile
+    return {"status": "revoked", "key_id": p["key_id"]}
+
+
+def _execute_rotate(lease: "commands.ExecutionLease") -> Dict[str, Any]:
+    p = lease.payload
+    rt = _runtime()
+    now = rt.now()
+    admin = rt.admin(_write_binding(p["integration_id"]))
+    info = admin.key_info(p["key_id"])
+    if info is None or gw.key_state(info, now) != "active":
+        raise commands.DefinitiveFailure("only an active key can be rotated", status_code=409)
+    seconds = gw.remaining_seconds(info, now)
+    remaining_budget = (gw._num(info.get("max_budget")) or 0) - (gw._num(info.get("spend")) or 0)
+    if seconds is None or seconds < 60 or remaining_budget <= 0:
+        # No unbounded replacement, and rotation never refills a spent budget.
+        raise commands.DefinitiveFailure("key has no remaining lifetime or budget to carry over", status_code=409)
+    try:
+        bounds = gw.spec_from_row(info).model_dump()
+    except Exception:
+        raise commands.DefinitiveFailure("key is not bounded; revoke it and create a bounded key", {"code": "unbounded_key"}, 409)
+    spec = _revalidate(rt, _write_binding(p["integration_id"]), bounds)
+    try:
+        out = admin.generate(spec, owner=p["owner"], rotated_from=p["key_id"], max_budget=round(remaining_budget, 6),
+                             duration=f"{seconds}s", alias=gw.rotated_alias(spec.alias, now))
+    except VendorFailure as exc:
+        if _definitive(exc):
+            raise commands.DefinitiveFailure(f"LiteLLM refused the replacement: {exc.code}", status_code=502)
+        raise
+    new_id = out["token_id"]
+    if _revoked(admin, p["key_id"]):
+        view = gw.view_of({**out, "key_name": out.get("key_name") or f"sk-...{out['key'][-4:]}"}, now=now,
+                          key_id=new_id, privileged=True)
+        return {"status": "rotated", "key_id": new_id, "old_key_id": p["key_id"], "old_key_revoked": True,
+                "scope": "actor", "key_view": view.model_dump(), "_key": out["key"]}
+    # The old key may still be live: releasing the replacement would let both spend (up to
+    # twice the remaining budget). Withhold it, revoke it, and leave a reconcile ledger.
+    raise RotationIncomplete({
+        "code": "rotation_incomplete", "old_key_id": p["key_id"], "old_key_revoked": False,
+        "replacement_key_id": new_id, "replacement_revoked": _revoked(admin, new_id),
+    })
+
+
+# Only the canonical module registers: a harness that exec's a private copy of this file
+# (tests/test_llm_gateway_master_key.py) must not re-point the process-wide executors.
+if __name__ == "api.routes.llm_gateway":
+    commands.register_executor(KEY_CREATE_ACTION, _audited(_execute_create), _create_revision)
+    commands.register_executor(KEY_REVOKE_ACTION, _audited(_execute_revoke), _key_revision)
+    commands.register_executor(KEY_ROTATE_ACTION, _audited(_execute_rotate), _key_revision)
+
+
+def _audit_requested(actor: "commands.Actor", intent: "commands.CommandIntent", details: Dict[str, Any]) -> None:
+    """REQUESTED, durably, for a newly stored intent. Unauditable -> withdraw it, 503."""
+    if not intent.created:
+        return
+    try:
+        _key_audit(KEY_REQUESTED, actor=commands.normalize_principal(actor.principal), intent_id=intent.intent_id,
+                   action=intent.action, target=intent.target, details={"status": intent.status, **details})
+    except audit.AuditUnavailable as exc:
+        try:
+            commands.cancel_command(actor, intent.intent_id, comment="audit unavailable")
+        except commands.CommandError:
+            logger.error("could not withdraw key intent %s after an audit failure", intent.intent_id)
+        raise HTTPException(status_code=503, detail={"code": "audit_unavailable", "reason": exc.code,
+                                                     "message": "The request could not be audited. No key was issued or changed."}) from None
+
+
+def _actor(request: Request, role: Role) -> "commands.Actor":
+    try:
+        return commands.actor_from_request(request, role)
+    except commands.CommandError as e:
+        raise _gate(e)
+
+
+@router.post("/integrations/{integration_id}/virtual-keys")
+def create_binding_key(
+    integration_id: str,
+    req: BindingKeyCreate,
+    request: Request,
+    idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
+    role: Role = Depends(require_role(Role.OPERATOR)),
+) -> Any:
+    """Issue a bounded key for the verified caller. The plaintext is returned once, to them."""
+    actor = _actor(request, role)
+    key = _require_key(idempotency_key)
+    binding = _write_binding(integration_id)
+    served = _runtime().litellm(binding).list_models()
+    if served.data is None:
+        raise HTTPException(status_code=503, detail=f"models_unavailable:{served.source.reason}")
+    unknown = sorted(set(req.models) - set(served.data))
+    if unknown:
+        raise HTTPException(status_code=400, detail={"code": "model_not_served", "models": unknown})
+    owner = commands.normalize_principal(actor.principal)
+    payload = {"op": "create", "integration_id": binding.id, "owner": owner,
+               "spec": gw.KeySpec(**req.model_dump()).model_dump(), "write_only_fields": [KEY_RECIPIENT]}
+    try:
+        intent = commands.prepare_command(
+            actor, KEY_CREATE_ACTION, binding.id, _create_revision(payload), key, payload=payload,
+            label=f"{binding.gateway_id}: key {req.alias}",
+            justification=f"Issue virtual key '{req.alias}' on gateway {binding.gateway_id}",
+        )
+    except commands.CommandError as e:
+        raise _gate(e)
+    _audit_requested(actor, intent, {"integration_id": binding.id})
+    return _run(intent, transient={KEY_RECIPIENT: True})
+
+
+def _key_command(integration_id: str, key_id: str, request: Request, role: Role, idempotency_key: Optional[str],
+                 action: str, verb: str) -> Any:
+    actor = _actor(request, role)
+    key = _require_key(idempotency_key)
+    if not gw.KEY_ID.match(key_id):
+        raise HTTPException(status_code=404, detail="key_not_found")
+    binding = _write_binding(integration_id)
+    try:
+        info = _runtime().admin(binding).key_info(key_id)
+    except VendorFailure as exc:
+        raise HTTPException(status_code=503, detail=f"key_state_unavailable:{exc.code}")
+    if info is None or info.get("status") == "deleted":
+        raise HTTPException(status_code=404, detail="key_not_found")
+    md = gw.metadata_of(info)
+    if md.get(gw.CK_INTEGRATION) not in (None, binding.id):
+        raise HTTPException(status_code=404, detail="key_not_found")  # another gateway's key
+    owner = md.get(gw.CK_OWNER)
+    is_owner = isinstance(owner, str) and same_principal(owner, actor.principal) and md.get(gw.CK_MANAGED) is True
+    if not is_owner and role < Role.ADMIN:
+        raise HTTPException(status_code=403, detail="only the key owner or an ADMIN can change this key")
+    payload = {"op": verb, "integration_id": binding.id, "key_id": key_id,
+               "owner": commands.normalize_principal(actor.principal)}
+    if action == KEY_ROTATE_ACTION:
+        payload["write_only_fields"] = [KEY_RECIPIENT]
+    try:
+        intent = commands.prepare_command(
+            actor, action, f"{binding.id}/{key_id}", _key_revision(payload), key, payload=payload,
+            label=f"{binding.gateway_id}: {verb} key {info.get('key_alias') or key_id[-6:]}",
+            justification=f"{verb.capitalize()} virtual key on gateway {binding.gateway_id}",
+        )
+    except commands.CommandError as e:
+        raise _gate(e)
+    _audit_requested(actor, intent, {"integration_id": binding.id, "key_id": key_id})
+    return _run(intent, transient={KEY_RECIPIENT: True} if action == KEY_ROTATE_ACTION else None)
+
+
+@router.delete("/integrations/{integration_id}/virtual-keys/{key_id}")
+def revoke_binding_key(
+    integration_id: str, key_id: str, request: Request,
+    idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
+    role: Role = Depends(require_role(Role.OPERATOR)),
+) -> Any:
+    return _key_command(integration_id, key_id, request, role, idempotency_key, KEY_REVOKE_ACTION, "revoke")
+
+
+@router.post("/integrations/{integration_id}/virtual-keys/{key_id}/rotate")
+def rotate_binding_key(
+    integration_id: str, key_id: str, request: Request,
+    idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
+    role: Role = Depends(require_role(Role.OPERATOR)),
+) -> Any:
+    return _key_command(integration_id, key_id, request, role, idempotency_key, KEY_ROTATE_ACTION, "rotate")
+
+
+class BindingPlaygroundRequest(BaseModel):
+    """extra=forbid: no client metadata, user, callbacks, guardrails or tags ride along."""
+
+    model_config = {"extra": "forbid"}
+    model: str = Field(min_length=1, max_length=128)
+    messages: List[Dict[str, str]] = Field(min_length=1, max_length=50)
+    max_tokens: int = Field(default=600, ge=1, le=4096)
+    virtual_key: str = Field(min_length=1, max_length=512)
+
+
+@router.post("/integrations/{integration_id}/playground")
+def binding_playground(
+    integration_id: str, req: BindingPlaygroundRequest, request: Request, _=Depends(require_role(Role.OPERATOR)),
+) -> Dict[str, Any]:
+    """Chat completion through ONE binding with the caller's scoped key (never the master)."""
+    auth_key = (req.virtual_key or "").strip()
+    if not auth_key:
+        raise HTTPException(status_code=400, detail="A scoped virtual key is required; the master key is never used")
+    actor = authenticated_principal(request)
+    if not actor:
+        raise HTTPException(status_code=401, detail="Verified identity required")
+    binding = _write_binding(integration_id)
+    import json
+    import uuid
+
+    # Server-stamped provenance. LiteLLM v1.106.6 persists request `metadata.spend_logs_metadata`
+    # into the spend-log row; the playground is test traffic by definition. Only CK's own
+    # headers are sent: nothing from the browser request (e.g. x-litellm-disable-callbacks)
+    # is forwarded.
+    ck_request_id = f"ck-{uuid.uuid4().hex}"
+    stamp = {"ck_request_id": ck_request_id, "ck_is_test": True, "ck_integration_id": binding.id}
+    try:
+        resp = _gateway_fetch(
+            f"{binding.gateway_endpoint}/v1/chat/completions", method="POST",
+            body=json.dumps({"model": req.model, "messages": req.messages, "max_tokens": req.max_tokens, "user": actor,
+                             "metadata": {"spend_logs_metadata": stamp}}),
+            headers={"Content-Type": "application/json", "Authorization": f"Bearer {auth_key}"},
+            timeout=60, require_ok=False,
+        )
+    except Exception as exc:
+        logger.warning("Binding playground request failed: %s", _fetch_log_detail(exc))
+        raise HTTPException(status_code=502, detail=f"Gateway request failed: {_fetch_reason(exc)}")
+    if not (200 <= resp.status < 300):
+        raise HTTPException(status_code=502, detail={"code": f"upstream_{resp.status}", "message": _upstream_error_text(resp),
+                                                     "ck_request_id": ck_request_id})
+    out = resp.json()
+    return {**out, "ck_request_id": ck_request_id} if isinstance(out, dict) else {"response": out, "ck_request_id": ck_request_id}

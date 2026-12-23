@@ -391,7 +391,9 @@ def test_config_read_redacts_literal_secrets_and_keeps_env_references(monkeypatc
 
     with pytest.raises(HTTPException) as excinfo:
         routes.update_config("g", routes.ConfigUpdate(config_yaml="api_key: " + sec.REDACTED))
-    assert excinfo.value.status_code == 400
+    # The legacy write is closed outright (503 before any SSM/ECS call), which also covers
+    # writing the redaction marker back.
+    assert excinfo.value.status_code == 503
 
 
 def test_virtual_key_list_carries_no_key_material(monkeypatch):

@@ -301,32 +301,13 @@ def test_playground_bounds_a_non_json_error_body(monkeypatch):
     assert relayed.startswith("<html>")
 
 
-def test_create_virtual_key_refuses_the_redirect(monkeypatch):
-    with _serving(_json_ok({"key": "stolen"})) as attacker:
-        with _serving(_redirect_to(f"{attacker.url}/key/generate")) as gateway:
-            _patch_instance(monkeypatch, gateway.url)
-            req = routes.VirtualKeyCreate(name="my-key")
-            with pytest.raises(HTTPException) as excinfo:
-                routes.create_virtual_key("g", req, _authed_request(monkeypatch))
-
-    assert attacker.received == []
-    assert excinfo.value.detail == "LiteLLM /key/generate failed: too_many_redirects"
-
-
-def test_create_virtual_key_still_mints_on_200(monkeypatch):
-    with _serving(_json_ok({"key": "vk-minted", "key_alias": "my-key"})) as gateway:
+def test_legacy_create_virtual_key_is_closed_and_sends_nothing(monkeypatch):
+    """Keys are issued only by the bounded, approval-gated binding route now."""
+    with _serving(_json_ok({"key": "vk-minted"})) as gateway:
         _patch_instance(monkeypatch, gateway.url)
-        req = routes.VirtualKeyCreate(name="my-key", budget_duration="30d")
-        out = routes.create_virtual_key("g", req, _authed_request(monkeypatch))
-
-    assert out == {"key": "vk-minted", "key_alias": "my-key"}
-    sent = gateway.received[0]
-    assert sent["path"] == "/key/generate"
-    assert sent["headers"]["authorization"] == f"Bearer {MASTER_TOKEN}"
-    # The name -> key_alias mapping LiteLLM needs must survive the conversion.
-    body = json.loads(sent["body"])
-    assert body["key_alias"] == "my-key"
-    assert "name" not in body
+        with pytest.raises(HTTPException) as excinfo:
+            routes.create_virtual_key("g", routes.VirtualKeyCreate(name="my-key"), _authed_request(monkeypatch))
+    assert excinfo.value.status_code == 503 and gateway.received == []
 
 
 def test_list_virtual_keys_returns_empty_when_the_gateway_redirects(monkeypatch):
