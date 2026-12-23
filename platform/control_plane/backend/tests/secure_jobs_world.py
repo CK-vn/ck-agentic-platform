@@ -206,6 +206,43 @@ class World:
             gateway_transport=self.gateway)
         monkeypatch.setattr(jobs, "deps_provider", lambda: self.deps)
 
+    def serialize_update_item(self) -> "threading.RLock":
+        """Make each fake-DynamoDB `UpdateItem` service call atomic. Test fixture only.
+
+        WHY. moto's in-process DynamoDB backend is not thread-safe: it does the read-check-write of
+        a conditional update without an item lock, so two threads can both pass the same condition and
+        overwrite each other, and a concurrent mutation can raise `dictionary changed size during
+        iteration` inside moto itself. Real DynamoDB applies single-item writes atomically, in arrival
+        order, and checks a condition against the latest version of the item (AWS Developer Guide,
+        "Working with items": atomic operations, conditional writes). This helper restores exactly that
+        one property in the fake and nothing else.
+
+        SCOPE. A botocore `before-call` / `after-call` pair on the UpdateItem operation of this
+        world's DynamoDB client only: the lock is held for one service call, never across an admission,
+        a worker run or a scenario. PutItem, GetItem, Query, Scan, S3 and SQS are untouched.
+
+        BOUNDARY. This does not make the fake a model of DynamoDB and proves nothing about real DynamoDB
+        capacity, throttling, latency or multi-item transactions. It also cannot make a wrong expression
+        pass: the lock only orders calls, the condition and update expressions are still evaluated by moto
+        (test_secure_validation_budget_atomicity.py runs mutants of `add_units` under this same lock).
+        """
+        lock, held = threading.RLock(), threading.local()
+        events = self.table.meta.client.meta.events
+
+        def acquire(**_kw: Any) -> None:
+            lock.acquire()
+            held.depth = getattr(held, "depth", 0) + 1
+
+        def release(**_kw: Any) -> None:
+            if getattr(held, "depth", 0) > 0:
+                held.depth -= 1
+                lock.release()
+
+        events.register("before-call.dynamodb.UpdateItem", acquire)
+        events.register("after-call.dynamodb.UpdateItem", release)
+        events.register("after-call-error.dynamodb.UpdateItem", release)
+        return lock
+
     def _delete_secret(self, arn: str, region: str) -> None:
         self.deleted_secrets.append(arn)
         self.sm.delete_secret(SecretId=arn, RecoveryWindowInDays=7)

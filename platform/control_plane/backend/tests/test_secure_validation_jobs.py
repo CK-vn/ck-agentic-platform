@@ -151,7 +151,26 @@ def test_the_actor_daily_budget_is_enforced_atomically_and_refunded_on_cancel(wo
     assert b.state == "queued"
 
 
-def test_concurrent_admissions_never_exceed_the_daily_budget(world, monkeypatch):
+@pytest.fixture
+def switch_interval(request):
+    """Vary how often the interpreter switches threads, so the race is exercised at a few seeded schedules."""
+    import sys
+
+    previous = sys.getswitchinterval()
+    sys.setswitchinterval(request.param)
+    yield request.param
+    sys.setswitchinterval(previous)
+
+
+@pytest.mark.parametrize("switch_interval", [5e-3, 1e-4, 1e-6], indirect=True)
+def test_concurrent_admissions_never_exceed_the_daily_budget(world, monkeypatch, switch_interval):
+    """Six threads race for a 12-unit budget at 4 units each: exactly three are admitted.
+
+    Each fake-DynamoDB UpdateItem is serialized (`serialize_update_item`) because moto's in-process
+    backend is not atomic; nothing else is serialized, so the admission path still runs concurrently.
+    The conditional cap expression is what decides, and test_secure_validation_budget_atomicity.py shows the
+    same lock does not rescue a store whose expression is wrong. Not evidence about real DynamoDB."""
+    world.serialize_update_item()
     monkeypatch.setattr(val, "MAX_ACTOR_DAILY_TEXT_UNITS", 12)
     monkeypatch.setattr(val, "MAX_ACTOR_ACTIVE_JOBS", 50)
     datasets = [world.dataset(key=f"ds-key-{i:04d}") for i in range(6)]
