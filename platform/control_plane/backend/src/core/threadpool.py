@@ -2,7 +2,7 @@
 
 ── WHY THIS FILE EXISTS ──────────────────────────────────────────────────────────────
 
-704 of this app's 761 route handlers are plain `def` (see
+753 of this app's 810 route handlers are plain `def` (see
 tests/test_api_route_handlers_are_sync.py for the rule and the measurements behind it).
 
 That pair is a CENSUS of the current tree, not a count of how many were converted, and
@@ -21,6 +21,12 @@ through 23rd are what made it fail. Its failure message says "do not just edit t
 to make this pass" - so note that the capacity reasoning below is unchanged by any of
 these deltas, because BACKEND_THREADPOOL_SIZE is a ceiling on CONCURRENT blocking handlers
 and not a function of how many exist.
+
+RE-MEASURED 2026-12-24 on the Secure review composition: 704 of 761 -> 753 of 810, plain `def` +49, `async def` unchanged
+at 57. The 49 are all new routes: secure_validation 16, guardrails +15, llm_gateway +8, secure_integrations 5,
+approval_requests +3, approval_policies +1 and deployments +1 (measured as decorator counts per file, main at 7c1f77c
+against this tree). The census was stale from the moment those routes landed because the gate could not run without
+CLAUDE.md, which .gitignore keeps out of a checkout (CI creates it).
 
 Predicate, run 2026-10-26 over `src/` and re-run unchanged on 2026-11-24:
 
