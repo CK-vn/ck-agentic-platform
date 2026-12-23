@@ -4,6 +4,7 @@ import GuardrailBuilder from './guardrails/GuardrailBuilder';
 import GuardrailTemplateList from './guardrails/GuardrailTemplateList';
 import FSIGuardrailTemplates, { type FSITemplate } from './guardrails/FSIGuardrailTemplates';
 import GuardrailPlayground from './guardrails/GuardrailPlayground';
+import GuardrailAssignmentView from './guardrails/GuardrailAssignmentView';
 import GuardrailVersionHistory from './guardrails/GuardrailVersionHistory';
 import GuardrailComparison from './guardrails/GuardrailComparison';
 import GuardrailImportExport from './guardrails/GuardrailImportExport';
@@ -242,7 +243,10 @@ export default function Guardrails({ initialTab }: { initialTab?: Tab }) {
             />
           )}
           {activeTab === 'playground' && (
-            <GuardrailPlayground />
+            <div className="space-y-6">
+              <GuardrailPlayground />
+              <GuardrailAssignmentView />
+            </div>
           )}
           {activeTab === 'tools' && (
             <div className="space-y-6">

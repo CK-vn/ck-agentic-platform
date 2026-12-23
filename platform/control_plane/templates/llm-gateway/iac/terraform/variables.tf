@@ -86,9 +86,39 @@ variable "attach_guardrail_id" {
 }
 
 variable "attach_guardrail_version" {
-  description = "Bedrock Guardrail version (DRAFT or numeric)"
+  description = "Published numeric Bedrock Guardrail version (DRAFT is never bound to gateway traffic)"
   type        = string
-  default     = "DRAFT"
+  default     = ""
+  validation {
+    condition     = var.attach_guardrail_version == "" || can(regex("^[1-9][0-9]{0,7}$", var.attach_guardrail_version))
+    error_message = "attach_guardrail_version must be a published numeric version such as 3. DRAFT is mutable and is not accepted."
+  }
+}
+
+variable "guardrail_binding_revision" {
+  description = "CK Secure binding revision for the attached guardrail"
+  type        = number
+  default     = 1
+  validation {
+    condition     = var.guardrail_binding_revision >= 1 && floor(var.guardrail_binding_revision) == var.guardrail_binding_revision
+    error_message = "guardrail_binding_revision must be a positive integer."
+  }
+}
+
+variable "guardrail_mode" {
+  description = "enforce (block/anonymize) or observe (record would-block only, not enforced)"
+  type        = string
+  default     = "enforce"
+  validation {
+    condition     = contains(["enforce", "observe"], var.guardrail_mode)
+    error_message = "guardrail_mode must be enforce or observe."
+  }
+}
+
+variable "require_mandatory_guardrail" {
+  description = "Fail the plan when no guardrail is attached (Secure protected gateways set this)"
+  type        = bool
+  default     = false
 }
 
 variable "langfuse_host" {

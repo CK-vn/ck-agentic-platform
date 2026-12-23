@@ -27,7 +27,6 @@ import GuardrailAlerting from '../components/guardrails/GuardrailAlerting';
 import GuardrailTestSuite from '../components/guardrails/GuardrailTestSuite';
 import GuardrailComplianceReports from '../components/guardrails/GuardrailComplianceReports';
 import GuardrailAuditTrail from '../components/guardrails/GuardrailAuditTrail';
-import GuardrailPlayground from '../components/guardrails/GuardrailPlayground';
 import GuardrailVersionHistory from '../components/guardrails/GuardrailVersionHistory';
 import GuardrailComparison from '../components/guardrails/GuardrailComparison';
 import GuardrailImportExport from '../components/guardrails/GuardrailImportExport';
@@ -145,7 +144,6 @@ describe('rendered Secure routes carry no fabricated data', () => {
     ['GuardrailTestSuite', GuardrailTestSuite as ComponentType<object>],
     ['GuardrailComplianceReports', GuardrailComplianceReports as ComponentType<object>],
     ['GuardrailAuditTrail', GuardrailAuditTrail as ComponentType<object>],
-    ['GuardrailPlayground', GuardrailPlayground as ComponentType<object>],
     ['PolicyObservability', PolicyObservability as ComponentType<object>],
     ['PolicyPlayground', PolicyPlayground as ComponentType<object>],
     ['PolicyTools', PolicyTools as ComponentType<object>],
@@ -209,10 +207,15 @@ describe('rendered Secure routes carry no fabricated data', () => {
     });
   }
 
-  it('the Guardrails playground tab is not_configured, with no prompt box or verdict', () => {
+  it('the Guardrails playground tab mounts the real Playground and binding view, with no verdict before a call', () => {
+    // Secure T07: the playground is backed by POST /secure/guardrails/evaluate. Before a
+    // guardrail is picked and a call returns, no verdict and no binding state is rendered.
     const out = routed(Guardrails as ComponentType<object>, '/secure/guardrails/playground', { initialTab: 'playground' });
-    expect(out).toContain('data-source-state="not_configured"');
-    expect(out).not.toMatch(/<textarea/);
+    expect(out).toContain('data-testid="guardrail-playground"');
+    expect(out).toContain('data-testid="guardrail-assignment"');
+    expect(out).not.toContain('data-testid="playground-result"');
+    expect(out).not.toContain('data-testid="binding-state"');
+    for (const lit of INVENTED_LITERALS) expect(out).not.toContain(lit);
   });
 
   it('GroundingThresholdTuner keeps usable threshold inputs and shows no scores, rates or recommendation before a run', () => {
@@ -395,7 +398,7 @@ describe('active import closure of /secure/guardrails* and /secure/policy*', () 
 
   it('every mounted Secure panel that has no source is wired to SourceState', () => {
     for (const name of ['GuardrailMetricsDashboard', 'GuardrailRealtimeFeed', 'GuardrailAlerting', 'GuardrailTestSuite',
-      'GuardrailComplianceReports', 'GuardrailAuditTrail', 'GuardrailPlayground', 'PolicyObservability', 'PolicyPlayground', 'PolicyTools']) {
+      'GuardrailComplianceReports', 'GuardrailAuditTrail', 'PolicyObservability', 'PolicyPlayground', 'PolicyTools']) {
       const hit = secureFiles.find(([f]) => f.endsWith(`/${name}.tsx`));
       expect(hit, `${name} must be in the closure`).toBeTruthy();
       expect(hit![1]).toContain('NotConfiguredPanel');
@@ -404,7 +407,8 @@ describe('active import closure of /secure/guardrails* and /secure/policy*', () 
 
   it('real surfaces are still mounted: My Guardrails CRUD, Coverage reads, Policy Audit', () => {
     const names = secureFiles.map(([f]) => f);
-    for (const keep of ['GuardrailTemplateList.tsx', 'GuardrailBuilder.tsx', 'GuardrailCoverageDashboard.tsx', 'PolicyAuditLog.tsx',
+    // GuardrailPlayground + GuardrailAssignmentView are real (Secure T07): POST /secure/guardrails/evaluate.
+    for (const keep of ['GuardrailTemplateList.tsx', 'GuardrailBuilder.tsx', 'GuardrailPlayground.tsx', 'GuardrailAssignmentView.tsx', 'GuardrailCoverageDashboard.tsx', 'PolicyAuditLog.tsx',
       'PolicyEngineList.tsx', 'PolicyListForEngine.tsx', 'PolicyCreateFlow.tsx']) {
       expect(names.some(n => n.endsWith(`/${keep}`)), keep).toBe(true);
     }

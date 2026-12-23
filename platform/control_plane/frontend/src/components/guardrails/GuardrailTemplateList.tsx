@@ -22,8 +22,9 @@
  * helpers are imported from `components/govern/useGuardrailMetrics` rather than copied,
  * so this surface degrades exactly the way every other Govern surface already does.
  */
-import { useState, useEffect, useMemo } from 'react';
-import { guardrailsApi } from '../../api/client';
+import { useState, useEffect, useMemo, useRef } from 'react';
+import { guardrailsApi, newIdempotencyKey } from '../../api/client';
+import { secureGuardrailsApi } from '../../api/secureGuardrails';
 import type { AwsGuardrailStoreStatus } from '../../api/client';
 import type { GuardrailTemplate, GuardrailStatus } from '../../types';
 import type { SourceRenderState } from '../govern/governanceSourceLiveness';
@@ -195,12 +196,26 @@ export default function GuardrailTemplateList({ onCreateNew }: Props) {
     setTimeout(() => setCopiedId(null), 2000);
   };
 
+  // Delete is approval-gated (Secure T07): the first answer is "waiting for approval", and after
+  // approval the same key runs it once. A guardrail a gateway binds is refused (409).
+  const deleteKeys = useRef<Map<string, string>>(new Map());
+  const [deleteNotice, setDeleteNotice] = useState<string | null>(null);
   const handleDelete = async (templateId: string) => {
-    if (!confirm('Delete this guardrail template? This will also remove the Bedrock resource.')) return;
+    if (!confirm('Delete this guardrail template? This removes the Bedrock resource and every published version.')) return;
+    const key = deleteKeys.current.get(templateId) ?? newIdempotencyKey();
+    deleteKeys.current.set(templateId, key);
     try {
-      await guardrailsApi.delete(templateId);
+      const out = await secureGuardrailsApi.remove(templateId, key);
+      if (out.kind === 'pending') {
+        setDeleteNotice(`${out.message} Click Delete again after it is approved.`);
+        return;
+      }
+      deleteKeys.current.delete(templateId);
+      setDeleteNotice(null);
       loadTemplates();
-    } catch {}
+    } catch (e) {
+      setDeleteNotice(`Delete refused: ${(e as Error).message}`);
+    }
   };
 
   const featureSummary = (t: GuardrailTemplate): string[] => {
@@ -322,6 +337,9 @@ export default function GuardrailTemplateList({ onCreateNew }: Props) {
 
   return (
     <div className="space-y-6">
+      {deleteNotice && (
+        <p role="status" data-testid="delete-notice" className="text-sm text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">{deleteNotice}</p>
+      )}
       {/* Where these numbers came from — or, on the Demo arm, that they did not come. */}
       <div className="flex items-center justify-between">
         <span className="text-xs font-medium text-slate-500">{SOURCE_LABEL}</span>

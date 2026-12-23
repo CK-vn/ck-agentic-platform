@@ -538,6 +538,7 @@ describe('the census populations are derived, not declared', () => {
       'api/client.ts',
       'api/guardrailTools.ts',
       'api/llmGateway.ts',
+      'api/secureGuardrails.ts',
       'components/a2a/api.ts',
       'components/agents/api.ts',
       'components/approvals/api.ts',

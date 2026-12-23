@@ -119,8 +119,29 @@
       "name": "attach_guardrail_version",
       "type": "string",
       "required": false,
-      "default": "DRAFT",
-      "description": "Bedrock Guardrail version"
+      "default": "",
+      "description": "Published numeric Bedrock Guardrail version (DRAFT is not accepted for gateway traffic)"
+    },
+    {
+      "name": "guardrail_binding_revision",
+      "type": "number",
+      "required": false,
+      "default": 1,
+      "description": "CK Secure guardrail binding revision (cache partition and readiness check)"
+    },
+    {
+      "name": "guardrail_mode",
+      "type": "string",
+      "required": false,
+      "default": "enforce",
+      "description": "enforce, or observe (records would-block, does not enforce)"
+    },
+    {
+      "name": "require_mandatory_guardrail",
+      "type": "boolean",
+      "required": false,
+      "default": false,
+      "description": "Refuse to deploy without a mandatory guardrail"
     },
     {
       "name": "langfuse_host",

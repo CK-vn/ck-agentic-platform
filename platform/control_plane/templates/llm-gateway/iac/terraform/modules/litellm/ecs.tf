@@ -140,6 +140,15 @@ resource "aws_ecs_cluster_capacity_providers" "litellm" {
   }
 }
 
+locals {
+  # Mandatory guardrail (Secure T07): the startup check exits non-zero, before the proxy
+  # starts, when the rendered guardrail block is missing/invalid or the bound version cannot
+  # be applied; the health check additionally requires the proxy to have instantiated exactly
+  # the configured binding (runtime/ck_secure_guardrails.py --ready).
+  guardrail_startup = local.attach_gr ? "python3 /etc/litellm/ck_secure_guardrails.py --startup /etc/litellm/config.yaml && " : ""
+  guardrail_ready   = local.attach_gr ? "&& python3 /etc/litellm/ck_secure_guardrails.py --ready /etc/litellm/config.yaml " : ""
+}
+
 resource "aws_ecs_task_definition" "litellm" {
   family                   = "${var.name}-litellm"
   network_mode             = "awsvpc"
@@ -152,7 +161,7 @@ resource "aws_ecs_task_definition" "litellm" {
   container_definitions = jsonencode([
     {
       name      = "litellm"
-      image     = "${aws_ecr_repository.litellm.repository_url}:${var.litellm_version}"
+      image     = "${aws_ecr_repository.litellm.repository_url}:${local.image_tag}"
       essential = true
 
       portMappings = [{ containerPort = 4000, protocol = "tcp" }]
@@ -164,7 +173,7 @@ resource "aws_ecs_task_definition" "litellm" {
       # the litellm-database image, so no image rebuild is required.
       entryPoint = ["sh", "-c"]
       command = [
-        "mkdir -p /etc/litellm && python3 -c \"import boto3,os; v=boto3.client('ssm',region_name=os.environ['AWS_REGION_NAME']).get_parameter(Name=os.environ['LITELLM_CONFIG_PARAM'])['Parameter']['Value']; open('/etc/litellm/config.yaml','w').write(v)\" && exec litellm --config /etc/litellm/config.yaml --port 4000 --num_workers 2 --telemetry False"
+        "mkdir -p /etc/litellm && python3 -c \"import boto3,os; v=boto3.client('ssm',region_name=os.environ['AWS_REGION_NAME']).get_parameter(Name=os.environ['LITELLM_CONFIG_PARAM'])['Parameter']['Value']; open('/etc/litellm/config.yaml','w').write(v)\" && ${local.guardrail_startup}exec litellm --config /etc/litellm/config.yaml --port 4000 --num_workers 2 --telemetry False"
       ]
 
       logConfiguration = {
@@ -213,7 +222,7 @@ resource "aws_ecs_task_definition" "litellm" {
       # `curl` health check fails and ECS marks every task UNHEALTHY and cycles
       # it forever. Use python3 (present in the image) to probe liveliness.
       healthCheck = {
-        command     = ["CMD-SHELL", "python3 -c \"import urllib.request; urllib.request.urlopen('http://localhost:4000/health/liveliness', timeout=3)\" || exit 1"]
+        command     = ["CMD-SHELL", "python3 -c \"import urllib.request; urllib.request.urlopen('http://localhost:4000/health/liveliness', timeout=3)\" ${local.guardrail_ready}|| exit 1"]
         interval    = 30
         timeout     = 5
         retries     = 3

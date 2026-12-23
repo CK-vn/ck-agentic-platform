@@ -14,6 +14,7 @@ policies.py and guardrails.py.
 from __future__ import annotations
 
 import logging
+import re
 import os
 import time
 from datetime import datetime, timedelta, timezone
@@ -75,7 +76,8 @@ class DeployRequest(BaseModel):
     master_key_secret_arn: Optional[str] = ""
     enabled_models: Optional[List[str]] = None
     attach_guardrail_id: Optional[str] = ""
-    attach_guardrail_version: Optional[str] = "DRAFT"
+    # A published numeric version (Secure T07). DRAFT is mutable and the template refuses it.
+    attach_guardrail_version: Optional[str] = ""
     langfuse_host: Optional[str] = ""
     existing_vpc_id: Optional[str] = ""
     cognito_user_pool_id: Optional[str] = ""
@@ -421,8 +423,11 @@ def deploy(req: DeployRequest, request: Request, _=Depends(require_role(Role.OPE
         if req.enabled_models:
             parameters["enabled_models"] = req.enabled_models
         if req.attach_guardrail_id:
+            if not re.fullmatch(r"[1-9][0-9]{0,7}", req.attach_guardrail_version or ""):
+                raise HTTPException(status_code=400, detail="attach_guardrail_version must be a published numeric version; DRAFT is never bound to gateway traffic")
             parameters["attach_guardrail_id"] = req.attach_guardrail_id
-            parameters["attach_guardrail_version"] = req.attach_guardrail_version or "DRAFT"
+            parameters["attach_guardrail_version"] = req.attach_guardrail_version
+            parameters["require_mandatory_guardrail"] = True
         if req.langfuse_host:
             parameters["langfuse_host"] = req.langfuse_host
         if req.existing_vpc_id:

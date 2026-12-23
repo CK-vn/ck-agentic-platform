@@ -58,9 +58,27 @@ variable "attach_guardrail_id" {
 }
 
 variable "attach_guardrail_version" {
-  description = "Bedrock Guardrail version"
+  description = "Published numeric Bedrock Guardrail version bound to every request"
   type        = string
-  default     = "DRAFT"
+  default     = ""
+}
+
+variable "guardrail_binding_revision" {
+  description = "CK binding revision for the attached guardrail (partitions the response cache, checked by readiness)"
+  type        = number
+  default     = 1
+}
+
+variable "guardrail_mode" {
+  description = "enforce blocks/anonymizes; observe records would-block and does not enforce"
+  type        = string
+  default     = "enforce"
+}
+
+variable "require_mandatory_guardrail" {
+  description = "Refuse to render a gateway config without a mandatory guardrail"
+  type        = bool
+  default     = false
 }
 
 variable "langfuse_host" {

@@ -78,6 +78,7 @@ export default function LLMGateway(_props?: { initialTab?: string }) {
   const [showForm, setShowForm] = useState(false);
   const [region, setRegion] = useState('us-east-1');
   const [guardrailId, setGuardrailId] = useState('');
+  const [guardrailVersion, setGuardrailVersion] = useState('');
   const [langfuseHost, setLangfuseHost] = useState('');
   const [models, setModels] = useState<string[]>(DEFAULT_MODELS);
   const [deploying, setDeploying] = useState(false);
@@ -109,7 +110,8 @@ export default function LLMGateway(_props?: { initialTab?: string }) {
       };
       if (guardrailId) {
         parameters.attach_guardrail_id = guardrailId;
-        parameters.attach_guardrail_version = 'DRAFT';
+        // A published numeric version only (Secure T07); the template refuses DRAFT.
+        parameters.attach_guardrail_version = guardrailVersion;
       }
       if (langfuseHost) parameters.langfuse_host = langfuseHost;
       const body = {
@@ -273,6 +275,16 @@ export default function LLMGateway(_props?: { initialTab?: string }) {
                         className="w-full px-3 py-2 border border-slate-200 rounded-lg text-sm font-mono"
                         placeholder="g-… (leave empty to skip)"
                       />
+                      {guardrailId && (
+                        <input
+                          value={guardrailVersion}
+                          onChange={(e) => setGuardrailVersion(e.target.value.replace(/[^0-9]/g, ''))}
+                          className="w-full px-3 py-2 border border-slate-200 rounded-lg text-sm font-mono mt-2"
+                          placeholder="Published version number (DRAFT is not allowed)"
+                          inputMode="numeric"
+                          aria-label="Guardrail version"
+                        />
+                      )}
                     </div>
 
                     <div>

@@ -496,6 +496,34 @@ class IntegrationRegistry:
         self._save_expected(updated)
         return updated
 
+    def set_guardrail_bindings(self, integration_id: str, bindings: List[Any], *, expected_version: int) -> IntegrationBinding:
+        """Replace the desired guardrail bindings at exactly `expected_version + 1` (Secure T07).
+
+        Desired state only: the gateway enforces it after a redeploy, see secure.guardrails."""
+        binding = self._load_expected(integration_id, expected_version)
+        updated = binding.updated(guardrail_bindings=[b.model_dump() if hasattr(b, "model_dump") else b for b in bindings],
+                                  binding_version=expected_version + 1)
+        self._save_expected(updated)
+        return updated
+
+    def guardrail_bound_anywhere(self, guardrail_id: str) -> List[str]:
+        """Integration ids whose desired bindings name `guardrail_id`. Raises StoreError /
+        RegistryError when the registry cannot be fully read: callers refuse, never assume unbound."""
+        found, cursor = [], None
+        for _ in range(100):  # ponytail: 100 pages x MAX_PAGE integrations; a larger registry fails closed
+            rows = sorted(self._store.read_page(after=cursor, limit=MAX_PAGE), key=lambda r: r["id"])
+            for r in rows:
+                try:
+                    b = self._parse(r)
+                except (ValidationError, ValueError, KeyError, TypeError):
+                    raise RegistryError("binding_invalid") from None
+                if any(g.guardrail_id == guardrail_id for g in b.guardrail_bindings):
+                    found.append(b.id)
+            if len(rows) < MAX_PAGE:
+                return found
+            cursor = rows[-1]["id"]
+        raise RegistryError("registry_too_large")
+
     # ---------------------------------------------------------------- discovery (plan, then apply)
 
     def discover(self) -> DiscoveryReport:

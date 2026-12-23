@@ -24,6 +24,7 @@ from models.govern_audit import AuditCategory, AuditEventCreate, AuditSeverity
 from services.govern_audit_service import GovernAuditService
 from services.guardrail_service import GuardrailService
 from core import aws_clients
+from secure.guardrails import NUMERIC as NUMERIC_VERSION, normalize
 
 logger = logging.getLogger(__name__)
 
@@ -79,7 +80,13 @@ class GovernGuardrailCheckService:
                 f"Guardrail template '{template_id}' has no published Bedrock guardrail_id"
             )
 
-        version = template.guardrail_version or "DRAFT"
+        # A published numeric version only (Secure T07): DRAFT is mutable, so a live signal
+        # recorded against it could not say which policy produced it.
+        version = template.guardrail_version or ""
+        if not NUMERIC_VERSION.match(version):
+            raise GuardrailNotReadyError(
+                f"Guardrail template '{template_id}' has no published numeric version to check against"
+            )
         resp = self.runtime.apply_guardrail(
             guardrailIdentifier=template.guardrail_id,
             guardrailVersion=version,
@@ -89,6 +96,8 @@ class GovernGuardrailCheckService:
 
         action = resp.get("action", "NONE")  # GUARDRAIL_INTERVENED | NONE
         intervened = action == "GUARDRAIL_INTERVENED"
+        # allowed | blocked | anonymized | error: an anonymization is not a block.
+        outcome, _policies, _text, error_code = normalize(resp)
         audit_event_id: Optional[str] = None
 
         if intervened:
@@ -99,11 +108,12 @@ class GovernGuardrailCheckService:
                     severity=self._severity_for(reasons),
                     actor=actor,
                     agent=agent,
-                    summary=f"Guardrail intervened on {source.lower()} for '{template.name}'",
-                    action="block",
+                    summary=f"Guardrail {outcome} {source.lower()} for '{template.name}'",
+                    action=outcome,
                     evidence=f"guardrail:{template.guardrail_id} v{version}",
                     decision_context=(
-                        f"Bedrock ApplyGuardrail returned GUARDRAIL_INTERVENED on a "
+                        f"Bedrock ApplyGuardrail returned GUARDRAIL_INTERVENED ({outcome}"
+                        f"{', ' + error_code if error_code else ''}) on a "
                         f"{source.lower()} check. Triggered policies: {reasons or 'unspecified'}. "
                         f"This is a live Bedrock safety signal recorded for accountability."
                     ),
@@ -114,6 +124,7 @@ class GovernGuardrailCheckService:
 
         return {
             "action": action,
+            "outcome": outcome,
             "intervened": intervened,
             "assessments": resp.get("assessments", []),
             "outputs": resp.get("outputs", []),

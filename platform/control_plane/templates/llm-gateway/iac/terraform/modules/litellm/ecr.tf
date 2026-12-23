@@ -21,10 +21,22 @@ resource "aws_ecr_repository" "litellm" {
   tags = merge(local.common_tags, { Name = "${local.tag_name} ECR" })
 }
 
+locals {
+  runtime_dir = "${path.module}/../../../../runtime"
+  # The pinned upstream release plus the CK mandatory-guardrail module. The tag changes when
+  # either changes, so a task definition always names the exact overlay it runs.
+  runtime_sha = substr(sha256(join("", [
+    filesha256("${local.runtime_dir}/Dockerfile"),
+    filesha256("${local.runtime_dir}/ck_secure_guardrails.py"),
+  ])), 0, 12)
+  image_tag = "${var.litellm_version}-ck-${local.runtime_sha}"
+}
+
 resource "null_resource" "push_image" {
   triggers = {
-    repo_url = aws_ecr_repository.litellm.repository_url
-    version  = var.litellm_version
+    repo_url  = aws_ecr_repository.litellm.repository_url
+    version   = var.litellm_version
+    image_tag = local.image_tag
   }
 
   provisioner "local-exec" {
@@ -34,18 +46,20 @@ resource "null_resource" "push_image" {
       ACCOUNT_ID="${data.aws_caller_identity.current.account_id}"
       REPO_URL="${aws_ecr_repository.litellm.repository_url}"
       VERSION="${var.litellm_version}"
+      TAG="${local.image_tag}"
 
       aws ecr get-login-password --region "$AWS_REGION" | \
         docker login --username AWS --password-stdin "$ACCOUNT_ID.dkr.ecr.$AWS_REGION.amazonaws.com"
 
       # Force linux/amd64 — the ECS task definition pins
-      # runtime_platform.cpu_architecture = "X86_64", so the mirrored image
-      # must match. Without --platform, docker pulls whichever variant
-      # matches the CodeBuild host (often ARM64 on Graviton runners) and
-      # the resulting Fargate container fails with "exec format error".
-      docker pull --platform linux/amd64 ghcr.io/berriai/litellm-database:$VERSION
-      docker tag  ghcr.io/berriai/litellm-database:$VERSION "$REPO_URL:$VERSION"
-      docker push "$REPO_URL:$VERSION"
+      # runtime_platform.cpu_architecture = "X86_64", so the image must match. Without
+      # --platform, docker uses whichever variant matches the CodeBuild host (often ARM64
+      # on Graviton runners) and the Fargate container fails with "exec format error".
+      # The overlay only adds runtime/ck_secure_guardrails.py on top of the pinned release.
+      docker build --platform linux/amd64 --pull \
+        --build-arg LITELLM_VERSION="$VERSION" \
+        -t "$REPO_URL:$TAG" "${local.runtime_dir}"
+      docker push "$REPO_URL:$TAG"
     EOT
   }
 

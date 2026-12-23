@@ -22,16 +22,19 @@ locals {
       }
     ]
 
-    litellm_settings = merge({
+    litellm_settings = {
       drop_params = true
       set_verbose = false
       json_logs   = true
       cache       = true
-      cache_params = {
+      cache_params = merge({
         type = "redis"
         host = aws_elasticache_replication_group.redis.primary_endpoint_address
         port = 6379
-      }
+        # Response-cache partition per guardrail binding: a new version or binding revision
+        # starts a new partition, a rollback returns to its own. The runtime hook also drops
+        # any client-supplied namespace (runtime/ck_secure_guardrails.py).
+      }, local.attach_gr ? { namespace = local.guardrail_cache_namespace } : {})
       request_timeout = 600
       # Langfuse v4 over OTel only. `callbacks` covers success and failure, so the legacy
       # `langfuse` success/failure callbacks are NOT set as well (that would trace every
@@ -44,19 +47,7 @@ locals {
       # A client header (`x-litellm-disable-callbacks`) or key metadata must not switch
       # the mandatory callbacks off.
       allow_dynamic_callback_disabling = false
-      }, local.attach_gr ? {
-      guardrails = [
-        {
-          guardrail_name = "bedrock-default"
-          litellm_params = {
-            guardrail           = "bedrock"
-            mode                = "during_call"
-            guardrailIdentifier = var.attach_guardrail_id
-            guardrailVersion    = var.attach_guardrail_version
-          }
-        }
-      ]
-    } : {})
+    }
 
     general_settings = {
       master_key                       = "os.environ/LITELLM_MASTER_KEY"
@@ -67,12 +58,38 @@ locals {
       disable_admin_ui                 = var.disable_admin_ui
     }
 
+    # Mandatory guardrail (Secure T07). Top-level `guardrails`, the shape v1.106.6 reads in
+    # init_guardrails_v2. (The old block sat under litellm_settings, where v1.106.6 parses the
+    # legacy v1 shape and crashes on boot with a TypeError.) The CK class subclasses the
+    # native Bedrock hook so key/team metadata, request params and headers cannot skip it,
+    # an ApplyGuardrail failure blocks the request, and streams are scanned before release.
+    # The startup check refuses to launch the proxy if this block is missing or invalid.
+    guardrails = [
+      for _ in(local.attach_gr ? [1] : []) : {
+        guardrail_name = "ck-mandatory"
+        litellm_params = {
+          guardrail           = "ck_secure_guardrails.CKSecureBedrockGuardrail"
+          mode                = ["pre_call", "post_call"]
+          default_on          = true
+          guardrailIdentifier = var.attach_guardrail_id
+          guardrailVersion    = var.attach_guardrail_version
+          ck_binding_revision = var.guardrail_binding_revision
+          ck_mode             = var.guardrail_mode
+          aws_region_name     = data.aws_region.current.region
+        }
+      }
+    ]
+
     router_settings = {
       routing_strategy = "least-busy"
       redis_host       = aws_elasticache_replication_group.redis.primary_endpoint_address
       redis_port       = 6379
     }
   })
+}
+
+locals {
+  guardrail_cache_namespace = "ck-gr:${var.attach_guardrail_id}:v${var.attach_guardrail_version}:r${var.guardrail_binding_revision}"
 }
 
 resource "aws_ssm_parameter" "config" {
@@ -83,4 +100,19 @@ resource "aws_ssm_parameter" "config" {
   value       = local.litellm_config
 
   tags = merge(local.common_tags, { Name = "${local.tag_name} Config" })
+
+  lifecycle {
+    precondition {
+      condition     = !var.require_mandatory_guardrail || local.attach_gr
+      error_message = "require_mandatory_guardrail is true but attach_guardrail_id is empty: the gateway would serve requests without its mandatory guardrail."
+    }
+    precondition {
+      condition     = !local.attach_gr || can(regex("^[1-9][0-9]{0,7}$", var.attach_guardrail_version))
+      error_message = "attach_guardrail_version must be a published numeric version. DRAFT is mutable and is never bound to gateway traffic."
+    }
+    precondition {
+      condition     = !local.attach_gr || can(regex("^[a-z0-9]{1,64}$", var.attach_guardrail_id))
+      error_message = "attach_guardrail_id must be a Bedrock guardrail id (not an ARN or name)."
+    }
+  }
 }
