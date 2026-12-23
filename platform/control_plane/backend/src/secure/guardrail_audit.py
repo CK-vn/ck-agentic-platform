@@ -16,10 +16,9 @@ or vendor text.
 
 from __future__ import annotations
 
-import json
 from typing import Any, Dict, Optional
 
-from models.govern_audit import AuditCategory, AuditEvent, AuditEventCreate, AuditSeverity
+from models.govern_audit import AuditCategory, AuditEvent, AuditSeverity
 
 from . import audit
 from .audit import AuditUnavailable  # noqa: F401 - re-exported for callers
@@ -35,15 +34,29 @@ UNKNOWN = "secure.guardrail.command.unknown"
 def record(event_type: str, *, actor: str, intent_id: str, action: str, target: str, is_test: bool = False,
            details: Optional[Dict[str, Any]] = None, severity: AuditSeverity = AuditSeverity.MEDIUM) -> AuditEvent:
     """Durably append one guardrail command event. Raises AuditUnavailable instead of buffering."""
-    context = {"source": SOURCE, "intent_id": intent_id, "command": action, "target": target,
-               "is_test": bool(is_test), **(details or {})}
-    req = AuditEventCreate(
-        category=AuditCategory.GUARDRAIL,
-        severity=severity,
-        actor=(actor or "unknown")[:240],
-        summary=f"{event_type} {action}"[:500],
-        action=event_type,
-        evidence=intent_id[:500],
-        decision_context=json.dumps(context, sort_keys=True, default=str)[:4000],
-    )
+    req = audit.command_event(event_type, source=SOURCE, category=AuditCategory.GUARDRAIL, actor=actor, intent_id=intent_id,
+                              action=action, target=target, is_test=bool(is_test), details=details, severity=severity)
     return audit.append_strict(req, created_by=actor or "unknown")
+
+
+def audited_discovery(svc: Any, actor: str) -> Dict[str, Any]:
+    """The explicit Bedrock -> template-table discovery, strictly audited (Secure review F6).
+
+    Discovery writes control-plane rows, so it is never run by a read. A `requested` event is
+    made durable before the first Bedrock call (AuditUnavailable: nothing listed, nothing
+    written); the outcome event after it cannot undo the import and is reported as
+    `audit: incomplete` when it fails."""
+    import uuid
+
+    run_id = f"grdisc-{uuid.uuid4().hex[:16]}"
+    record(REQUESTED, actor=actor, intent_id=run_id, action="guardrail:discover", target="bedrock-guardrails")
+    result = svc.discover_aws_guardrails() or {}
+    event = SUCCEEDED if result.get("success") else FAILED
+    try:
+        record(event, actor=actor, intent_id=run_id, action="guardrail:discover", target="bedrock-guardrails",
+               details={"synced": result.get("synced", 0), "discovered": result.get("discovered", 0),
+                        "errors": result.get("errors", 0) if isinstance(result.get("errors"), int) else 0})
+        result["audit"] = "recorded"
+    except AuditUnavailable:
+        result["audit"] = "incomplete"
+    return result

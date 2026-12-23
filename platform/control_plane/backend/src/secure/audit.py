@@ -68,12 +68,23 @@ def append_strict(req: AuditEventCreate, *, created_by: str) -> AuditEvent:
     return event
 
 
-def record(event_type: str, *, actor: str, intent_id: str, action: str, target: str, details: Optional[Dict[str, Any]] = None,
-           severity: AuditSeverity = AuditSeverity.MEDIUM) -> AuditEvent:
-    """Durably append one command event. Raises AuditUnavailable instead of buffering."""
-    context = {"source": SOURCE, "intent_id": intent_id, "command": action, "target": target, "is_test": False, **(details or {})}
-    req = AuditEventCreate(
-        category=AuditCategory.CONFIG,
+#: Context fields the wrapper owns. `details` can add fields but never replace these, so a
+#: caller's details dict cannot relabel an event's source, intent, command, target or
+#: test/production class.
+IMMUTABLE_CONTEXT = ("source", "intent_id", "command", "target", "is_test")
+
+
+def command_event(event_type: str, *, source: str, category: AuditCategory, actor: str, intent_id: str, action: str,
+                  target: str, is_test: bool = False, details: Optional[Dict[str, Any]] = None,
+                  severity: AuditSeverity = AuditSeverity.MEDIUM) -> AuditEventCreate:
+    """One command audit event. `is_test` must be a real bool: production is the default and
+    test traffic says so explicitly."""
+    if not isinstance(is_test, bool):
+        raise TypeError("is_test must be a bool")
+    extra = {k: v for k, v in (details or {}).items() if k not in IMMUTABLE_CONTEXT}
+    context = {**extra, "source": source, "intent_id": intent_id, "command": action, "target": target, "is_test": is_test}
+    return AuditEventCreate(
+        category=category,
         severity=severity,
         actor=(actor or "unknown")[:240],
         summary=f"{event_type} {action}"[:500],
@@ -81,4 +92,11 @@ def record(event_type: str, *, actor: str, intent_id: str, action: str, target: 
         evidence=intent_id[:500],
         decision_context=json.dumps(context, sort_keys=True, default=str)[:4000],
     )
+
+
+def record(event_type: str, *, actor: str, intent_id: str, action: str, target: str, is_test: bool = False,
+           details: Optional[Dict[str, Any]] = None, severity: AuditSeverity = AuditSeverity.MEDIUM) -> AuditEvent:
+    """Durably append one integration-registry command event. Raises AuditUnavailable instead of buffering."""
+    req = command_event(event_type, source=SOURCE, category=AuditCategory.CONFIG, actor=actor, intent_id=intent_id,
+                        action=action, target=target, is_test=is_test, details=details, severity=severity)
     return append_strict(req, created_by=actor or "unknown")

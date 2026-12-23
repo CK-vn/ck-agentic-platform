@@ -196,7 +196,7 @@ class GuardrailService:
         table_name: str = "fsi-control-plane-guardrails",
         control_region: Optional[str] = None,
         governed_region: Optional[str] = None,
-        auto_sync: bool = True,
+        auto_sync: bool = False,
     ):
         """Two regions, because this service straddles two of them.
 
@@ -226,7 +226,10 @@ class GuardrailService:
         # failure instead of a caller inferring "no guardrails exist" from [].
         self._store_error: Optional[str] = None
 
-        # Auto-sync on first initialization if enabled
+        # Off by default (Secure review F6): discovery writes template rows, and the read
+        # routes build this service, so a default-on sync made a VIEWER GET write to
+        # DynamoDB with no command or audit. Discovery is the explicit, audited
+        # `secure.guardrail_audit.audited_discovery`. Opt in only from a write path.
         if auto_sync:
             self._maybe_auto_sync()
 
@@ -376,7 +379,7 @@ class GuardrailService:
             return None
         return self._from_item(item)
 
-    def list_templates(self, status: Optional[GuardrailStatus] = None, auto_sync: bool = True) -> List[GuardrailTemplate]:
+    def list_templates(self, status: Optional[GuardrailStatus] = None, auto_sync: bool = False) -> List[GuardrailTemplate]:
         # Auto-sync from AWS before listing (rate-limited to every 5 min)
         if auto_sync:
             self._maybe_auto_sync()
