@@ -151,8 +151,9 @@ if set(parts) != {"jobs", "dead_letters", "key_references", "temp_drafts"}:
 for name, part in parts.items():
     if not (isinstance(part, dict) and part.get("state") == "failed"):
         fail(f"maintenance part {name} must report failed against a closed network, got {part!r}")
-if worker.maintenance_handler({"Records": []}, None) != {"error": "not_a_schedule_event"}:
-    fail("the maintenance function must refuse anything but its schedule")
+for bad in ({"Records": []}, {"source": "aws.events"}, {"detail-type": "Scheduled Event"}, {"source": "aws.events", "detail-type": "Other"}):
+    if worker.maintenance_handler(bad, None) != {"error": "not_a_schedule_event"}:
+        fail(f"the maintenance function must refuse anything but BOTH schedule markers, accepted {bad!r}")
 analyze()  # AFTER the cold start: modules the handlers import lazily (services.*) are part of the closure too
 report["cold_start"]["handlers"] = "ok" if not report["violations"] else "see violations"
 print(json.dumps(report, sort_keys=True))

@@ -1182,7 +1182,7 @@ def retry_job(actor: Any, job_id: str) -> Job:
     # A retry is NOT a way around the approval: the same gate that admitted the run must still hold, and the run
     # keeps its approved plan (cases already sent stay sent; the budget reserved at admission is not topped up).
     try:
-        denied = _authorize(d, doc)
+        denied, _expires = _authorize(d, doc)
     except AuthorizationUnavailable as exc:
         raise JobError(503, "approval_unreadable", f"the approval or its policy could not be read ({exc}); nothing was retried") from None
     if denied:
@@ -1329,14 +1329,17 @@ def _heartbeat(d: Deps, job_id: str, owner: str) -> Optional[Dict[str, Any]]:
 
 
 def _fail(d: Deps, doc: Mapping[str, Any], owner: str, code: str, *, note: Optional[str] = None) -> Dict[str, Any]:
-    """Definitive failure before any case was sent: every case is `not_run`."""
+    """A definitive stop with no further provider call. Cases already sent keep their results (a case left `dispatched` by a crashed
+    attempt becomes `unknown`, never re-sent); every case never sent is `not_run`. A run with at least one finished case is `partial`,
+    one with none is `failed`."""
     job_id = doc["id"]
     cases = _mark_unrun_cases(d, job_id)
+    state = PARTIAL if any(c["state"] == CASE_DONE for c in cases) else FAILED
 
     def m(x: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         if x["state"] in TERMINAL or x.get("lease_owner") != owner:
             return None
-        x.update(state=FAILED, finished_at=_iso(d.now()), failure_code=code, lease_owner=None, lease_expires_at=None)
+        x.update(state=state, finished_at=_iso(d.now()), failure_code=code, lease_owner=None, lease_expires_at=None)
         return x
 
     d.store.cas(f"JOB#{job_id}", "META", m)
@@ -1360,19 +1363,21 @@ class AuthorizationUnavailable(Exception):
 AUTH_RECHECK_EVERY = 10
 
 
-def _authorize(d: Deps, doc: Mapping[str, Any]) -> Optional[str]:
-    """None when the run is still covered by the approval that admitted it, else the failure code.
+def _authorize(d: Deps, doc: Mapping[str, Any]) -> Tuple[Optional[str], Optional[datetime]]:
+    """(failure code, expiry). The code is None when the run is still covered by the approval that admitted it;
+    the expiry is that approval's `expires_at`, for the pre-dispatch check that follows.
 
-    Raises AuthorizationUnavailable when it cannot be told (approval store or policy unreadable): the caller sends nothing."""
+    The re-read (approval row AND policy) happens at the documented cadence; expiry is checked against the returned instant before every
+    dispatch, so a run cannot start a new provider call once its approval ended. Raises AuthorizationUnavailable when it cannot be
+    told (approval store or policy unreadable): the caller sends nothing."""
     from . import commands
 
     try:
-        commands.verify_executed(doc["intent_id"], doc["approved_revision"], doc["lease_id"])
-        return None
+        return None, commands.verify_executed(doc["intent_id"], doc["approved_revision"], doc["lease_id"], now=d.now())
     except (commands.StoreUnavailable, commands.PolicyUnavailable) as exc:
         raise AuthorizationUnavailable(exc.code) from None
     except commands.CommandError as exc:
-        return f"approval_{exc.code}"[:60]
+        return f"approval_{exc.code}"[:60], None
 
 
 def _yield_claim(d: Deps, job_id: str, owner: str) -> None:
@@ -1405,7 +1410,7 @@ def _run(d: Deps, doc: Dict[str, Any], owner: str, deadline: Optional[float]) ->
 
     # 1. Still approved? A denied, changed, expired-identity or unreadable policy sends nothing.
     try:
-        denied = _authorize(d, doc)
+        denied, approval_expires = _authorize(d, doc)
     except AuthorizationUnavailable:
         _yield_claim(d, job_id, owner)
         raise
@@ -1483,6 +1488,9 @@ def _run(d: Deps, doc: Dict[str, Any], owner: str, deadline: Optional[float]) ->
         if d.clock() >= cutoff:
             stop, code = "deadline", "deadline_exceeded"
             break
+        if approval_expires is not None and d.now() >= approval_expires:  # before the case is even claimed: no new call after expiry
+            stop, code = "denied", "approval_expired"
+            break
         if token_cap and tokens_used >= token_cap:
             stop, code = "budget", "token_budget_exceeded"
             break
@@ -1494,7 +1502,7 @@ def _run(d: Deps, doc: Dict[str, Any], owner: str, deadline: Optional[float]) ->
             break
         if sent and sent % AUTH_RECHECK_EVERY == 0:
             try:
-                denied = _authorize(d, doc)
+                denied, approval_expires = _authorize(d, doc)
             except AuthorizationUnavailable:
                 stop, code = "auth_unreadable", "approval_unreadable"
                 break

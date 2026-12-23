@@ -851,17 +851,25 @@ def claim_execution(intent_id: str, revision: str, *, now: Optional[datetime] = 
     raise ConcurrentUpdate("approval request kept changing; retry", intent_id=intent_id)
 
 
-def verify_executed(intent_id: str, revision: str, lease_id: str) -> None:
+def verify_executed(intent_id: str, revision: str, lease_id: str, *, now: Optional[datetime] = None) -> Optional[datetime]:
     """Prove a run is still covered by the approval that admitted it. Read-only; raises, never returns False.
 
     For work that happens AFTER `dispatch` consumed the approval (a queued job). The caller passes the
     revision and lease it was admitted under. It holds only when ALL of these are true: the row is still
     `approved`, its single execution is the one that was admitted (`succeeded`, same lease) and not
     `unknown`/`failed`, the approved revision is the one this work carries, the identities are
-    comparable, and the governing policy is readable, does not deny, and is unchanged since the decision.
+    comparable, the approval has NOT EXPIRED, and the governing policy is readable, does not deny, and is
+    unchanged since the decision.
 
-    Raises: StoreUnavailable / PolicyUnavailable (cannot tell: retryable, run nothing),
+    EXPIRY. The approval's validity ends at its `expires_at`, the same instant `claim_execution` refuses after,
+    and the boundary is inclusive: `now >= expires_at` is expired. An unparseable `expires_at` cannot be shown to
+    be live and is expired. The caller supplies `now` (a job uses its own clock); the default is real time.
+    On success the expiry is returned (None only for a hand-made legacy row without one), so a long-running
+    caller can compare it before each new side effect without re-reading the row.
+
+    Raises: StoreUnavailable / PolicyUnavailable (cannot tell: retryable, run nothing), Expired,
     NotPending, AlreadyClaimed, RevisionMismatch, PolicyDenied, PolicyChanged, RequiresNewApproval."""
+    ts = _now(now)
     row = _get(intent_id)
     require_comparable_identity(row)
     if row.get("status") != APPROVED:
@@ -870,10 +878,13 @@ def verify_executed(intent_id: str, revision: str, lease_id: str) -> None:
         raise AlreadyClaimed("this work is not the execution that was approved", intent_id=intent_id)
     if row.get("command_revision") != revision:
         raise RevisionMismatch("the work no longer matches the approved revision", intent_id=intent_id)
+    if _is_due(row, ts):
+        raise Expired("the approval has expired; nothing new may start under it", intent_id=intent_id)
     kind, verb = _split_action(row.get("command_action", ""))
     verdict = _evaluate(kind, row.get("resource_id", ""), verb)
     if _fingerprint(verdict) != row.get("policy_fingerprint"):
         raise PolicyChanged("the governing approval policy changed after this request was decided", intent_id=intent_id)
+    return _parse_ts(row.get("expires_at"))
 
 
 def complete_execution(

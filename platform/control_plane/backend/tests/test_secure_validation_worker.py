@@ -149,7 +149,7 @@ def test_scheduled_cleanup_deletes_an_expired_draft_and_reads_back_that_it_is_go
     w = gworld
     w.bedrock.seed({**RICH}, "gr9tmp")
     _ledger(w)
-    out = worker.maintenance_handler({"source": "aws.events"}, None)["reconcile"]["temp_drafts"]
+    out = worker.maintenance_handler({"source": "aws.events", "detail-type": "Scheduled Event"}, None)["reconcile"]["temp_drafts"]
     assert out["deleted"] == 1 and "gr9tmp" not in w.bedrock.guardrails
     assert w.table.items[("TEMPDRAFT#abc", "META")]["state"] == "deleted"
     again = worker.reconcile()["temp_drafts"]
@@ -191,3 +191,78 @@ def test_cleanup_never_touches_a_guardrail_outside_its_ledger(gworld):
     assert "gr1real" in w.bedrock.guardrails
     assert [c for c in w.bedrock.calls if c[0] == "delete_guardrail"] == [("delete_guardrail", {"guardrailIdentifier": "gr9tmp"})]
     assert out["failed"] == 0
+
+
+# ---------------------------------------------------------------------------------------- review F7: the maintenance function takes ONE event
+
+
+SCHEDULE = {"source": "aws.events", "detail-type": "Scheduled Event"}
+
+
+class Spies:
+    """Every maintenance duty and every dependency it could reach, counting."""
+
+    def __init__(self, monkeypatch, world=None):
+        self.calls = []
+        for name in ("sweep", "drain_dead_letters", "sweep_key_references"):
+            monkeypatch.setattr(jobs, name, lambda n=name: self.calls.append(n) or {"examined": 0})
+        monkeypatch.setattr(worker, "tools_provider", lambda: self.calls.append("tools") or type("T", (), {"reconcile_temp_drafts": lambda s: {}})())
+        real = jobs.deps_provider
+        monkeypatch.setattr(jobs, "deps_provider", lambda: self.calls.append("deps") or real())
+
+
+@pytest.mark.parametrize("event", [
+    {},
+    {"source": "aws.events"},                                        # one marker
+    {"detail-type": "Scheduled Event"},                              # the other marker
+    {"source": "aws.events", "detail-type": "Other"},                # one right, one wrong
+    {"source": "someone.else", "detail-type": "Scheduled Event"},
+    {"source": "aws.events", "detail-type": None},
+    {"source": "AWS.EVENTS", "detail-type": "Scheduled Event"},     # exact, not case-insensitive
+    {"source": "aws.events", "detail-type": "Scheduled Event "},
+    {"source": ["aws.events"], "detail-type": "Scheduled Event"},
+    {"Records": [{"messageId": "m1", "body": "{}"}], "source": "aws.events"},
+    {"Records": [{"messageId": "m1", "body": "{}"}]},
+])
+def test_the_maintenance_function_refuses_anything_but_both_exact_schedule_markers_and_touches_nothing(world, monkeypatch, event):
+    # Real work waiting for a maintenance run: an unsent job message, a dead letter, an unclaimed key reference, a temp-draft ledger row.
+    world.queue.fail = True
+    job = world.submit()
+    world.queue.fail = False
+    world.issue_key()
+    ref = world.stage_key()
+    world.clock.advance(world.cfg.keyref_stage_ttl_s + 1)
+    world.sqs.send_message(QueueUrl=world.dlq_url, MessageBody=json.dumps({"v": 1, "job_id": job.id}))
+    spies = Spies(monkeypatch)
+    assert worker.maintenance_handler(event, None) == {"error": "not_a_schedule_event"}
+    assert spies.calls == []                                    # no duty, no dependency, no AWS client was even built
+    assert world.queued_bodies() == []                          # nothing re-sent to the jobs queue
+    assert world.sqs.receive_message(QueueUrl=world.dlq_url, VisibilityTimeout=0).get("Messages")  # the dead letter is untouched
+    assert jobs.get_job(ALICE, job.id).enqueue_state == "pending" and jobs.get_job(ALICE, job.id).state == "queued"
+    assert world.deleted_secrets == [] and world.sm.describe_secret(SecretId=ref).get("DeletedDate") is None
+
+
+def test_the_exact_generated_eventbridge_input_is_accepted_and_runs_every_duty(world, monkeypatch):
+    import json as _json
+    from pathlib import Path
+
+    svc = _json.loads((Path(__file__).resolve().parents[2] / "infrastructure" / "aws-backend" / "service.json").read_text())
+    rule = svc["Resources"]["SecureMaintenanceSchedule"]["Properties"]
+    (target,) = rule["Targets"]
+    generated = _json.loads(target["Input"])
+    assert generated == SCHEDULE  # the handler accepts exactly what the rule sends
+    spies = Spies(monkeypatch)
+    out = worker.maintenance_handler(generated, None)
+    assert set(out["reconcile"]) == {"jobs", "dead_letters", "key_references", "temp_drafts"}
+    assert spies.calls == ["sweep", "drain_dead_letters", "sweep_key_references", "tools"]
+    # The permission stays scoped to the one rule and the one function.
+    perm = svc["Resources"]["SecureMaintenanceSchedulePermission"]["Properties"]
+    assert perm["SourceArn"] == {"Fn::GetAtt": ["SecureMaintenanceSchedule", "Arn"]} and perm["FunctionName"] == {"Ref": "SecureMaintenance"}
+    assert perm["Principal"] == "events.amazonaws.com"
+    assert [t["Arn"] for t in rule["Targets"]] == [{"Fn::GetAtt": ["SecureMaintenance", "Arn"]}]
+
+
+def test_extra_fields_on_a_real_scheduled_event_do_not_matter(world, monkeypatch):
+    spies = Spies(monkeypatch)
+    worker.maintenance_handler({**SCHEDULE, "id": "e-1", "account": "111111111111", "detail": {}}, None)
+    assert spies.calls == ["sweep", "drain_dead_letters", "sweep_key_references", "tools"]
