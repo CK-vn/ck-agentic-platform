@@ -95,6 +95,33 @@ put/update/delete/rotate/list/batch-get. The `ck-secure-input/` prefix and tag k
 step with `secure/secrets.py`. Gateway ECS execution roles are not changed here: the llm-gateway
 module grants them the exact `master_key_secret_arn` it is given.
 
+Gateway runtime reads (lane E): the per-binding config read is `ssm:GetParameter` with the binding's
+config parameter ARN as `Name` (plain String, no `WithDecryption`, so no `kms:Decrypt`), once per registered
+binding, in that binding's region. Pass every registered binding's `config_parameter_arn` in
+`SecureConfigParameterArns`; AWS supports resource-level scoping for this action (resource type `parameter`),
+so there is no wildcard and no `GetParametersByPath`. A binding whose ARN is not in the list gets
+`config_access_denied`, never a silent fallback. The model-availability probe calls
+`bedrock:GetFoundationModelAvailability`, which has no resource type and no condition key in the AWS
+Service Authorization Reference, so `SecureGatewayModelAvailability` grants exactly that one read-only action
+on `*` (the older `bedrock:Get*` statement already covered it).
+
+Governed regions: `SecureGovernedRegions` (CommaDelimitedList, default `us-east-1`, which must include the
+configured `GOVERN_AWS_REGION`) is the allowlist for Bedrock guardrail and Automated Reasoning writes. It replaces
+the stack region in `aws:RequestedRegion`, because the governed region may differ from the stack region. ARNs for
+those writes pin partition and account and use a region wildcard bounded by this condition (a list parameter cannot
+be expanded into ARNs). `BedrockGuardrailManagement` now uses it for create, update, version and delete.
+
+Automated Reasoning authoring (guardrail tools lane), `BedrockAutomatedReasoningAuthoring`:
+- `bedrock:CreateAutomatedReasoningPolicy` and its dependent `bedrock:TagResource` require the request tags
+  `managed-by=control-plane`, `ck:owner=secure-guardrails`, `ck:purpose=automated-reasoning-authoring` and a present
+  `ck:requested-by`, with `aws:TagKeys` exactly those four. Create has no resource type (`*`); TagResource is limited to
+  automated-reasoning-policy ARNs.
+- `StartAutomatedReasoningPolicyBuildWorkflow`, `StartAutomatedReasoningPolicyTestWorkflow` and its dependent read
+  `InvokeAutomatedReasoningPolicy` apply only to automated-reasoning-policy ARNs whose resource tags carry the three
+  constant ownership tags.
+- Reads (`GetAutomatedReasoningPolicy`, `ListTagsForResource`, test results, `sts:GetCallerIdentity`) were already
+  granted. No test-case, version, update, delete, cancel, export or bearer-token action is granted.
+
 The older `fdn-*-langfuse*`,
 `ck-gw-litellm-*-secrets-*` and `ecs:UpdateService` wildcard statements under
 `InfrastructureDeploymentPipeline` are unchanged; narrowing them to the exact ARNs is a
