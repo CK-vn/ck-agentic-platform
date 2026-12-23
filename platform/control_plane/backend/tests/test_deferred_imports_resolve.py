@@ -287,8 +287,12 @@ def test_resolving_them_mutates_no_environment_variable(resolution):
 #: decision to depend on another module's private surface, and it belongs in a diff a
 #: reviewer sees. Two have a stated justification - `_get_service` and `_svc_for` are the
 #: `aws_clients.process_cached` memos, i.e. the ONE decision about which table, region and
-#: fallback a service reads, so constructing a second instance would be cheap and wrong.
+#: fallback a service reads, so constructing a second instance would be cheap and wrong. A third:
+#: `deployments._merge_write_only` is how a leased approval resume (applications.py, frontier_agents.py) puts the
+#: write-only fields back into the stored request, and it must be the SAME merge the first request used, so there is
+#: one implementation rather than a copy per route (added with the F1 immutable-approval resume).
 _PRIVATE_TARGETS = {
+    ("api.routes.deployments", "_merge_write_only"),
     ("api.routes.govern_agentcore", "_svc_for"),
     ("api.routes.govern_compliance_evidence", "_get_service"),
     ("core.harness_killswitch", "_check_env_var"),
