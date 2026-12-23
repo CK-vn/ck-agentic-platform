@@ -1,22 +1,23 @@
-"""Secure T09 worker: the Lambda entry point for validation jobs, dead letters and scheduled reconcile.
+"""Secure T09 Lambda entry points. Two functions, one image, two commands, separate concurrency.
 
-One function, three event sources, told apart by what the event is:
+* `handler`              the JOBS function. Event source: the jobs queue only (batch of 1, partial batch failure).
+                         Runs `execute_job(job_id)`. Reserved concurrency 2 = the mapping's maximum concurrency 2,
+                         so SQS never polls a job it cannot run (no throttle, no inflated receive count).
+* `maintenance_handler`  the MAINTENANCE function. Event source: one EventBridge schedule, nothing else. Reserved
+                         concurrency 1, so it cannot starve the jobs function and runs once at a time:
+                         send unsent job messages, settle abandoned jobs, drain the dead-letter queue (it polls it:
+                         the DLQ is not an event source, so it adds no concurrency demand), delete gateway key
+                         references nobody can use, and delete expired temporary guardrail drafts.
 
-* SQS records from the jobs queue   -> `execute_job(job_id)`
-* SQS records from the dead-letter queue (`eventSourceARN` == SECURE_JOBS_DLQ_ARN)
-                                    -> `handle_dead_letter(job_id)`
-* an EventBridge schedule (`source: aws.events`) -> `reconcile()`: send unsent job messages,
-  settle jobs whose worker is gone, and clean up temporary guardrail drafts.
+A message body is `{"v":1,"job_id":"job-..."}` and nothing else (anything else is dropped). The jobs handler returns
+`batchItemFailures`: only a record whose work could not be recorded is retried, and retrying is safe because every
+step is conditional (see `secure.jobs`).
 
-A message body is `{"v":1,"job_id":"job-..."}` and nothing else. The handler returns SQS partial
-batch failures (`batchItemFailures`): only a record whose work could not be recorded is retried,
-and retrying is safe because every step is conditional (see `secure.jobs`).
-
-Temporary draft cleanup calls `GuardrailToolsService.reconcile_temp_drafts()` unchanged. That
-method works from the ledger it wrote BEFORE each AWS create: a draft whose create outcome is
-unknown is found by its reserved `ck-tmp-` name and is concluded absent only after a complete,
-successful listing. A timeout or a partial read leaves the row for the next run. Nothing outside
-that ledger is ever deleted.
+Temporary draft cleanup calls `GuardrailToolsService.reconcile_temp_drafts()` unchanged. That method works from the
+ledger it wrote BEFORE each AWS create: a draft whose create outcome is unknown is found by its reserved `ck-tmp-` name
+and is concluded absent only after a complete, successful listing. A timeout or a partial read leaves the row for the
+next run. Nothing outside that ledger is ever deleted. The service is built with `auto_sync=False`: the default would
+run an AWS discovery and write template rows on every cold start, which this function neither needs nor is granted.
 """
 
 from __future__ import annotations
@@ -55,11 +56,6 @@ def _deadline(context: Any, d: "jobs.Deps") -> Optional[float]:
     return d.clock() + max(0.0, remaining() / 1000.0 - FINALIZE_MARGIN_S)
 
 
-def _is_dlq(record: Dict[str, Any]) -> bool:
-    dlq = os.environ.get("SECURE_JOBS_DLQ_ARN", "").strip()
-    return bool(dlq) and record.get("eventSourceARN") == dlq
-
-
 def process_record(record: Dict[str, Any], context: Any = None) -> str:
     """One record. Returns a short outcome; raises only when the work could not be recorded (retry)."""
     job_id = parse_message(record)
@@ -67,23 +63,18 @@ def process_record(record: Dict[str, Any], context: Any = None) -> str:
         # A malformed message can never succeed. Drop it (log the id-free fact) instead of cycling it to the DLQ.
         logger.error("dropping an SQS record that is not a v1 job message (%s)", record.get("messageId", "?"))
         return "malformed_dropped"
-    if _is_dlq(record):
-        return jobs.handle_dead_letter(job_id)
     d = jobs.deps_provider()
     result = jobs.execute_job(job_id, deadline=_deadline(context, d))
     return result.outcome
 
 
 def handler(event: Dict[str, Any], context: Any = None) -> Dict[str, Any]:
-    if event.get("source") == "aws.events" or event.get("detail-type") == "Scheduled Event":
-        return {"reconcile": reconcile()}
+    """The jobs function: SQS records of the jobs queue."""
     failures: List[Dict[str, str]] = []
     for record in event.get("Records") or []:
         try:
             outcome = process_record(record, context)
             logger.info("job message %s: %s", record.get("messageId", "?"), outcome)
-            if outcome == "held":  # a dead letter whose worker is still alive: look again later
-                failures.append({"itemIdentifier": record["messageId"]})
         except Exception as exc:  # noqa: BLE001 - never lose the batch; SQS redelivers the record
             logger.error("job message %s not processed: %s", record.get("messageId", "?"), type(exc).__name__)
             failures.append({"itemIdentifier": record["messageId"]})
@@ -98,24 +89,34 @@ def _default_tools() -> Any:
     from services.guardrail_service import GuardrailService
     from services.guardrail_tools_service import GuardrailToolsService
 
-    return GuardrailToolsService(GuardrailService(table_name=settings.GUARDRAILS_TABLE_NAME))
+    return GuardrailToolsService(GuardrailService(table_name=settings.GUARDRAILS_TABLE_NAME, auto_sync=False))
 
 
 #: Replaceable in tests. Production builds the service the API route builds.
 tools_provider: Callable[[], Any] = _default_tools
 
 
+def _part(fn: Callable[[], Any]) -> Any:
+    try:
+        return fn()
+    except Exception as exc:  # noqa: BLE001 - one part failing never hides the others, and is never reported as done
+        return {"state": "failed", "code": type(exc).__name__[:60]}
+
+
 def reconcile() -> Dict[str, Any]:
-    """Queue sweep and temporary-draft cleanup. Each part reports its own outcome; one failing never
-    hides the other, and neither is reported as done when it raised."""
-    out: Dict[str, Any] = {}
-    try:
-        out["jobs"] = jobs.sweep()
-    except Exception as exc:  # noqa: BLE001
-        out["jobs"] = {"state": "failed", "code": type(exc).__name__[:60]}
-    try:
-        out["temp_drafts"] = tools_provider().reconcile_temp_drafts()
-    except Exception as exc:  # noqa: BLE001 - the ledger rows remain; the next run retries them
-        out["temp_drafts"] = {"state": "failed", "code": type(exc).__name__[:60]}
-    logger.info("scheduled reconcile finished")
+    """Every maintenance duty, each reported on its own."""
+    out = {
+        "jobs": _part(jobs.sweep),
+        "dead_letters": _part(jobs.drain_dead_letters),
+        "key_references": _part(jobs.sweep_key_references),
+        "temp_drafts": _part(lambda: tools_provider().reconcile_temp_drafts()),
+    }
+    logger.info("scheduled maintenance finished")
     return out
+
+
+def maintenance_handler(event: Dict[str, Any], context: Any = None) -> Dict[str, Any]:
+    """The maintenance function: the 5-minute schedule only."""
+    if event.get("source") != "aws.events" and event.get("detail-type") != "Scheduled Event":
+        return {"error": "not_a_schedule_event"}
+    return {"reconcile": reconcile()}

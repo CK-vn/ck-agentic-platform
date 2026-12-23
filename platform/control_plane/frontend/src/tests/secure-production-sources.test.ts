@@ -274,6 +274,11 @@ describe('T09 validation panel', () => {
     expect(out).not.toMatch(/\d+(\.\d+)?\s*(ms|%)/);
     for (const lit of INVENTED_LITERALS) expect(out).not.toContain(lit);
     expect(out).toMatch(/<button[^>]*disabled[^>]*>Submit 1 case as a stored run/);  // nothing to submit yet
+    // Honest mode: guardrail-only is the default and says what it is not; no key field exists until the gateway mode is chosen.
+    expect(out).toContain('data-testid="run-mode"');
+    expect(out).toContain('Guardrail-only run: each case is one ApplyGuardrail call. No model is invoked and no key is used.');
+    expect(out).not.toContain('data-testid="gateway-fields"');
+    expect(out).not.toMatch(/type="password"/);
   });
 });
 

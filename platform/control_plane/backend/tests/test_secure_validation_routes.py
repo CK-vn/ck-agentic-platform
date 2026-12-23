@@ -26,7 +26,7 @@ TOKENS = {
 
 
 def hdr(tok, key=None):
-    h = {"Authorization": f"Bearer {tok}"}
+    h = {"Authorization": f"Bearer {tok}", "x-test-principal": TOKENS[tok]["email"]}  # the gate fake reads the principal from here
     if key:
         h["Idempotency-Key"] = key
     return h
@@ -170,3 +170,67 @@ def test_audit_down_makes_the_post_a_503_and_leaves_nothing(api):
     r = api.http.post("/secure/validation-runs", json=body(ds), headers=hdr("tok-alice", "run-route-0011"))
     assert r.status_code == 503 and r.json()["detail"]["code"] == "audit_unavailable"
     assert api.queued_bodies() == []
+
+
+# ---------------------------------------------------------------------------------------- approval and gateway mode over HTTP
+
+
+def test_a_pending_approval_is_a_202_that_says_nothing_was_queued(api):
+    api.require_approval()
+    ds = mk_dataset(api)
+    r = api.http.post("/secure/validation-runs", json=body(ds), headers=hdr("tok-alice", "run-route-0020"))
+    assert r.status_code == 202 and r.json()["status"] == "pending" and r.json()["approval_request_id"].startswith("cmd-")
+    assert "id" not in r.json() and "Nothing has been queued, reserved or sent" in r.json()["message"]
+    assert api.queued_bodies() == [] and not [x for x in api.all_rows() if x["pk"].startswith(("JOB#", "BUDGET#"))]
+    api.approve(r.json()["approval_request_id"])
+    again = api.http.post("/secure/validation-runs", json=body(ds), headers=hdr("tok-alice", "run-route-0020"))
+    assert again.status_code == 202 and again.json()["state"] == "queued" and again.json()["approval_request_id"] == r.json()["approval_request_id"]
+    assert len(api.queued_bodies()) == 1
+
+
+def test_a_deny_policy_or_unreadable_policy_is_a_gate_error_over_http(api):
+    from secure_gate_fakes import policy
+
+    ds = mk_dataset(api)
+    api.gate.policies.policies = [policy(policy_id="p", resource_kind="guardrail", action_pattern="invoke", mode="deny")]
+    r = api.http.post("/secure/validation-runs", json=body(ds), headers=hdr("tok-alice", "run-route-0021"))
+    assert r.status_code == 403 and r.json()["detail"]["code"] == "policy_denied"
+    api.gate.policies.policies = []
+    api.gate.policies.read_ok = False
+    r = api.http.post("/secure/validation-runs", json=body(ds), headers=hdr("tok-alice", "run-route-0022"))
+    assert r.status_code == 503 and r.json()["detail"]["code"] == "policy_unavailable"
+    assert api.queued_bodies() == []
+
+
+def test_gateway_fields_on_a_standalone_run_are_refused_not_ignored(api):
+    ds = mk_dataset(api)
+    r = api.http.post("/secure/validation-runs", json=body(ds, model="nova-micro"), headers=hdr("tok-alice", "run-route-0023"))
+    assert r.status_code == 400 and r.json()["detail"]["code"] == "gateway_fields_on_standalone_run"
+
+
+def test_a_gateway_run_over_http_needs_a_staged_reference_and_never_echoes_the_key(api):
+    api.issue_key("sk-alice-scoped-0001")
+    staged = api.http.post("/secure/gateway-inference-keys", json={"virtual_key": "sk-alice-scoped-0001"}, headers=hdr("tok-alice"))
+    assert staged.status_code == 201 and "sk-alice-scoped-0001" not in staged.text and staged.json()["key_reference"].startswith("arn:aws:secretsmanager:")
+    gw_decl = {**DECL, "cases": [{"id": "c1", "text": "hello there", "expected": "allowed"}, {"id": "c2", "text": "BLOCKME please", "expected": "blocked"}]}
+    ds = api.http.post("/secure/datasets", json=gw_decl, headers=hdr("tok-alice", "ds-route-gw01")).json()
+    req = body(ds, mode="gateway_inference", model="nova-micro", key_reference=staged.json()["key_reference"], integration_id=api.binding.id)
+    r = api.http.post("/secure/validation-runs", json=req, headers=hdr("tok-alice", "run-route-0024"))
+    assert r.status_code == 202, r.text
+    assert r.json()["kind"] == "validation:gateway_inference" and "sk-alice-scoped-0001" not in r.text and r.json()["target"]["key_id"]
+    api.run(r.json()["id"])
+    detail = api.http.get(f"/secure/validation-runs/{r.json()['id']}", headers=hdr("tok-alice")).json()
+    assert detail["data"]["job"]["summary"]["path"] == "gateway_inference" and [c["outcome"] for c in detail["data"]["cases"]] == ["forwarded", "blocked"]
+    assert "sk-alice-scoped-0001" not in json.dumps(detail)
+
+
+def test_key_staging_is_operator_only_opt_in_and_extra_fields_are_refused(api):
+    import dataclasses
+
+    assert api.http.post("/secure/gateway-inference-keys", json={"virtual_key": "sk-alice-scoped-0001"}, headers=hdr("tok-viewer")).status_code == 403
+    assert api.http.post("/secure/gateway-inference-keys", json={"virtual_key": "sk-alice-scoped-0001", "team_id": "t"}, headers=hdr("tok-alice")).status_code == 422
+    assert api.http.post("/secure/gateway-inference-keys", json={"virtual_key": "short"}, headers=hdr("tok-alice")).status_code == 422
+    api.deps.config = dataclasses.replace(api.cfg, gateway_inference=False)
+    r = api.http.post("/secure/gateway-inference-keys", json={"virtual_key": "sk-alice-scoped-0001"}, headers=hdr("tok-alice"))
+    assert r.status_code == 409 and r.json()["detail"]["code"] == "gateway_inference_not_enabled"
+    assert api.deps.store.query("KEYREF", "") == []  # nothing was staged

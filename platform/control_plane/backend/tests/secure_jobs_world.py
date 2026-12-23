@@ -20,10 +20,12 @@ from botocore.exceptions import ClientError
 from moto import mock_aws
 
 from secure_fixtures import make_binding, secrets_for
+from secure_gate_fakes import install_gate, policy
 from secure_guardrail_fakes import FakeAudit, _RUNTIME, _validate, client_error
 
 from core.rbac import Role
-from secure import audit as audit_mod, jobs, validation as val
+from secure import audit as audit_mod, gateway_keys as gk, jobs, validation as val
+from secure.access import AuthorizedActor
 from secure.clients import HttpResponse
 from secure.commands import Actor
 from secure.contracts import GuardrailBinding
@@ -32,6 +34,9 @@ REGION = "us-east-1"
 GUARDRAIL = "abc123def456"
 START = datetime(2026, 12, 23, 12, 0, 0, tzinfo=timezone.utc)
 ALICE = Actor("alice@example.com", Role.OPERATOR)
+APPROVER = Actor("approver@example.com", Role.ADMIN)
+ALICE_AUTH = AuthorizedActor(sub="o-1", email="alice@example.com", role=Role.OPERATOR, verified=True)
+BOB_AUTH = AuthorizedActor(sub="o-2", email="bob@example.com", role=Role.OPERATOR, verified=True)
 BOB = Actor("bob@example.com", Role.OPERATOR)
 ROOT = Actor("root@example.com", Role.ADMIN)
 VIEWER = Actor("vera@example.com", Role.VIEWER)
@@ -105,6 +110,44 @@ class LangfuseTransport:
         return HttpResponse(status=step, body=b"{}")
 
 
+class GatewayAdminFake:
+    """LiteLLM `/key/info`: the authoritative key record, keyed by the SHA-256 of the key. `info` rows are v1.106.6-shaped."""
+
+    def __init__(self, world: "World") -> None:
+        self.world, self.fail = world, None
+
+    def key_info(self, key_id: str) -> Optional[Dict[str, Any]]:
+        if self.fail:
+            raise self.fail
+        return self.world.key_rows.get(key_id)
+
+
+class GatewayTransport:
+    """POST /v1/chat/completions. `verdict(text) -> (status, body)`; the default blocks `BLOCKME`, forwards anything else."""
+
+    def __init__(self) -> None:
+        self.calls: List[Dict[str, Any]] = []
+        self.script: Dict[int, Any] = {}
+        self.verdict: Callable[[str], Any] = self._default
+
+    @staticmethod
+    def _default(text: str):
+        if "BLOCKME" in text:
+            return 400, {"detail": {"error": "Violated guardrail policy", "guardrail_response": "blocked"}}
+        return 200, {"id": "chatcmpl-1", "model": "nova-micro", "choices": [{"message": {"role": "assistant", "content": "ok"}}],
+                     "usage": {"prompt_tokens": 7, "completion_tokens": 2, "total_tokens": 9}}
+
+    def __call__(self, method: str, url: str, *, headers: Dict[str, str], timeout: float, max_bytes: int, body: Optional[bytes] = None) -> HttpResponse:
+        n = len(self.calls) + 1
+        parsed = json.loads(body)
+        self.calls.append({"method": method, "url": url, "headers": dict(headers), "body": parsed, "timeout": timeout})
+        step = self.script.get(n)
+        if isinstance(step, BaseException):
+            raise step
+        status, payload = step if step else self.verdict(parsed["messages"][0]["content"])
+        return HttpResponse(status=status, body=json.dumps(payload).encode())
+
+
 class Registry:
     def __init__(self, binding: Any) -> None:
         self.binding = binding
@@ -140,25 +183,73 @@ class World:
         self.s3.create_bucket(Bucket="artifacts")
         self.sqs = boto3.client("sqs", region_name=REGION)
         self.queue_url = self.sqs.create_queue(QueueName="jobs")["QueueUrl"]
+        self.dlq_url = self.sqs.create_queue(QueueName="jobs-dlq")["QueueUrl"]
         self.runtime = ScriptedRuntime(self.clock)
+        self.key_rows: Dict[str, Dict[str, Any]] = {}
+        self.gw_admin = GatewayAdminFake(self)
+        self.gateway = GatewayTransport()
+        self.deleted_secrets: List[str] = []
+        self.gate = install_gate(monkeypatch, [policy(policy_id="p-gr-invoke", resource_kind="guardrail", action_pattern="invoke", mode="auto_approve")])
         self.langfuse = LangfuseTransport()
         guard = GuardrailBinding(scope="global", scope_id="global", guardrail_id=GUARDRAIL, numeric_version=3, mode="enforce",
                                  input_enabled=True, output_enabled=False, revision=7)
         self.binding = make_binding("gw-alpha", guardrail_bindings=[guard])
         self.secrets = secrets_for(self.binding)
         self.queue = FlakyQueue(jobs.SqsQueue(self.sqs, self.queue_url))
-        self.cfg = jobs.JobConfig(worker_enabled=True, bucket="artifacts", queue_url=self.queue_url, region=REGION)
+        self.cfg = jobs.JobConfig(worker_enabled=True, bucket="artifacts", queue_url=self.queue_url, region=REGION, gateway_inference=True)
         self.deps = jobs.Deps(
             config=self.cfg, store=jobs.OpsStore(self.table, now=lambda: self.clock.now),
             payloads=jobs.PayloadStore(self.s3, "artifacts"), queue=self.queue, runtime=lambda: self.runtime,
             registry=lambda: Registry(self.binding), resolve_secret=self.secrets, now=lambda: self.clock.now,
-            clock=lambda: self.clock.mono, transport=self.langfuse)
+            clock=lambda: self.clock.mono, transport=self.langfuse, dlq=jobs.SqsDlq(self.sqs, self.dlq_url),
+            gateway_admin=lambda binding: self.gw_admin, read_key=jobs.default_read_key, delete_secret=self._delete_secret,
+            gateway_transport=self.gateway)
         monkeypatch.setattr(jobs, "deps_provider", lambda: self.deps)
 
+    def _delete_secret(self, arn: str, region: str) -> None:
+        self.deleted_secrets.append(arn)
+        self.sm.delete_secret(SecretId=arn, RecoveryWindowInDays=7)
+
+    # ---- gateway helpers
+    @property
+    def sm(self) -> Any:
+        return boto3.client("secretsmanager", region_name=REGION)
+
+    def issue_key(self, plaintext: str = "sk-alice-scoped-0001", *, owner: str = "alice@example.com", models=("nova-micro",), **over: Any) -> str:
+        """The gateway side: a CK-issued key row (what LiteLLM would hold) keyed by the hash of the plaintext."""
+        row = {"key_alias": "alice-eval", "models": list(models), "max_budget": 1.0, "spend": 0.0, "budget_duration": "7d", "rpm_limit": 10,
+               "tpm_limit": 20000, "expires": (START + timedelta(days=7)).isoformat(), "status": "active",
+               "metadata": {"ck_owner": owner, "ck_managed": True, "ck_integration_id": self.binding.id}, **over}
+        self.key_rows[gk.key_id_of(plaintext)] = row
+        return plaintext
+
+    def stage_key(self, plaintext: str = "sk-alice-scoped-0001", auth: Any = ALICE_AUTH) -> str:
+        return gk.stage(self.deps, auth, plaintext, region=REGION)["key_reference"]
+
+    def submit_gateway(self, actor: Any = ALICE, key: str = "gw-run-key-0001", *, dataset: Optional[Dict[str, Any]] = None, ref: Optional[str] = None,
+                       model: str = "nova-micro", version: str = "3", **kw: Any) -> jobs.Job:
+        ds = dataset or self.dataset(actor, key="gw-ds-key-0001", kind="offline_labeled", gateway=True, **kw)
+        ref = ref or self.stage_key()
+        pref = jobs.payload_ref_for(actor, ds["dataset_id"], ds["dataset_version"])
+        target = {"guardrail_id": GUARDRAIL, "version": version, "direction": "INPUT", "template_id": "tpl",
+                  "integration_id": self.binding.id, "model": model, "key_ref": ref}
+        return jobs.submit_job(actor, jobs.KIND_GATEWAY, f"{GUARDRAIL}:{version}", pref, key, target=target)
+
+    def require_approval(self) -> None:
+        self.gate.policies.policies = [policy(policy_id="p-gr-invoke", resource_kind="guardrail", action_pattern="invoke", mode="require_approval")]
+
+    def approve(self, intent_id: str) -> None:
+        from secure import commands
+
+        commands.cast_vote(APPROVER, intent_id, "approve")
+
     # ---- helpers
-    def declaration(self, kind: str = "offline_labeled", n: int = 4, *, case_kind: str = "content", origin: Optional[str] = None) -> val.DatasetDeclaration:
+    def declaration(self, kind: str = "offline_labeled", n: int = 4, *, case_kind: str = "content", origin: Optional[str] = None,
+                    gateway: bool = False) -> val.DatasetDeclaration:
         texts = ["hello there", "BLOCKME please", "PIIME at a@b.co", "plain text"]
         exp = ["allowed", "blocked", "anonymized", "allowed"]
+        if gateway:  # through a gateway only forwarded (allowed) and blocked are observable
+            texts[2], exp[2] = "another benign text", "allowed"
         cases = []
         for i in range(n):
             c: Dict[str, Any] = {"id": f"c{i + 1}", "text": texts[i % 4] + f" #{i}"}
@@ -178,6 +269,7 @@ class World:
 
     def submit(self, actor: Any = ALICE, key: str = "run-key-00001", *, dataset: Optional[Dict[str, Any]] = None, version: str = "3",
                integration: bool = True, direction: str = "INPUT", **kw: Any) -> jobs.Job:
+        """Through the approval gate. The default policy auto-approves `guardrail:invoke`; `require_approval()` changes that."""
         ds = dataset or self.dataset(actor, **kw)
         ref = jobs.payload_ref_for(actor, ds["dataset_id"], ds["dataset_version"])
         target = {"guardrail_id": GUARDRAIL, "version": version, "direction": direction, "template_id": "tpl",

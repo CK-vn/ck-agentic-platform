@@ -851,6 +851,31 @@ def claim_execution(intent_id: str, revision: str, *, now: Optional[datetime] = 
     raise ConcurrentUpdate("approval request kept changing; retry", intent_id=intent_id)
 
 
+def verify_executed(intent_id: str, revision: str, lease_id: str) -> None:
+    """Prove a run is still covered by the approval that admitted it. Read-only; raises, never returns False.
+
+    For work that happens AFTER `dispatch` consumed the approval (a queued job). The caller passes the
+    revision and lease it was admitted under. It holds only when ALL of these are true: the row is still
+    `approved`, its single execution is the one that was admitted (`succeeded`, same lease) and not
+    `unknown`/`failed`, the approved revision is the one this work carries, the identities are
+    comparable, and the governing policy is readable, does not deny, and is unchanged since the decision.
+
+    Raises: StoreUnavailable / PolicyUnavailable (cannot tell: retryable, run nothing),
+    NotPending, AlreadyClaimed, RevisionMismatch, PolicyDenied, PolicyChanged, RequiresNewApproval."""
+    row = _get(intent_id)
+    require_comparable_identity(row)
+    if row.get("status") != APPROVED:
+        raise NotPending(f"request is {row.get('status')}", status=row.get("status"), intent_id=intent_id)
+    if row.get("execution_state") not in (EXEC_CLAIMED, EXEC_SUCCEEDED) or row.get("lease_id") != lease_id:
+        raise AlreadyClaimed("this work is not the execution that was approved", intent_id=intent_id)
+    if row.get("command_revision") != revision:
+        raise RevisionMismatch("the work no longer matches the approved revision", intent_id=intent_id)
+    kind, verb = _split_action(row.get("command_action", ""))
+    verdict = _evaluate(kind, row.get("resource_id", ""), verb)
+    if _fingerprint(verdict) != row.get("policy_fingerprint"):
+        raise PolicyChanged("the governing approval policy changed after this request was decided", intent_id=intent_id)
+
+
 def complete_execution(
     lease: ExecutionLease, outcome: str, *, detail: str = "", result: Optional[Dict[str, Any]] = None,
     now: Optional[datetime] = None,

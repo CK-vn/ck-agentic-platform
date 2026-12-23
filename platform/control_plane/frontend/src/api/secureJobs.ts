@@ -10,6 +10,13 @@
  *   offline_labeled  people declared the expected outcomes (not verified here): precision, recall, FPR
  *   live_traffic     an unlabeled sample: counts only
  *   model_judge      a model produced the expected outcomes: agreement only, never ground truth
+ *
+ * And two run MODES that never turn into each other:
+ *   standalone         one ApplyGuardrail call per case. No model, no key. Not evidence about a gateway.
+ *   gateway_inference  (opt-in) a real request per case through a registered gateway with YOUR scoped virtual key. The key
+ *                      is staged once as a write-only reference; a run carries only that reference.
+ *
+ * Every run needs approval (`guardrail:invoke`): the first answer can be `pending`, which means NOTHING was queued, reserved or sent.
  */
 import client, { newIdempotencyKey } from './client';
 import type { SourceResult } from './secure';
@@ -55,6 +62,8 @@ export interface DatasetVersion {
   labels_verified: false;
 }
 
+export type RunMode = 'standalone' | 'gateway_inference';
+
 export interface RunRequest {
   template_id: string;
   version: string;
@@ -62,7 +71,17 @@ export interface RunRequest {
   dataset_id: string;
   dataset_version: number;
   integration_id?: string | null;
+  mode?: RunMode;
+  /** gateway_inference: the model your key allows. */
+  model?: string;
+  /** gateway_inference: the reference returned by `stageKey`. Never the key itself. */
+  key_reference?: string;
 }
+
+/** 202 either way. `pending` = waiting for approval, nothing queued or reserved. `queued` = admitted. */
+export type SubmitOutcome =
+  | { kind: 'pending'; approvalRequestId: string; message: string; requiredRole?: string; quorum?: number }
+  | { kind: 'queued'; job: Job };
 
 export interface Latency { count: number; min_ms: number; p50_ms: number; p95_ms: number; max_ms: number; total_ms: number; basis: string }
 
@@ -75,7 +94,8 @@ export interface LabelMetrics {
   recall: number | null;
   false_positive_rate: number | null;
   accuracy: number | null;
-  matrix: Record<Expected, Record<Expected, number>>;
+  /** Null for a gateway run: only blocked vs not blocked is observable. */
+  matrix: Record<Expected, Record<Expected, number>> | null;
   labels: { origin: LabelOrigin; dataset_id: string; dataset_version: number; declared_by_requester: true; verified: false };
 }
 
@@ -99,13 +119,15 @@ export interface RunSummary {
   metrics_reason: string | null;
   latency: Latency | null;
   usage_units: Record<string, number> | null;
-  /** What the run is: one standalone ApplyGuardrail call per case. Never proof that a gateway is protected. */
-  path: 'standalone_apply_guardrail';
+  /** What the run is. Never proof that a gateway protects all traffic. */
+  path: 'standalone_apply_guardrail' | 'gateway_inference';
+  exercises_gateway: boolean;
   gateway_enforcement_proof: false;
-  model: null;
-  model_reason: string;
-  tokens: null;
-  tokens_reason: string;
+  model: string | null;
+  model_reason: string | null;
+  /** Only what the gateway returned in `usage` (gateway runs). Null for a standalone run. */
+  tokens: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number } | null;
+  tokens_reason: string | null;
   cost_usd: null;
   cost_reason: string;
 }
@@ -121,7 +143,11 @@ export interface Job {
   kind: string;
   state: JobState;
   target_version: string;
-  target: { guardrail_id: string; version: string; direction: string; integration_id?: string | null; binding_revision?: number | null };
+  target: {
+    guardrail_id: string; version: string; direction: string; integration_id?: string | null; binding_revision?: number | null;
+    /** gateway_inference: non-secret facts only. The key reference and the key never appear here. */
+    model?: string; key_id?: string; key_alias?: string;
+  };
   requested_by: string;
   dataset: { dataset_id: string; dataset_version: number; name: string; evaluation_kind: EvaluationKind; case_kind: CaseKind; label_origin: LabelOrigin | null; labels_declared_by_requester: boolean };
   is_test: true;
@@ -138,13 +164,14 @@ export interface Job {
   summary: RunSummary | null;
   audit: Record<string, string>;
   scores: ScoreSummary;
+  approval_request_id?: string | null;
   replayed: boolean;
 }
 
 export interface CaseRow {
   case_id: string;
   state: CaseState;
-  outcome?: 'allowed' | 'blocked' | 'anonymized' | 'error' | null;
+  outcome?: 'allowed' | 'blocked' | 'anonymized' | 'forwarded' | 'error' | null;
   expected?: Expected | null;
   policies?: { policy: string; name: string | null; action: string }[] | null;
   grounding?: { type: string; score: number; threshold: number; action: string }[] | null;
@@ -173,8 +200,19 @@ export const secureJobsApi = {
   listDatasets: async (): Promise<SourceResult<{ dataset_id: string; dataset_version: number; name: string; evaluation_kind: EvaluationKind; created_at: string }[]>> =>
     (await client.get(`${BASE}/datasets`)).data,
 
-  /** 202: the run is QUEUED. Nothing has been evaluated yet. */
-  submitRun: async (req: RunRequest, key: string): Promise<Job> => (await client.post(`${BASE}/validation-runs`, req, idem(key))).data,
+  /** Stage YOUR scoped virtual key as a write-only reference (gateway_inference only). The key is sent once, never echoed. */
+  stageKey: async (virtualKey: string): Promise<{ key_reference: string; expires_in_s: number; note: string }> =>
+    (await client.post(`${BASE}/gateway-inference-keys`, { virtual_key: virtualKey })).data,
+
+  /** 202 either way: `pending` (waiting for approval, nothing queued) or `queued` (admitted, nothing evaluated yet). */
+  submitRun: async (req: RunRequest, key: string): Promise<SubmitOutcome> => {
+    const r = await client.post(`${BASE}/validation-runs`, req, idem(key));
+    if (r.data && r.data.status === 'pending') {
+      return { kind: 'pending', approvalRequestId: String(r.data.approval_request_id), message: String(r.data.message ?? 'Waiting for approval. Nothing has been queued.'),
+        requiredRole: r.data.required_role, quorum: r.data.quorum };
+    }
+    return { kind: 'queued', job: r.data as Job };
+  },
 
   listRuns: async (): Promise<SourceResult<RunListRow[]>> => (await client.get(`${BASE}/validation-runs`)).data,
 
@@ -200,6 +238,11 @@ export const STATE_TEXT: Record<JobState, string> = {
   failed: 'Failed. No case was confirmed evaluated.',
   cancelled: 'Cancelled. Cases already evaluated are kept; the rest were never sent.',
   dead_lettered: 'Dead-lettered. The queue gave up on this job. It can be retried; cases already sent are not sent again.',
+};
+
+export const MODE_TEXT: Record<RunMode, string> = {
+  standalone: 'Guardrail-only run: each case is one ApplyGuardrail call. No model is invoked and no key is used. It does not show that a gateway enforces the guardrail.',
+  gateway_inference: 'Gateway run (opt-in): each case is a real request through the integration\'s gateway with YOUR scoped key. It spends from that key\'s budget, needs approval, and is capped at 50 cases. Only "forwarded" and "blocked" can be observed; the gateway does not say when it anonymized. It exercises the gateway for these cases and is not proof that all traffic is protected.',
 };
 
 export const KIND_TEXT: Record<EvaluationKind, string> = {

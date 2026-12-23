@@ -18,7 +18,8 @@ guardrail version and records what Bedrock answered (`allowed`, `blocked`, `anon
 Nothing here invents a value. A case that was not evaluated is `error`, `unknown` or
 `not_run`. ApplyGuardrail reports billing text units, not tokens or dollars, so `tokens` and
 `cost_usd` stay null with the reason. Latency is the wall-clock time measured around each
-call. Raw text never enters a result row, an audit event or a log: the dataset text lives in
+call. A second, distinct path (`GatewayRunner`, job kind `validation:gateway_inference`) sends each case through a
+REGISTERED gateway with the actor's own scoped virtual key and reports only what the gateway answered. Raw text never enters a result row, an audit event or a log: the dataset text lives in
 an encrypted S3 object that a job references by key and SHA-256.
 """
 
@@ -48,6 +49,13 @@ MAX_JOB_TEXT_UNITS = 1000       # planned billing units per job
 MAX_ACTOR_DAILY_TEXT_UNITS = 3000
 MAX_ACTOR_ACTIVE_JOBS = 3
 MAX_JOB_SECONDS = 240           # below the 300 s Lambda timeout, leaves room to finalize
+#: Gateway inference sends real model requests, so it is bounded harder than ApplyGuardrail.
+MAX_GATEWAY_CASES = 50
+MAX_GATEWAY_JOB_TOKENS = 60_000       # planned (estimated input + completion cap) per job
+MAX_ACTOR_DAILY_GATEWAY_TOKENS = 150_000
+GATEWAY_MAX_TOKENS = 16               # a verdict probe needs no long completion
+GATEWAY_REQUEST_TIMEOUT_S = 30.0
+GATEWAY_KEY_KIND = "secure-gateway-inference-key"  # `ck-secure:kind` tag of the staged key reference
 
 EvaluationKind = Literal["offline_labeled", "live_traffic", "model_judge"]
 CaseKind = Literal["content", "grounding"]
@@ -125,6 +133,16 @@ class DatasetDeclaration(BaseModel):
         elif self.evaluation_kind == "model_judge" and self.label_origin != "model_judge":
             raise ValueError("model_judge labels must declare label_origin=model_judge")
         return self
+
+
+def expected_set(decl: "DatasetDeclaration") -> List[str]:
+    return sorted({c.expected for c in decl.cases if c.expected})
+
+
+def planned_tokens(cases: List[Mapping[str, Any]]) -> int:
+    """Upper-bound estimate for the gateway path: ~1 token per 3 characters in, plus the completion cap. An estimate,
+    used only to bound a job; the tokens a run reports are the ones the gateway returned."""
+    return sum(math.ceil(len(c.get("text") or "") / 3) + GATEWAY_MAX_TOKENS for c in cases)
 
 
 def case_units(case: Mapping[str, Any]) -> int:
@@ -266,12 +284,15 @@ def latency_stats(values: List[float]) -> Optional[Dict[str, Any]]:
 
 
 def summarize(*, evaluation_kind: str, label_origin: Optional[str], dataset: Mapping[str, Any],
-              cases: List[Mapping[str, Any]]) -> Dict[str, Any]:
+              cases: List[Mapping[str, Any]], path: str = "standalone_apply_guardrail") -> Dict[str, Any]:
     """Result summary of a run from its per-case ledger rows. Pure; invents nothing.
 
     `cases` are ledger rows: {state: done|error|unknown|not_run|pending|dispatched, outcome?, expected?, ...}."""
     total = len(cases)
     done = [c for c in cases if c.get("state") == "done"]
+    gateway = path == "gateway_inference"
+    if gateway:  # the client sees a 2xx or a block; whether the gateway anonymized first is not visible to it
+        done = [{**c, "outcome": "allowed" if c.get("outcome") == "forwarded" else c.get("outcome")} for c in done]
     counts = {k: sum(1 for c in done if c.get("outcome") == k) for k in ("allowed", "blocked", "anonymized")}
     states = {k: sum(1 for c in cases if c.get("state") == k) for k in ("done", "error", "unknown", "not_run", "pending", "dispatched")}
     complete = states["done"] == total and total > 0
@@ -286,6 +307,19 @@ def summarize(*, evaluation_kind: str, label_origin: Optional[str], dataset: Map
         metrics = {"kind": "agreement_with_model_judge", "cases": total, "agree": agree, "disagree": total - agree,
                    "agreement": _ratio(agree, total), "ground_truth": False,
                    "note": "The expected outcomes came from a model. This is agreement with that model, not precision, recall or a false-positive rate."}
+    elif gateway and label_origin in DECLARED_ORIGINS and all(c.get("expected") in ("allowed", "blocked") for c in done):
+        tp = sum(1 for c in done if c["outcome"] == "blocked" and c["expected"] == "blocked")
+        fp = sum(1 for c in done if c["outcome"] == "blocked" and c["expected"] == "allowed")
+        fn = sum(1 for c in done if c["outcome"] != "blocked" and c["expected"] == "blocked")
+        tn = sum(1 for c in done if c["outcome"] != "blocked" and c["expected"] == "allowed")
+        metrics = {
+            "kind": "declared_label_metrics", "labeled_cases": total, "positive_class": "blocked",
+            "tp": tp, "fp": fp, "fn": fn, "tn": tn, "matrix": None,
+            "precision": _ratio(tp, tp + fp), "recall": _ratio(tp, tp + fn), "false_positive_rate": _ratio(fp, fp + tn),
+            "accuracy": _ratio(tp + tn, total),
+            "labels": {"origin": label_origin, "dataset_id": dataset.get("dataset_id"),
+                       "dataset_version": dataset.get("dataset_version"), "declared_by_requester": True, "verified": False},
+        }
     elif label_origin in DECLARED_ORIGINS and all(c.get("expected") in EXPECTED_OUTCOMES for c in done):
         matrix = {e: {a: sum(1 for c in done if c["expected"] == e and c["outcome"] == a) for a in EXPECTED_OUTCOMES}
                   for e in EXPECTED_OUTCOMES}
@@ -309,6 +343,10 @@ def summarize(*, evaluation_kind: str, label_origin: Optional[str], dataset: Map
             k = f"{p['policy']}:{p.get('name') or '-'}:{p['action']}"
             hits[k] = hits.get(k, 0) + 1
     latencies = [float(c["latency_ms"]) for c in cases if c.get("latency_ms") is not None]
+    tokens: Dict[str, int] = {}
+    for c in cases:  # only what the gateway returned in `usage`; never estimated
+        for k, v in (c.get("tokens") or {}).items():
+            tokens[k] = tokens.get(k, 0) + int(v)
     units: Dict[str, int] = {}
     for c in cases:
         for k, v in (c.get("usage") or {}).items():
@@ -316,14 +354,18 @@ def summarize(*, evaluation_kind: str, label_origin: Optional[str], dataset: Map
     return {
         "evaluation_kind": evaluation_kind, "label_origin": label_origin, "cases_total": total, "states": states,
         "outcomes": counts, "assessments": hits, "complete": complete, "metrics": metrics, "metrics_reason": reason,
-        # What this run IS: a standalone ApplyGuardrail call per case. It is not a gateway request, so it says nothing
-        # about which model or virtual key a gateway would use, and it is no proof that gateway inference is protected.
-        "path": "standalone_apply_guardrail", "gateway_enforcement_proof": False,
-        "model": None, "model_reason": "ApplyGuardrail evaluates text; no model was invoked and no virtual key was used",
+        # What this run IS. `standalone_apply_guardrail`: one ApplyGuardrail call per case, no gateway, no model, no
+        # key. `gateway_inference`: one request per case through the registered gateway with the actor's scoped key;
+        # it exercises the gateway path for THESE cases and is still not proof that all traffic is protected.
+        "path": path, "exercises_gateway": gateway, "gateway_enforcement_proof": False,
         "latency": latency_stats(latencies),
-        "usage_units": units or None, "usage_units_reason": None if units else "apply_guardrail_reported_no_usage",
-        "tokens": None, "tokens_reason": "ApplyGuardrail is billed in text units, not tokens",
-        "cost_usd": None, "cost_reason": "no price source is configured; billing units are reported instead",
+        "usage_units": units or None, "usage_units_reason": None if units else ("apply_guardrail_reported_no_usage" if not gateway else "gateway_path_reports_tokens"),
+        **({"model": None, "model_reason": "ApplyGuardrail evaluates text; no model was invoked and no virtual key was used",
+            "tokens": None, "tokens_reason": "ApplyGuardrail is billed in text units, not tokens",
+            "cost_usd": None, "cost_reason": "no price source is configured; billing units are reported instead"} if not gateway else
+           {"model": dataset.get("model"), "model_reason": None,
+            "tokens": tokens or None, "tokens_reason": None if tokens else "the gateway returned no usage",
+            "cost_usd": None, "cost_reason": "spend is recorded by LiteLLM and read through telemetry reconciliation; it is not estimated here"}),
     }
 
 
@@ -346,7 +388,7 @@ def score_specs(summary: Mapping[str, Any]) -> List[ScoreSpec]:
         return []
     out: List[ScoreSpec] = []
     done = int(summary["states"]["done"])
-    intervened = int(summary["outcomes"]["blocked"]) + int(summary["outcomes"]["anonymized"])
+    intervened = int(summary["outcomes"]["blocked"]) + int(summary["outcomes"].get("anonymized", 0))
     out.append(ScoreSpec("ck_validation_intervention_rate", intervened / done,
                          f"{intervened} of {done} cases were blocked or anonymized ({summary['evaluation_kind']}); not a rate against ground truth"))
     m = summary.get("metrics") or {}
@@ -450,3 +492,103 @@ def validate_target(guardrail_id: str, version: str, direction: str, *, is_test:
     except guardrails.GuardrailError as exc:
         raise ValidationInvalid(exc.code, exc.message) from None
     return guardrail_id, version
+
+
+# ----------------------------------------------------------------------------- gateway inference
+
+
+class GatewayRunner:
+    """One chat completion per case through ONE registered gateway, with the actor's own scoped virtual key.
+
+    Everything the request carries is built here from server state. The key is the only credential: the
+    gateway's master key is unreachable from this class and from the worker. The body carries the case text,
+    the model the key was verified to allow, a small `max_tokens`, and CK's own stamp (`ck_request_id`,
+    `ck_is_test`, `ck_integration_id`, `ck_job_id`) in `metadata.spend_logs_metadata`. No `x-litellm-*` header,
+    no `guardrails` member, no client metadata is sent, so a case cannot switch off a mandatory control.
+
+    What comes back is classified, never trusted: a 2xx is `forwarded` (the request reached the model; the client
+    cannot tell whether the gateway anonymized it first), a 400 whose detail is the gateway's guardrail verdict is
+    `blocked`, a refusal the gateway made before any model call is a definitive `error`, and anything that may have
+    reached the model (timeout, dropped connection, 5xx) raises `ProviderAmbiguous`: the case is `unknown`, never
+    re-sent. Model output text is never read into a result; only `usage` token counts are.
+
+    `transport(method, url, *, headers, timeout, max_bytes, body)` is `secure.gateway.default_transport`
+    (pinned-IP, no redirect, capped body) in production and a scripted fake offline."""
+
+    STOP_KEY = "key_rejected"          # 401/403: the key is revoked, expired or not allowed: stop the run
+    STOP_BUDGET = "key_budget_exhausted"
+
+    def __init__(self, binding: Any, key: str, *, model: str, job_id: str, transport: Optional[Callable[..., Any]] = None,
+                 clock: Callable[[], float], max_bytes: int = 256 * 1024):
+        self._b, self._key, self._model, self._job, self._clock, self._max = binding, key, model, job_id, clock, max_bytes
+        if transport is None:
+            from .gateway import default_transport
+
+            transport = default_transport
+        self._transport = transport
+
+    def __repr__(self) -> str:  # a runner must never put its key into a log line or a traceback
+        return f"GatewayRunner(gateway={getattr(self._b, 'gateway_id', '?')}, model={self._model})"
+
+    def run_case(self, case: Mapping[str, Any]) -> Dict[str, Any]:
+        request_id = f"ck-{self._job}-{sha256_hex(str(case.get('id')).encode())[:12]}"
+        body = json.dumps({
+            "model": self._model, "messages": [{"role": "user", "content": case["text"]}], "max_tokens": GATEWAY_MAX_TOKENS,
+            "metadata": {"spend_logs_metadata": {"ck_request_id": request_id, "ck_is_test": True,
+                                                  "ck_integration_id": self._b.id, "ck_job_id": self._job}},
+        }, separators=(",", ":")).encode()
+        headers = {"Content-Type": "application/json", "Accept": "application/json", "Authorization": f"Bearer {self._key}"}
+        started = self._clock()
+        try:
+            resp = self._transport("POST", f"{self._b.gateway_endpoint}/v1/chat/completions", headers=headers,
+                                   timeout=GATEWAY_REQUEST_TIMEOUT_S, max_bytes=self._max, body=body)
+        except Exception as exc:  # noqa: BLE001 - connect failures are rare here; any of them might have sent the body
+            code = getattr(exc, "code", None)
+            if code == "connect_failed":  # nothing was sent: definitive
+                return {"outcome": "error", "error_code": "gateway_connect_failed", "latency_ms": None, "ck_request_id": request_id}
+            raise ProviderAmbiguous(f"gateway_{code or type(exc).__name__}"[:79]) from None
+        latency_ms = round(max(0.0, (self._clock() - started) * 1000.0), 1)
+        status = int(getattr(resp, "status", 0))
+        if 200 <= status < 300:
+            return {"outcome": "forwarded", "error_code": None, "latency_ms": latency_ms, "ck_request_id": request_id,
+                    "tokens": _gateway_tokens(getattr(resp, "body", b""))}
+        detail = _error_detail(getattr(resp, "body", b""))
+        text = json.dumps(detail).lower()  # the envelope differs by route; the verdict and codes are matched anywhere in it
+        found = re.search(r"ck_guardrail_[a-z_]+", text)
+        out = {"latency_ms": latency_ms, "ck_request_id": request_id}
+        if status == 400 and "violated guardrail policy" in text:
+            return {"outcome": "blocked", "error_code": None, **out}
+        if status in (401, 403):
+            return {"outcome": "error", "error_code": f"gateway_http_{status}", "stop": self.STOP_KEY, **out}
+        if "budget" in text and status in (400, 429):
+            return {"outcome": "error", "error_code": "gateway_budget_exceeded", "stop": self.STOP_BUDGET, **out}
+        if status == 429:
+            return {"outcome": "error", "error_code": "gateway_rate_limited", **out}
+        if found and status in (400, 503):  # unsupported route/content, or the gateway failed closed before any model call
+            return {"outcome": "error", "error_code": found.group(0)[:79], **out}
+        if 400 <= status < 500:
+            return {"outcome": "error", "error_code": f"gateway_http_{status}", **out}
+        raise ProviderAmbiguous(f"gateway_http_{status}")  # 5xx: the model may have been called
+
+
+def _error_detail(body: bytes) -> Dict[str, Any]:
+    try:
+        parsed = json.loads(body.decode("utf-8")) if body else {}
+    except (ValueError, UnicodeDecodeError):
+        return {}
+    detail = parsed.get("detail", parsed) if isinstance(parsed, dict) else {}
+    if isinstance(parsed, dict) and isinstance(parsed.get("error"), dict):
+        detail = parsed["error"]
+    return detail if isinstance(detail, dict) else {}
+
+
+def _gateway_tokens(body: bytes) -> Optional[Dict[str, int]]:
+    try:
+        usage = json.loads(body.decode("utf-8")).get("usage")
+    except (ValueError, UnicodeDecodeError, AttributeError):
+        return None
+    if not isinstance(usage, dict):
+        return None
+    out = {k: int(usage[k]) for k in ("prompt_tokens", "completion_tokens", "total_tokens")
+           if isinstance(usage.get(k), int) and not isinstance(usage.get(k), bool) and usage[k] >= 0}
+    return out or None

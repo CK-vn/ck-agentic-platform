@@ -134,31 +134,51 @@ follow-up once both gateways are bound.
 else. Visibility is 1800 s (six times the worker timeout, so a redelivery cannot overlap a live lease), and
 `maxReceiveCount` is 3. The API task may only `sqs:SendMessage` to the jobs queue.
 
-The worker is a Lambda **container image** and does not exist until an image is supplied:
+Every run is a `guardrail:invoke` approval-gated command (`secure.commands`): a pending, denied, expired or unreadable approval
+queues nothing, reserves nothing and sends nothing. The worker re-proves the approval before each attempt and every 10 cases, so it
+needs read access to the approval tables (below).
+
+The workers are Lambda **container functions** and do not exist until an image is supplied:
 
 | Parameter | Effect |
 |---|---|
-| `SecureWorkerImageUri` | Empty (default): no worker, schedule or mappings are created, and the API answers `503 worker_not_configured` to `POST /secure/validation-runs` instead of queueing into the void. Set to the ECR URI of `backend/Dockerfile.secure-worker` to create them. |
+| `SecureWorkerImageUri` | Empty (default): no function, schedule or mapping is created, and the API answers `503 worker_not_configured` to `POST /secure/validation-runs` instead of queueing into the void. Set to the ECR URI of `backend/Dockerfile.secure-worker` to create them. |
 | `SecureWorkerLangfuseSecretArns` | Full ARNs of Langfuse **project** key secrets the worker may read (`secretsmanager:GetSecretValue`, nothing else). Never a gateway master key secret. Empty: the worker records no scores and says `not_configured`. |
+| `SecureWorkerGatewayInference` | `false` (default). `true` opts in to `validation:gateway_inference` runs (real requests through a registered gateway with the requester's scoped key). It switches on the API admission flag and adds the key-reference grants below. |
 
-With an image: function `ck-agentic-platform-secure-worker` (timeout 300 s, reserved concurrency 2, no VPC), event
-source mappings for the queue and the DLQ (batch size 1, `ReportBatchItemFailures`, maximum concurrency 2), and an
-EventBridge rule `rate(5 minutes)` that sends unsent job messages, settles abandoned jobs from the ledger and deletes
-expired temporary guardrail drafts (`GuardrailToolsService.reconcile_temp_drafts`). The worker role has one statement
-group per source: queues by ARN, the operations table (item actions, no Scan), the integrations table (read), the
-audit table (PutItem), `s3:GetObject` on `secure-jobs/datasets/*` of the artifacts bucket only, `bedrock:ApplyGuardrail`
-in the governed regions, and the temp-draft cleanup (guardrails table Scan/Get/Put, `bedrock:ListGuardrails` on `*`
-because AWS has no resource scoping for it, Get/Delete on guardrail ARNs in the governed regions; IAM cannot limit
-deletes to the `ck-tmp-` name, so the code deletes only guardrails named by a ledger row).
-`SecureJobsDlq` messages are consumed by the same function, which marks the job `dead_lettered`; a redrive is
-`POST /secure/jobs/{id}/retry` and resumes without re-sending any case already sent.
+One image, two functions, separate concurrency (a documented budget that the IaC tests pin):
 
-The operations table now has `TimeToLiveSpecification` on `ttl` (jobs, case and score rows, actor indexes and daily
-counters: 90 days). Dataset rows carry no `ttl`: a reference must outlive the runs that cite it. The dataset text is in
-the artifacts bucket under `secure-jobs/datasets/` (encrypted, referenced by key and SHA-256). **Not changed here:** the
-existing task-role grant on the whole artifacts bucket, and any bucket lifecycle rule for that prefix.
+| Function | Command | Event source | Reserved concurrency | Timeout |
+|---|---|---|---|---|
+| `ck-agentic-platform-secure-worker` | `secure.worker.handler` | the jobs queue, batch size 1, `ReportBatchItemFailures`, **maximum concurrency 2** | **2** (equal to the mapping's maximum) | 300 s |
+| `ck-agentic-platform-secure-maintenance` | `secure.worker.maintenance_handler` | EventBridge `rate(5 minutes)` only | **1** | 240 s |
 
-Nothing in this section was applied or deployed, and the worker image was not built or run on Lambda.
+Total reserved: 3. The mapping's maximum concurrency equals the jobs function's reserved concurrency, so SQS never polls a job it cannot
+run: a throttled invocation cannot inflate a receive count and dead-letter a healthy job. The DLQ is not an event source (the
+maintenance function polls it), so it adds no demand, and the schedule can never take a slot from the jobs function. Keep the account's
+unreserved concurrency at 100 or more. The maintenance function sends unsent job messages, settles abandoned jobs from the ledger,
+marks dead-lettered jobs, deletes gateway key references nobody can use, and deletes expired temporary guardrail drafts
+(`GuardrailToolsService.reconcile_temp_drafts`, built with `auto_sync=False`). No VPC.
+
+IAM is one statement group per source, per role. **Jobs function:** the jobs queue (receive only), the operations table (item actions, no
+Scan), the integrations table (read), the audit table (`PutItem`), the approval-requests table (`GetItem`) and approval-policies table
+(`Scan`, read only), `s3:GetObject` on `secure-jobs/datasets/*` of the artifacts bucket only, `bedrock:ApplyGuardrail` in the governed
+regions, and, when enabled, `GetSecretValue` on Langfuse project secrets by exact ARN and `GetSecretValue`/`DescribeSecret` on
+`ck-secure-input/secure-gateway-inference-key/*` secrets carrying the managed-by and kind tags. **Maintenance function:** receive/delete on
+the DLQ, send to the jobs queue, the operations table, the temp-draft cleanup (guardrails table Scan/Get/Put, `bedrock:ListGuardrails` on
+`*` because AWS has no resource scoping for it, Get/Delete on guardrail ARNs in the governed regions; IAM cannot limit deletes to the
+`ck-tmp-` name, so the code deletes only guardrails named by a ledger row) and, when enabled, `DeleteSecret` on the same key-reference
+prefix with the same tags. The API task role gets `DeleteSecret` on that prefix only when enabled, to remove a reference it staged and
+could not ledger. Neither function can read a gateway master key secret or call a gateway admin API.
+
+Retention: the operations table has `TimeToLiveSpecification` on `ttl`. Jobs, cases, scores, listings and daily counters expire after 90
+days; dataset rows and their listings after 180. The artifacts bucket gets a lifecycle rule for `secure-jobs/` only: objects expire after 181
+days (a day after their row), noncurrent versions after 7 days, expired delete markers and incomplete uploads are cleaned. A key reference
+no job claims is deleted after 24 hours, and one claimed by a job when the job is final.
+
+Nothing in this section was applied or deployed, and no worker image was built or run on Lambda. `backend/scripts/verify-secure-worker-image.sh`
+builds `Dockerfile.secure-worker` and runs the import-closure and cold-start probe inside the image (exit 3 = no Docker daemon: pending, not
+verified); `backend/scripts/verify_secure_worker_package.py` runs the same probe on the copied source plus installed dependencies without Docker.
 
 ## Verification and recovery
 

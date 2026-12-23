@@ -168,6 +168,10 @@ def _revision_update(payload: Dict[str, Any]) -> str:
 
 
 def _revision_invoke(payload: Dict[str, Any]) -> str:
+    if payload.get("op") == "validation_run":  # durable validation/evaluation jobs (secure.jobs, T09)
+        from . import jobs
+
+        return jobs.admission_revision(payload)
     if payload.get("op") == "draft_test":
         return revision_draft_test(payload["kind"], payload["draft_digest"], payload["cases_digest"], payload.get("labels"))
     if payload.get("op") == "ar_test":
@@ -214,6 +218,10 @@ def _execute_update(lease: "commands.ExecutionLease") -> Dict[str, Any]:
 
 
 def _execute_invoke(lease: "commands.ExecutionLease") -> Dict[str, Any]:
+    if lease.payload.get("op") == "validation_run":
+        from . import jobs
+
+        return jobs.execute_admission(lease)
     p, tools = lease.payload, tools_provider()
     if p.get("op") == "ar_test":
         return run(lease, is_test=True, details={"op": "ar_test", "policy_arn_digest": digest(p["policy_arn"])[:16],

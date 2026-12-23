@@ -27,7 +27,8 @@ and read rows back. The run happens in `secure.worker` (Lambda).
     POST /secure/datasets                              OPERATOR  new immutable dataset (version 1)
     POST /secure/datasets/{id}/versions                OPERATOR  new immutable version of your dataset
     GET  /secure/datasets, /secure/datasets/{id}/versions/{n}    VIEWER   yours (ADMIN: any); no text
-    POST /secure/validation-runs                       OPERATOR  202 + job; Idempotency-Key required
+    POST /secure/gateway-inference-keys                OPERATOR  stage YOUR scoped key as a write-only reference
+    POST /secure/validation-runs                       OPERATOR  202 pending approval, or 202 + job; Idempotency-Key required
     GET  /secure/validation-runs, /secure/validation-runs/{id}   VIEWER   SourceResult from the store
     GET  /secure/jobs/{id}                             VIEWER    SourceResult of the job alone
     POST /secure/jobs/{id}/cancel | retry | reconcile  OPERATOR  owner or ADMIN, strict audit first
@@ -334,7 +335,7 @@ def get_dataset(dataset_id: str, version: int, request: Request, role=Depends(re
 
 
 class RunRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")  # no team_id, key, model, kind or budget from the client
+    model_config = ConfigDict(extra="forbid")  # no team_id, kind, budget or actor from the client
 
     template_id: str = Field(..., min_length=1, max_length=128)
     version: str = Field(..., min_length=1, max_length=8, description="published number, or DRAFT (test traffic)")
@@ -342,13 +343,48 @@ class RunRequest(BaseModel):
     dataset_id: str = Field(..., min_length=1, max_length=64)
     dataset_version: int = Field(..., ge=1)
     integration_id: Optional[str] = Field(default=None, max_length=128, description="bind to this integration's guardrail version and Langfuse project")
+    mode: Literal["standalone", "gateway_inference"] = Field(
+        default="standalone", description="standalone: ApplyGuardrail only. gateway_inference: real requests through the integration's gateway with your scoped key (opt-in)")
+    model: Optional[str] = Field(default=None, max_length=128, description="gateway_inference: the model your key allows")
+    key_reference: Optional[str] = Field(default=None, max_length=512, description="gateway_inference: the reference returned by POST /secure/gateway-inference-keys")
+
+
+class KeyStageRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    virtual_key: str = Field(..., min_length=8, max_length=512)
+
+
+@router.post("/gateway-inference-keys")
+def stage_gateway_inference_key(req: KeyStageRequest, request: Request, role=Depends(require_role(Role.OPERATOR))) -> JSONResponse:
+    """Store YOUR scoped virtual key as a write-only secret and return a reference. The key is never echoed, never put in a
+    job, an approval row, a queue message or a log; a reference no run claims is deleted after 24 hours."""
+    from secure import access, gateway_keys as gk
+
+    gr_route._actor(request, role)  # verified identity and role, or 401/403
+    actor = access.principal_from_request(request)
+    try:
+        d = jobs.deps_provider()
+        if not d.config.gateway_inference:
+            raise HTTPException(status_code=409, detail={"code": "gateway_inference_not_enabled",
+                                                         "message": "gateway inference runs are an opt-in capability and are not enabled here"})
+        out = gk.stage(d, actor, req.virtual_key, region=d.config.region)
+    except gk.KeyRefusal as e:
+        raise HTTPException(status_code=e.status, detail={"code": e.code, "message": e.message})
+    except jobs.JobError as e:
+        raise _job_http(e)
+    return JSONResponse(status_code=201, content=out)
 
 
 @router.post("/validation-runs")
 def submit_validation_run(req: RunRequest, request: Request,
                           idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
                           role=Depends(require_role(Role.OPERATOR))) -> JSONResponse:
-    """Admit a run and return 202. The kind comes from the dataset, the actor from the verified token."""
+    """Admit a run behind the approval gate (`guardrail:invoke`).
+
+    202 `status: pending`: waiting for approval, nothing queued or reserved; send the same request with the same
+    Idempotency-Key once approved. 202 with a job: admitted and queued. The kind comes from `mode` and the dataset, the actor
+    from the verified token."""
     actor = gr_route._actor(request, role)
     key = gr_route._idem(idempotency_key)
     svc = gr_route.get_service()
@@ -356,9 +392,20 @@ def submit_validation_run(req: RunRequest, request: Request,
     try:
         ref = jobs.payload_ref_for(actor, req.dataset_id, req.dataset_version)
         meta = jobs.get_dataset_version(actor, req.dataset_id, req.dataset_version)
+        gateway = req.mode == "gateway_inference"
         target = {"guardrail_id": template.guardrail_id, "version": req.version, "direction": req.direction,
                   "template_id": req.template_id, "integration_id": req.integration_id}
-        job = jobs.submit_job(actor, jobs.KIND_PREFIX + meta["evaluation_kind"], f"{template.guardrail_id}:{req.version}", ref, key, target=target)
+        if gateway:
+            target.update(model=req.model, key_ref=req.key_reference)
+        elif req.model or req.key_reference:
+            raise jobs.JobError(400, "gateway_fields_on_standalone_run", "model and key_reference belong to mode=gateway_inference; this run would not use them")
+        kind = jobs.KIND_GATEWAY if gateway else jobs.KIND_PREFIX + meta["evaluation_kind"]
+        job = jobs.submit_job(actor, kind, f"{template.guardrail_id}:{req.version}", ref, key, target=target)
+    except jobs.ApprovalRequired as pending:
+        return gr_route._pending_response(pending.intent, {"mode": req.mode, "message": "Waiting for approval. Nothing has been queued, reserved or sent. "
+                                                           "After approval, send the same request again with the same Idempotency-Key."})
+    except commands.CommandError as e:
+        raise gr_route._gate_http(e)
     except jobs.JobError as e:
         raise _job_http(e)
     except jobs.StoreFailure as exc:

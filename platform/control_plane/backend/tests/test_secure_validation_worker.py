@@ -68,17 +68,31 @@ def test_the_function_deadline_leaves_a_margin_to_finalize(world):
     assert got.state == "partial" and got.failure_code == "deadline_exceeded" and len(world.runtime.calls) == 2
 
 
-def test_dlq_records_are_routed_by_source_arn(world, monkeypatch):
-    monkeypatch.setenv("SECURE_JOBS_DLQ_ARN", "arn:aws:sqs:us-east-1:111111111111:dlq")
+def test_the_jobs_function_ignores_a_schedule_event_and_the_maintenance_function_ignores_queue_records(world):
+    job = world.submit()
+    assert worker.handler({"source": "aws.events"}, None) == {"batchItemFailures": []}  # no Records: nothing to run
+    assert worker.maintenance_handler({"Records": [{"messageId": "m1", "body": "{}"}]}, None) == {"error": "not_a_schedule_event"}
+    assert world.runtime.calls == [] and jobs.get_job(ALICE, job.id).state == "queued"
+
+
+def test_a_dlq_message_is_drained_by_the_maintenance_function_not_run_by_the_jobs_function(world):
     job = world.submit()
     world.runtime.script[1] = Crash()
     with pytest.raises(Crash):
         world.run(job.id)
     world.clock.advance(400)
-    held = worker.handler({"Records": [rec(job.id, "d1", eventSourceARN="arn:aws:sqs:us-east-1:111111111111:dlq")]}, None)
-    assert held == {"batchItemFailures": []}
+    world.sqs.send_message(QueueUrl=world.dlq_url, MessageBody=json.dumps({"v": 1, "job_id": job.id}))
+    # the same record arriving on the jobs function is just a job message: it runs nothing it should not
+    out = worker.maintenance_handler({"source": "aws.events", "detail-type": "Scheduled Event"}, None)["reconcile"]
+    assert out["dead_letters"]["dead_lettered"] == 1
     assert jobs.get_job(ALICE, job.id).state == "dead_lettered"
-    assert len(world.runtime.calls) == 1  # the DLQ path never runs a case
+    assert len(world.runtime.calls) == 1  # draining never runs a case
+
+
+def test_a_malformed_dlq_body_is_dropped_so_it_cannot_cycle(world):
+    world.sqs.send_message(QueueUrl=world.dlq_url, MessageBody='{"v":1,"job_id":"x","prompt":"leak"}')
+    assert jobs.drain_dead_letters()["dropped"] == 1
+    assert world.sqs.receive_message(QueueUrl=world.dlq_url, VisibilityTimeout=0).get("Messages") is None
 
 
 # ---------------------------------------------------------------------------------------- scheduled reconcile
@@ -93,7 +107,7 @@ def test_the_schedule_sweeps_jobs_and_cleans_temp_drafts_independently(world, mo
     world.queue.fail = True
     job = world.submit()
     world.queue.fail = False
-    out = worker.handler({"source": "aws.events", "detail-type": "Scheduled Event"}, None)["reconcile"]
+    out = worker.maintenance_handler({"source": "aws.events", "detail-type": "Scheduled Event"}, None)["reconcile"]
     assert out["jobs"]["enqueued"] == 1                                    # the sweep still ran
     assert out["temp_drafts"] == {"state": "failed", "code": "RuntimeError"}  # and the failure is reported, not hidden
     assert jobs.get_job(ALICE, job.id).enqueue_state == "sent"
@@ -114,7 +128,8 @@ def test_a_sweep_failure_does_not_hide_the_cleanup_result(monkeypatch):
 def gworld(monkeypatch):
     w = build_world(monkeypatch)
     monkeypatch.setattr(worker, "tools_provider", lambda: GuardrailToolsService(w.svc))
-    monkeypatch.setattr(jobs, "sweep", lambda: {"examined": 0})
+    for name in ("sweep", "drain_dead_letters", "sweep_key_references"):
+        monkeypatch.setattr(jobs, name, lambda: {"examined": 0})
     return w
 
 
@@ -134,7 +149,7 @@ def test_scheduled_cleanup_deletes_an_expired_draft_and_reads_back_that_it_is_go
     w = gworld
     w.bedrock.seed({**RICH}, "gr9tmp")
     _ledger(w)
-    out = worker.handler({"source": "aws.events"}, None)["reconcile"]["temp_drafts"]
+    out = worker.maintenance_handler({"source": "aws.events"}, None)["reconcile"]["temp_drafts"]
     assert out["deleted"] == 1 and "gr9tmp" not in w.bedrock.guardrails
     assert w.table.items[("TEMPDRAFT#abc", "META")]["state"] == "deleted"
     again = worker.reconcile()["temp_drafts"]

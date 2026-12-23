@@ -53,6 +53,7 @@ from core.rbac import Role
 
 from . import guardrail_audit as audit, validation as val
 from .access import same_principal
+from .secrets import SecretInputError
 
 logger = logging.getLogger(__name__)
 
@@ -62,7 +63,10 @@ QUEUED, RUNNING, SUCCEEDED, PARTIAL, FAILED, CANCELLED, DEAD_LETTERED = (
     "queued", "running", "succeeded", "partial", "failed", "cancelled", "dead_lettered")
 TERMINAL = frozenset({SUCCEEDED, PARTIAL, FAILED, CANCELLED})  # dead_lettered can be redriven, so it is not final
 KIND_PREFIX = "validation:"
-KINDS = tuple(KIND_PREFIX + k for k in ("offline_labeled", "live_traffic", "model_judge"))
+KIND_GATEWAY = KIND_PREFIX + "gateway_inference"
+#: `validation:<dataset kind>` runs ApplyGuardrail alone. `validation:gateway_inference` is a DIFFERENT kind: real requests
+#: through a registered gateway with the actor's scoped key. A job never silently becomes the other.
+KINDS = tuple(KIND_PREFIX + k for k in ("offline_labeled", "live_traffic", "model_judge")) + (KIND_GATEWAY,)
 
 CASE_PENDING, CASE_DISPATCHED, CASE_DONE, CASE_ERROR, CASE_UNKNOWN, CASE_NOT_RUN = (
     "pending", "dispatched", "done", "error", "unknown", "not_run")
@@ -108,8 +112,11 @@ class JobConfig:
     max_attempts: int = 3         # equals the queue's maxReceiveCount
     stale_after_s: int = 2400     # running with a dead lease this long: nobody is coming (visibility is 1800 s)
     queued_expiry_s: int = 7200   # a queued job nobody claimed in 2 h is failed `unclaimed`
-    ttl_days: int = 90
+    ttl_days: int = 90            # job, case and score rows, listings and daily counters
+    dataset_ttl_days: int = 180   # dataset rows and objects outlive the runs that cite them (S3 lifecycle: 181 days)
     max_case_loop_errors: int = 3  # consecutive ambiguous provider failures before the run stops
+    gateway_inference: bool = False  # opt-in: real requests through a registered gateway
+    keyref_stage_ttl_s: int = 86400  # a staged key reference no job claimed is deleted after this
 
     @classmethod
     def from_env(cls) -> "JobConfig":
@@ -117,6 +124,7 @@ class JobConfig:
         from core import region_config
 
         return cls(worker_enabled=(env("SECURE_JOBS_WORKER_ENABLED", "") or "").strip().lower() == "true",
+                   gateway_inference=(env("SECURE_JOBS_GATEWAY_INFERENCE", "") or "").strip().lower() == "true",
                    bucket=(env("SECURE_JOBS_BUCKET", "") or "").strip(), queue_url=(env("SECURE_JOBS_QUEUE_URL", "") or "").strip(),
                    region=region_config.table_region("SECURE_OPERATIONS"))
 
@@ -145,15 +153,15 @@ class OpsStore:
         self._t, self._ttl_days, self._now = table, ttl_days, now
 
     # -- helpers
-    def _ttl(self) -> int:
-        return int((self._now() + timedelta(days=self._ttl_days)).timestamp())
+    def _ttl(self, days: Optional[int] = None) -> int:
+        return int((self._now() + timedelta(days=days or self._ttl_days)).timestamp())
 
-    def _item(self, pk: str, sk: str, doc: Mapping[str, Any], version: int, *, ttl: bool, state: Optional[str]) -> Dict[str, Any]:
+    def _item(self, pk: str, sk: str, doc: Mapping[str, Any], version: int, *, ttl: Any, state: Optional[str]) -> Dict[str, Any]:
         item: Dict[str, Any] = {"pk": pk, "sk": sk, "version": version, "doc": json.dumps(doc, sort_keys=True, default=str)}
         if state is not None:
             item["state"] = state
-        if ttl:
-            item["ttl"] = self._ttl()
+        if ttl:  # True: the default retention; an int: that many days (datasets)
+            item["ttl"] = self._ttl(None if ttl is True else int(ttl))
         return item
 
     @staticmethod
@@ -190,7 +198,7 @@ class OpsStore:
         return out[:limit]
 
     # -- writes
-    def put_new(self, pk: str, sk: str, doc: Mapping[str, Any], *, ttl: bool = True, state: Optional[str] = None) -> bool:
+    def put_new(self, pk: str, sk: str, doc: Mapping[str, Any], *, ttl: Any = True, state: Optional[str] = None) -> bool:
         """True when this call created the row; False when it already existed."""
         try:
             self._t.put_item(Item=self._item(pk, sk, doc, 1, ttl=ttl, state=state), ConditionExpression="attribute_not_exists(pk)")
@@ -202,14 +210,14 @@ class OpsStore:
         except BotoCoreError as exc:
             raise self._wrap(exc) from None
 
-    def put(self, pk: str, sk: str, doc: Mapping[str, Any], *, ttl: bool = True, state: Optional[str] = None) -> None:
+    def put(self, pk: str, sk: str, doc: Mapping[str, Any], *, ttl: Any = True, state: Optional[str] = None) -> None:
         try:
             self._t.put_item(Item=self._item(pk, sk, doc, 1, ttl=ttl, state=state))
         except (ClientError, BotoCoreError) as exc:
             raise self._wrap(exc) from None
 
     def cas(self, pk: str, sk: str, mutate: Callable[[Dict[str, Any]], Optional[Dict[str, Any]]], *, state_of: Optional[Callable[[Dict[str, Any]], str]] = None,
-            ttl: bool = True, require_state: Optional[str] = None) -> Tuple[Optional[Dict[str, Any]], bool]:
+            ttl: Any = True, require_state: Optional[str] = None) -> Tuple[Optional[Dict[str, Any]], bool]:
         """Read, mutate, conditionally write. Returns (doc, wrote). `mutate` returns None to leave the row alone.
 
         `require_state` adds a condition on the `state` attribute, so a single case can be claimed by
@@ -297,6 +305,10 @@ class PayloadStore:
         self._check(key)
         self._s3.put_object(Bucket=self._bucket, Key=key, Body=data, ContentType="application/json", ServerSideEncryption="AES256")
 
+    def delete(self, key: str) -> None:
+        self._check(key)
+        self._s3.delete_object(Bucket=self._bucket, Key=key)
+
     def get(self, key: str, sha256: str, max_bytes: int) -> bytes:
         self._check(key)
         body = self._s3.get_object(Bucket=self._bucket, Key=key)["Body"].read(max_bytes + 1)
@@ -326,6 +338,20 @@ class SqsQueue:
         self._sqs.send_message(QueueUrl=self._url, MessageBody=json.dumps({"v": 1, "job_id": job_id}, separators=(",", ":")))
 
 
+class SqsDlq:
+    """The dead-letter queue, drained by the maintenance function (not an event source, so it needs no concurrency)."""
+
+    def __init__(self, sqs: Any, url: str):
+        self._sqs, self._url = sqs, url
+
+    def receive(self, limit: int) -> List[Tuple[str, str]]:
+        resp = self._sqs.receive_message(QueueUrl=self._url, MaxNumberOfMessages=max(1, min(limit, 10)), VisibilityTimeout=300, WaitTimeSeconds=0)
+        return [(m["ReceiptHandle"], m["Body"]) for m in resp.get("Messages", [])]
+
+    def delete(self, receipt: str) -> None:
+        self._sqs.delete_message(QueueUrl=self._url, ReceiptHandle=receipt)
+
+
 @dataclass
 class Deps:
     config: JobConfig
@@ -337,13 +363,33 @@ class Deps:
     resolve_secret: Callable[[str], str]
     now: Callable[[], datetime] = lambda: datetime.now(timezone.utc)
     clock: Callable[[], float] = field(default=None)  # type: ignore[assignment]
-    transport: Optional[Callable[..., Any]] = None
+    transport: Optional[Callable[..., Any]] = None           # Langfuse scores
+    dlq: Any = None
+    gateway_admin: Optional[Callable[[Any], Any]] = None      # admission only: key facts (the worker never gets this)
+    read_key: Optional[Callable[[str, str, str], str]] = None  # (reference, owner, region) -> key, scope-verified
+    delete_secret: Optional[Callable[[str, str], None]] = None
+    gateway_transport: Optional[Callable[..., Any]] = None
 
     def __post_init__(self) -> None:
         if self.clock is None:
             import time
 
             self.clock = time.monotonic
+
+
+def default_read_key(arn: str, owner: str, region: str) -> str:
+    """The plaintext of a scoped key reference, for use inside one function frame. Scope is verified FIRST:
+    managed-by control-plane, kind `secure-gateway-inference-key`, owner == the job's actor, ARN region."""
+    from . import secrets as sec
+
+    sec.verify_reference_scope(arn, kind=val.GATEWAY_KEY_KIND, owner=owner, region=region)
+    return sec.resolve_secret_reference(sec.SecretReference(arn, "value"), region=region)
+
+
+def default_delete_secret(arn: str, region: str) -> None:
+    from core import aws_clients
+
+    aws_clients.client("secretsmanager", region).delete_secret(SecretId=arn, RecoveryWindowInDays=7)
 
 
 def _build_deps() -> Deps:
@@ -365,13 +411,18 @@ def _build_deps() -> Deps:
         return IntegrationRegistry(store, now=lambda: datetime.now(timezone.utc), region=r)
 
     from .clients import AwsSecretResolver
+    from . import gateway as gw
 
+    resolver = AwsSecretResolver()
     return Deps(
         config=cfg, store=OpsStore(table, ttl_days=cfg.ttl_days),
         payloads=PayloadStore(aws_clients.client("s3", cfg.region), cfg.bucket),
         queue=SqsQueue(aws_clients.client("sqs", cfg.region), cfg.queue_url),
         runtime=lambda: aws_clients.client("bedrock-runtime", (settings.GOVERN_AWS_REGION or cfg.region).strip()),
-        registry=registry, resolve_secret=AwsSecretResolver())
+        registry=registry, resolve_secret=resolver,
+        dlq=SqsDlq(aws_clients.client("sqs", cfg.region), os.environ.get("SECURE_JOBS_DLQ_URL", "").strip()),
+        gateway_admin=lambda binding: gw.GatewayAdmin(binding, resolve_secret=resolver),
+        read_key=default_read_key, delete_secret=default_delete_secret)
 
 
 #: Replaceable in tests. Production builds the clients from the environment.
@@ -420,6 +471,7 @@ class Job(BaseModel):
     summary: Optional[Dict[str, Any]] = None
     audit: Dict[str, str] = Field(default_factory=dict)
     scores: Dict[str, Any] = Field(default_factory=lambda: {"state": "not_requested"})
+    approval_request_id: Optional[str] = None
     replayed: bool = False
 
     @classmethod
@@ -454,8 +506,11 @@ def dataset_id_for(principal: str, idempotency_key: str) -> str:
 
 
 def _principal(actor: Any) -> str:
-    p = getattr(actor, "principal", None)
-    if not p:
+    """The canonical identity the approval gate also uses (`commands.normalize_principal`): one spelling per person."""
+    from . import commands
+
+    p = commands.normalize_principal(getattr(actor, "principal", None))
+    if not p or p in ("unknown", "dev-auth", "dev-auth (unverified)"):
         raise JobError(401, "verified_identity_required", "a verified identity is required")
     return p
 
@@ -526,6 +581,7 @@ def create_dataset_version(actor: Any, decl: val.DatasetDeclaration, idempotency
             key = f"{DATASET_PREFIX}{ds_id}/v{version}-{digest[:16]}.json"
             row = {"dataset_id": ds_id, "dataset_version": version, "name": decl.name, "evaluation_kind": decl.evaluation_kind,
                    "case_kind": decl.case_kind, "label_origin": decl.label_origin, "cases": len(decl.cases), "text_units": units,
+                   "expected_set": val.expected_set(decl), "planned_tokens": val.planned_tokens([c.model_dump() for c in decl.cases]),
                    "digest": digest, "key": key, "bytes": len(data), "owner": principal, "is_test": True,
                    "created_at": _iso(d.now()), "idempotency": idem,
                    "labels_declared_by_requester": decl.label_origin in val.DECLARED_ORIGINS, "labels_verified": False}
@@ -535,16 +591,34 @@ def create_dataset_version(actor: Any, decl: val.DatasetDeclaration, idempotency
                 d.payloads.put(key, data)
             except (ClientError, BotoCoreError):
                 raise JobError(503, "payload_store_unavailable", "the dataset could not be stored; nothing was created") from None
-            if d.store.put_new(f"DATASET#{ds_id}", _ds_sk(version), row, ttl=False):
+            try:
+                won = d.store.put_new(f"DATASET#{ds_id}", _ds_sk(version), row, ttl=d.config.dataset_ttl_days)
+            except StoreFailure as exc:
+                if not exc.ambiguous:  # an ambiguous write may have committed: then a row DOES name the object
+                    _drop_object(d, key, None)
+                raise
+            if not won:
+                _drop_object(d, key, d.store.get(f"DATASET#{ds_id}", _ds_sk(version)))  # another writer took this version number
+            if won:
                 try:
                     d.store.put(f"ACTOR#{_h(principal)}", f"DATASET#{ds_id}#{version:06d}", {"dataset_id": ds_id, "dataset_version": version, "name": decl.name,
-                                "evaluation_kind": decl.evaluation_kind, "created_at": row["created_at"]}, ttl=False)
+                                "evaluation_kind": decl.evaluation_kind, "created_at": row["created_at"]}, ttl=d.config.dataset_ttl_days)
                 except StoreFailure:
                     logger.warning("dataset %s v%s listing index was not written", ds_id, version)
                 return _public_dataset(row)
         raise JobError(409, "dataset_version_conflict", "another version was created at the same time; retry")
     except StoreFailure as exc:
         raise JobError(503, exc.code, "the operations store is unavailable; nothing was created") from None
+
+
+def _drop_object(d: Deps, key: str, winner: Optional[Tuple[Dict[str, Any], int]]) -> None:
+    """Delete an object no row names. Never one the winning row names (identical content shares its key)."""
+    if winner is not None and winner[0].get("key") == key:
+        return
+    try:
+        d.payloads.delete(key)
+    except (ClientError, BotoCoreError):
+        logger.warning("an unreferenced dataset object could not be deleted; the bucket lifecycle expires it")
 
 
 def _dataset_owner(d: Deps, dataset_id: str) -> Optional[str]:
@@ -581,25 +655,44 @@ def list_datasets(actor: Any, limit: int = 50) -> List[Dict[str, Any]]:
     return [{k: v for k, v in r.items() if k != "sk"} for r in rows]
 
 
-# ----------------------------------------------------------------------------- submit
+# ----------------------------------------------------------------------------- submit (approval gate)
+
+
+class ApprovalRequired(Exception):
+    """The run is waiting for approval. Nothing was queued, reserved or sent: only the intent exists."""
+
+    def __init__(self, intent: Any):
+        super().__init__("approval required")
+        self.intent = intent
 
 
 def _request_digest(kind: str, target: Mapping[str, Any], ref: PayloadRef) -> str:
-    return val.sha256_hex(json.dumps({"kind": kind, "target": dict(target), "dataset": [ref.dataset_id, ref.dataset_version, ref.sha256]},
+    safe = {k: v for k, v in dict(target).items() if k != "key_ref"}  # a reference is not part of the request's identity
+    return val.sha256_hex(json.dumps({"kind": kind, "target": safe, "dataset": [ref.dataset_id, ref.dataset_version, ref.sha256]},
                                      sort_keys=True).encode())
+
+
+def _gate():
+    from . import commands, guardrail_gate as gate  # importing guardrail_gate registers the `guardrail:invoke` executor
+
+    return commands, gate
 
 
 def submit_job(actor: Any, kind: str, target_version: str, payload_ref: PayloadRef, idempotency_key: str, *,
                target: Mapping[str, Any]) -> Job:
-    """Admit one validation run: validate, bound, audit, reserve budget, persist, enqueue. Never runs it.
+    """Admit one run behind the approval gate. Never runs it.
 
-    `target_version` is `<guardrail id>:<version>`; `target` carries the same plus direction and the
-    optional integration binding. Replaying the same Idempotency-Key with the same request returns the
-    same job (`replayed=true`); with a different request it is a 409.
+    Every run is a `guardrail:invoke` command (`secure.commands`): the governing policy is evaluated on the server
+    BEFORE anything is written. deny or an unreadable policy: a CommandError and nothing exists. pending: the
+    intent (ids, digests and counts only, never text or a key) is recorded, a strict audit event is written, and
+    `ApprovalRequired` is raised. NO budget is reserved, NO job row is written and NOTHING is queued. After approval the
+    requester sends the same request with the same Idempotency-Key: the single-use claim is won, the job, its budget
+    reservation and its ACTIVE row are written by `execute_admission`, and only after the approval is recorded as
+    consumed is the id message sent. A strict audit failure at any step stops that step before its side effect.
 
-    Order matters. Strict audit comes BEFORE anything is written. The budget is reserved atomically
-    before the job row exists. The queue send is last: a failed send leaves a durable `queued` job that
-    the scheduled sweep enqueues, so a 202 always names a job that exists."""
+    `target_version` is `<guardrail id>:<version>`. `target` carries the same plus direction, the optional integration
+    and, for `validation:gateway_inference`, the model and the key reference. Unsupported kinds are refused: a run is
+    never quietly downgraded to the standalone path."""
     principal = _principal(actor)
     d = deps_provider()
     cfg = d.config
@@ -615,109 +708,263 @@ def submit_job(actor: Any, kind: str, target_version: str, payload_ref: PayloadR
         raise JobError(exc.status, exc.code, exc.message) from None
     if target_version != f"{gid}:{version}":
         raise JobError(400, "target_version_mismatch", "target_version must be '<guardrail id>:<version>' of the target")
+    commands, gate = _gate()
     try:
-        return _submit(actor, principal, d, kind, target_version, payload_ref, idempotency_key, {**target, "guardrail_id": gid, "version": version})
+        plan = _plan(actor, principal, d, kind, payload_ref, {**target, "guardrail_id": gid, "version": version})
+        prior = d.store.get(f"JOB#{job_id_for(principal, idempotency_key)}", "META")
+        if prior is not None and prior[0]["request_digest"] != _request_digest(kind, plan["payload"]["target"], payload_ref):
+            raise JobError(409, "idempotency_conflict", "this Idempotency-Key was used for a different validation run")
+        intent = commands.prepare_command(
+            actor, gate.ACT_INVOKE, plan["resource"], plan["revision"], idempotency_key, payload=plan["payload"],
+            label=f"Validation run on {target_version} ({plan['payload']['planned']['cases']} cases)",
+            justification="Send a stored dataset through a guardrail version" + (" via a registered gateway with the requester's scoped key" if kind == KIND_GATEWAY else ""))
+        if intent.created:
+            try:
+                audit.record(audit.REQUESTED, actor=principal, intent_id=intent.intent_id, action=gate.ACT_INVOKE, target=plan["resource"], is_test=True,
+                             details={"op": "validation_run", "kind": kind, "revision": plan["revision"], "status": intent.status, **plan["audit"]})
+            except audit.AuditUnavailable as exc:
+                try:  # not auditable: withdraw the intent rather than leave an orphan
+                    commands.cancel_command(actor, intent.intent_id, comment="audit unavailable")
+                except commands.CommandError:
+                    logger.error("could not withdraw intent %s after an audit failure", intent.intent_id)
+                raise JobError(503, "audit_unavailable", f"the run could not be audited ({exc.code}); nothing was queued") from None
+        job_id = job_id_for(principal, idempotency_key)
+        if intent.status == commands.PENDING:
+            raise ApprovalRequired(intent)
+        if intent.status == commands.APPROVED and intent.execution_state == commands.EXEC_NONE:
+            try:
+                commands.dispatch(intent.intent_id)
+            except commands.DefinitiveFailure as exc:
+                raise JobError(exc.status_code, exc.result.get("code", "admission_failed"), str(exc)) from None
+            except gate.GuardrailCommandUnknown as exc:
+                raise JobError(502, "command_outcome_unknown", "admission may have partly happened; reconcile this request, do not retry it") from None
+            created = _enqueue(d, job_id)  # only after the approval is recorded as consumed
+            return created.model_copy(update={"approval_request_id": intent.intent_id})
+        if intent.execution_state == commands.EXEC_SUCCEEDED:
+            cur = d.store.get(f"JOB#{job_id}", "META")
+            if cur is None:
+                raise JobError(409, "intent_executed_job_missing", "this request was approved and executed but its job cannot be read")
+            return Job.from_doc(cur[0], replayed=True, approval_request_id=intent.intent_id)
+        raise JobError(409, "intent_not_executable", f"approval request is {intent.status} with execution {intent.execution_state}")
     except StoreFailure as exc:
         raise JobError(503, exc.code, "the operations store is unavailable; nothing was queued") from None
 
 
-def _submit(actor: Any, principal: str, d: Deps, kind: str, target_version: str, ref: PayloadRef, key: str,
-            target: Dict[str, Any]) -> Job:
-    now = d.now()
+def _capacity(d: Deps, principal: str, planned: Mapping[str, int], now: datetime, *, gateway: bool) -> None:
+    """READ-ONLY capacity check used before an intent is created. The reservation itself happens at admission."""
+    actives = [r for r in d.store.query(f"ACTOR#{_h(principal)}", "JOB#", limit=50, reverse=True)
+               if r.get("state") in (QUEUED, RUNNING) and (now - (_parse(r["queued_at"]) or now)).total_seconds() < d.config.queued_expiry_s]
+    if len(actives) >= val.MAX_ACTOR_ACTIVE_JOBS:
+        raise JobError(429, "too_many_active_jobs", f"at most {val.MAX_ACTOR_ACTIVE_JOBS} validation jobs may be active per user")
+    bpk, bsk = _refund_key(principal, _day(now))
+    if d.store.units(bpk, bsk) + int(planned["text_units"]) > val.MAX_ACTOR_DAILY_TEXT_UNITS:
+        raise JobError(429, "actor_budget_exhausted", f"the daily budget of {val.MAX_ACTOR_DAILY_TEXT_UNITS} billing text units is used up")
+    if gateway and d.store.units(bpk, f"TOK#{_day(now)}") + int(planned["tokens"]) > val.MAX_ACTOR_DAILY_GATEWAY_TOKENS:
+        raise JobError(429, "actor_token_budget_exhausted", f"the daily budget of {val.MAX_ACTOR_DAILY_GATEWAY_TOKENS} gateway tokens is used up")
+
+
+def _live_facts(d: Deps, principal: str, target: Mapping[str, Any], ref: PayloadRef, kind: str) -> Dict[str, Any]:
+    """Everything the approval is bound to, read NOW. Used to build the revision and to recompute it at claim."""
+    ds = d.store.get(f"DATASET#{ref.dataset_id}", _ds_sk(ref.dataset_version))
+    if ds is None:
+        raise JobError(404, "dataset_not_found", "no such dataset version")
+    facts: Dict[str, Any] = {"dataset": [ref.dataset_id, ref.dataset_version, ds[0]["digest"], ds[0]["bytes"]], "kind": kind}
+    if target.get("integration_id"):
+        binding = _binding(d, target["integration_id"])
+        bound = next((g for g in binding.guardrail_bindings if g.scope == "global" and g.guardrail_id == target["guardrail_id"]), None)
+        facts["binding"] = [binding.id, int(bound.revision) if bound else None, int(bound.numeric_version) if bound else None, bound.mode if bound else None]
+        if kind == KIND_GATEWAY:
+            from . import gateway_keys as gk
+
+            try:
+                facts["key"] = gk.revision_facts(d, binding, principal=principal, key_id=target["key_id"], model=target["model"])
+            except gk.KeyRefusal as exc:
+                raise JobError(exc.status, exc.code, exc.message) from None
+    return facts
+
+
+def _revision(kind: str, target: Mapping[str, Any], planned: Mapping[str, int], live: Mapping[str, Any]) -> str:
+    from . import commands
+
+    t = {k: v for k, v in dict(target).items() if k != "key_ref"}
+    return commands.revision_of({"op": "validation_run", "kind": kind, "target": t, "planned": dict(planned), "live": dict(live)})
+
+
+def _binding(d: Deps, integration_id: str) -> Any:
+    from .registry import BindingInvalid, BindingNotFound, RegistryError
+
+    try:
+        return d.registry().get_binding(integration_id)
+    except BindingNotFound:
+        raise JobError(404, "integration_not_found", "no such integration") from None
+    except (BindingInvalid, RegistryError) as exc:
+        raise JobError(503, getattr(exc, "code", "registry_unavailable"), "the integration registry could not be read") from None
+
+
+def _plan(actor: Any, principal: str, d: Deps, kind: str, ref: PayloadRef, target: Dict[str, Any]) -> Dict[str, Any]:
+    """Validate everything that can be validated without a side effect and describe the approval. Refs and digests only."""
     ds = d.store.get(f"DATASET#{ref.dataset_id}", _ds_sk(ref.dataset_version)) if DATASET_ID_RE.match(ref.dataset_id) else None
     if ds is None or not (same_principal(principal, ds[0]["owner"]) or _is_admin(actor)):
         raise JobError(404, "dataset_not_found", "no such dataset version")
     meta = ds[0]
     if meta["digest"] != ref.sha256 or meta["key"] != ref.key or meta["bytes"] != ref.bytes:
         raise JobError(409, "dataset_reference_mismatch", "the payload reference does not match the stored dataset version")
-    if kind != KIND_PREFIX + meta["evaluation_kind"]:
+    gateway = kind == KIND_GATEWAY
+    if not gateway and kind != KIND_PREFIX + meta["evaluation_kind"]:
         raise JobError(409, "kind_dataset_mismatch", f"this dataset is {meta['evaluation_kind']}; it cannot be run as {kind}")
+    planned = {"cases": int(meta["cases"]), "text_units": int(meta["text_units"])}
+    if gateway:
+        if not d.config.gateway_inference:
+            raise JobError(409, "gateway_inference_not_enabled", "gateway inference runs are an opt-in capability and are not enabled here")
+        if meta["evaluation_kind"] not in ("offline_labeled", "live_traffic") or meta["case_kind"] != "content":
+            raise JobError(409, "dataset_not_supported_for_gateway", "gateway inference runs plain-text offline_labeled or live_traffic datasets")
+        if set(meta.get("expected_set") or []) - {"allowed", "blocked"}:
+            raise JobError(409, "labels_not_observable", "through a gateway only 'allowed' (forwarded) and 'blocked' can be observed; anonymized cannot")
+        if planned["cases"] > val.MAX_GATEWAY_CASES:
+            raise JobError(422, "job_budget_exceeded", f"a gateway inference job runs at most {val.MAX_GATEWAY_CASES} cases")
+        planned["tokens"] = int(meta.get("planned_tokens") or 0)
+        if planned["tokens"] > val.MAX_GATEWAY_JOB_TOKENS:
+            raise JobError(422, "job_budget_exceeded", f"a gateway inference job plans at most {val.MAX_GATEWAY_JOB_TOKENS} tokens")
+        if not target.get("integration_id") or not target.get("model") or not target.get("key_ref"):
+            raise JobError(400, "gateway_target_incomplete", "gateway inference needs an integration, a model and a scoped key reference")
+        if target["direction"] != "INPUT":
+            raise JobError(400, "direction_not_supported", "a gateway request carries the case as input")
+    elif planned["cases"] > val.MAX_CASES or planned["text_units"] > val.MAX_JOB_TEXT_UNITS:
+        raise JobError(422, "job_budget_exceeded", f"a job runs at most {val.MAX_CASES} cases and {val.MAX_JOB_TEXT_UNITS} billing text units")
     if meta["case_kind"] == "grounding" and target["direction"] != "OUTPUT":
         target = {**target, "direction": "OUTPUT"}
-    planned = {"cases": int(meta["cases"]), "text_units": int(meta["text_units"])}
-    if planned["cases"] > val.MAX_CASES or planned["text_units"] > val.MAX_JOB_TEXT_UNITS:
-        raise JobError(422, "job_budget_exceeded", f"a job runs at most {val.MAX_CASES} cases and {val.MAX_JOB_TEXT_UNITS} billing text units")
 
-    binding_revision = None
+    target = {k: v for k, v in target.items() if k in ("guardrail_id", "version", "direction", "template_id", "integration_id", "model", "key_ref")}
     if target.get("integration_id"):
-        binding_revision = _check_binding(d, target)
-    target = {**target, "binding_revision": binding_revision}
+        binding = _binding(d, target["integration_id"])
+        bound = next((g for g in binding.guardrail_bindings if g.scope == "global" and g.guardrail_id == target["guardrail_id"]), None)
+        if bound is None:
+            raise JobError(409, "guardrail_not_bound", "this guardrail is not bound to that integration")
+        if str(target["version"]) != str(bound.numeric_version):
+            raise JobError(409, "version_not_bound", f"that integration binds version {bound.numeric_version}, not {target['version']}")
+        if gateway and bound.mode != "enforce":
+            raise JobError(409, "binding_not_enforcing", "the integration binds this guardrail in observe mode; a gateway run would block nothing")
+        target["binding_revision"] = int(bound.revision)
+        if gateway:
+            from . import gateway_keys as gk
 
-    job_id = job_id_for(principal, key)
-    digest = _request_digest(kind, target, ref)
-    existing = d.store.get(f"JOB#{job_id}", "META")
-    if existing is not None:
-        return _replay(existing[0], digest)
+            try:
+                facts = gk.verify_for_run(d, binding, principal=principal, key_ref=target["key_ref"], model=target["model"], region=d.config.region)
+            except gk.KeyRefusal as exc:
+                raise JobError(exc.status, exc.code, exc.message) from None
+            target.update(key_id=facts["key_id"], key_alias=facts["alias"])
+    elif gateway:
+        raise JobError(400, "gateway_target_incomplete", "gateway inference needs a registered integration")
+    _capacity(d, principal, planned, d.now(), gateway=gateway)
 
-    actives = [r for r in d.store.query(f"ACTOR#{_h(principal)}", "JOB#", limit=50, reverse=True)
-               if r.get("state") in (QUEUED, RUNNING) and (now - (_parse(r["queued_at"]) or now)).total_seconds() < d.config.queued_expiry_s]
-    if len(actives) >= val.MAX_ACTOR_ACTIVE_JOBS:
-        raise JobError(429, "too_many_active_jobs", f"at most {val.MAX_ACTOR_ACTIVE_JOBS} validation jobs may be active per user")
+    live = _live_facts(d, principal, target, ref, kind)
+    payload = {"op": "validation_run", "kind": kind, "target_version": f"{target['guardrail_id']}:{target['version']}", "target": target,
+               "payload_ref": ref.model_dump(), "planned": planned,
+               "dataset_name": meta["name"], "evaluation_kind": meta["evaluation_kind"], "label_origin": meta["label_origin"],
+               "case_kind": meta["case_kind"], "requested_by": principal}
+    resource = f"validation:{target.get('integration_id') or target['guardrail_id']}:{ref.dataset_id}"
+    audit_details = {"dataset_id": ref.dataset_id, "dataset_version": ref.dataset_version, "cases": planned["cases"], "text_units": planned["text_units"],
+                     "integration_id": target.get("integration_id") or "", "direction": target["direction"], "model": target.get("model") or "",
+                     "key_id": target.get("key_id") or ""}
+    return {"payload": payload, "revision": _revision(kind, target, planned, live), "resource": resource, "audit": audit_details}
 
+
+def admission_revision(payload: Mapping[str, Any]) -> str:
+    """Recompute the approved revision from what exists NOW. Any difference refuses the claim (RevisionMismatch)."""
+    d = deps_provider()
+    ref = PayloadRef(**payload["payload_ref"])
+    target = payload["target"]
     try:
-        audit.record(audit.REQUESTED, actor=principal, intent_id=job_id, action=ACTION, target=target_version, is_test=True,
-                     details={"kind": kind, "dataset_id": ref.dataset_id, "dataset_version": ref.dataset_version, "cases": planned["cases"],
-                              "text_units": planned["text_units"], "integration_id": target.get("integration_id") or "",
-                              "direction": target["direction"]})
-    except audit.AuditUnavailable as exc:
-        raise JobError(503, "audit_unavailable", f"the run could not be audited ({exc.code}); nothing was queued") from None
+        live = _live_facts(d, payload["requested_by"], target, ref, payload["kind"])
+    except JobError as exc:
+        from . import commands
 
-    bpk, bsk = _refund_key(principal, _day(now))
-    if not d.store.add_units(bpk, bsk, planned["text_units"], cap=val.MAX_ACTOR_DAILY_TEXT_UNITS):
-        raise JobError(429, "actor_budget_exhausted", f"the daily budget of {val.MAX_ACTOR_DAILY_TEXT_UNITS} billing text units is used up")
+        raise commands.RevisionMismatch(f"the approved target no longer holds ({exc.code})") from None
+    return _revision(payload["kind"], target, payload["planned"], live)
 
-    doc: Dict[str, Any] = {
-        "id": job_id, "kind": kind, "state": QUEUED, "target_version": target_version, "target": target, "requested_by": principal,
-        "request_digest": digest, "payload_ref": ref.model_dump(),
-        "dataset": {"dataset_id": ref.dataset_id, "dataset_version": ref.dataset_version, "name": meta["name"], "evaluation_kind": meta["evaluation_kind"],
-                    "case_kind": meta["case_kind"], "label_origin": meta["label_origin"], "digest": meta["digest"],
-                    "labels_declared_by_requester": meta["labels_declared_by_requester"], "labels_verified": False},
-        "is_test": True, "budget": {"max_cases": val.MAX_CASES, "max_text_units": val.MAX_JOB_TEXT_UNITS, "max_seconds": val.MAX_JOB_SECONDS},
-        "planned": planned, "attempts": 0, "max_attempts": d.config.max_attempts, "queued_at": _iso(now), "enqueue_state": "pending",
-        "budget_day": _day(now), "units_refunded": 0, "audit": {"requested": "recorded"},
-        "scores": {"state": "not_requested" if not target.get("integration_id") else "pending"}}
+
+def execute_admission(lease: Any) -> Dict[str, Any]:
+    """Approved and claimed: write the job, reserve the budget, put it in the ACTIVE set. Does NOT queue the message.
+
+    Called only through `commands.dispatch` after `claim_execution` won, with a strict `started` audit event written
+    first by `guardrail_gate.run`. A refusal that wrote nothing outside the operations store is a DefinitiveFailure."""
+    from . import commands
+
+    _, gate = _gate()
+    p = lease.payload
+    d = deps_provider()
+
+    def work() -> Dict[str, Any]:
+        ref = PayloadRef(**p["payload_ref"])
+        principal, kind, target, planned = lease.requested_by, p["kind"], p["target"], p["planned"]
+        job_id, now = job_id_for(principal, _intent_key(lease)), d.now()
+        gateway = kind == KIND_GATEWAY
+        try:
+            _capacity(d, principal, planned, now, gateway=gateway)
+        except JobError as exc:
+            raise commands.DefinitiveFailure(exc.message, {"code": exc.code, "written": ""}, exc.status) from None
+        bpk, bsk = _refund_key(principal, _day(now))
+        if not d.store.add_units(bpk, bsk, planned["text_units"], cap=val.MAX_ACTOR_DAILY_TEXT_UNITS):
+            raise commands.DefinitiveFailure("the daily billing-unit budget is used up", {"code": "actor_budget_exhausted", "written": ""}, 429)
+        if gateway and not d.store.add_units(bpk, f"TOK#{_day(now)}", planned["tokens"], cap=val.MAX_ACTOR_DAILY_GATEWAY_TOKENS):
+            _refund(d, principal, _day(now), planned["text_units"])
+            raise commands.DefinitiveFailure("the daily gateway token budget is used up", {"code": "actor_token_budget_exhausted", "written": ""}, 429)
+        doc: Dict[str, Any] = {
+            "id": job_id, "kind": kind, "state": QUEUED, "target_version": p["target_version"], "target": target, "requested_by": principal,
+            "request_digest": _request_digest(kind, target, ref), "payload_ref": ref.model_dump(),
+            "dataset": {"dataset_id": ref.dataset_id, "dataset_version": ref.dataset_version, "name": p["dataset_name"],
+                        "evaluation_kind": p["evaluation_kind"], "case_kind": p["case_kind"],
+                        "label_origin": p["label_origin"], "digest": ref.sha256, "labels_declared_by_requester": p["label_origin"] in val.DECLARED_ORIGINS,
+                        "labels_verified": False},
+            "is_test": True, "budget": {"max_cases": val.MAX_GATEWAY_CASES if gateway else val.MAX_CASES,
+                                        "max_text_units": val.MAX_JOB_TEXT_UNITS, "max_seconds": val.MAX_JOB_SECONDS,
+                                        **({"max_tokens": val.MAX_GATEWAY_JOB_TOKENS} if gateway else {})},
+            "planned": planned, "attempts": 0, "max_attempts": d.config.max_attempts, "queued_at": _iso(now), "enqueue_state": "pending",
+            "budget_day": _day(now), "units_refunded": 0, "tokens_refunded": 0, "audit": {"requested": "recorded"},
+            "intent_id": lease.intent_id, "lease_id": lease.lease_id, "approved_revision": lease.revision,
+            "scores": {"state": "not_requested" if not target.get("integration_id") else "pending"}}
+        try:
+            d.store.put("ACTIVE", job_id, {"job_id": job_id, "requested_by_hash": _h(principal), "queued_at": doc["queued_at"]})
+            created = d.store.put_new(f"JOB#{job_id}", "META", doc, state=QUEUED)
+        except StoreFailure:
+            _refund(d, principal, _day(now), planned["text_units"])
+            raise
+        if not created:  # the same key was admitted before: nothing more to reserve, and never a different run under it
+            _refund(d, principal, _day(now), planned["text_units"])
+            if gateway:
+                _refund_tokens(d, principal, _day(now), planned["tokens"])
+            prior = d.store.get(f"JOB#{job_id}", "META")
+            if prior is None or prior[0]["request_digest"] != doc["request_digest"]:
+                raise commands.DefinitiveFailure("this Idempotency-Key was used for a different validation run",
+                                                 {"code": "idempotency_conflict", "written": ""}, 409)
+            return {"code": "admitted", "job_id": job_id, "replayed": "true"}
+        if gateway:
+            from . import gateway_keys as gk
+
+            gk.attach(d, target["key_ref"], job_id)
+        try:
+            d.store.put(f"ACTOR#{_h(principal)}", f"JOB#{doc['queued_at']}#{job_id}", {"job_id": job_id, "state": QUEUED, "queued_at": doc["queued_at"],
+                        "kind": kind, "target_version": p["target_version"], "dataset_id": ref.dataset_id}, state=QUEUED)
+        except StoreFailure:
+            logger.warning("job %s listing index was not written", job_id)
+        return {"code": "admitted", "job_id": job_id, "state": QUEUED}
+
+    return gate.run(lease, is_test=True, details={"op": "validation_run", "kind": p["kind"], "cases": p["planned"]["cases"],
+                                                  "dataset_id": p["payload_ref"]["dataset_id"]}, work=work)
+
+
+def _intent_key(lease: Any) -> str:
+    """The idempotency key of the intent, kept in the row (ids only), so the job id stays derived from principal + key."""
+    from . import commands
+
+    return commands.get_intent(lease.intent_id).idempotency_key
+
+
+def _refund_tokens(d: Deps, principal: str, day: str, tokens: int) -> None:
     try:
-        d.store.put("ACTIVE", job_id, {"job_id": job_id, "requested_by_hash": _h(principal), "queued_at": doc["queued_at"]}, ttl=True)
-        created = d.store.put_new(f"JOB#{job_id}", "META", doc, state=QUEUED)
+        d.store.refund_units(f"BUDGET#{_h(principal)}", f"TOK#{day}", tokens)
     except StoreFailure:
-        _refund(d, principal, doc["budget_day"], planned["text_units"])
-        raise
-    if not created:  # lost a race with an identical request
-        _refund(d, principal, doc["budget_day"], planned["text_units"])
-        cur = d.store.get(f"JOB#{job_id}", "META")
-        if cur is None:
-            raise StoreFailure("ops_store_inconsistent")
-        return _replay(cur[0], digest)
-    try:
-        d.store.put(f"ACTOR#{_h(principal)}", f"JOB#{doc['queued_at']}#{job_id}", {"job_id": job_id, "state": QUEUED, "queued_at": doc["queued_at"],
-                    "kind": kind, "target_version": target_version, "dataset_id": ref.dataset_id}, state=QUEUED)
-    except StoreFailure:
-        logger.warning("job %s listing index was not written", job_id)
-    return _enqueue(d, job_id)
-
-
-def _check_binding(d: Deps, target: Mapping[str, Any]) -> int:
-    """The integration must exist, bind this guardrail, and bind exactly this version."""
-    from .registry import BindingInvalid, BindingNotFound, RegistryError
-
-    try:
-        binding = d.registry().get_binding(target["integration_id"])
-    except BindingNotFound:
-        raise JobError(404, "integration_not_found", "no such integration") from None
-    except (BindingInvalid, RegistryError) as exc:
-        raise JobError(503, getattr(exc, "code", "registry_unavailable"), "the integration registry could not be read") from None
-    bound = next((g for g in binding.guardrail_bindings if g.scope == "global" and g.guardrail_id == target["guardrail_id"]), None)
-    if bound is None:
-        raise JobError(409, "guardrail_not_bound", "this guardrail is not bound to that integration")
-    if str(target["version"]) != str(bound.numeric_version):
-        raise JobError(409, "version_not_bound", f"that integration binds version {bound.numeric_version}, not {target['version']}")
-    return int(bound.revision)
-
-
-def _replay(doc: Mapping[str, Any], digest: str) -> Job:
-    if doc["request_digest"] != digest:
-        raise JobError(409, "idempotency_conflict", "this Idempotency-Key was used for a different validation run")
-    return Job.from_doc(doc, replayed=True)
+        logger.warning("could not return %s unused gateway tokens; the daily count stays conservative", tokens)
 
 
 def _refund(d: Deps, principal: str, day: str, units: int) -> None:
@@ -836,6 +1083,25 @@ def _release(d: Deps, doc: Mapping[str, Any], cases: Optional[List[Dict[str, Any
             return x
 
         d.store.cas(f"JOB#{doc['id']}", "META", mark)
+    if doc["kind"] == KIND_GATEWAY:
+        sent_tokens = sum(int(c.get("tokens_planned", 0)) for c in cases if c.get("state") in (CASE_DONE, CASE_ERROR, CASE_UNKNOWN, CASE_DISPATCHED))
+        unsent_tokens = max(0, int(doc["planned"].get("tokens", 0)) - sent_tokens)
+        if unsent_tokens and not doc.get("tokens_refunded"):
+            _refund_tokens(d, doc["requested_by"], doc["budget_day"], unsent_tokens)
+
+            def mark_t(x: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+                if x.get("tokens_refunded"):
+                    return None
+                x["tokens_refunded"] = unsent_tokens
+                return x
+
+            d.store.cas(f"JOB#{doc['id']}", "META", mark_t)
+        from . import gateway_keys as gk  # the job is final: its staged key reference is due for deletion
+
+        try:
+            gk.release_for_job(d, (doc.get("target") or {}).get("key_ref"))
+        except StoreFailure:
+            logger.warning("job %s key reference was not marked for deletion; the sweep deletes it once the job is final", doc["id"])
 
 
 def cancel_job(actor: Any, job_id: str) -> Job:
@@ -892,8 +1158,10 @@ def _with_summary(d: Deps, job_id: str) -> Dict[str, Any]:
     cases = d.store.query(f"JOB#{job_id}", "CASE#", limit=val.MAX_CASES + 5)
 
     def m(x: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        gw = x["kind"] == KIND_GATEWAY
         x["summary"] = val.summarize(evaluation_kind=x["dataset"]["evaluation_kind"], label_origin=x["dataset"]["label_origin"],
-                                     dataset=x["dataset"], cases=cases)
+                                     dataset={**x["dataset"], "model": x["target"].get("model")}, cases=cases,
+                                     path="gateway_inference" if gw else "standalone_apply_guardrail")
         return x
 
     doc, _ = d.store.cas(f"JOB#{job_id}", "META", m)
@@ -911,12 +1179,21 @@ def retry_job(actor: Any, job_id: str) -> Job:
     d = deps_provider()
     if doc["state"] not in (DEAD_LETTERED, QUEUED):
         raise JobError(409, "not_retryable", f"a {doc['state']} job cannot be retried; submit a new run with a new Idempotency-Key")
+    # A retry is NOT a way around the approval: the same gate that admitted the run must still hold, and the run
+    # keeps its approved plan (cases already sent stay sent; the budget reserved at admission is not topped up).
+    try:
+        denied = _authorize(d, doc)
+    except AuthorizationUnavailable as exc:
+        raise JobError(503, "approval_unreadable", f"the approval or its policy could not be read ({exc}); nothing was retried") from None
+    if denied:
+        raise JobError(409, denied, "the approval that admitted this run no longer holds; submit a new run for a new approval")
     _strict_audit(_principal(actor), job_id, "validation:retry", doc["target_version"], {"state": doc["state"]})
 
     def mutate(x: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         if x["state"] not in (DEAD_LETTERED, QUEUED):
             return None
-        x.update(state=QUEUED, attempts=0, failure_code=None, finished_at=None, enqueue_state="pending", lease_owner=None, lease_expires_at=None)
+        x.update(state=QUEUED, attempts=0, failure_code=None, finished_at=None, enqueue_state="pending", lease_owner=None,
+                 lease_expires_at=None, requeued_at=_iso(d.now()))
         return x
 
     try:
@@ -959,7 +1236,7 @@ def _is_stale(d: Deps, doc: Mapping[str, Any]) -> bool:
         lease = _parse(doc.get("lease_expires_at"))
         return lease is not None and (now - lease).total_seconds() >= (d.config.stale_after_s - d.config.lease_s)
     if doc["state"] == QUEUED:
-        return (now - _parse(doc["queued_at"])).total_seconds() >= d.config.queued_expiry_s
+        return (now - _parse(doc.get("requeued_at") or doc["queued_at"])).total_seconds() >= d.config.queued_expiry_s
     return doc["state"] == DEAD_LETTERED
 
 
@@ -1070,13 +1347,71 @@ def _fail(d: Deps, doc: Mapping[str, Any], owner: str, code: str, *, note: Optio
 
 def _create_cases(d: Deps, doc: Mapping[str, Any], cases: Optional[List[Dict[str, Any]]]) -> None:
     for i, c in enumerate(cases or []):
-        row = {"case_id": c["id"], "index": i, "state": CASE_PENDING, "expected": c.get("expected"), "units": val.case_units(c)}
+        row = {"case_id": c["id"], "index": i, "state": CASE_PENDING, "expected": c.get("expected"), "units": val.case_units(c),
+               "tokens_planned": val.planned_tokens([c])}
         d.store.put_new(f"JOB#{doc['id']}", _case_sk(i), row, state=CASE_PENDING)
+
+
+class AuthorizationUnavailable(Exception):
+    """The approval or its policy could not be READ. Nothing was sent; the message is retried."""
+
+
+#: How often a running job re-proves its approval (a policy denied or changed mid-run stops the run).
+AUTH_RECHECK_EVERY = 10
+
+
+def _authorize(d: Deps, doc: Mapping[str, Any]) -> Optional[str]:
+    """None when the run is still covered by the approval that admitted it, else the failure code.
+
+    Raises AuthorizationUnavailable when it cannot be told (approval store or policy unreadable): the caller sends nothing."""
+    from . import commands
+
+    try:
+        commands.verify_executed(doc["intent_id"], doc["approved_revision"], doc["lease_id"])
+        return None
+    except (commands.StoreUnavailable, commands.PolicyUnavailable) as exc:
+        raise AuthorizationUnavailable(exc.code) from None
+    except commands.CommandError as exc:
+        return f"approval_{exc.code}"[:60]
+
+
+def _yield_claim(d: Deps, job_id: str, owner: str) -> None:
+    """Give the claim back (queued, the attempt not counted) so the redelivery can try again."""
+    def m(x: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        if x["state"] != RUNNING or x.get("lease_owner") != owner:
+            return None
+        x.update(state=QUEUED, lease_owner=None, lease_expires_at=None, attempts=max(0, x["attempts"] - 1))
+        return x
+
+    d.store.cas(f"JOB#{job_id}", "META", m)
+
+
+def _gateway_case_runner(d: Deps, doc: Mapping[str, Any]) -> Callable[[Mapping[str, Any]], Dict[str, Any]]:
+    """Runner bound to the job's registered gateway, model and the actor's scoped key reference. The key is read
+    here, scope-verified, held by the runner object only, and never stored, logged or returned."""
+    t = doc["target"]
+    binding = _binding(d, t["integration_id"])
+    bound = next((g for g in binding.guardrail_bindings if g.scope == "global" and g.guardrail_id == t["guardrail_id"]), None)
+    if bound is None or int(bound.revision) != int(t["binding_revision"]) or str(bound.numeric_version) != str(t["version"]) or bound.mode != "enforce":
+        raise JobError(409, "binding_changed", "the integration's guardrail binding changed after approval")
+    key = d.read_key(t["key_ref"], doc["requested_by"], d.config.region)
+    return val.GatewayRunner(binding, key, model=t["model"], job_id=doc["id"], transport=d.gateway_transport, clock=d.clock).run_case
 
 
 def _run(d: Deps, doc: Dict[str, Any], owner: str, deadline: Optional[float]) -> JobResult:
     job_id = doc["id"]
     ref = PayloadRef(**doc["payload_ref"])
+    gateway = doc["kind"] == KIND_GATEWAY
+
+    # 1. Still approved? A denied, changed, expired-identity or unreadable policy sends nothing.
+    try:
+        denied = _authorize(d, doc)
+    except AuthorizationUnavailable:
+        _yield_claim(d, job_id, owner)
+        raise
+    if denied:
+        return JobResult(job=Job.from_doc(_fail(d, doc, owner, denied)), executed=True, outcome="claimed_and_ran")
+
     existing = d.store.query(f"JOB#{job_id}", "CASE#", limit=val.MAX_CASES + 5)
     try:
         if len(existing) < int(doc["planned"]["cases"]) or any(c["state"] == CASE_PENDING for c in existing):
@@ -1095,7 +1430,6 @@ def _run(d: Deps, doc: Dict[str, Any], owner: str, deadline: Optional[float]) ->
     by_id = {c["id"]: c for c in cases}
 
     # Replay after a crash: a case left `dispatched` was (maybe) sent. It is `unknown` now and never re-sent.
-    recovered = 0
     for row in d.store.query(f"JOB#{job_id}", "CASE#", limit=val.MAX_CASES + 5):
         if row["state"] == CASE_DISPATCHED:
             def rec(x: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -1104,13 +1438,12 @@ def _run(d: Deps, doc: Dict[str, Any], owner: str, deadline: Optional[float]) ->
                 x.update(state=CASE_UNKNOWN, error_code="worker_lost_after_dispatch", finished_at=_iso(d.now()))
                 return x
 
-            _, w = d.store.cas(f"JOB#{job_id}", row["sk"], rec, state_of=lambda x: x["state"])
-            recovered += 1 if w else 0
+            d.store.cas(f"JOB#{job_id}", row["sk"], rec, state_of=lambda x: x["state"])
 
     if not doc.get("audit", {}).get("started"):
         try:
             audit.record(audit.STARTED, actor=doc["requested_by"], intent_id=job_id, action=ACTION, target=doc["target_version"], is_test=True,
-                         details={"attempt": doc["attempts"], "cases": doc["planned"]["cases"]})
+                         details={"attempt": doc["attempts"], "cases": doc["planned"]["cases"], "kind": doc["kind"]})
         except audit.AuditUnavailable:
             if not any(c["state"] != CASE_PENDING for c in d.store.query(f"JOB#{job_id}", "CASE#", limit=val.MAX_CASES + 5)):
                 return JobResult(job=Job.from_doc(_fail(d, doc, owner, "audit_unavailable")), executed=True, outcome="claimed_and_ran")
@@ -1122,15 +1455,36 @@ def _run(d: Deps, doc: Dict[str, Any], owner: str, deadline: Optional[float]) ->
 
         d.store.cas(f"JOB#{job_id}", "META", mark)
 
-    target, runtime = doc["target"], d.runtime()
+    target = doc["target"]
+    if gateway:
+        try:
+            run_case = _gateway_case_runner(d, doc)
+        except JobError as exc:  # a changed binding: refused before any request
+            return JobResult(job=Job.from_doc(_fail(d, doc, owner, exc.code)), executed=True, outcome="claimed_and_ran")
+        except SecretInputError:  # the reference is no longer scoped to this actor and kind: definitive, nothing sent
+            return JobResult(job=Job.from_doc(_fail(d, doc, owner, "key_reference_unusable")), executed=True, outcome="claimed_and_ran")
+        except Exception as exc:  # noqa: BLE001 - the reference could not be read: nothing sent, retry the message
+            logger.error("key reference for %s could not be read: %s", job_id, type(exc).__name__)
+            _yield_claim(d, job_id, owner)
+            raise AuthorizationUnavailable("key_reference_unreadable") from None
+        token_cap = val.MAX_GATEWAY_JOB_TOKENS
+    else:
+        runtime = d.runtime()
+        run_case = lambda case: val.apply_case(runtime, target["guardrail_id"], str(target["version"]), doc["dataset"]["case_kind"], target["direction"], case, d.clock)  # noqa: E731
+        token_cap = 0
+    tokens_used = sum(int((c.get("tokens") or {}).get("total_tokens", 0)) for c in d.store.query(f"JOB#{job_id}", "CASE#", limit=val.MAX_CASES + 5)) if gateway else 0
+
     cutoff = deadline if deadline is not None else d.clock() + val.MAX_JOB_SECONDS
     cutoff = min(cutoff, d.clock() + val.MAX_JOB_SECONDS)
-    stop, ambiguous_run, code = None, 0, None
+    stop, ambiguous_run, code, sent = None, 0, None, 0
     for row in d.store.query(f"JOB#{job_id}", "CASE#", limit=val.MAX_CASES + 5):
         if row["state"] != CASE_PENDING:
             continue
         if d.clock() >= cutoff:
             stop, code = "deadline", "deadline_exceeded"
+            break
+        if token_cap and tokens_used >= token_cap:
+            stop, code = "budget", "token_budget_exceeded"
             break
         live = _heartbeat(d, job_id, owner)
         if live is None:
@@ -1138,6 +1492,15 @@ def _run(d: Deps, doc: Dict[str, Any], owner: str, deadline: Optional[float]) ->
         if live.get("cancel_requested_at"):
             stop = "cancelled"
             break
+        if sent and sent % AUTH_RECHECK_EVERY == 0:
+            try:
+                denied = _authorize(d, doc)
+            except AuthorizationUnavailable:
+                stop, code = "auth_unreadable", "approval_unreadable"
+                break
+            if denied:
+                stop, code = "denied", denied
+                break
 
         def dispatch(x: Dict[str, Any]) -> Optional[Dict[str, Any]]:
             if x["state"] != CASE_PENDING:
@@ -1148,15 +1511,18 @@ def _run(d: Deps, doc: Dict[str, Any], owner: str, deadline: Optional[float]) ->
         _, claimed = d.store.cas(f"JOB#{job_id}", row["sk"], dispatch, state_of=lambda x: x["state"], require_state=CASE_PENDING)
         if not claimed:
             continue
+        sent += 1
         case = by_id.get(row["case_id"])
+        run_stop = None
         try:
-            res = val.apply_case(runtime, target["guardrail_id"], str(target["version"]), doc["dataset"]["case_kind"], target["direction"], case or {}, d.clock) if case else \
-                {"outcome": "error", "error_code": "case_missing_from_payload", "latency_ms": None}
+            res = run_case(case) if case else {"outcome": "error", "error_code": "case_missing_from_payload", "latency_ms": None}
             ambiguous_run = 0
             state = CASE_ERROR if res["outcome"] == "error" else CASE_DONE
             fields = {"state": state, "outcome": res["outcome"], "policies": res.get("policies"), "grounding": res.get("grounding"),
                       "error_code": res.get("error_code"), "latency_ms": res.get("latency_ms"), "usage": res.get("usage"),
-                      "transformed_chars": res.get("transformed_chars")}
+                      "transformed_chars": res.get("transformed_chars"), "tokens": res.get("tokens"), "ck_request_id": res.get("ck_request_id")}
+            run_stop = res.get("stop")
+            tokens_used += int((res.get("tokens") or {}).get("total_tokens", 0))
         except val.ProviderAmbiguous as exc:
             ambiguous_run += 1
             fields = {"state": CASE_UNKNOWN, "outcome": None, "error_code": exc.code}
@@ -1169,6 +1535,9 @@ def _run(d: Deps, doc: Dict[str, Any], owner: str, deadline: Optional[float]) ->
             return x
 
         d.store.cas(f"JOB#{job_id}", row["sk"], finish, state_of=lambda x: x["state"], require_state=CASE_DISPATCHED)
+        if run_stop:  # the gateway refused the KEY (revoked, expired, not allowed, out of budget): sending more is pointless
+            stop, code = "key", run_stop
+            break
         if ambiguous_run >= d.config.max_case_loop_errors:
             stop, code = "provider", "provider_unavailable"
             break
@@ -1394,3 +1763,54 @@ def sweep() -> Dict[str, Any]:
         except StoreFailure:
             out["failed"] += 1
     return out
+
+
+MAX_DLQ_PER_PASS = 20
+
+
+def drain_dead_letters() -> Dict[str, int]:
+    """Read the DLQ (not an event source: no concurrency to share) and mark each job `dead_lettered`.
+
+    A message is deleted only after its job's state was written. `held` (a worker still holds the job's lease) leaves the
+    message for the next pass: it becomes visible again after its 300 s visibility window. A body that is not exactly a v1
+    id message is deleted: it can never become a job. Bounded per pass."""
+    d = deps_provider()
+    out = {"received": 0, "dead_lettered": 0, "held": 0, "dropped": 0, "failed": 0}
+    if d.dlq is None:
+        return out
+    from .worker import parse_message
+
+    for receipt, body in d.dlq.receive(MAX_DLQ_PER_PASS):
+        out["received"] += 1
+        job_id = parse_message({"body": body})
+        if job_id is None:
+            d.dlq.delete(receipt)
+            out["dropped"] += 1
+            continue
+        try:
+            verdict = handle_dead_letter(job_id)
+        except StoreFailure:
+            out["failed"] += 1
+            continue
+        if verdict == "held":
+            out["held"] += 1
+            continue
+        d.dlq.delete(receipt)
+        out["dead_lettered" if verdict == "dead_lettered" else "dropped"] += 1
+    return out
+
+
+def sweep_key_references() -> Dict[str, int]:
+    """Delete gateway key references nobody can use any more (see `secure.gateway_keys`). Bounded per pass."""
+    from . import gateway_keys as gk
+
+    d = deps_provider()
+
+    def job_state(job_id: Optional[str]) -> Optional[str]:
+        if not job_id:
+            return None
+        cur = d.store.get(f"JOB#{job_id}", "META")
+        return None if cur is None else ("final" if cur[0]["state"] in TERMINAL else "active")
+
+    return gk.sweep(d, region=d.config.region, job_state=job_state)
+

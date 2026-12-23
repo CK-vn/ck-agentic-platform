@@ -18,7 +18,7 @@ from botocore.exceptions import ClientError, ReadTimeoutError
 
 from secure_jobs_world import ALICE, BOB, GUARDRAIL, ROOT, VIEWER, Crash, world  # noqa: F401 - `world` is the fixture
 
-from secure import jobs, validation as val
+from secure import commands, jobs, validation as val
 
 RAW_MARKERS = ("hello there", "BLOCKME please", "PIIME at a@b.co", "plain text")
 
@@ -79,7 +79,7 @@ def test_idempotent_submit_replays_and_a_different_request_conflicts(world):
     assert len(world.queued_bodies()) == 1
     with pytest.raises(jobs.JobError) as e:
         world.submit(dataset=ds, key="same-key-0001", version="DRAFT", integration=False)
-    assert e.value.status == 409 and e.value.code == "idempotency_conflict"
+    assert (e.value.status, e.value.code) == (409, "idempotency_conflict")
 
 
 def test_audit_unavailable_at_admission_writes_and_queues_nothing(world):
@@ -334,27 +334,22 @@ def test_audit_unavailable_before_the_first_call_fails_the_job_definitively(worl
 # ---------------------------------------------------------------------------------------- dead letters
 
 
-def test_dead_letter_marks_the_job_and_a_redrive_resumes_without_resending(world):
-    from secure import worker
+def _dead_letter(world, job_id):
+    world.sqs.send_message(QueueUrl=world.dlq_url, MessageBody=json.dumps({"v": 1, "job_id": job_id}))
 
+
+def test_dead_letter_marks_the_job_and_a_redrive_resumes_without_resending(world):
     job = world.submit()
     world.runtime.script[2] = Crash()
     with pytest.raises(Crash):
         world.run(job.id)
     world.clock.advance(400)
-    world.deps.config  # the DLQ message arrives
-    import os
-
-    os.environ["SECURE_JOBS_DLQ_ARN"] = "arn:aws:sqs:us-east-1:111111111111:dlq"
-    try:
-        out = worker.handler({"Records": [{"messageId": "d1", "eventSourceARN": "arn:aws:sqs:us-east-1:111111111111:dlq",
-                                           "body": json.dumps({"v": 1, "job_id": job.id})}]}, None)
-    finally:
-        del os.environ["SECURE_JOBS_DLQ_ARN"]
-    assert out == {"batchItemFailures": []}
+    _dead_letter(world, job.id)
+    assert jobs.drain_dead_letters() == {"received": 1, "dead_lettered": 1, "held": 0, "dropped": 0, "failed": 0}
     got = jobs.get_job(ALICE, job.id)
     assert got.state == "dead_lettered" and got.failure_code == "dead_lettered"
     assert {c["case_id"]: c["state"] for c in world.detail(job.id)["cases"]}["c2"] == "unknown"
+    assert world.sqs.receive_message(QueueUrl=world.dlq_url, VisibilityTimeout=0).get("Messages") is None  # consumed only after the state was written
     again = jobs.retry_job(ALICE, job.id)
     assert again.state == "queued"
     assert world.run(job.id).job.state == "partial"
@@ -366,8 +361,11 @@ def test_a_dead_letter_for_a_job_a_worker_still_holds_is_retried_later(world):
     world.runtime.script[1] = Crash()
     with pytest.raises(Crash):
         world.run(job.id)
-    assert jobs.handle_dead_letter(job.id) == "held"  # lease still live
+    _dead_letter(world, job.id)
+    assert jobs.drain_dead_letters()["held"] == 1  # the lease is still live: the message stays for the next pass
     assert jobs.get_job(ALICE, job.id).state == "running"
+    world.clock.advance(400)
+    assert jobs.drain_dead_letters()["dead_lettered"] == 0  # (the message is invisible for 300 s of real time)
 
 
 def test_only_dead_lettered_or_queued_jobs_can_be_retried(world):

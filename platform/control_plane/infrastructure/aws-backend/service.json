@@ -75,6 +75,15 @@
       "Default": "",
       "Description": "ECR image URI of the Secure validation worker (backend/Dockerfile.secure-worker). Empty = no worker, no job runs"
     },
+    "SecureWorkerGatewayInference": {
+      "Type": "String",
+      "Default": "false",
+      "AllowedValues": [
+        "true",
+        "false"
+      ],
+      "Description": "Opt in to validation runs that send real requests through a registered gateway with the requester's scoped virtual key (job kind validation:gateway_inference). Adds the key-reference read/delete grants and enables the API admission"
+    },
     "SecureWorkerLangfuseSecretArns": {
       "Type": "CommaDelimitedList",
       "Default": "",
@@ -177,6 +186,14 @@
             ""
           ]
         }
+      ]
+    },
+    "HasSecureGatewayInference": {
+      "Fn::Equals": [
+        {
+          "Ref": "SecureWorkerGatewayInference"
+        },
+        "true"
       ]
     },
     "HasSecureReads": {
@@ -858,6 +875,37 @@
                 }
               ]
             }
+          },
+          {
+            "Fn::If": [
+              "HasSecureGatewayInference",
+              {
+                "PolicyName": "SecureGatewayKeyRefCleanup",
+                "PolicyDocument": {
+                  "Version": "2012-10-17",
+                  "Statement": [
+                    {
+                      "Effect": "Allow",
+                      "Action": [
+                        "secretsmanager:DeleteSecret"
+                      ],
+                      "Resource": {
+                        "Fn::Sub": "arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:ck-secure-input/secure-gateway-inference-key/*"
+                      },
+                      "Condition": {
+                        "StringEquals": {
+                          "aws:ResourceTag/ck-secure:managed-by": "control-plane",
+                          "aws:ResourceTag/ck-secure:kind": "secure-gateway-inference-key"
+                        }
+                      }
+                    }
+                  ]
+                }
+              },
+              {
+                "Ref": "AWS::NoValue"
+              }
+            ]
           }
         ]
       }
@@ -867,7 +915,7 @@
       "Properties": {
         "QueueName": "ck-agentic-platform-secure-jobs-dlq",
         "MessageRetentionPeriod": 1209600,
-        "VisibilityTimeout": 1800,
+        "VisibilityTimeout": 300,
         "SqsManagedSseEnabled": true
       },
       "DeletionPolicy": "Retain",
@@ -962,6 +1010,14 @@
       },
       "Condition": "HasSecureWorker"
     },
+    "SecureMaintenanceLogs": {
+      "Type": "AWS::Logs::LogGroup",
+      "Properties": {
+        "LogGroupName": "/aws/lambda/ck-agentic-platform-secure-maintenance",
+        "RetentionInDays": 30
+      },
+      "Condition": "HasSecureWorker"
+    },
     "SecureWorkerRole": {
       "Type": "AWS::IAM::Role",
       "Properties": {
@@ -979,7 +1035,7 @@
         },
         "Policies": [
           {
-            "PolicyName": "SecureJobsQueues",
+            "PolicyName": "SecureJobsQueue",
             "PolicyDocument": {
               "Version": "2012-10-17",
               "Statement": [
@@ -989,26 +1045,6 @@
                     "sqs:ReceiveMessage",
                     "sqs:DeleteMessage",
                     "sqs:GetQueueAttributes"
-                  ],
-                  "Resource": [
-                    {
-                      "Fn::GetAtt": [
-                        "SecureJobsQueue",
-                        "Arn"
-                      ]
-                    },
-                    {
-                      "Fn::GetAtt": [
-                        "SecureJobsDlq",
-                        "Arn"
-                      ]
-                    }
-                  ]
-                },
-                {
-                  "Effect": "Allow",
-                  "Action": [
-                    "sqs:SendMessage"
                   ],
                   "Resource": {
                     "Fn::GetAtt": [
@@ -1077,6 +1113,32 @@
             }
           },
           {
+            "PolicyName": "SecureJobsApprovalCheck",
+            "PolicyDocument": {
+              "Version": "2012-10-17",
+              "Statement": [
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "dynamodb:GetItem"
+                  ],
+                  "Resource": {
+                    "Fn::Sub": "arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/ck-agentic-platform-approval-requests"
+                  }
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "dynamodb:Scan"
+                  ],
+                  "Resource": {
+                    "Fn::Sub": "arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/ck-agentic-platform-approval-policies"
+                  }
+                }
+              ]
+            }
+          },
+          {
             "PolicyName": "SecureJobsPayloads",
             "PolicyDocument": {
               "Version": "2012-10-17",
@@ -1112,6 +1174,156 @@
                         "Ref": "SecureGovernedRegions"
                       }
                     }
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "Fn::If": [
+              "HasSecureWorkerLangfuse",
+              {
+                "PolicyName": "SecureJobsLangfuseScores",
+                "PolicyDocument": {
+                  "Version": "2012-10-17",
+                  "Statement": [
+                    {
+                      "Effect": "Allow",
+                      "Action": [
+                        "secretsmanager:GetSecretValue"
+                      ],
+                      "Resource": {
+                        "Ref": "SecureWorkerLangfuseSecretArns"
+                      }
+                    }
+                  ]
+                }
+              },
+              {
+                "Ref": "AWS::NoValue"
+              }
+            ]
+          },
+          {
+            "Fn::If": [
+              "HasSecureGatewayInference",
+              {
+                "PolicyName": "SecureJobsGatewayKeyRead",
+                "PolicyDocument": {
+                  "Version": "2012-10-17",
+                  "Statement": [
+                    {
+                      "Effect": "Allow",
+                      "Action": [
+                        "secretsmanager:GetSecretValue",
+                        "secretsmanager:DescribeSecret"
+                      ],
+                      "Resource": {
+                        "Fn::Sub": "arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:ck-secure-input/secure-gateway-inference-key/*"
+                      },
+                      "Condition": {
+                        "StringEquals": {
+                          "aws:ResourceTag/ck-secure:managed-by": "control-plane",
+                          "aws:ResourceTag/ck-secure:kind": "secure-gateway-inference-key"
+                        }
+                      }
+                    }
+                  ]
+                }
+              },
+              {
+                "Ref": "AWS::NoValue"
+              }
+            ]
+          },
+          {
+            "PolicyName": "SecureWorkerLogs",
+            "PolicyDocument": {
+              "Version": "2012-10-17",
+              "Statement": [
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "logs:CreateLogStream",
+                    "logs:PutLogEvents"
+                  ],
+                  "Resource": {
+                    "Fn::Sub": "${SecureWorkerLogs.Arn}:*"
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      },
+      "Condition": "HasSecureWorker"
+    },
+    "SecureMaintenanceRole": {
+      "Type": "AWS::IAM::Role",
+      "Properties": {
+        "AssumeRolePolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Effect": "Allow",
+              "Action": "sts:AssumeRole",
+              "Principal": {
+                "Service": "lambda.amazonaws.com"
+              }
+            }
+          ]
+        },
+        "Policies": [
+          {
+            "PolicyName": "SecureMaintenanceQueues",
+            "PolicyDocument": {
+              "Version": "2012-10-17",
+              "Statement": [
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "sqs:ReceiveMessage",
+                    "sqs:DeleteMessage",
+                    "sqs:GetQueueAttributes"
+                  ],
+                  "Resource": {
+                    "Fn::GetAtt": [
+                      "SecureJobsDlq",
+                      "Arn"
+                    ]
+                  }
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "sqs:SendMessage"
+                  ],
+                  "Resource": {
+                    "Fn::GetAtt": [
+                      "SecureJobsQueue",
+                      "Arn"
+                    ]
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "PolicyName": "SecureJobsOperationsStore",
+            "PolicyDocument": {
+              "Version": "2012-10-17",
+              "Statement": [
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "dynamodb:GetItem",
+                    "dynamodb:PutItem",
+                    "dynamodb:UpdateItem",
+                    "dynamodb:DeleteItem",
+                    "dynamodb:Query"
+                  ],
+                  "Resource": {
+                    "Fn::Sub": "arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/ck-agentic-platform-secure-operations"
                   }
                 }
               ]
@@ -1169,19 +1381,25 @@
           },
           {
             "Fn::If": [
-              "HasSecureWorkerLangfuse",
+              "HasSecureGatewayInference",
               {
-                "PolicyName": "SecureJobsLangfuseScores",
+                "PolicyName": "SecureMaintenanceKeyRefCleanup",
                 "PolicyDocument": {
                   "Version": "2012-10-17",
                   "Statement": [
                     {
                       "Effect": "Allow",
                       "Action": [
-                        "secretsmanager:GetSecretValue"
+                        "secretsmanager:DeleteSecret"
                       ],
                       "Resource": {
-                        "Ref": "SecureWorkerLangfuseSecretArns"
+                        "Fn::Sub": "arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:ck-secure-input/secure-gateway-inference-key/*"
+                      },
+                      "Condition": {
+                        "StringEquals": {
+                          "aws:ResourceTag/ck-secure:managed-by": "control-plane",
+                          "aws:ResourceTag/ck-secure:kind": "secure-gateway-inference-key"
+                        }
                       }
                     }
                   ]
@@ -1204,7 +1422,7 @@
                     "logs:PutLogEvents"
                   ],
                   "Resource": {
-                    "Fn::Sub": "${SecureWorkerLogs.Arn}:*"
+                    "Fn::Sub": "${SecureMaintenanceLogs.Arn}:*"
                   }
                 }
               ]
@@ -1243,8 +1461,9 @@
         },
         "Environment": {
           "Variables": {
-            "GUARDRAILS_TABLE_NAME": "ck-agentic-platform-guardrails",
             "GOVERN_AUDIT_TABLE_NAME": "ck-agentic-platform-govern-audit",
+            "APPROVAL_POLICIES_TABLE_NAME": "ck-agentic-platform-approval-policies",
+            "APPROVAL_REQUESTS_TABLE_NAME": "ck-agentic-platform-approval-requests",
             "SECURE_INTEGRATIONS_TABLE_NAME": "ck-agentic-platform-secure-integrations",
             "SECURE_OPERATIONS_TABLE_NAME": "ck-agentic-platform-secure-operations",
             "ENVIRONMENT": "production",
@@ -1253,19 +1472,20 @@
             "GOVERN_AWS_REGION": "us-east-1",
             "CONTROL_PLANE_TABLE_REGION": "us-east-1",
             "REGION_TIERS_EXPECTED": "control=us-east-1,governed=us-east-1",
+            "SECURE_JOBS_WORKER_ENABLED": "true",
             "SECURE_JOBS_BUCKET": {
               "Ref": "ArtifactsBucket"
             },
             "SECURE_JOBS_QUEUE_URL": {
               "Ref": "SecureJobsQueue"
             },
-            "SECURE_JOBS_DLQ_ARN": {
-              "Fn::GetAtt": [
-                "SecureJobsDlq",
-                "Arn"
+            "SECURE_JOBS_GATEWAY_INFERENCE": {
+              "Fn::If": [
+                "HasSecureGatewayInference",
+                "true",
+                "false"
               ]
-            },
-            "SECURE_JOBS_WORKER_ENABLED": "true"
+            }
           }
         },
         "Tags": [
@@ -1281,6 +1501,76 @@
       },
       "Condition": "HasSecureWorker",
       "DependsOn": "SecureWorkerLogs"
+    },
+    "SecureMaintenance": {
+      "Type": "AWS::Lambda::Function",
+      "Properties": {
+        "FunctionName": "ck-agentic-platform-secure-maintenance",
+        "PackageType": "Image",
+        "Code": {
+          "ImageUri": {
+            "Ref": "SecureWorkerImageUri"
+          }
+        },
+        "ImageConfig": {
+          "Command": [
+            "secure.worker.maintenance_handler"
+          ]
+        },
+        "Architectures": [
+          "x86_64"
+        ],
+        "Timeout": 240,
+        "MemorySize": 1024,
+        "ReservedConcurrentExecutions": 1,
+        "Role": {
+          "Fn::GetAtt": [
+            "SecureMaintenanceRole",
+            "Arn"
+          ]
+        },
+        "Environment": {
+          "Variables": {
+            "GUARDRAILS_TABLE_NAME": "ck-agentic-platform-guardrails",
+            "SECURE_OPERATIONS_TABLE_NAME": "ck-agentic-platform-secure-operations",
+            "ENVIRONMENT": "production",
+            "USE_DEV_AUTH": "false",
+            "DEBUG": "false",
+            "GOVERN_AWS_REGION": "us-east-1",
+            "CONTROL_PLANE_TABLE_REGION": "us-east-1",
+            "REGION_TIERS_EXPECTED": "control=us-east-1,governed=us-east-1",
+            "SECURE_JOBS_WORKER_ENABLED": "true",
+            "SECURE_JOBS_BUCKET": {
+              "Ref": "ArtifactsBucket"
+            },
+            "SECURE_JOBS_QUEUE_URL": {
+              "Ref": "SecureJobsQueue"
+            },
+            "SECURE_JOBS_GATEWAY_INFERENCE": {
+              "Fn::If": [
+                "HasSecureGatewayInference",
+                "true",
+                "false"
+              ]
+            },
+            "SECURE_JOBS_DLQ_URL": {
+              "Ref": "SecureJobsDlq"
+            }
+          }
+        },
+        "Tags": [
+          {
+            "Key": "managed-by",
+            "Value": "control-plane"
+          },
+          {
+            "Key": "ck:owner",
+            "Value": "secure-validation"
+          }
+        ]
+      },
+      "Condition": "HasSecureWorker",
+      "DependsOn": "SecureMaintenanceLogs"
     },
     "SecureWorkerJobsMapping": {
       "Type": "AWS::Lambda::EventSourceMapping",
@@ -1305,42 +1595,19 @@
       },
       "Condition": "HasSecureWorker"
     },
-    "SecureWorkerDlqMapping": {
-      "Type": "AWS::Lambda::EventSourceMapping",
-      "Properties": {
-        "EventSourceArn": {
-          "Fn::GetAtt": [
-            "SecureJobsDlq",
-            "Arn"
-          ]
-        },
-        "FunctionName": {
-          "Ref": "SecureWorker"
-        },
-        "BatchSize": 1,
-        "Enabled": true,
-        "FunctionResponseTypes": [
-          "ReportBatchItemFailures"
-        ],
-        "ScalingConfig": {
-          "MaximumConcurrency": 2
-        }
-      },
-      "Condition": "HasSecureWorker"
-    },
-    "SecureWorkerSchedule": {
+    "SecureMaintenanceSchedule": {
       "Type": "AWS::Events::Rule",
       "Properties": {
-        "Name": "ck-agentic-platform-secure-reconcile",
-        "Description": "Secure validation: send unsent job messages, settle abandoned jobs, delete expired temporary guardrail drafts",
+        "Name": "ck-agentic-platform-secure-maintenance",
+        "Description": "Secure validation: send unsent job messages, settle abandoned jobs, drain the DLQ, delete unusable key references, delete expired temporary guardrail drafts",
         "ScheduleExpression": "rate(5 minutes)",
         "State": "ENABLED",
         "Targets": [
           {
-            "Id": "secure-reconcile",
+            "Id": "secure-maintenance",
             "Arn": {
               "Fn::GetAtt": [
-                "SecureWorker",
+                "SecureMaintenance",
                 "Arn"
               ]
             },
@@ -1350,17 +1617,17 @@
       },
       "Condition": "HasSecureWorker"
     },
-    "SecureWorkerSchedulePermission": {
+    "SecureMaintenanceSchedulePermission": {
       "Type": "AWS::Lambda::Permission",
       "Properties": {
         "Action": "lambda:InvokeFunction",
         "FunctionName": {
-          "Ref": "SecureWorker"
+          "Ref": "SecureMaintenance"
         },
         "Principal": "events.amazonaws.com",
         "SourceArn": {
           "Fn::GetAtt": [
-            "SecureWorkerSchedule",
+            "SecureMaintenanceSchedule",
             "Arn"
           ]
         }
@@ -1664,6 +1931,16 @@
                 "Value": {
                   "Fn::If": [
                     "HasSecureWorker",
+                    "true",
+                    "false"
+                  ]
+                }
+              },
+              {
+                "Name": "SECURE_JOBS_GATEWAY_INFERENCE",
+                "Value": {
+                  "Fn::If": [
+                    "HasSecureGatewayInference",
                     "true",
                     "false"
                   ]

@@ -330,6 +330,28 @@
         },
         "VersioningConfiguration": {
           "Status": "Enabled"
+        },
+        "LifecycleConfiguration": {
+          "Rules": [
+            {
+              "Id": "secure-jobs-datasets-retention",
+              "Status": "Enabled",
+              "Prefix": "secure-jobs/",
+              "ExpirationInDays": 181,
+              "NoncurrentVersionExpiration": {
+                "NoncurrentDays": 7
+              },
+              "AbortIncompleteMultipartUpload": {
+                "DaysAfterInitiation": 7
+              }
+            },
+            {
+              "Id": "secure-jobs-delete-markers",
+              "Status": "Enabled",
+              "Prefix": "secure-jobs/",
+              "ExpiredObjectDeleteMarker": true
+            }
+          ]
         }
       },
       "DeletionPolicy": "Retain",

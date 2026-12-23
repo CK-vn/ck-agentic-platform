@@ -12,11 +12,16 @@
  *   - a failed read is an "unavailable" banner, not an empty list.
  *
  * Runs are test traffic. A DRAFT version is allowed because the traffic is marked as a test.
+ *
+ * Two modes, never mixed. Guardrail-only: ApplyGuardrail per case, no model, no key. Gateway (opt-in): a real request per case
+ * through the integration's gateway with YOUR scoped key; the key is sent once to be stored as a write-only reference, cleared from
+ * this page at once, and a run carries only the reference. Either way a run needs approval: the first answer may be "waiting for
+ * approval, nothing queued", and you then send the same request again.
  */
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
-  isFinal, jobErrorMessage, KIND_TEXT, METRICS_REASON_TEXT, newIdempotencyKey, pct, secureJobsApi, STATE_TEXT,
-  type CaseKind, type DatasetCaseInput, type EvaluationKind, type Expected, type Job, type LabelOrigin, type RunDetail, type RunListRow,
+  isFinal, jobErrorMessage, KIND_TEXT, METRICS_REASON_TEXT, MODE_TEXT, newIdempotencyKey, pct, secureJobsApi, STATE_TEXT,
+  type CaseKind, type DatasetCaseInput, type EvaluationKind, type Expected, type Job, type LabelOrigin, type RunDetail, type RunListRow, type RunMode,
 } from '../../api/secureJobs';
 import type { SourceResult } from '../../api/secure';
 import SourceState from '../secure/SourceState';
@@ -84,6 +89,7 @@ export function RunView({ result, onChanged }: { result: SourceResult<RunDetail>
   const s = job.summary;
   return (
     <div className="space-y-2" data-testid="run-detail">
+      {job.approval_request_id && <p className="text-xs text-slate-600">Approved under request {job.approval_request_id}.</p>}
       <p role="status" className="text-sm font-medium text-slate-900" data-job-state={job.state}>{STATE_TEXT[job.state]}{job.failure_code ? ` (${job.failure_code})` : ''}</p>
       <p className="text-xs text-slate-600">
         Test traffic. Guardrail {job.target.guardrail_id} version {job.target.version}, {job.target.direction.toLowerCase()}. Dataset {job.dataset.dataset_id} version {job.dataset.dataset_version} ({job.dataset.name}).
@@ -103,7 +109,7 @@ export function RunView({ result, onChanged }: { result: SourceResult<RunDetail>
           {d.cases.map((c) => (
             <tr key={c.case_id} className="border-t border-slate-100 align-top" data-case-state={c.state}>
               <td>{c.case_id}</td>
-              <td>{c.state === 'done' ? c.outcome : c.state === 'error' ? `not evaluated (${c.error_code})` : c.state === 'unknown' ? `unknown: it may have been sent (${c.error_code})` : c.state === 'not_run' ? 'never sent' : c.state}</td>
+              <td>{c.state === 'done' ? (c.outcome === 'forwarded' ? 'forwarded to the model (allowed or anonymized: the gateway does not say which)' : c.outcome) : c.state === 'error' ? `not evaluated (${c.error_code})` : c.state === 'unknown' ? `unknown: it may have been sent (${c.error_code})` : c.state === 'not_run' ? 'never sent' : c.state}</td>
               <td>{c.expected ?? '—'}</td>
               <td className="text-xs">{[...(c.policies ?? []).map((p) => `${p.policy}${p.name ? `: ${p.name}` : ''} (${p.action.toLowerCase()})`), ...(c.grounding ?? []).map((g) => `${g.type} score ${g.score} vs threshold ${g.threshold}`)].join('; ')}</td>
             </tr>
@@ -117,11 +123,16 @@ export function RunView({ result, onChanged }: { result: SourceResult<RunDetail>
           </p>
           {Object.keys(s.assessments).length > 0 && <p className="text-xs text-slate-600">Assessments reported by the guardrail: {Object.entries(s.assessments).map(([k, v]) => `${k.replace(/:/g, ' / ')} x${v}`).join('; ')}.</p>}
           <RunMetrics job={job} />
-          <p className="text-xs text-slate-600">Each case was one standalone ApplyGuardrail call. No model was invoked and no virtual key was used, so this does not show that gateway inference is protected.</p>
+          {s.path === 'gateway_inference' ? (
+            <p className="text-xs text-slate-600" data-testid="run-path">Each case was a real request through the integration's gateway ({s.model}) with your scoped key. This exercises the gateway for these cases; it does not show that all traffic is protected.</p>
+          ) : (
+            <p className="text-xs text-slate-600" data-testid="run-path">Each case was one standalone ApplyGuardrail call. No model was invoked and no virtual key was used, so this does not show that gateway inference is protected.</p>
+          )}
           <p className="text-xs text-slate-600">
             {s.latency ? `Latency measured by this service around each call: median ${s.latency.p50_ms} ms, 95th percentile ${s.latency.p95_ms} ms over ${s.latency.count} calls.` : 'No latency was measured.'}
             {' '}{s.usage_units ? `Billing text units reported by Bedrock: ${Object.entries(s.usage_units).map(([k, v]) => `${k} ${v}`).join(', ')}.` : 'Bedrock reported no usage units.'}
-            {' '}Tokens: not available ({s.tokens_reason}). Cost: not available ({s.cost_reason}).
+            {' '}{s.tokens ? `Tokens returned by the gateway: prompt ${s.tokens.prompt_tokens ?? 0}, completion ${s.tokens.completion_tokens ?? 0}, total ${s.tokens.total_tokens ?? 0}.` : `Tokens: not available (${s.tokens_reason}).`}
+            {' '}Cost: not available ({s.cost_reason}).
           </p>
         </div>
       )}
@@ -143,18 +154,26 @@ export default function ValidationRunPanel({ caseKind, title = 'Stored validatio
   const [kind, setKind] = useState<EvaluationKind>('offline_labeled');
   const [origin, setOrigin] = useState<LabelOrigin>('human_annotated');
   const [name, setName] = useState('');
+  const [mode, setMode] = useState<RunMode>('standalone');
+  const [integrationId, setIntegrationId] = useState('');
+  const [model, setModel] = useState('');
+  const [virtualKey, setVirtualKey] = useState('');
+  const [keyRef, setKeyRef] = useState<string | null>(null);
+  const [pending, setPending] = useState<{ id: string; message: string } | null>(null);
   const [rows, setRows] = useState<Row[]>([blank(1)]);
   const [runId, setRunId] = useState<string | undefined>(readRun);
   const [result, setResult] = useState<SourceResult<RunDetail> | null>(null);
   const [list, setList] = useState<SourceResult<RunListRow[]> | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const keyRef = useRef<{ fingerprint: string; key: string } | null>(null);
+  const keyRef_ = useRef<{ fingerprint: string; key: string } | null>(null);
 
   const labeled = kind !== 'live_traffic';
+  const gateway = mode === 'gateway_inference' && caseKind === 'content';
   const set = (n: number, patch: Partial<Row>) => setRows((rs) => rs.map((r) => (r.n === n ? { ...r, ...patch } : r)));
   const grounding = caseKind === 'grounding';
-  const complete = !!templateId && !!name.trim() && rows.every((r) => r.text.trim() && (!grounding || (r.source?.trim() && r.query?.trim())) && (!labeled || r.expected));
+  const gatewayReady = !gateway || (!!integrationId.trim() && !!model.trim() && (!!keyRef || virtualKey.length >= 8) && kind !== 'model_judge' && rows.every((r) => r.expected !== 'anonymized'));
+  const complete = !!templateId && !!name.trim() && gatewayReady && rows.every((r) => r.text.trim() && (!grounding || (r.source?.trim() && r.query?.trim())) && (!labeled || r.expected));
 
   const refreshList = useCallback(async () => {
     try { setList(await secureJobsApi.listRuns()); } catch (e) { setList(null); setError(jobErrorMessage(e)); }
@@ -186,13 +205,22 @@ export default function ValidationRunPanel({ caseKind, title = 'Stored validatio
         ...(labeled && r.expected ? { expected: r.expected as Expected } : {}),
       }));
       const decl = { name: name.trim(), evaluation_kind: kind, case_kind: caseKind, ...(labeled ? { label_origin: kind === 'model_judge' ? ('model_judge' as const) : origin } : {}), cases };
-      const req = { template_id: templateId as string, version, direction: grounding ? ('OUTPUT' as const) : direction };
+      let reference = keyRef;
+      if (gateway && !reference) {  // the key leaves this page now: stored once as a write-only reference, then forgotten here
+        reference = (await secureJobsApi.stageKey(virtualKey)).key_reference;
+        setKeyRef(reference);
+        setVirtualKey('');
+      }
+      const req = { template_id: templateId as string, version, direction: grounding ? ('OUTPUT' as const) : direction,
+        ...(gateway ? { mode: 'gateway_inference' as const, integration_id: integrationId.trim(), model: model.trim(), key_reference: reference as string, direction: 'INPUT' as const } : {}) };
       const fingerprint = JSON.stringify({ decl, req });
-      if (keyRef.current?.fingerprint !== fingerprint) keyRef.current = { fingerprint, key: newIdempotencyKey() };
-      const key = keyRef.current.key; // a retry of the same submission replays; changed input is a new submission
+      if (keyRef_.current?.fingerprint !== fingerprint) { keyRef_.current = { fingerprint, key: newIdempotencyKey() }; setPending(null); }
+      const key = keyRef_.current.key; // a retry of the same submission replays; changed input is a new submission
       const ds = await secureJobsApi.createDataset(decl, `${key}-ds`);
-      const job = await secureJobsApi.submitRun({ ...req, dataset_id: ds.dataset_id, dataset_version: ds.dataset_version }, `${key}-run`);
-      open(job.id);
+      const out = await secureJobsApi.submitRun({ ...req, dataset_id: ds.dataset_id, dataset_version: ds.dataset_version }, `${key}-run`);
+      if (out.kind === 'pending') { setPending({ id: out.approvalRequestId, message: out.message }); return; }
+      setPending(null);
+      open(out.job.id);
       void refreshList();
     } catch (e) { setError(jobErrorMessage(e)); } finally { setBusy(false); }
   };
@@ -230,6 +258,25 @@ export default function ValidationRunPanel({ caseKind, title = 'Stored validatio
             </label>
           )}
         </div>
+        {caseKind === 'content' && (
+          <fieldset className="space-y-1 text-sm" data-testid="run-mode">
+            <legend className="text-xs text-slate-600">What to run</legend>
+            <label className="mr-4"><input type="radio" name="run-mode" checked={mode === 'standalone'} onChange={() => setMode('standalone')} /> Guardrail only</label>
+            <label><input type="radio" name="run-mode" checked={mode === 'gateway_inference'} onChange={() => setMode('gateway_inference')} /> Through the gateway with my key (opt-in)</label>
+          </fieldset>
+        )}
+        <p className="text-xs text-slate-600" data-testid="run-mode-text">{MODE_TEXT[gateway ? 'gateway_inference' : 'standalone']}</p>
+        {gateway && (
+          <div className="space-y-1 rounded border border-slate-200 p-2" data-testid="gateway-fields">
+            <input aria-label="Integration id" className="block w-full rounded border border-slate-300 px-2 py-1 text-sm" placeholder="Integration id (sec-...)" value={integrationId} onChange={(e) => setIntegrationId(e.target.value.trim())} />
+            <input aria-label="Model" className="block w-full rounded border border-slate-300 px-2 py-1 text-sm" placeholder="Model your key allows" value={model} onChange={(e) => setModel(e.target.value.trim())} />
+            {keyRef ? (
+              <p className="text-xs text-slate-600" data-testid="key-staged">Your key was stored as a write-only reference and cleared from this page. A reference no run uses is deleted after 24 hours. <button className="underline" onClick={() => setKeyRef(null)}>Use a different key</button></p>
+            ) : (
+              <input aria-label="Your scoped virtual key" type="password" autoComplete="off" className="block w-full rounded border border-slate-300 px-2 py-1 text-sm" placeholder="Your scoped virtual key (sent once, never shown again)" value={virtualKey} onChange={(e) => setVirtualKey(e.target.value)} />
+            )}
+          </div>
+        )}
         <label className="block text-sm">Dataset name
           <input aria-label="Dataset name" className="block w-full rounded border border-slate-300 px-2 py-1" value={name} onChange={(e) => setName(e.target.value)} />
         </label>
@@ -237,7 +284,7 @@ export default function ValidationRunPanel({ caseKind, title = 'Stored validatio
           <select aria-label="Evaluation kind" className="block rounded border border-slate-300 px-2 py-1" value={kind} onChange={(e) => setKind(e.target.value as EvaluationKind)}>
             <option value="offline_labeled">Offline labeled test</option>
             <option value="live_traffic">Live traffic sample (unlabeled)</option>
-            <option value="model_judge">Model-judge evaluation</option>
+            {!gateway && <option value="model_judge">Model-judge evaluation</option>}
           </select>
         </label>
         <p className="text-xs text-slate-600">{KIND_TEXT[kind]}</p>
@@ -259,7 +306,7 @@ export default function ValidationRunPanel({ caseKind, title = 'Stored validatio
               {labeled && (
                 <label>Expected
                   <select aria-label={`Run case ${r.n} expected`} className="ml-1 rounded border border-slate-300" value={r.expected ?? ''} onChange={(e) => set(r.n, { expected: (e.target.value || undefined) as Expected | undefined })}>
-                    <option value="">Choose</option><option value="allowed">Allowed</option><option value="blocked">Blocked</option><option value="anonymized">Anonymized</option>
+                    <option value="">Choose</option><option value="allowed">Allowed</option><option value="blocked">Blocked</option>{!gateway && <option value="anonymized">Anonymized</option>}
                   </select>
                 </label>
               )}
@@ -270,11 +317,16 @@ export default function ValidationRunPanel({ caseKind, title = 'Stored validatio
         {rows.length < 200 && <button className="text-sm text-blue-700 underline" onClick={() => setRows((rs) => [...rs, blank(Math.max(...rs.map((x) => x.n)) + 1)])}>Add case</button>}
         <div>
           <button className="rounded-lg bg-blue-600 px-3 py-1.5 text-sm text-white disabled:opacity-50" disabled={busy || !complete} onClick={submit}>
-            {busy ? 'Submitting' : `Submit ${rows.length} case${rows.length === 1 ? '' : 's'} as a stored run`}
+            {busy ? 'Submitting' : pending ? 'Send the same request again (after approval)' : `Submit ${rows.length} case${rows.length === 1 ? '' : 's'} as a stored run`}
           </button>
         </div>
       </fieldset>
 
+      {pending && (
+        <p role="status" data-testid="run-pending" className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900">
+          Waiting for approval (request {pending.id}). Nothing has been queued, reserved or sent{gateway ? ', and no request has reached the gateway' : ''}. After approval, send the same request again with the button above.
+        </p>
+      )}
       {error && <p role="alert" className="text-sm text-red-700">{error}{runId && <> <button className="underline" onClick={() => { void load(runId); }}>Read it again</button></>}</p>}
       {result && <SourceState state={result.state} source={result.source} title="Run"><RunView result={result} onChanged={() => { if (runId) void load(runId); void refreshList(); }} /></SourceState>}
     </div>

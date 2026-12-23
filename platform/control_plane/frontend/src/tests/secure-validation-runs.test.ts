@@ -21,7 +21,7 @@ import type { SourceInfo, SourceResult } from '../api/secure';
 
 const html = (c: ComponentType<never> | ComponentType<object>, props: object = {}) =>
   renderToStaticMarkup(createElement(c as ComponentType<object>, props));
-const text = (s: string) => s.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ');
+const text = (s: string) => s.replace(/<[^>]*>/g, ' ').replace(/&#x27;/g, "'").replace(/\s+/g, ' ');
 
 const SOURCE: SourceInfo = { system: 'ck-secure-operations', region: 'n/a', fetched_at: '2026-12-23T12:00:00Z', complete: true };
 
@@ -67,8 +67,31 @@ describe('secureJobsApi', () => {
     const out = await secureJobsApi.submitRun(req, 'ui-k-run-001');
     expect(post.mock.calls[0]).toEqual(['/api/v1/secure/datasets', decl, { headers: { 'Idempotency-Key': 'ui-k-ds-0001' } }]);
     expect(post.mock.calls[1]).toEqual(['/api/v1/secure/validation-runs', req, { headers: { 'Idempotency-Key': 'ui-k-run-001' } }]);
-    expect(out.state).toBe('queued');
+    expect(out.kind === 'queued' && out.job.state).toBe('queued');
     expect(Object.keys(req)).not.toContain('team_id');
+  });
+
+  it('a 202 pending answer is waiting for approval, never a queued job', async () => {
+    post.mockResolvedValue({ status: 202, data: { approval_request_id: 'cmd-1', status: 'pending', message: 'Waiting for approval. Nothing has been queued, reserved or sent.', required_role: 'ADMIN', quorum: 1 } });
+    const out = await secureJobsApi.submitRun({ template_id: 't', version: '3', direction: 'INPUT', dataset_id: 'ds-1', dataset_version: 1 }, 'ui-k-run-001');
+    expect(out).toEqual({ kind: 'pending', approvalRequestId: 'cmd-1', message: 'Waiting for approval. Nothing has been queued, reserved or sent.', requiredRole: 'ADMIN', quorum: 1 });
+  });
+
+  it('stages the key once as a write-only reference and gets back a reference, not the key', async () => {
+    post.mockResolvedValue({ status: 201, data: { key_reference: 'arn:aws:secretsmanager:us-east-1:111111111111:secret:ck-secure-input/x', expires_in_s: 86400, note: 'n' } });
+    const out = await secureJobsApi.stageKey('sk-alice-scoped-0001');
+    expect(post).toHaveBeenCalledWith('/api/v1/secure/gateway-inference-keys', { virtual_key: 'sk-alice-scoped-0001' });
+    expect(JSON.stringify(out)).not.toContain('sk-alice-scoped-0001');
+  });
+
+  it('a gateway run request carries the reference, the model and the integration, and no key', async () => {
+    post.mockResolvedValue({ status: 202, data: job({ state: 'queued', summary: null }) });
+    const req = { template_id: 't', version: '3', direction: 'INPUT' as const, dataset_id: 'ds-1', dataset_version: 1, mode: 'gateway_inference' as const,
+      integration_id: 'sec-0123456789abcdef', model: 'nova-micro', key_reference: 'arn:aws:secretsmanager:us-east-1:111111111111:secret:ck-secure-input/x' };
+    await secureJobsApi.submitRun(req, 'ui-k-run-002');
+    const sent = post.mock.calls[0][1] as Record<string, unknown>;
+    expect(Object.keys(sent).sort()).toEqual(['dataset_id', 'dataset_version', 'direction', 'integration_id', 'key_reference', 'mode', 'model', 'template_id', 'version']);
+    expect(JSON.stringify(sent)).not.toMatch(/virtual_key|sk-/);
   });
 
   it('reads the run, the list and the job from the server by id', async () => {
@@ -157,6 +180,23 @@ describe('RunView', () => {
     expect(out).not.toMatch(/\$\d/);
     expect(out).toContain('topicPolicy / Insider / BLOCKED x1');
     expect(out).toContain('does not show that gateway inference is protected');
+  });
+
+  it('a gateway run says it used the gateway, shows only returned tokens, and does not claim protection', () => {
+    const gwSummary = { ...SUMMARY, path: 'gateway_inference', exercises_gateway: true, model: 'nova-micro', model_reason: null,
+      tokens: { prompt_tokens: 21, completion_tokens: 6, total_tokens: 27 }, tokens_reason: null,
+      metrics: { ...(SUMMARY.metrics as object), matrix: null } } as unknown as RunSummary;
+    const cases = [{ case_id: 'c1', state: 'done' as const, outcome: 'forwarded' as const, expected: 'allowed' as const }, { case_id: 'c2', state: 'done' as const, outcome: 'blocked' as const, expected: 'blocked' as const }];
+    const j = job({ kind: 'validation:gateway_inference', summary: gwSummary, approval_request_id: 'cmd-9', target: { guardrail_id: 'g1', version: '3', direction: 'INPUT', model: 'nova-micro', key_id: 'a'.repeat(64), key_alias: 'alice-eval' } });
+    const html_ = html(RunView as ComponentType<object>, { result: detail(j, cases), onChanged: () => undefined });
+    const out = text(html_);
+    expect(out).toContain('a real request through the integration\'s gateway (nova-micro) with your scoped key');
+    expect(out).toContain('does not show that all traffic is protected');
+    expect(out).toContain('Tokens returned by the gateway: prompt 21, completion 6, total 27.');
+    expect(out).toContain('forwarded to the model (allowed or anonymized: the gateway does not say which)');
+    expect(out).toContain('Approved under request cmd-9');
+    expect(out).not.toContain('standalone ApplyGuardrail call');
+    expect(html_).not.toMatch(/sk-|virtual_key|key_ref/);
   });
 
   it('Langfuse score state is reported as stored, including a failure', () => {
