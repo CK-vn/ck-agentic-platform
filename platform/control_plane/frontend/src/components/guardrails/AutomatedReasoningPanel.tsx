@@ -6,6 +6,10 @@
  * submit is "waiting for approval" until approved; the build status shown is whatever AWS
  * returns for that workflow, refreshed only when you ask. No policy table is drawn here:
  * the inventory is the existing Govern read, and a policy's rules live in AWS.
+ *
+ * Policy tests: a request STARTS AWS's test workflow (gated, and it counts as test traffic).
+ * Whether it finished, passed or failed is read back from AWS per test case; nothing here
+ * infers completion. If the installed SDK cannot run the workflow the section says so.
  */
 import { useEffect, useRef, useState } from 'react';
 import { governAutomatedReasoningApi, type AwsAutomatedReasoningCoverageResponse } from '../../api/client';
@@ -16,6 +20,7 @@ import { SourceState } from '../secure/SourceState';
 
 type Capability = Awaited<ReturnType<typeof guardrailToolsApi.arCapability>>;
 type BuildStatus = Awaited<ReturnType<typeof guardrailToolsApi.arBuildStatus>>;
+type TestResults = Awaited<ReturnType<typeof guardrailToolsApi.arTestResults>>;
 
 const BLOCKED_TEXT: Record<string, string> = {
   permission_denied: 'This role is not permitted to call Automated Reasoning in this account and region.',
@@ -44,6 +49,10 @@ export default function AutomatedReasoningPanel() {
   const [built, setBuilt] = useState<GatedOutcome | null>(null);
   const [buildId, setBuildId] = useState('');
   const [status, setStatus] = useState<BuildStatus | null>(null);
+  const [testCap, setTestCap] = useState<Capability | null>(null);
+  const [testCaseId, setTestCaseId] = useState('');
+  const [tested, setTested] = useState<GatedOutcome | null>(null);
+  const [testResults, setTestResults] = useState<TestResults | null>(null);
   const [busy, setBusy] = useState(false);
   const keys = useRef<Record<string, { fp: string; key: string }>>({});
 
@@ -56,6 +65,7 @@ export default function AutomatedReasoningPanel() {
   useEffect(() => {
     let live = true;
     guardrailToolsApi.arCapability().then((r) => live && setCap(r)).catch((e) => live && setError(toolErrorMessage(e)));
+    guardrailToolsApi.arCapability(true).then((r) => live && setTestCap(r)).catch(() => {});
     governAutomatedReasoningApi.coverage().then((r) => live && setInventory(r)).catch(() => {});
     return () => { live = false; };
   }, []);
@@ -79,6 +89,16 @@ export default function AutomatedReasoningPanel() {
       if (o.kind === 'done' && typeof o.result.build_workflow_id === 'string') setBuildId(o.result.build_workflow_id);
     });
   };
+  const startTests = () => {
+    const body = { policy_arn: policyArn.trim(), build_workflow_id: buildId.trim(), ...(testCaseId.trim() ? { test_case_id: testCaseId.trim() } : {}) };
+    return submit(() => guardrailToolsApi.arStartTests(body, keyFor('tests', body)), setTested);
+  };
+  const readTests = async () => {
+    setBusy(true); setError(null); setTestResults(null);
+    try { setTestResults(await guardrailToolsApi.arTestResults(policyArn.trim(), buildId.trim())); }
+    catch (e) { setError(toolErrorMessage(e)); } finally { setBusy(false); }
+  };
+  const testsUsable = testCap?.data?.capability.state === 'available';
   const refreshStatus = async () => {
     setBusy(true); setError(null); setStatus(null);
     try { setStatus(await guardrailToolsApi.arBuildStatus(policyArn.trim(), buildId.trim())); }
@@ -145,6 +165,39 @@ export default function AutomatedReasoningPanel() {
               <SourceState state={status.state} source={status.source} title="Build workflow">
                 {status.data && <p data-testid="ar-build-status" className="text-sm">Status: <strong>{status.data.status}</strong> ({status.data.build_workflow_type}, updated {status.data.updated_at ?? 'unknown'})</p>}
               </SourceState>
+            )}
+          </section>
+          <section className="space-y-2" data-testid="ar-tests">
+            <h3 className="text-sm font-semibold text-slate-900">Policy tests</h3>
+            {testCap && !testsUsable ? (
+              <p role="alert" className="text-sm text-slate-800">
+                Policy tests are blocked here: {testCap.data ? (BLOCKED_TEXT[testCap.data.capability.state] ?? testCap.data.capability.state) : `capability could not be checked (${testCap.source.reason ?? testCap.state})`}
+                {testCap.data?.capability.reason ? ` (${testCap.data.capability.reason})` : ''}. No test can be started.
+              </p>
+            ) : (
+              <>
+                <p className="text-xs text-slate-500">Uses the policy ARN and build workflow id above. Starting a run needs approval and is audited as test traffic. Leave the test case id empty to run all of the policy's test cases.</p>
+                <input aria-label="Test case id" className="block w-full max-w-xs rounded-lg border border-slate-300 px-2 py-1 text-sm font-mono" placeholder="Test case id (optional)" value={testCaseId} onChange={(e) => setTestCaseId(e.target.value)} />
+                <div className="flex gap-2">
+                  <button className="rounded-lg bg-blue-600 px-3 py-1.5 text-sm text-white disabled:opacity-50" disabled={!policyArn.trim() || !buildId.trim() || busy || !testsUsable} onClick={startTests}>Request a test run (needs approval)</button>
+                  <button className="rounded-lg border border-slate-300 px-3 py-1.5 text-sm disabled:opacity-50" disabled={!policyArn.trim() || !buildId.trim() || busy} onClick={readTests}>Read test results from AWS</button>
+                </div>
+                <Outcome o={tested} />
+                {testResults && (
+                  <SourceState state={testResults.state} source={testResults.source} title="Test results">
+                    {testResults.data && (testResults.data.results.length === 0 ? (
+                      <p className="text-sm text-slate-700">AWS returned no test results for this build. That is not a pass.</p>
+                    ) : (
+                      <table className="w-full text-sm" data-testid="ar-test-results">
+                        <thead><tr className="text-left text-slate-500"><th>Test case</th><th>AWS run status</th><th>Result</th><th>Findings</th></tr></thead>
+                        <tbody>{testResults.data.results.map((r) => (
+                          <tr key={r.test_case_id} className="border-t border-slate-100"><td className="font-mono">{r.test_case_id}</td><td>{r.run_status}</td><td>{r.run_result ?? '—'}</td><td>{r.aggregated_findings ?? '—'}</td></tr>
+                        ))}</tbody>
+                      </table>
+                    ))}
+                  </SourceState>
+                )}
+              </>
             )}
           </section>
         </>

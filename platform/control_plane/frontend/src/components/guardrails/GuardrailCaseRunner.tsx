@@ -1,18 +1,22 @@
 /**
  * GuardrailCaseRunner: run your own cases through Bedrock ApplyGuardrail.
  *
- * Target is either a saved guardrail version, or the unsaved draft being edited. A draft
- * is tested on a TEMPORARY Bedrock guardrail that the backend records in a ledger, uses,
- * and deletes (a cleanup that could not finish is shown as pending).
+ * Target is either a saved guardrail version (runs at once), or the unsaved draft being
+ * edited. A draft is tested on a TEMPORARY Bedrock guardrail, which is an AWS resource, so
+ * the request needs approval first: the first answer is "waiting for approval, nothing
+ * created", and after approval you send the same cases again (they are never stored with the
+ * approval). The temporary guardrail is ledgered, used and deleted; a cleanup that could not
+ * finish is shown as pending. Both kinds are paid test traffic and are audited as such.
  *
  * The outcome shown per case is what ApplyGuardrail returned. Rates (precision, recall)
  * are drawn ONLY by `EvalMetricsView`, and only when the server returns them, which it does
- * only for a fully labeled dataset with provenance. Without labels the panel shows counts
- * of what the guardrail did and says why there is no rate.
+ * only for a fully labeled dataset with declared provenance. Those labels are declared by
+ * you and not verified by this control plane. Without labels the panel shows counts of what
+ * the guardrail did and says why there is no rate.
  */
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import {
-  guardrailToolsApi, METRICS_REASON_TEXT, toolErrorMessage,
+  guardrailToolsApi, METRICS_REASON_TEXT, newIdempotencyKey, toolErrorMessage,
   type EvalCase, type EvalDraft, type EvalLabels, type EvalMetrics, type EvalResponse,
 } from '../../api/guardrailTools';
 import GuardrailTargetSelect from './GuardrailTargetSelect';
@@ -42,8 +46,8 @@ export function EvalMetricsView({ metrics, reason }: { metrics: EvalMetrics | nu
   return (
     <div data-testid="metrics" className="text-sm text-slate-800">
       <p>
-        Computed from {metrics.labeled_cases} labeled cases ({l.origin.replace('_', ' ')}, dataset {l.dataset_id} version {l.dataset_version}).
-        Positive class: blocked.
+        Computed from {metrics.labeled_cases} cases whose expected outcomes you declared ({l.origin.replace('_', ' ')}, dataset {l.dataset_id} version {l.dataset_version}).
+        This control plane has not verified those labels. Positive class: blocked.
       </p>
       <p>Precision {pct(metrics.precision)}, recall {pct(metrics.recall)}.</p>
       <p className="text-xs text-slate-500">Blocked as expected {metrics.tp}, blocked unexpectedly {metrics.fp}, allowed as expected {metrics.tn}, allowed unexpectedly {metrics.fn}.</p>
@@ -58,15 +62,19 @@ export default function GuardrailCaseRunner({ kind, draft, draftHint }: Props) {
   const [rows, setRows] = useState<Row[]>([blank(1)]);
   const [labels, setLabels] = useState<{ origin: EvalLabels['origin']; dataset_id: string; dataset_version: string }>({ origin: 'human_annotated', dataset_id: '', dataset_version: '' });
   const [out, setOut] = useState<EvalResponse | null>(null);
+  const [pending, setPending] = useState<string | null>(null);
+  const [summaryOnly, setSummaryOnly] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  // One key per distinct draft test; resending the same inputs after approval reuses it.
+  const keyRef = useRef<{ fingerprint: string; key: string } | null>(null);
 
   const anyExpected = rows.some((r) => r.expected);
   const set = (n: number, patch: Partial<Row>) => setRows((rs) => rs.map((r) => (r.n === n ? { ...r, ...patch } : r)));
   const complete = rows.every((r) => r.text.trim() && (kind === 'topics' || (r.source?.trim() && r.query?.trim())));
 
   const run = async () => {
-    setBusy(true); setError(null); setOut(null);
+    setBusy(true); setError(null); setOut(null); setSummaryOnly(false);
     try {
       const cases: EvalCase[] = rows.map((r) => ({
         id: r.id, text: r.text,
@@ -79,11 +87,19 @@ export default function GuardrailCaseRunner({ kind, draft, draftHint }: Props) {
       };
       if (source === 'saved') {
         if (!templateId) throw new Error('Choose a saved guardrail.');
-        setOut(await guardrailToolsApi.evaluateCases({ ...req, target: { template_id: templateId, version } }));
+        setPending(null);
+        const o = await guardrailToolsApi.evaluateCases({ ...req, target: { template_id: templateId, version } });
+        if (o.kind === 'evaluated') setOut(o.evaluation);
       } else {
         const d = draft();
         if (!d) throw new Error(draftHint);
-        setOut(await guardrailToolsApi.evaluateCases({ ...req, draft: d }));
+        const body = { ...req, draft: d };
+        const fingerprint = JSON.stringify(body);
+        if (keyRef.current?.fingerprint !== fingerprint) { keyRef.current = { fingerprint, key: newIdempotencyKey() }; setPending(null); }
+        const o = await guardrailToolsApi.evaluateCases(body, keyRef.current.key);
+        if (o.kind === 'pending') setPending(o.approvalRequestId);
+        else if (o.kind === 'evaluated') { setPending(null); setOut(o.evaluation); }
+        else { setPending(null); setSummaryOnly(true); }
       }
     } catch (e) { setError(toolErrorMessage(e)); } finally { setBusy(false); }
   };
@@ -138,12 +154,24 @@ export default function GuardrailCaseRunner({ kind, draft, draftHint }: Props) {
         </fieldset>
       )}
       <button className="rounded-lg bg-blue-600 px-3 py-1.5 text-sm text-white disabled:opacity-50" disabled={busy || !complete} onClick={run}>
-        {busy ? 'Calling Bedrock' : `Send ${rows.length} case${rows.length === 1 ? '' : 's'} to Bedrock`}
+        {busy ? 'Calling Bedrock'
+          : source === 'draft' && pending ? 'Send the same cases again (after approval)'
+          : source === 'draft' ? `Request a test of ${rows.length} case${rows.length === 1 ? '' : 's'} (needs approval)`
+          : `Send ${rows.length} case${rows.length === 1 ? '' : 's'} to Bedrock`}
       </button>
       {error && <p role="alert" className="text-sm text-red-700">{error}</p>}
+      {pending && (
+        <p role="status" data-testid="draft-test-pending" className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900">
+          Waiting for approval (request {pending}). Nothing has been created in AWS and your cases were not stored. After approval, send the same cases again with the button above.
+        </p>
+      )}
+      {summaryOnly && (
+        <p role="status" className="text-sm text-slate-700">This test already ran. Its per-case results are not stored, so only the approval's summary exists. Run it again to see results.</p>
+      )}
       {out && (
         <div className="space-y-2" data-testid="run-result">
           <p className="text-xs text-slate-500">
+            Test traffic{out.audit === 'incomplete' ? ' (the audit record for this run could not be written)' : ''}.{' '}
             {out.target.temporary ? `Temporary guardrail ${out.target.draft_id}` : `Guardrail ${out.target.guardrail_id}`}, version {out.target.version}. Evaluated {out.evaluated_at}.
           </p>
           {out.target.cleanup === 'pending' && <p role="alert" className="text-sm text-amber-900">The temporary guardrail could not be deleted yet. Cleanup will be retried; an operator can also run it from the reconcile endpoint.</p>}

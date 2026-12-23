@@ -78,6 +78,8 @@ class FakeBedrock:
         self.ar_policies: Dict[str, Dict[str, Any]] = {}
         self.ar_builds: Dict[str, Dict[str, Any]] = {}
         self.status_after_create = "READY"
+        self.ar_tests_started: List[Dict[str, Any]] = []
+        self.ar_test_results: Dict[str, List[Dict[str, Any]]] = {}
 
     # -- helpers
     def _maybe_fail(self, op: str) -> None:
@@ -225,6 +227,66 @@ class FakeBedrock:
             return dict(self.ar_builds[kw["buildWorkflowId"]])
         except KeyError:
             raise client_error("ResourceNotFoundException", "GetAutomatedReasoningPolicyBuildWorkflow")
+
+
+    def start_automated_reasoning_policy_test_workflow(self, **kw):
+        _validate(_BEDROCK, "StartAutomatedReasoningPolicyTestWorkflow", kw)
+        self.calls.append(("start_automated_reasoning_policy_test_workflow", copy.deepcopy(kw)))
+        self._maybe_fail("start_automated_reasoning_policy_test_workflow")
+        self.ar_tests_started.append(copy.deepcopy(kw))
+        return {"policyArn": kw["policyArn"]}
+
+    def list_automated_reasoning_policy_test_results(self, **kw):
+        _validate(_BEDROCK, "ListAutomatedReasoningPolicyTestResults", kw)
+        self.calls.append(("list_automated_reasoning_policy_test_results", dict(kw)))
+        self._maybe_fail("list_automated_reasoning_policy_test_results")
+        return {"testResults": copy.deepcopy(self.ar_test_results.get(kw["buildWorkflowId"], []))}
+
+
+class WithoutOps:
+    """A client whose SDK lacks some operations (a pinned boto3 that predates them)."""
+
+    def __init__(self, inner, hidden) -> None:
+        self._inner, self._hidden = inner, set(hidden)
+
+    def __getattr__(self, name):
+        if name in self._hidden:
+            raise AttributeError(name)
+        return getattr(self._inner, name)
+
+
+class FakeAudit:
+    """GovernAuditService stand-in. `raise_on` / `buffer_on`: action substrings whose append
+    raises or lands in the in-memory buffer (not durable)."""
+
+    def __init__(self) -> None:
+        self.events: List[Any] = []
+        self.buffered: set = set()
+        self.raise_on: set = set()
+        self.buffer_on: set = set()
+
+    def append(self, req, created_by=None, **kw):
+        from models.govern_audit import AuditEvent
+
+        if any(k in req.action for k in self.raise_on):
+            raise RuntimeError("audit table down")
+        event = AuditEvent(**req.model_dump(), created_by=created_by)
+        self.events.append(event)
+        if any(k in req.action for k in self.buffer_on):
+            self.buffered.add(event.id)
+        return event
+
+    def was_buffered(self, event_id):
+        return event_id in self.buffered
+
+    @property
+    def kinds(self):
+        return [e.action.rsplit(".", 1)[-1] for e in self.events]
+
+    def context(self, kind: str):
+        import json as _json
+
+        return [_json.loads(e.decision_context) for e in self.events if e.action.endswith("." + kind)]
 
 
 class FakeRuntime:

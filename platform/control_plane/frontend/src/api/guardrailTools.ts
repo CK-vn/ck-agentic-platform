@@ -138,11 +138,11 @@ export const guardrailToolsApi = {
     return gated(r.status, r.data);
   },
 
-  syncFromAws: async (templateId: string) =>
+  syncFromAws: async (templateId: string): Promise<{ template: Record<string, unknown>; audit: 'recorded' | 'incomplete' }> =>
     (await client.post(`${BASE}/${encodeURIComponent(templateId)}/sync-from-aws`)).data,
 
-  arCapability: async (): Promise<SourceResult<{ capability: { name: string; state: string; reason?: string | null }; region: string }>> =>
-    (await client.get(`${BASE}/automated-reasoning/capability`)).data,
+  arCapability: async (tests = false): Promise<SourceResult<{ capability: { name: string; state: string; reason?: string | null }; region: string }>> =>
+    (await client.get(`${BASE}/automated-reasoning/capability`, tests ? { params: { tests: true } } : undefined)).data,
 
   arCreatePolicy: async (body: { name: string; description?: string }, key: string): Promise<GatedOutcome> => {
     const r = await client.post(`${BASE}/automated-reasoning/policies`, body, idem(key));
@@ -158,12 +158,48 @@ export const guardrailToolsApi = {
     build_workflow_id: string; status: string; build_workflow_type: string; created_at?: string; updated_at?: string;
   }>> => (await client.get(`${BASE}/automated-reasoning/builds/${encodeURIComponent(buildId)}`, { params: { policy_arn: policyArn } })).data,
 
-  evaluateCases: async (req: EvalRequest): Promise<EvalResponse> =>
-    (await client.post(`${BASE}/tools/evaluate-cases`, req)).data,
+  /**
+   * A saved-version test runs at once. An unsaved-draft test creates a temporary AWS
+   * resource, so it is gated: the first answer is 202 (nothing exists yet) and, after
+   * approval, the SAME request with the SAME `key` runs it. `key` is required for a draft.
+   */
+  evaluateCases: async (req: EvalRequest, key?: string): Promise<EvalOutcome> => {
+    const r = await client.post(`${BASE}/tools/evaluate-cases`, req, key ? idem(key) : undefined);
+    if (r.status === 202) {
+      return { kind: 'pending', approvalRequestId: String(r.data.approval_request_id), message: String(r.data.message ?? 'Waiting for approval. Nothing has been created.') };
+    }
+    if ('result' in r.data) { // a gated draft run that has executed
+      return r.data.evaluation
+        ? { kind: 'evaluated', evaluation: { ...(r.data.evaluation as EvalResponse), audit: r.data.result?.audit } }
+        : { kind: 'summary_only', result: r.data.result as Record<string, unknown> };
+    }
+    return { kind: 'evaluated', evaluation: r.data as EvalResponse };
+  },
 
-  reconcileTempDrafts: async (): Promise<{ examined: number; deleted: number; absent: number; failed: number }> =>
+  /** Deletes only ledgered temporary guardrails, after a strict audit event. */
+  reconcileTempDrafts: async (): Promise<{ examined: number; deleted: number; absent: number; failed: number; audit: string }> =>
     (await client.post(`${BASE}/temp-drafts/reconcile`)).data,
+
+  arStartTests: async (body: { policy_arn: string; build_workflow_id: string; test_case_id?: string }, key: string): Promise<GatedOutcome> => {
+    const r = await client.post(`${BASE}/automated-reasoning/tests`, body, idem(key));
+    return gated(r.status, r.data);
+  },
+
+  arTestResults: async (policyArn: string, buildWorkflowId: string): Promise<SourceResult<ArTestResults>> =>
+    (await client.get(`${BASE}/automated-reasoning/tests`, { params: { policy_arn: policyArn, build_workflow_id: buildWorkflowId } })).data,
 };
+
+export interface ArTestResults {
+  policy_arn: string;
+  build_workflow_id: string;
+  results: { test_case_id: string; expected?: string; run_status: string; run_result?: string; aggregated_findings?: string; updated_at?: string }[];
+  by_status: Record<string, number>;
+}
+
+export type EvalOutcome =
+  | { kind: 'pending'; approvalRequestId: string; message: string }
+  | { kind: 'evaluated'; evaluation: EvalResponse }
+  | { kind: 'summary_only'; result: Record<string, unknown> };
 
 export interface EvalCase {
   id: string;
@@ -206,7 +242,8 @@ export interface EvalMetrics {
   tp: number; fp: number; tn: number; fn: number;
   precision: number | null;
   recall: number | null;
-  labels: EvalLabels;
+  /** What the requester declared. `verified` is always false: CK does not check labels. */
+  labels: EvalLabels & { declared_by_requester: boolean; verified: boolean };
 }
 
 export interface EvalResponse {
@@ -218,11 +255,15 @@ export interface EvalResponse {
   metrics_reason: string | null;
   evaluated_at: string;
   note: string;
+  /** Paid test traffic, audited as such. */
+  is_test?: boolean;
+  /** Saved-version runs: whether the strict terminal audit event was written. */
+  audit?: 'recorded' | 'incomplete';
 }
 
 export const METRICS_REASON_TEXT: Record<string, string> = {
   no_labels: 'No case carries an expected outcome, so no precision or recall is computed.',
-  labels_without_provenance: 'Cases carry expected outcomes but no dataset provenance, so they are not treated as ground truth.',
+  labels_without_provenance: 'Cases carry expected outcomes but no dataset provenance, so no rate is computed.',
   incomplete_labels: 'Only some cases are labeled. A rate over a partial labeling would be a guess.',
   case_errors: 'At least one case could not be evaluated, so no rate is computed.',
 };

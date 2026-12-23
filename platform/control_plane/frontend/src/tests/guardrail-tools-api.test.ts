@@ -63,6 +63,49 @@ describe('guardrailToolsApi', () => {
   });
 });
 
+describe('evaluateCases', () => {
+  const draftReq = { kind: 'topics' as const, draft: { name: 'd' }, cases: [{ id: 'c1', text: 'x' }] };
+
+  it('a saved-version test runs at once and sends no idempotency key', async () => {
+    post.mockResolvedValue({ status: 200, data: { summary: { total: 1 }, results: [], metrics: null, is_test: true, audit: 'recorded' } });
+    const o = await guardrailToolsApi.evaluateCases({ ...draftReq, draft: undefined, target: { template_id: 't', version: '1' } });
+    expect(o.kind).toBe('evaluated');
+    expect(post.mock.calls[0][2]).toBeUndefined();
+  });
+
+  it('an unsaved-draft test is pending on 202 and carries the key; nothing is evaluated', async () => {
+    post.mockResolvedValue({ status: 202, data: { approval_request_id: 'cmd-9', status: 'pending', message: 'Waiting for approval. Nothing has been changed in AWS.' } });
+    const o = await guardrailToolsApi.evaluateCases(draftReq, 'ui-draft-key');
+    expect(o).toEqual({ kind: 'pending', approvalRequestId: 'cmd-9', message: 'Waiting for approval. Nothing has been changed in AWS.' });
+    expect(post.mock.calls[0][2]).toEqual({ headers: { 'Idempotency-Key': 'ui-draft-key' } });
+  });
+
+  it('an executed draft test returns the evaluation with its audit status; a replay has no per-case results', async () => {
+    post.mockResolvedValueOnce({ status: 200, data: { approval_request_id: 'cmd-9', result: { audit: 'incomplete' }, evaluation: { summary: { total: 1 }, results: [] } } });
+    const done = await guardrailToolsApi.evaluateCases(draftReq, 'k');
+    expect(done.kind === 'evaluated' && done.evaluation.audit).toBe('incomplete');
+    post.mockResolvedValueOnce({ status: 200, data: { approval_request_id: 'cmd-9', result: { cases: '1' }, evaluation: null, replayed: true } });
+    expect((await guardrailToolsApi.evaluateCases(draftReq, 'k')).kind).toBe('summary_only');
+  });
+});
+
+describe('Automated Reasoning test workflow client', () => {
+  it('starting is gated with a key; 202 is pending, never started', async () => {
+    post.mockResolvedValue({ status: 202, data: { approval_request_id: 'cmd-5', status: 'pending' } });
+    const o = await guardrailToolsApi.arStartTests({ policy_arn: 'arn:p', build_workflow_id: 'b' }, 'ui-k');
+    expect(o.kind).toBe('pending');
+    expect(post).toHaveBeenCalledWith('/api/v1/guardrails/automated-reasoning/tests', { policy_arn: 'arn:p', build_workflow_id: 'b' }, { headers: { 'Idempotency-Key': 'ui-k' } });
+  });
+
+  it('results and the capability probe use the documented routes', async () => {
+    get.mockResolvedValue({ data: { state: 'live', data: {}, source: {} } });
+    await guardrailToolsApi.arTestResults('arn:p', 'b');
+    await guardrailToolsApi.arCapability(true);
+    expect(get).toHaveBeenCalledWith('/api/v1/guardrails/automated-reasoning/tests', { params: { policy_arn: 'arn:p', build_workflow_id: 'b' } });
+    expect(get).toHaveBeenCalledWith('/api/v1/guardrails/automated-reasoning/capability', { params: { tests: true } });
+  });
+});
+
 describe('toolErrorMessage', () => {
   it('prefers the validation errors of an invalid import, then the structured message', () => {
     expect(toolErrorMessage({ detail: { code: 'invalid_import', errors: ['a', 'b'] } })).toBe('a; b');

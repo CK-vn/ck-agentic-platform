@@ -250,6 +250,9 @@ describe('rendered Secure routes carry no fabricated data', () => {
     const out = html(DeniedTopicsBuilder as ComponentType<object>);
     expect(out).toContain('data-testid="case-runner"');
     expect(out).toContain('Test against Bedrock');
+    // An unsaved draft needs a temporary AWS resource, so the first action asks for approval.
+    expect(out).toContain('needs approval');
+    expect(out).not.toMatch(/Send \d+ cases? to Bedrock/);
     expect(out).not.toContain('data-testid="run-result"');
     expect(out).not.toContain('data-testid="metrics');
     expect(out).not.toContain('Test Against Topics');
@@ -311,6 +314,8 @@ describe('T08 tool panels read real sources and invent nothing', () => {
     expect(full).toContain('data-testid="metrics"');
     expect(full).toContain('ds-1');
     expect(full).toContain('version 3');
+    expect(full).toContain('has not verified those labels');
+    expect(full).toContain('you declared');
     expect(full).toContain('50.0%');
     const undef = html(EvalMetricsView as ComponentType<object>, {
       metrics: { labeled_cases: 2, tp: 0, fp: 0, tn: 1, fn: 1, precision: null, recall: 0, labels }, reason: null,

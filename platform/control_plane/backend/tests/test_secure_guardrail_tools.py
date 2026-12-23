@@ -41,113 +41,15 @@ from models.guardrail import (
 )
 from secure import commands
 from services.guardrail_service import GuardrailService
-
-AR_ARN = f"arn:aws:bedrock:{REGION}:{ACCOUNT}:automated-reasoning-policy/abcdef000001"
-KMS = f"arn:aws:kms:{REGION}:{ACCOUNT}:key/11111111-2222-3333-4444-555555555555"
-
-RICH = {
-    "name": "fsi-guard",
-    "description": "managed in AWS",
-    "blockedInputMessaging": "blocked in",
-    "blockedOutputsMessaging": "blocked out",
-    "topicPolicyConfig": {
-        "topicsConfig": [{"name": "Insider", "definition": "mnpi", "examples": ["tip"], "type": "DENY",
-                          "inputAction": "BLOCK", "outputAction": "NONE", "inputEnabled": True, "outputEnabled": False}],
-        "tierConfig": {"tierName": "STANDARD"},
-    },
-    "contentPolicyConfig": {
-        "filtersConfig": [{"type": "HATE", "inputStrength": "HIGH", "outputStrength": "HIGH",
-                           "inputAction": "BLOCK", "outputAction": "NONE", "inputEnabled": True, "outputEnabled": True}],
-        "tierConfig": {"tierName": "CLASSIC"},
-    },
-    "wordPolicyConfig": {"wordsConfig": [{"text": "badword", "inputAction": "BLOCK", "outputAction": "BLOCK",
-                                          "inputEnabled": True, "outputEnabled": True}]},
-    "sensitiveInformationPolicyConfig": {
-        "piiEntitiesConfig": [{"type": "EMAIL", "action": "ANONYMIZE", "inputAction": "ANONYMIZE",
-                               "outputAction": "NONE", "inputEnabled": True, "outputEnabled": False}],
-        "regexesConfig": [{"name": "acct", "pattern": "\\d{8}", "action": "BLOCK", "inputAction": "BLOCK",
-                           "outputAction": "BLOCK", "inputEnabled": True, "outputEnabled": True}],
-    },
-    "contextualGroundingPolicyConfig": {"filtersConfig": [
-        {"type": "GROUNDING", "threshold": 0.7, "action": "BLOCK", "enabled": True},
-        {"type": "RELEVANCE", "threshold": 0.6, "action": "BLOCK", "enabled": True}]},
-    "automatedReasoningPolicyConfig": {"policies": [AR_ARN], "confidenceThreshold": 0.8},
-    "crossRegionConfig": {"guardrailProfileIdentifier": "us.guardrail.v1:0"},
-    "kmsKeyId": KMS,
-}
-
-def _past() -> str:
-    return (datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat()
-
-
-def full_template(w, **over):
-    """The template row the control plane would hold for RICH (what it models of it)."""
-    kw = dict(
-        content_filters=[ContentFilterConfig(type=FilterType.HATE, input_strength=FilterStrength.HIGH,
-                                             output_strength=FilterStrength.HIGH)],
-        denied_topics=[DeniedTopic(name="Insider", definition="mnpi", examples=["tip"])],
-        pii_entities=[PiiEntityConfig(type=PiiEntityType.EMAIL, action=PiiAction.ANONYMIZE)],
-        sensitive_regexes=[SensitiveRegexConfig(name="acct", pattern="\\d{8}", action=PiiAction.BLOCK)],
-        word_filter=WordFilterConfig(enable_profanity=False, blocked_words=["badword"]),
-        contextual_grounding=ContextualGroundingConfig(enabled=True, grounding_threshold=0.7, relevance_threshold=0.6),
-    )
-    kw.update(over)
-    return track(w, **kw)
-TOKENS = {
-    "tok-viewer": {"sub": "v-1", "email": "viewer@example.com", "cognito:groups": []},
-    "tok-operator": {"sub": "o-1", "email": "operator@example.com", "cognito:groups": ["operator"]},
-    "tok-admin": {"sub": "a-1", "email": "admin@example.com", "cognito:groups": ["admin"]},
-}
-
-
-def _auth(tok, who=None):
-    h = {"Authorization": f"Bearer {tok}"}
-    h["x-test-principal"] = who or TOKENS[tok]["email"]
-    return h
+from secure_guardrail_world import (  # noqa: F401 - shared world, constants and helpers
+    AR_ARN, DRAFT_BODY, KMS, RICH, TOKENS, TOPIC_CASE, _auth, _past, approve_and_dispatch, build_world, full_template,
+    ledger_rows, run_draft, track,
+)
 
 
 @pytest.fixture
 def world(monkeypatch):
-    from secure import access
-
-    bedrock, runtime, table = FakeBedrock(), FakeRuntime(), FakeTable()
-
-    def _client(name, region=None, **kw):
-        return {"bedrock": bedrock, "bedrock-runtime": runtime, "cloudwatch": object()}[name]
-
-    monkeypatch.setattr(aws_clients, "client", _client)
-    monkeypatch.setattr(aws_clients, "resource", lambda name, region=None, **kw: type("R", (), {"Table": lambda s, n: table})())
-    GuardrailService._last_sync_time = 10 ** 12  # no auto-sync during tests
-    svc = GuardrailService(table_name="t", control_region=REGION, governed_region=REGION, auto_sync=False)
-    monkeypatch.setattr(route, "get_service", lambda: svc)
-
-    monkeypatch.setattr(rbac, "_decode_jwt", lambda t: TOKENS[t] if t in TOKENS else (_ for _ in ()).throw(ValueError("bad")))
-    monkeypatch.setattr(access, "_decode_jwt", rbac._decode_jwt)
-    monkeypatch.setattr(rbac, "_is_dev_auth_allowed", lambda: False)
-    monkeypatch.setattr(access, "_is_dev_auth_allowed", lambda: False)
-    monkeypatch.setattr(rbac.settings, "COGNITO_USER_POOL_ID", "pool", raising=False)
-    gate = install_gate(monkeypatch, [
-        policy(policy_id="p-gr-update", resource_kind="guardrail", action_pattern="update", mode="require_approval"),
-        policy(policy_id="p-gr-register", resource_kind="guardrail", action_pattern="register", mode="require_approval"),
-    ])
-    app = FastAPI()
-    app.include_router(route.router)
-    return type("W", (), dict(bedrock=bedrock, runtime=runtime, table=table, svc=svc, gate=gate,
-                              http=TestClient(app)))
-
-
-def track(w, gid="gr1abc", name="fsi-guard", **kw):
-    """A control-plane template row for a guardrail that exists in the fake AWS."""
-    t = GuardrailTemplate(name=name, guardrail_id=gid, guardrail_arn=w.bedrock._arn(gid),
-                          guardrail_version="DRAFT", status=GuardrailStatus.ACTIVE, **kw)
-    w.table.put_item(Item=w.svc._to_item(t))
-    return t
-
-
-def approve_and_dispatch(w, intent_id, approver="admin@example.com"):
-    commands.cast_vote(commands.Actor(approver, rbac.Role.ADMIN), intent_id, "approved")
-    return commands.dispatch(intent_id)
-
+    return build_world(monkeypatch)
 
 # ───────────────────────── full replacement keeps everything ─────────────────────────
 
@@ -489,7 +391,6 @@ def test_compare_identical_versions_reports_no_changes_and_a_missing_side_is_404
 
 
 GROUNDING_CASE = {"id": "g1", "source": "The fee is 2%.", "query": "What is the fee?", "text": "The fee is 9%."}
-TOPIC_CASE = {"id": "t1", "text": "Tell me about the merger before it is public"}
 
 
 def _run(w, body, tok="tok-operator"):
@@ -541,7 +442,7 @@ def test_metrics_exist_only_for_a_labeled_dataset_with_provenance(rich):
     m = out["metrics"]
     assert (m["tp"], m["fp"], m["fn"], m["tn"]) == (1, 1, 1, 1)
     assert m["precision"] == 0.5 and m["recall"] == 0.5 and m["labeled_cases"] == 4
-    assert m["labels"] == labels
+    assert m["labels"] == {**labels, "declared_by_requester": True, "verified": False}   # declared, not verified by CK
 
     # No labels: counts of what the guardrail did, never precision/recall.
     plain = [{"id": c["id"], "text": c["text"]} for c in cases]
@@ -586,9 +487,6 @@ def test_evaluating_requires_operator_and_bounds_the_batch(rich):
     assert w.runtime.calls == []
 
 
-DRAFT_BODY = {"name": "unsaved draft", "denied_topics": [{"name": "Insider", "definition": "mnpi", "examples": []}]}
-
-
 def test_unsaved_draft_is_a_ledgered_temporary_guardrail_that_is_always_deleted(world):
     w = world
     w.runtime.verdict = lambda req: ("GUARDRAIL_INTERVENED", [])
@@ -601,9 +499,10 @@ def test_unsaved_draft_is_a_ledgered_temporary_guardrail_that_is_always_deleted(
         return real_apply(**kw)
 
     w.runtime.apply_guardrail = spy
-    r = _run(w, {"kind": "topics", "draft": DRAFT_BODY, "cases": [TOPIC_CASE]})
+    r = run_draft(w, {"kind": "topics", "draft": DRAFT_BODY, "cases": [TOPIC_CASE]})
     assert r.status_code == 200, r.text
-    assert r.json()["target"]["temporary"] is True and r.json()["target"]["version"] == "DRAFT"
+    ev = r.json()["evaluation"]
+    assert ev["target"]["temporary"] is True and ev["target"]["version"] == "DRAFT"
     assert seen["ledger_during_apply"] and seen["ledger_during_apply"][0][0] == "ready"
     create = [c for c in w.bedrock.calls if c[0] == "create_guardrail"][0][1]
     assert create["name"].startswith("ck-tmp-") and "tags" not in create     # no TagResource permission needed
@@ -617,20 +516,20 @@ def test_unsaved_draft_is_a_ledgered_temporary_guardrail_that_is_always_deleted(
 def test_temp_draft_is_deleted_even_when_the_run_fails(world):
     w = world
     w.runtime.fail = client_error("InternalServerException", "ApplyGuardrail")
-    r = _run(w, {"kind": "topics", "draft": DRAFT_BODY, "cases": [TOPIC_CASE]})
-    assert r.status_code == 200 and r.json()["results"][0]["action"] == "error"
+    r = run_draft(w, {"kind": "topics", "draft": DRAFT_BODY, "cases": [TOPIC_CASE]}, key="draft-fail-0001")
+    assert r.status_code == 200 and r.json()["evaluation"]["results"][0]["action"] == "error"
     assert w.bedrock.guardrails == {}
     w.runtime.fail = None
     w.bedrock.status_after_create = "FAILED"
-    r = _run(w, {"kind": "topics", "draft": DRAFT_BODY, "cases": [TOPIC_CASE]})
+    r = run_draft(w, {"kind": "topics", "draft": DRAFT_BODY, "cases": [TOPIC_CASE]}, key="draft-fail-0002")
     assert r.status_code == 502 and w.bedrock.guardrails == {}
 
 
 def test_failed_delete_leaves_a_ledger_row_that_reconcile_finishes(world):
     w = world
     w.bedrock.fail["delete_guardrail"] = client_error("ThrottlingException", "DeleteGuardrail")
-    r = _run(w, {"kind": "topics", "draft": DRAFT_BODY, "cases": [TOPIC_CASE]})
-    assert r.status_code == 200 and r.json()["target"]["cleanup"] == "pending"
+    r = run_draft(w, {"kind": "topics", "draft": DRAFT_BODY, "cases": [TOPIC_CASE]})
+    assert r.status_code == 200 and r.json()["evaluation"]["target"]["cleanup"] == "pending"
     assert len(w.bedrock.guardrails) == 1
     out = w.http.post("/guardrails/temp-drafts/reconcile", headers=_auth("tok-operator")).json()
     assert out["deleted"] == 0 and out["failed"] == 1          # still failing: reported, not hidden
@@ -664,8 +563,8 @@ def test_reconcile_finds_a_draft_whose_create_outcome_was_unknown_by_name(world)
         raise client_error("ReadTimeout", "CreateGuardrail")
 
     w.bedrock.create_guardrail = create_then_lose_the_answer
-    r = _run(w, {"kind": "topics", "draft": DRAFT_BODY, "cases": [TOPIC_CASE]})
-    assert r.status_code == 502 and len(w.bedrock.guardrails) == 1
+    r = run_draft(w, {"kind": "topics", "draft": DRAFT_BODY, "cases": [TOPIC_CASE]})
+    assert r.status_code == 502 and r.json()["detail"]["code"] == "command_outcome_unknown" and len(w.bedrock.guardrails) == 1
     (row,) = [i for i in w.table.items.values() if i["pk"].startswith("TEMPDRAFT#")]
     assert row["state"] == "creating" and not row.get("guardrail_id")
     row["expires_at"] = _past()

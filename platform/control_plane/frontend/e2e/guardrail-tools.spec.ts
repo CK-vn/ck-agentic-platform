@@ -101,3 +101,38 @@ test('an invalid import cannot be submitted; a valid one is "waiting for approva
   expect(good.applies).toHaveLength(1);
   expect(good.applies[0].headers()['idempotency-key']).toMatch(/^ui-/);
 });
+
+test('an unsaved-draft test asks for approval first, creates nothing, and runs only when resent with the same key', async ({ page }) => {
+  const posts: Request[] = [];
+  let approved = false;
+  await page.route('**/api/v1/**', async (route) => {
+    const req = route.request();
+    const path = new URL(req.url()).pathname;
+    if (path === '/api/v1/users/me') return route.fulfill({ json: { email: 'alice@example.com', role: 'operator', role_level: 1, can_deploy: true } });
+    if (path === '/api/v1/guardrails/tools/evaluate-cases') {
+      posts.push(req);
+      if (!approved) return route.fulfill({ status: 202, json: { approval_request_id: 'cmd-77', status: 'pending', message: 'Waiting for approval. Nothing has been changed in AWS.' } });
+      return route.fulfill({ json: {
+        approval_request_id: 'cmd-77', result: { audit: 'recorded' },
+        evaluation: { kind: 'grounding', target: { temporary: true, version: 'DRAFT', draft_id: 'abc', cleanup: 'done' },
+          results: [{ id: 'c1', action: 'blocked', detail: { grounding: [{ type: 'GROUNDING', score: 0.2, threshold: 0.7, action: 'BLOCKED' }] } }],
+          summary: { blocked: 1, allowed: 0, error: 0, total: 1 }, metrics: null, metrics_reason: 'no_labels', evaluated_at: '2026-12-23T00:00:00Z', note: '' } } });
+    }
+    return route.fulfill({ json: [] });
+  });
+  await page.goto('/secure/guardrails/tools?tool=grounding');
+  await page.getByLabel('Case 1 source').fill('The fee is 2%.');
+  await page.getByLabel('Case 1 question').fill('What is the fee?');
+  await page.getByLabel('Case 1 response').fill('The fee is 9%.');
+  await page.getByRole('button', { name: /Request a test of 1 case/ }).click();
+  await expect(page.getByTestId('draft-test-pending')).toContainText('Nothing has been created in AWS');
+  await expect(page.getByTestId('run-result')).toHaveCount(0);
+
+  approved = true;
+  await page.getByRole('button', { name: /Send the same cases again/ }).click();
+  await expect(page.getByTestId('run-result')).toContainText('Intervened');
+  await expect(page.getByTestId('metrics-withheld')).toContainText('No precision or recall');
+  expect(posts).toHaveLength(2);
+  expect(posts[1].headers()['idempotency-key']).toBe(posts[0].headers()['idempotency-key']);
+  expect(posts[1].postData()).toBe(posts[0].postData());
+});

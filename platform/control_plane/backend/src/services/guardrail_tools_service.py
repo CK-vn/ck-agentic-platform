@@ -336,8 +336,9 @@ class GuardrailToolsService:
 
     @staticmethod
     def score(cases: List[Dict[str, Any]], results: List[Dict[str, Any]], labels: Optional[Dict[str, Any]]):
-        """(metrics | None, reason | None). Positive class = blocked. Ground truth only:
-        every case labeled, labels carry provenance, no case errored."""
+        """(metrics | None, reason | None). Positive class = blocked. Needs a declared
+        labeled dataset: every case labeled, labels carry provenance, no case errored.
+        The provenance is DECLARED by the requester and not verified here."""
         expected = [c.get("expected") for c in cases]
         if not any(expected):
             return None, "no_labels"
@@ -358,7 +359,9 @@ class GuardrailToolsService:
             "labeled_cases": len(cases), "tp": tp, "fp": fp, "tn": tn, "fn": fn,
             "precision": (tp / (tp + fp)) if (tp + fp) else None,
             "recall": (tp / (tp + fn)) if (tp + fn) else None,
-            "labels": labels,
+            # What the REQUESTER declared. This control plane did not check the labels, so
+            # the rates are relative to that declared dataset, not to verified human truth.
+            "labels": {**labels, "declared_by_requester": True, "verified": False},
         }, None
 
     def evaluate(self, *, kind: str, cases: List[Dict[str, Any]], labels: Optional[Dict[str, Any]],
@@ -374,9 +377,16 @@ class GuardrailToolsService:
             try:
                 gid = self._create_temp(ledger, draft)
                 results = [self._apply(gid, "DRAFT", kind, c) for c in cases]
-            finally:
-                if not self._cleanup(ledger, gid):
-                    target["cleanup"] = "pending"
+            except ToolError as e:
+                clean = self._cleanup(ledger, gid)
+                # definitive: nothing is left in AWS (never created, or created and confirmed deleted)
+                e.ctx.update(cleanup="done" if clean else "pending", definitive=bool(clean), draft_id=ledger["draft_id"])
+                raise
+            except BaseException:
+                self._cleanup(ledger, gid)
+                raise
+            if not self._cleanup(ledger, gid):
+                target["cleanup"] = "pending"
         metrics, why = self.score(cases, results, labels)
         summary = {k: sum(1 for r in results if r["action"] == k) for k in ("blocked", "allowed", "error")}
         summary["total"] = len(results)
@@ -430,18 +440,33 @@ class GuardrailToolsService:
             time.sleep(1.0)
 
     def _cleanup(self, ledger: Dict[str, Any], gid: Optional[str]) -> bool:
-        """Delete the temporary guardrail. True when it is gone (or never existed)."""
+        """Delete the temporary guardrail and READ BACK that it is gone.
+
+        True only when GetGuardrail then answers ResourceNotFound (or the create never
+        happened). The ledger moves to `deleting` BEFORE the delete call, so a crash between
+        the call and the bookkeeping leaves a row reconcile resumes. A delete that returns
+        but whose guardrail is still readable is `delete_unconfirmed`, never `deleted`."""
         gid = gid or ledger.get("guardrail_id")
         if not gid:
             return ledger.get("state") == "deleted"  # unknown create outcome stays for reconcile
+        ledger.update(state="deleting")
+        self._ledger_put(ledger)
         try:
-            self.bedrock.delete_guardrail(guardrailIdentifier=gid)
-        except ClientError as e:
-            if _code(e) != "ResourceNotFoundException":
-                ledger.update(state="delete_failed", last_error=reason_code(e))
+            try:
+                self.bedrock.delete_guardrail(guardrailIdentifier=gid)
+            except ClientError as e:
+                if _code(e) != "ResourceNotFoundException":
+                    raise
+            try:
+                self.bedrock.get_guardrail(guardrailIdentifier=gid, guardrailVersion="DRAFT")
+            except ClientError as e:
+                if _code(e) != "ResourceNotFoundException":
+                    raise
+            else:
+                ledger.update(state="delete_unconfirmed", last_error="still_readable_after_delete")
                 self._ledger_put(ledger)
                 return False
-        except BotoCoreError as e:
+        except (ClientError, BotoCoreError) as e:
             ledger.update(state="delete_failed", last_error=reason_code(e))
             self._ledger_put(ledger)
             return False
@@ -474,7 +499,7 @@ class GuardrailToolsService:
             out["examined"] += 1
             expired = _parse(row.get("expires_at")) <= now
             if state in ("ready", "creating") and not expired:
-                continue
+                continue  # a run may still be using it; the TTL decides
             gid = row.get("guardrail_id") or self._find_by_name(row.get("name"))
             if gid is None:
                 row.update(state="absent", note="no guardrail with the reserved name exists")
@@ -518,12 +543,19 @@ class GuardrailToolsService:
 
     # ------------------------------------------------------------------ Automated Reasoning
 
-    def ar_capability(self) -> Dict[str, Any]:
-        """Probe ListAutomatedReasoningPolicies. One read, no write."""
+    #: SDK methods the AR test workflow needs. A pinned boto3 that lacks them is a BLOCKED
+    #: capability, never a simulated job.
+    _AR_TEST_OPS = ("start_automated_reasoning_policy_test_workflow", "list_automated_reasoning_policy_test_results")
+
+    def ar_capability(self, *, require_tests: bool = False) -> Dict[str, Any]:
+        """Probe ListAutomatedReasoningPolicies. One read, no write. With `require_tests`
+        the installed SDK must also carry the test-workflow operations."""
         meta = self._meta()
         probe = getattr(self.bedrock, "list_automated_reasoning_policies", None)
         if probe is None:
             state, reason = contracts.CapabilityState.UNSUPPORTED, "sdk_without_automated_reasoning"
+        elif require_tests and not all(hasattr(self.bedrock, op) for op in self._AR_TEST_OPS):
+            state, reason = contracts.CapabilityState.UNSUPPORTED, "sdk_without_ar_test_workflow"
         else:
             try:
                 probe(maxResults=1)
@@ -541,9 +573,9 @@ class GuardrailToolsService:
         cap = contracts.Capability(name="automated_reasoning", state=state, reason=reason)
         return contracts.live({"capability": cap.model_dump(mode="json"), "region": self.region}, meta).model_dump(mode="json")
 
-    def ar_available(self) -> Optional[str]:
+    def ar_available(self, *, require_tests: bool = False) -> Optional[str]:
         """None when AR can be used here, else the capability state name."""
-        res = self.ar_capability()
+        res = self.ar_capability(require_tests=require_tests)
         if res["state"] != "live":
             return res["source"].get("reason") or "unavailable"
         state = res["data"]["capability"]["state"]
@@ -599,6 +631,80 @@ class GuardrailToolsService:
                 "build_workflow_type": resp.get("buildWorkflowType"), "created_at": _iso(resp.get("createdAt")),
                 "updated_at": _iso(resp.get("updatedAt"))}
         return contracts.live(data, self._meta()).model_dump(mode="json")
+
+
+
+    # ---- AR policy test workflow (adapter). One real AWS operation per method; nothing
+    # here completes, scores or summarizes a job on its own. The job's identity is
+    # (policy ARN, build workflow id): StartAutomatedReasoningPolicyTestWorkflow returns
+    # only the policy ARN, and AWS reports progress per test case through
+    # ListAutomatedReasoningPolicyTestResults.
+
+    def ar_build_raw(self, policy_arn: str, build_id: str) -> Dict[str, Any]:
+        """GetAutomatedReasoningPolicyBuildWorkflow. ToolError(404) when AWS has no such build."""
+        try:
+            return self.bedrock.get_automated_reasoning_policy_build_workflow(policyArn=policy_arn, buildWorkflowId=build_id)
+        except ClientError as e:
+            if _code(e) == "ResourceNotFoundException":
+                raise ToolError(404, "build_not_found", "no such build workflow") from e
+            raise
+
+    def execute_ar_test(self, payload: Dict[str, Any], intent_id: str) -> Dict[str, Any]:
+        kw: Dict[str, Any] = {"policyArn": payload["policy_arn"], "buildWorkflowId": payload["build_workflow_id"],
+                              "clientRequestToken": idempotency_token(intent_id)}
+        if payload.get("test_case_id"):
+            kw["testCaseIds"] = [payload["test_case_id"]]
+        try:
+            self.bedrock.start_automated_reasoning_policy_test_workflow(**kw)
+        except AttributeError:
+            raise DefinitiveFailure("the installed AWS SDK has no Automated Reasoning test workflow", status_code=501)
+        except ParamValidationError as e:
+            raise DefinitiveFailure(f"request rejected before sending: {e}", status_code=400)
+        except ClientError as e:
+            if _code(e) in _DEFINITIVE:
+                raise DefinitiveFailure(f"AWS refused the test run ({_code(e)})", status_code=502)
+            raise
+        # Started, not finished: the status is read from AWS later, never assumed here.
+        return {"policy_arn": payload["policy_arn"], "build_workflow_id": payload["build_workflow_id"],
+                "scope": payload.get("test_case_id") or "all_test_cases", "started": "true"}
+
+    def ar_test_results(self, policy_arn: str, build_id: str) -> Dict[str, Any]:
+        """Per-test-case status exactly as AWS reports it. The guarded text of each test case
+        is not returned: the ids, statuses and findings are what a reader needs."""
+        rows: List[Dict[str, Any]] = []
+        token: Optional[str] = None
+        complete = False
+        try:
+            for _ in range(_VERSION_PAGES):
+                kw: Dict[str, Any] = {"policyArn": policy_arn, "buildWorkflowId": build_id, "maxResults": 1000}
+                if token:
+                    kw["nextToken"] = token
+                resp = self.bedrock.list_automated_reasoning_policy_test_results(**kw)
+                for r in resp.get("testResults", []):
+                    tc = r.get("testCase") or {}
+                    rows.append({
+                        "test_case_id": tc.get("testCaseId"), "expected": tc.get("expectedAggregatedFindingsResult"),
+                        "run_status": r.get("testRunStatus"), "run_result": r.get("testRunResult"),
+                        "aggregated_findings": r.get("aggregatedTestFindingsResult"), "updated_at": _iso(r.get("updatedAt")),
+                    })
+                token = resp.get("nextToken")
+                if not token:
+                    complete = True
+                    break
+        except ClientError as e:
+            if _code(e) == "ResourceNotFoundException":
+                raise ToolError(404, "build_not_found", "no such policy or build workflow") from e
+            return self.unavailable(e)
+        except (BotoCoreError, AttributeError) as e:
+            return self.unavailable(e)
+        counts: Dict[str, int] = {}
+        for r in rows:
+            counts[str(r["run_status"])] = counts.get(str(r["run_status"]), 0) + 1
+        data = {"policy_arn": policy_arn, "build_workflow_id": build_id, "results": rows, "by_status": counts}
+        meta = self._meta()
+        if not complete:
+            return contracts.partial(data, meta, "test_results_truncated").model_dump(mode="json")
+        return (contracts.live(data, meta) if rows else contracts.empty(data, meta)).model_dump(mode="json")
 
 
 def _parse(v: Any) -> datetime:
