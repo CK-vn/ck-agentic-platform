@@ -234,7 +234,8 @@ export default function DeploymentCreate() {
     setSubmitting(true);
     setError(null);
     try {
-      const outcome = await deploymentsApi.submit(resumePayload(resumeInfo, resumeSecrets), resumeInfo.idempotency_key);
+      const outcome = await deploymentsApi.resubmit(resumeInfo.route, resumePayload(resumeInfo, resumeSecrets),
+        resumeInfo.idempotency_key);
       setResumeSecrets({}); // whatever happened, the typed secrets are no longer needed here
       if (outcome.kind === 'pending_approval') {
         setPending(outcome.pending); // not approved yet: still waiting, nothing ran
@@ -285,7 +286,7 @@ export default function DeploymentCreate() {
                   a changed request needs a new approval.
                 </p>
                 <dl className="text-xs grid grid-cols-3 gap-x-3 gap-y-1 bg-slate-50 rounded-lg p-3">
-                  <dt className="text-slate-500">Template</dt><dd className="col-span-2 font-mono">{resumeInfo.request.template_id}</dd>
+                  <dt className="text-slate-500">Template</dt><dd className="col-span-2 font-mono">{resumeInfo.request.template_id ?? (resumeInfo.request as { use_case_name?: string; agent_id?: string }).use_case_name ?? (resumeInfo.request as { agent_id?: string }).agent_id ?? resumeInfo.route}</dd>
                   <dt className="text-slate-500">Name</dt><dd className="col-span-2 font-mono">{resumeInfo.request.deployment_name}</dd>
                   <dt className="text-slate-500">Region</dt><dd className="col-span-2 font-mono">{resumeInfo.request.aws_region}</dd>
                   {params.map(([k, v]) => (

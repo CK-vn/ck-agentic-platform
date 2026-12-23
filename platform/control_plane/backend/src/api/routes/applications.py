@@ -1,9 +1,10 @@
 """FSI Foundry application deployment API routes"""
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Header, HTTPException, Request
 from pydantic import BaseModel, Field, field_validator
 from typing import Optional, Dict, Any, List
 import logging
+import re
 import os
 import io
 import zipfile
@@ -11,7 +12,7 @@ from pathlib import Path
 import boto3
 
 from models.deployment import (
-    DeploymentCreate, DeploymentResponse, DeploymentStatus, normalize_scope_use_case_id,
+    Deployment, DeploymentCreate, DeploymentResponse, DeploymentStatus, normalize_scope_use_case_id,
 )
 from services.deployment_service import DeploymentService
 from services.pipeline_service import PipelineService
@@ -24,6 +25,7 @@ from core import aws_clients
 from core.config import settings
 from fastapi import Depends as RBACDepends
 from core.rbac import Role, require_role
+from secure import deploy_admission
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/applications", tags=["applications"])
@@ -157,8 +159,52 @@ def list_foundry_use_cases(_=RBACDepends(require_role(Role.VIEWER))):
     ]
 
 
+def _check_use_case(req) -> None:
+    """Read-only request validation shared by the gate and the executor."""
+    catalog = get_foundry_catalog()
+    use_case = catalog.get_use_case(req.use_case_name)
+    if not use_case:
+        raise HTTPException(status_code=404, detail=f"Use case not found: {req.use_case_name}")
+    if req.framework not in use_case.supported_frameworks:
+        raise HTTPException(status_code=400, detail=f"Framework '{req.framework}' not supported. Valid: {use_case.supported_frameworks}")
+    if req.deployment_pattern not in use_case.supported_patterns:
+        raise HTTPException(status_code=400, detail=f"Pattern '{req.deployment_pattern}' not supported. Valid: {use_case.supported_patterns}")
+
+
+def _gate_foundry(op: str, req, request: Request, role, idempotency_key: Optional[str]):
+    """F1: Foundry deploys run ONLY as an approved `application:deploy` command. Nothing
+    (Langfuse project, gateway virtual key, bucket, row, archive, pipeline) happens here."""
+    from api.routes import deployments as gate
+
+    _check_use_case(req)
+    server = None
+    if op == "foundry_git":
+        # Pin the approval to the commit the branch points at NOW, never the mutable branch.
+        server = {"codecommit_commit": _resolve_commit(req.codecommit_repo, req.codecommit_branch)}
+    outcome = gate.gated_deploy(
+        request, role, idempotency_key, op=op, target=f"foundry-{req.use_case_name}",
+        request_body=req.model_dump(mode="json"), label=req.deployment_name,
+        justification=f"Deploy Foundry use case '{req.use_case_name}' as '{req.deployment_name}'",
+        scope_use_case_id=req.scope_use_case_id, server_fields=server,
+    )
+    if isinstance(outcome, Deployment):
+        return DeploymentResponse(**outcome.dict())
+    return outcome
+
+
 @router.post("/foundry/deploy", status_code=201, response_model=DeploymentResponse)
-def deploy_foundry_use_case(req: FoundryDeployRequest, _=RBACDepends(require_role(Role.OPERATOR))):
+def deploy_foundry_use_case(
+    req: FoundryDeployRequest,
+    request: Request,
+    role=RBACDepends(require_role(Role.OPERATOR)),
+    idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
+):
+    """Gate, then deploy (202 while approval is pending). See `_deploy_foundry_now`."""
+    return _gate_foundry("foundry", req, request, role, idempotency_key)
+
+
+def _deploy_foundry_now(req: FoundryDeployRequest, created_by: str) -> Deployment:
+    """The deploy itself: only reachable from the admitted `application:deploy` executor."""
     catalog = get_foundry_catalog()
     use_case = catalog.get_use_case(req.use_case_name)
     if not use_case:
@@ -216,6 +262,10 @@ def deploy_foundry_use_case(req: FoundryDeployRequest, _=RBACDepends(require_rol
         merged_params.setdefault("ENABLE_TRACING", "true")
 
     # Provision per-use-case Langfuse project if foundation stack provides it
+    # Every write below (Langfuse project, gateway key, bucket, row, archive, pipeline)
+    # needs the claimed approval lease.
+    deploy_admission.require((deploy_admission.ACTION_DEPLOY,))
+
     langfuse_host = foundation_outputs.get("langfuse_host")
     langfuse_secret_name = foundation_outputs.get("langfuse_secret_name")
     if langfuse_host and langfuse_secret_name:
@@ -282,7 +332,7 @@ def deploy_foundry_use_case(req: FoundryDeployRequest, _=RBACDepends(require_rol
     )
 
     svc = get_deploy_svc()
-    deployment = svc.create_deployment(deploy_req)
+    deployment = svc.create_deployment(deploy_req, created_by=created_by)
 
     # Package the use case IaC + app source to S3
     try:
@@ -384,11 +434,39 @@ def deploy_foundry_use_case(req: FoundryDeployRequest, _=RBACDepends(require_rol
         svc.update_status(deployment.deployment_id, DeploymentStatus.FAILED, error_message=str(e))
         raise HTTPException(status_code=500, detail=f"Pipeline start failed: {e}")
 
-    return DeploymentResponse(**deployment.dict())
+    return deployment
 
 
 @router.post("/foundry/deploy-from-git", status_code=201, response_model=DeploymentResponse)
-def deploy_foundry_from_git(req: FoundryDeployFromGitRequest, _=RBACDepends(require_role(Role.OPERATOR))):
+def deploy_foundry_from_git(
+    req: FoundryDeployFromGitRequest,
+    request: Request,
+    role=RBACDepends(require_role(Role.OPERATOR)),
+    idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
+):
+    """Gate, then deploy from CodeCommit (202 while approval is pending)."""
+    return _gate_foundry("foundry_git", req, request, role, idempotency_key)
+
+
+def _resolve_commit(repo: str, branch: str) -> str:
+    """The commit `branch` points at now (read-only). Raises HTTPException when unreadable."""
+    try:
+        cc = aws_clients.client("codecommit", settings.AWS_REGION)
+        commit = str(cc.get_branch(repositoryName=repo, branchName=branch)["branch"]["commitId"])
+    except Exception as e:  # noqa: BLE001 - an unresolvable branch cannot be pinned: refuse
+        raise HTTPException(status_code=503, detail=f"CodeCommit branch could not be resolved ({type(e).__name__})") from None
+    if not is_full_commit(commit):
+        raise HTTPException(status_code=503, detail="CodeCommit branch has no full commit id")
+    return commit
+
+
+def is_full_commit(value: object) -> bool:
+    """A full lowercase 40-hex SHA-1: the only form an approval may bind and CodeBuild builds."""
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{40}", value) is not None
+
+
+def _deploy_foundry_from_git_now(req: FoundryDeployFromGitRequest, created_by: str,
+                                 approved_commit: Optional[str] = None) -> Deployment:
     """Deploy an FSI Foundry use case from a pre-seeded CodeCommit repository.
 
     Skips S3 packaging entirely. CodeBuild clones from CodeCommit directly.
@@ -412,6 +490,10 @@ def deploy_foundry_from_git(req: FoundryDeployFromGitRequest, _=RBACDepends(requ
         raise HTTPException(status_code=404, detail=f"CodeCommit repo not found: {req.codecommit_repo}")
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"CodeCommit verification failed: {e}")
+    # The branch must still point at the APPROVED commit; otherwise nothing runs (no write
+    # has happened yet, so this is a definitive refusal).
+    if not is_full_commit(approved_commit) or _resolve_commit(req.codecommit_repo, req.codecommit_branch) != approved_commit:
+        raise HTTPException(status_code=409, detail="The branch moved since approval; request a new approval")
 
     git_params = {
         **req.parameters,
@@ -438,6 +520,7 @@ def deploy_foundry_from_git(req: FoundryDeployFromGitRequest, _=RBACDepends(requ
     # Provision a per-deployment LLM Gateway virtual key (Git path mirrors
     # the Quick Deploy path — both route through the gateway when one is
     # deployed in the same account; otherwise no-op).
+    deploy_admission.require((deploy_admission.ACTION_DEPLOY,))  # gateway key onward: claimed lease only
     try:
         gw_provisioner = LLMGatewayProvisioningService(
             region=req.aws_region,
@@ -473,7 +556,7 @@ def deploy_foundry_from_git(req: FoundryDeployFromGitRequest, _=RBACDepends(requ
     )
 
     svc = get_deploy_svc()
-    deployment = svc.create_deployment(deploy_req)
+    deployment = svc.create_deployment(deploy_req, created_by=created_by)
 
     try:
         pipeline_svc = get_pipeline_svc()
@@ -487,6 +570,9 @@ def deploy_foundry_from_git(req: FoundryDeployFromGitRequest, _=RBACDepends(requ
             "aws_region": req.aws_region,
             "codecommit_repo": req.codecommit_repo,
             "codecommit_branch": req.codecommit_branch,
+            # The approved commit. CodeBuild fetches and checks out exactly this SHA and
+            # verifies HEAD before any build step; the branch is informational only.
+            "codecommit_commit": approved_commit,
             "parameters": FoundryPipelineInput.from_dict(deploy_req.parameters).to_sfn_parameters(),
             "target_account_id": None,
             "target_role_arn": None,
@@ -510,4 +596,65 @@ def deploy_foundry_from_git(req: FoundryDeployFromGitRequest, _=RBACDepends(requ
         svc.update_status(deployment.deployment_id, DeploymentStatus.FAILED, error_message=str(e))
         raise HTTPException(status_code=500, detail=f"Pipeline start failed: {e}")
 
-    return DeploymentResponse(**deployment.dict())
+    return deployment
+
+
+def _foundry_executor(model, run):
+    def execute(lease) -> Dict[str, Any]:
+        from api.routes.deployments import _merge_write_only
+
+        req = model(**_merge_write_only(lease.payload["request"], lease.transient))
+        deployment = run(req, lease.requested_by)
+        return {"deployment_id": deployment.deployment_id, "execution_arn": deployment.execution_arn or "",
+                "_deployment": deployment}
+    return execute
+
+
+def _foundry_package_sources(req: Dict[str, Any]) -> list:
+    """Every source directory `_deploy_foundry_now` packages (keep in step with it)."""
+    uc, pattern = req["use_case_name"], req.get("deployment_pattern") or "agentcore"
+    iac = settings.FOUNDRY_IAC_PATH
+    return [os.path.join(iac, pattern), os.path.join(iac, "shared"), settings.FOUNDRY_DOCKER_PATH, settings.FOUNDRY_SRC_PATH,
+            os.path.join(settings.FOUNDRY_USE_CASES_PATH, uc, "src"), str(Path(iac).parent.parent / "data" / "samples"),
+            os.path.join(settings.FOUNDRY_UI_PATH, uc), os.path.join(iac, pattern, "ui")]
+
+
+def _foundation_outputs() -> Dict[str, Any]:
+    from api.routes.deployments import redacted_outputs
+
+    try:
+        return redacted_outputs(get_deploy_svc().resolve_dependencies(["foundation-stack"]))
+    except ValueError:
+        return {}
+
+
+def _foundry_revision(payload: Dict[str, Any]) -> str:
+    """S3 deploy: request + packaged source contents + foundation outputs + server config."""
+    from api.routes.deployments import bound_revision
+
+    return bound_revision(payload, paths=_foundry_package_sources(payload["request"]),
+                          extra={"foundation": _foundation_outputs()})
+
+
+def _foundry_git_revision(payload: Dict[str, Any]) -> str:
+    """Git deploy: request + the branch's CURRENT commit (must equal the approved one) +
+    server config. A moved branch is a different revision: a new approval is required."""
+    from api.routes.deployments import bound_revision
+
+    req = payload["request"]
+    current = _resolve_commit(req["codecommit_repo"], req.get("codecommit_branch") or "main")
+    return bound_revision(payload, extra={"commit": current, "foundation": _foundation_outputs()})
+
+
+def _execute_foundry_git(lease) -> Dict[str, Any]:
+    from api.routes.deployments import _merge_write_only
+
+    req = FoundryDeployFromGitRequest(**_merge_write_only(lease.payload["request"], lease.transient))
+    commit = (lease.payload.get("server") or {}).get("codecommit_commit")
+    deployment = _deploy_foundry_from_git_now(req, lease.requested_by, approved_commit=commit)
+    return {"deployment_id": deployment.deployment_id, "execution_arn": deployment.execution_arn or "",
+            "_deployment": deployment}
+
+
+deploy_admission.register_op("foundry", _foundry_executor(FoundryDeployRequest, _deploy_foundry_now), _foundry_revision)
+deploy_admission.register_op("foundry_git", _execute_foundry_git, _foundry_git_revision)

@@ -1,6 +1,7 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { useParams, useNavigate, Link } from 'react-router-dom';
-import { applicationsApi, codecommitApi, type CodeCommitRepo } from '../api/client';
+import { applicationsApi, codecommitApi, submissionKey, type CodeCommitRepo, type DeployApprovalPending, type DeployOutcome, type SubmissionKey } from '../api/client';
+import ApprovalPendingNotice from './deployments/ApprovalPendingNotice';
 import type { AppUseCase } from '../types';
 import LoadingSpinner from './LoadingSpinner';
 import GuardrailSelector from './guardrails/GuardrailSelector';
@@ -17,6 +18,9 @@ export default function AppDeployCreate() {
   const [deployName, setDeployName] = useState('');
   const [deploying, setDeploying] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // Secure F1: approval-gated deploy. One key per command; a 202 is a wait, not a failure.
+  const [pending, setPending] = useState<DeployApprovalPending | null>(null);
+  const lastSubmission = useRef<SubmissionKey | null>(null);
   const [guardrailId, setGuardrailId] = useState<string | undefined>();
   const [guardrailVersion, setGuardrailVersion] = useState<string | undefined>();
 
@@ -74,14 +78,14 @@ export default function AppDeployCreate() {
     setDeploying(true);
     setError(null);
     try {
-      let result;
+      let outcome: DeployOutcome;
       if (source === 'codecommit') {
         if (!selectedRepo) {
           setError('Please select a CodeCommit repository');
           setDeploying(false);
           return;
         }
-        result = await applicationsApi.deployFoundryFromGit({
+        const body = {
           deployment_name: deployName,
           codecommit_repo: selectedRepo,
           codecommit_branch: branch || 'main',
@@ -95,9 +99,12 @@ export default function AppDeployCreate() {
             enable_xray_transaction_search: enableXraySearch,
             create_fleet_dashboard: createFleetDashboard,
           },
-        });
+        };
+        const sk = submissionKey(lastSubmission.current, { git: true, ...body });
+        lastSubmission.current = sk;
+        outcome = await applicationsApi.deployFoundryFromGit(body, sk.key);
       } else {
-        result = await applicationsApi.deployFoundry({
+        const body = {
           deployment_name: deployName,
           use_case_name: useCase.use_case_name,
           framework,
@@ -109,9 +116,18 @@ export default function AppDeployCreate() {
             enable_xray_transaction_search: enableXraySearch,
             create_fleet_dashboard: createFleetDashboard,
           },
-        });
+        };
+        const sk = submissionKey(lastSubmission.current, { git: false, ...body });
+        lastSubmission.current = sk;
+        outcome = await applicationsApi.deployFoundry(body, sk.key);
       }
-      navigate(`/deployments/${result.deployment_id}`);
+      if (outcome.kind === 'pending_approval') {
+        lastSubmission.current = null;
+        setPending(outcome.pending);
+        setDeploying(false);
+        return;
+      }
+      navigate(`/deployments/${outcome.deployment.deployment_id}`);
     } catch (e: any) {
       setError(e.message || 'Deployment failed');
       setDeploying(false);
@@ -171,6 +187,8 @@ export default function AppDeployCreate() {
           <div className="text-xs text-slate-500">Clone from CodeCommit (customizable)</div>
         </button>
       </div>
+
+      {pending && <div className="mb-6"><ApprovalPendingNotice pending={pending} /></div>}
 
       {error && (
         <div className="card bg-red-50/80 border-red-200/60 mb-6">

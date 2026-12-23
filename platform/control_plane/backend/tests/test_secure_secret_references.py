@@ -16,6 +16,8 @@ import zipfile
 from pathlib import Path
 
 import pytest
+
+from secure_gate_fakes import admit_deploy, end_admission
 from fastapi import HTTPException
 from starlette.requests import Request
 
@@ -561,3 +563,13 @@ def test_store_secret_input_tags_the_canonical_actor(aws):
     assert {"Key": "ck-secure:owner", "Value": "admin@example.com"} in sm.created[0]["Tags"]
     no_email = AuthorizedActor(sub="Sub-1", email=None, role=Role.ADMIN, verified=True)
     assert no_email.principal == "Sub-1"
+
+
+
+@pytest.fixture(autouse=True)
+def _admitted_deploy(monkeypatch):
+    """Secure F1: these exercise the deploy EXECUTION (DeploymentService / gateway key
+    provisioning), which now runs only under a claimed approval lease."""
+    admit_deploy(monkeypatch)
+    yield
+    end_admission()

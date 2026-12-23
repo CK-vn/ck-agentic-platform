@@ -540,14 +540,33 @@ class _FakeTable:
         values = kwargs["ExpressionAttributeValues"]
         return {"Attributes": {k.lstrip(":"): v for k, v in values.items()}}
 
+    def get_item(self, Key, **kwargs):  # noqa: N803
+        # Secure F4: a policy change is applied with a conditional put of the full row.
+        rows = {r["policy_id"]: r for r in self.put_items}
+        rows.update(self.seeded)
+        for item in self.put_items:
+            rows[item["policy_id"]] = item
+        row = rows.get(Key["policy_id"])
+        return {"Item": dict(row)} if row else {}
+
 
 @pytest.fixture
 def table(monkeypatch) -> _FakeTable:
+    from services import approval_policy_engine as engine
+
+    from secure_gate_fakes import policy_gate_env
+
     fake = _FakeTable()
+    fake.seeded = {"probe-policy-id": {"policy_id": "probe-policy-id", "name": "probe", "resource_kind": "mcp",
+                                       "resource_pattern": "*", "action_pattern": "register", "required_role": "ADMIN",
+                                       "quorum": 1, "sla_hours": 24, "status": "active", "updated_at": "t0"}}
     monkeypatch.setattr(policies_route, "_table", lambda: fake)
     monkeypatch.setattr(
         policies_route.settings, "APPROVAL_POLICIES_TABLE_NAME", "fake-approval-policies"
     )
+    # No policy matches approval_policy commands: the engine's fail-closed ADMIN default.
+    monkeypatch.setattr(engine, "_load_active_policies", lambda: ([], True, ""))
+    policy_gate_env(monkeypatch)
     return fake
 
 
@@ -560,9 +579,9 @@ _SEEDED_KINDS = sorted(
 def test_every_seeded_kind_can_be_created_through_the_real_route(kind, table):
     """Through `create_policy` itself, so the allow-list check at the top of it is the
     thing under test rather than a reimplementation of it."""
-    item = policies_route.create_policy(
-        policies_route.PolicyCreate(name=f"vocabulary probe {kind}", resource_kind=kind)
-    )
+    from secure_gate_fakes import gated_create_policy
+
+    item = gated_create_policy(name=f"vocabulary probe {kind}", resource_kind=kind)
     assert item["resource_kind"] == kind
     assert len(table.put_items) == 1
 
@@ -577,11 +596,12 @@ def test_every_seeded_kind_can_be_edited_through_the_real_route(kind, table):
     `400 resource_kind must be one of [...]` -- a validation error on a value the server
     itself wrote.
     """
-    out = policies_route.update_policy(
-        "probe-policy-id", policies_route.PolicyUpdate(resource_kind=kind)
-    )
+    from secure_gate_fakes import gated_update_policy
+
+    out = gated_update_policy("probe-policy-id", resource_kind=kind)
     assert out["resource_kind"] == kind
-    assert len(table.update_calls) == 1
+    # Applied as ONE conditional full-row put by the approved executor (Secure F4).
+    assert len(table.put_items) == 1 and table.update_calls == []
 
 
 def test_an_unlisted_kind_is_still_refused_on_both_paths(table):
@@ -594,12 +614,16 @@ def test_an_unlisted_kind_is_still_refused_on_both_paths(table):
     """
     bogus = "definitely-not-a-resource-kind"
     assert bogus not in policies_route.RESOURCE_KINDS
+    from core.rbac import Role
+    from secure_gate_fakes import POLICY_AUTHOR, fake_request
+
     with pytest.raises(HTTPException) as created:
         policies_route.create_policy(
-            policies_route.PolicyCreate(name="probe", resource_kind=bogus)
+            policies_route.PolicyCreate(name="probe", resource_kind=bogus), fake_request(POLICY_AUTHOR), Role.ADMIN, None
         )
     assert created.value.status_code == 400
     with pytest.raises(HTTPException) as updated:
-        policies_route.update_policy("probe-policy-id", policies_route.PolicyUpdate(resource_kind=bogus))
+        policies_route.update_policy("probe-policy-id", policies_route.PolicyUpdate(resource_kind=bogus),
+                                     fake_request(POLICY_AUTHOR), Role.ADMIN, None)
     assert updated.value.status_code == 400
     assert table.put_items == [] and table.update_calls == []

@@ -38,6 +38,8 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import pytest
 
+from secure_gate_fakes import admit_deploy, end_admission
+
 import boto3
 from fastapi import HTTPException
 
@@ -566,12 +568,27 @@ def deploy_env(monkeypatch, tmp_path):
     return svc, tmp_path
 
 
+def _run_frontier(req):
+    """The deploy body (route handlers only gate since Secure F1), under a claimed lease,
+    with the route's response model applied as the handler does."""
+    from models.deployment import DeploymentResponse
+
+    return DeploymentResponse(**frontier_agents._deploy_frontier_now(req, "operator@example.com").dict())
+
+
+@pytest.fixture(autouse=True)
+def _admitted(monkeypatch):
+    admit_deploy(monkeypatch)
+    yield
+    end_admission()
+
+
 def _deploy():
     req = frontier_agents.FrontierAgentDeployRequest(
         deployment_name="devops-1", agent_id="aws-devops", iac_type="terraform",
         aws_region="us-east-2",
     )
-    return frontier_agents.deploy_frontier_agent(req, None)
+    return _run_frontier(req)
 
 
 def _error_ref(text: str) -> str:
@@ -682,12 +699,11 @@ def test_a_successful_deploy_stores_no_error_message(monkeypatch, deploy_env):
     pipeline = _FakePipelineSvc()
     monkeypatch.setattr(frontier_agents, "_get_pipeline_svc", lambda: pipeline)
 
-    resp = frontier_agents.deploy_frontier_agent(
+    resp = _run_frontier(
         frontier_agents.FrontierAgentDeployRequest(
             deployment_name="devops-1", agent_id="aws-devops", iac_type="terraform",
             aws_region="us-east-2",
         ),
-        None,
     )
 
     assert resp.error_message is None

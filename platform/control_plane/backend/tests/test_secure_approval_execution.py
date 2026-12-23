@@ -724,6 +724,27 @@ def test_resume_get_is_requester_only_read_only_and_secret_free(env, monkeypatch
     _no_side_effects(env)
 
 
+def test_resume_get_names_server_owned_route_for_alternative_ops_only(env, monkeypatch):
+    import json
+
+    monkeypatch.setattr(deployments, "get_catalog", lambda: SimpleNamespace(get_template=lambda _id: _secret_template()))
+    _deploy(key="idem-resume-alt", rpm=10, master_key_secret_arn=SECRET_REF, **SECRETS)
+    rid, row = next(iter(env.gate.table.rows.items()))
+    client = _deploy_client()
+    get = lambda: client.get(f"/deployments/intents/{rid}", headers={"x-test-principal": REQUESTER})
+    assert get().json()["route"] == "create"
+    payload = json.loads(row["command_payload"])
+    for op in ("llm_gateway", "foundry", "foundry_git", "frontier"):
+        row["command_payload"] = json.dumps({**payload, "op": op})
+        r = get()
+        assert r.status_code == 200 and r.json()["route"] == op
+        assert all(v not in r.text for v in SECRETS.values())
+    # App Factory has no write-only inputs; redeploy/destroy run on approval: not resumable.
+    for op in ("app_factory", "redeploy", "destroy"):
+        row["command_payload"] = json.dumps({**payload, "op": op})
+        assert get().status_code == 404
+
+
 def test_resume_get_refuses_non_create_intents(env):
     d = _existing(env)
     _call(deployments.destroy_deployment, d.deployment_id, request=fake_request(REQUESTER),

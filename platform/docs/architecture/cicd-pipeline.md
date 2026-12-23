@@ -102,13 +102,16 @@ Installs tools required for deployment:
 Runs before the main build. Detects which source type the Step Functions input supplied and populates `/tmp/workspace` accordingly:
 
 ```bash
-if [ -n "$CODECOMMIT_REPO" ] && [ -n "$CODECOMMIT_BRANCH" ]; then
-  # Git path — clone from CodeCommit
-  git config --global credential.helper '!aws codecommit credential-helper $@'
-  git config --global credential.UseHttpPath true
-  REPO_URL=$(aws codecommit get-repository --repository-name "$CODECOMMIT_REPO" \
-    --query 'repositoryMetadata.cloneUrlHttp' --output text)
-  git clone --depth 1 --branch "$CODECOMMIT_BRANCH" "$REPO_URL" /tmp/workspace
+if [ -n "$CODECOMMIT_REPO" ]; then
+  # Git path - build EXACTLY the approved commit (full 40-hex SHA), never the branch tip
+  case "$CODECOMMIT_COMMIT" in *[!0-9a-f]*|"") exit 1 ;; esac   # plus: length must be 40
+  REPO_URL=$(aws codecommit get-repository ...) || exit 1
+  git -c core.hooksPath=/dev/null init -q --template= /tmp/workspace
+  g remote add origin "$REPO_URL"                       # g = git -C /tmp/workspace -c core.hooksPath=/dev/null
+  g fetch --no-tags --depth 1 origin "$CODECOMMIT_COMMIT" || exit 1   # no fallback to the branch
+  g checkout --detach "$CODECOMMIT_COMMIT" || exit 1
+  [ "$(g rev-parse --verify HEAD^{commit})" = "$CODECOMMIT_COMMIT" ] || exit 1
+  : > /tmp/source_verified                             # the build phase refuses to run without it
 elif [ -n "$ARCHIVE_BUCKET" ] && [ -n "$ARCHIVE_KEY" ]; then
   # S3 path — download + unzip archive
   aws s3 cp "s3://$ARCHIVE_BUCKET/$ARCHIVE_KEY" /tmp/template.zip
@@ -119,7 +122,7 @@ else
 fi
 ```
 
-CodeCommit takes precedence when both sets of variables are present. The Step Functions `NormalizeBuildInput` state guarantees all four variables are always defined — empty strings when not in use — so the `-n` checks work reliably.
+CodeCommit takes precedence when both sets of variables are present. The Step Functions `NormalizeBuildInput` state guarantees all five variables are always defined — empty strings when not in use — so the `-n` checks work reliably.
 
 ### Pre-Build Phase
 
@@ -215,13 +218,14 @@ sequenceDiagram
 | `ARCHIVE_BUCKET` | Backend API (Quick Deploy) | S3 bucket containing deployment zip; empty string for Git path |
 | `ARCHIVE_KEY` | Backend API (Quick Deploy) | S3 key for deployment zip; empty string for Git path |
 | `CODECOMMIT_REPO` | Backend API (Deploy from Git) | CodeCommit repository name (e.g. `fsi-foundry-fraud_detection`); empty string for S3 path |
-| `CODECOMMIT_BRANCH` | Backend API (Deploy from Git) | Branch to clone (defaults to `main`); empty string for S3 path |
+| `CODECOMMIT_BRANCH` | Backend API (Deploy from Git) | Branch the request named (informational only; never cloned); empty string for S3 path |
+| `CODECOMMIT_COMMIT` | Backend API (Deploy from Git) | The approved commit (full SHA) the build fetches, checks out detached and verifies; the build fails closed when it is empty, malformed or unfetchable |
 | `ACTION` | Backend API | `deploy` or `destroy` |
 | `STATE_BUCKET` | Infrastructure | Terraform remote state bucket |
 | `LOCK_TABLE` | Infrastructure | DynamoDB lock table for Terraform |
 | `DEPLOYMENTS_TABLE` | Infrastructure | DynamoDB table for deployment metadata |
 
-All four source fields (`ARCHIVE_*` + `CODECOMMIT_*`) are always passed to CodeBuild. Step Functions' `NormalizeBuildInput` fills in empty strings for whichever pair the caller didn't set, so the source-acquisition script can reliably use `-n` checks to decide which path to take.
+All five source fields (`ARCHIVE_*` + `CODECOMMIT_*`) are always passed to CodeBuild. Step Functions' `NormalizeBuildInput` fills in empty strings for whichever pair the caller didn't set, so the source-acquisition script can reliably use `-n` checks to decide which path to take.
 
 ## Infrastructure
 

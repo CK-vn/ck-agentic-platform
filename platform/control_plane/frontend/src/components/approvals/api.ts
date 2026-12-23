@@ -22,9 +22,10 @@ httpClient.interceptors.request.use((c) => {
   return c;
 });
 
-async function req<T>(method: 'get' | 'post' | 'patch' | 'delete', path: string, body?: unknown): Promise<T> {
+async function req<T>(method: 'get' | 'post' | 'patch' | 'delete', path: string, body?: unknown,
+  headers?: Record<string, string>): Promise<T> {
   try {
-    const r = await httpClient.request<T>({ url: path, method, data: body });
+    const r = await httpClient.request<T>({ url: path, method, data: body, headers });
     return r.data;
   } catch (e) {
     const err = e as { response?: { status?: number; data?: unknown }; message?: string };
@@ -53,6 +54,22 @@ export interface ApprovalPolicy {
   status: string;
   created_at: string;
   updated_at: string;
+}
+
+/** The 202 body of a policy change: requested, not applied. */
+export interface PolicyChangePending {
+  status: 'pending_approval' | 'executed';
+  approval_request_id: string;
+  policy_id: string;
+  op?: 'create' | 'update' | 'delete';
+  required_role?: string;
+  quorum?: number;
+  expires_at?: string;
+  message?: string;
+}
+
+export function policyChangeKey(): string {
+  return `policy-ui-${crypto.randomUUID()}`;
 }
 
 export interface ApprovalPolicyReference {
@@ -144,9 +161,17 @@ export const approvalPoliciesApi = {
   reference: () => req<ApprovalPolicyReference>('get', `${P}/reference`),
   list: () => req<{ policies: ApprovalPolicy[]; warning?: string }>('get', `${P}/list`),
   get: (id: string) => req<ApprovalPolicy>('get', `${P}/${id}`),
-  create: (r: ApprovalPolicyCreate) => req<ApprovalPolicy>('post', P, r),
-  update: (id: string, r: ApprovalPolicyUpdate) => req<ApprovalPolicy>('patch', `${P}/${id}`, r),
-  remove: (id: string) => req<void>('delete', `${P}/${id}`),
+  /**
+   * Policy changes are approval-gated (Secure F4): each answers 202 with the approval
+   * request, and NOTHING changes until another ADMIN approves it in the Approval Queue.
+   * One Idempotency-Key per user action, so a retried click replays the same request.
+   */
+  create: (r: ApprovalPolicyCreate, idempotencyKey: string) =>
+    req<PolicyChangePending>('post', P, r, { 'Idempotency-Key': idempotencyKey }),
+  update: (id: string, r: ApprovalPolicyUpdate, idempotencyKey: string) =>
+    req<PolicyChangePending>('patch', `${P}/${id}`, r, { 'Idempotency-Key': idempotencyKey }),
+  remove: (id: string, idempotencyKey: string) =>
+    req<PolicyChangePending>('delete', `${P}/${id}`, undefined, { 'Idempotency-Key': idempotencyKey }),
   match: (resource_kind: string, resource_id: string, action: string) =>
     req<{ matches: ApprovalPolicy[] }>('post', `${P}/match`, { resource_kind, resource_id, action }),
   /** No-write verdict from the same evaluator the protected routes use (Secure T04). */

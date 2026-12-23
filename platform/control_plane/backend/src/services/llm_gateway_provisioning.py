@@ -118,7 +118,15 @@ class LLMGatewayProvisioningService:
             dict with gateway_endpoint + virtual_key_secret_arn, or None
             if no gateway is deployed / minting failed. Callers should
             treat None as "skip gateway routing for this deployment".
+
+        Raises secure.deploy_admission.NotAdmitted unless called under a claimed
+        `application:deploy` approval lease (F1): minting a key and storing it in Secrets
+        Manager are protected effects. Callers that catch broad exceptions must not
+        catch this one into a "skip" — `applications.py` calls `require()` first.
         """
+        from secure import deploy_admission
+
+        deploy_admission.require((deploy_admission.ACTION_DEPLOY,))
         gateway = self.find_active_gateway()
         if not gateway:
             return None

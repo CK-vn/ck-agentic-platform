@@ -9,6 +9,7 @@ import type { InternalAxiosRequestConfig } from 'axios';
 
 import client, {
   deploymentsApi,
+  RESUBMIT_PATHS,
   deployErrorMessage,
   newIdempotencyKey,
   submissionKey,
@@ -204,5 +205,25 @@ describe('an Idempotency-Key per command, not per page', () => {
       expect(src, f).toContain('lastSubmission.current = null;'); // dropped on 202
       expect(src, f).not.toContain('newIdempotencyKey()');
     }
+  });
+});
+
+describe('resume resubmits only to a fixed route table', () => {
+  it('known routes post to their fixed URL with the server key', async () => {
+    for (const [route, url] of Object.entries(RESUBMIT_PATHS)) {
+      respond(201, { deployment_id: 'd-1' });
+      await deploymentsApi.resubmit(route, { x: 1 }, 'srv-key');
+      expect(seen.at(-1)?.url).toBe(url);
+      expect(seen.at(-1)?.headers['Idempotency-Key']).toBe('srv-key');
+    }
+    expect(Object.isFrozen(RESUBMIT_PATHS)).toBe(true);
+  });
+
+  it('an unknown or URL-shaped route is refused before any request', async () => {
+    respond(201, {});
+    for (const route of ['app_factory', 'evil', '/api/v1/anything', 'constructor', '__proto__']) {
+      await expect(deploymentsApi.resubmit(route, {}, 'k')).rejects.toThrow();
+    }
+    expect(seen).toHaveLength(0);
   });
 });

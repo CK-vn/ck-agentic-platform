@@ -191,3 +191,108 @@ def route_gate(monkeypatch, table, principal: str = "approver@example.com",
     wrapped = _LegacyCas(table)
     monkeypatch.setattr(commands, "_table", lambda: wrapped)
     return gate
+
+
+def admit_deploy(monkeypatch, action: str = "application:deploy", requested_by: str = "operator@example.com"):
+    """Run the rest of a test under a REAL claimed approval lease (secure.deploy_admission).
+
+    For tests of what a deploy executor DOES (anchors, error masking, secret references),
+    not of the admission itself (tests/test_secure_deploy_admission.py). The lease row is
+    a genuine claimed approval in an in-memory approval table, so `deploy_admission.require`
+    runs its real durable check against it; nothing about admission is stubbed."""
+    from core.config import settings
+    from secure import commands, deploy_admission
+
+    table = CasTable([{
+        "request_id": "cmd-test-admitted", "status": "approved", "execution_state": "claimed",
+        "lease_id": "lease-test-admitted", "command_action": action, "requested_by": requested_by,
+        "identity_semantics_version": 2, "version": 1,
+    }])
+    monkeypatch.setattr(commands, "_table", lambda: table)
+    monkeypatch.setattr(settings, "APPROVAL_REQUESTS_TABLE_NAME", "test-approval-requests", raising=False)
+    deploy_admission._current.set(
+        deploy_admission._Admission("cmd-test-admitted", "lease-test-admitted", action))
+    return table
+
+
+def end_admission() -> None:
+    """Teardown for `admit_deploy` (the admission context is a ContextVar, not a patch)."""
+    from secure import deploy_admission
+
+    deploy_admission._current.set(None)
+
+
+# ─── approval-policy changes are gated commands (F4) ───────────────────────────────────
+
+POLICY_AUTHOR = "policy-author@example.com"
+POLICY_APPROVER = "policy-approver@example.com"
+
+
+class _DurableAudit:
+    def __init__(self):
+        self.events = []
+
+    def append(self, req, created_by=None, **kw):
+        from models.govern_audit import AuditEvent
+
+        event = AuditEvent(**req.model_dump(), created_by=created_by)
+        self.events.append(event)
+        return event
+
+    def was_buffered(self, event_id):
+        return False
+
+
+def policy_gate_env(monkeypatch):
+    """Approval table + verified author + durable audit for tests that author policies.
+
+    Does NOT touch the policy engine's store or the policy table: each test keeps its own."""
+    from core import rbac
+    from core.config import settings
+    from secure import audit, commands
+
+    table = CasTable()
+    monkeypatch.setattr(commands, "_table", lambda: table)
+    monkeypatch.setattr(settings, "APPROVAL_REQUESTS_TABLE_NAME", "test-approval-requests", raising=False)
+    monkeypatch.setattr(rbac, "authenticated_principal", lambda request: POLICY_AUTHOR)
+    monkeypatch.setattr(audit, "service_provider", lambda: _DurableAudit())
+    return table
+
+
+def _approve_and_apply(resp):
+    import json
+
+    from core.rbac import Role
+    from secure import commands
+
+    assert getattr(resp, "status_code", None) == 202, resp
+    body = json.loads(resp.body)
+    commands.cast_vote(commands.Actor(POLICY_APPROVER, Role.ADMIN), body["approval_request_id"], "approve")
+    commands.dispatch(body["approval_request_id"])
+    return body["policy_id"]
+
+
+def gated_create_policy(**fields):
+    """POST /approval-policies through the real gate, approved by a second ADMIN. Returns the row."""
+    import uuid
+
+    from api.routes import approval_policies as route
+    from core.rbac import Role
+
+    resp = route.create_policy(route.PolicyCreate(**fields), fake_request(POLICY_AUTHOR), Role.ADMIN,
+                               f"idem-policy-{uuid.uuid4().hex}")
+    pid = _approve_and_apply(resp)
+    return route._table().get_item(Key={"policy_id": pid}).get("Item")
+
+
+def gated_update_policy(policy_id, **fields):
+    """PATCH /approval-policies/{id} through the real gate, approved by a second ADMIN."""
+    import uuid
+
+    from api.routes import approval_policies as route
+    from core.rbac import Role
+
+    resp = route.update_policy(policy_id, route.PolicyUpdate(**fields), fake_request(POLICY_AUTHOR), Role.ADMIN,
+                               f"idem-policy-{uuid.uuid4().hex}")
+    _approve_and_apply(resp)
+    return route._table().get_item(Key={"policy_id": policy_id}).get("Item")
