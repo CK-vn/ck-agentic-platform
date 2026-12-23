@@ -47,6 +47,8 @@ class FakeLiteLLM:
         self.deleted: Dict[str, Dict[str, Any]] = {}
         self.calls: List[Dict[str, Any]] = []
         self.counter = 100
+        self.ghost_delete = set()  # key ids whose delete "succeeds" but read-back still shows active
+        self.spend_rows: List[Dict[str, Any]] = []
 
     def add(self, n: int, **row) -> str:
         h = _hash(n)
@@ -90,7 +92,12 @@ class FakeLiteLLM:
                    "expires": (NOW + timedelta(days=7)).isoformat(), **payload}
             self.keys[h] = row
             return _json({**row, "key": PLAIN, "token_id": h})
+        if u.path == "/spend/logs/v2":
+            return _json({"data": self.spend_rows, "total": len(self.spend_rows), "page": 1, "page_size": 100, "total_pages": 1})
         if u.path == "/key/delete":
+            ghosts = [k for k in payload["keys"] if k in self.ghost_delete]
+            if ghosts:
+                return _json({"deleted_keys": ghosts})
             done = [k for k in payload["keys"] if k in self.keys]
             for k in done:
                 self.deleted[k] = self.keys.pop(k)
@@ -407,11 +414,177 @@ def test_rotate_refuses_an_exhausted_budget(env):
     assert e.value.status_code == 409 and "/key/generate" not in env.lite.paths()
 
 
-def test_rotate_reports_an_old_key_that_could_not_be_revoked(env):
+def _rotation_withheld(env, h, exc):
+    assert exc.value.status_code == 502 and exc.value.detail["code"] == "rotation_incomplete"
+    assert PLAIN not in json.dumps(exc.value.detail)
+    ledger = exc.value.detail["ledger"]
+    assert ledger["old_key_id"] == h and ledger["old_key_revoked"] is False
+    return ledger
+
+
+def test_rotate_withholds_the_replacement_when_the_old_key_cannot_be_revoked(env):
     h = env.lite.add(1)
     env.lite.fail["/key/delete"] = 500
-    out = _rotate(env, h)
-    assert out["status"] == "replacement_issued_old_key_still_active" and out["old_key_revoked"] is False
+    with pytest.raises(HTTPException) as e:
+        _rotate(env, h)
+    ledger = _rotation_withheld(env, h, e)
+    assert ledger["replacement_revoked"] is False  # the cleanup delete failed too: reconcile
+    assert env.audit.kinds()[-1] == "unknown"
+    with pytest.raises(HTTPException) as again:  # never blindly retried
+        _rotate(env, h)
+    assert again.value.status_code == 409
+    assert env.lite.paths().count("/key/generate") == 1
+
+
+def test_rotate_believes_the_read_back_not_the_delete_response(env):
+    h = env.lite.add(1)
+    env.lite.ghost_delete.add(h)  # delete says deleted, the key is still active
+    with pytest.raises(HTTPException) as e:
+        _rotate(env, h)
+    ledger = _rotation_withheld(env, h, e)
+    assert ledger["replacement_revoked"] is True and ledger["replacement_key_id"] in env.lite.deleted
+    assert h in env.lite.keys  # old key untouched; only the withheld replacement was removed
+
+
+def test_rotation_never_exceeds_the_remaining_budget(env):
+    h = env.lite.add(1, max_budget=5.0, spend=4.5)
+    _rotate(env, h)
+    (gen,) = [c["body"] for c in env.lite.calls if c["path"] == "/key/generate"]
+    assert gen["max_budget"] == 0.5 and h in env.lite.deleted
+
+
+def test_revoke_with_an_unconfirmed_read_back_is_unknown_and_not_retried(env):
+    h = env.lite.add(1)
+    env.lite.ghost_delete.add(h)
+    with pytest.raises(HTTPException) as e:
+        _revoke(env, h)
+    assert e.value.status_code == 502 and e.value.detail["code"] == "outcome_unknown"
+    with pytest.raises(HTTPException) as again:
+        _revoke(env, h)
+    assert again.value.status_code == 409 and env.lite.paths().count("/key/delete") == 1
+
+
+def test_a_gateway_outage_during_revoke_is_unknown_and_not_retried(env):
+    h = env.lite.add(1)
+    env.lite.fail["/key/delete"] = TransportError("timeout")
+    with pytest.raises(HTTPException) as e:
+        _revoke(env, h)
+    assert e.value.status_code == 502
+    with pytest.raises(HTTPException) as again:
+        _revoke(env, h)
+    assert again.value.status_code == 409
+
+
+def test_a_key_revoked_while_its_approval_waited_is_not_touched(env):
+    from secure import commands
+
+    env.gate.policies.policies = [policy(policy_id="p-keys", resource_kind="llm_gateway_key", action_pattern="*")]
+    h = env.lite.add(1)
+    pending = _revoke(env, h)
+    intent_id = json.loads(pending.body)["approval_request_id"]
+    env.lite.deleted[h] = env.lite.keys.pop(h)  # someone else revoked it meanwhile
+    commands.cast_vote(SimpleNamespace(principal=ADMIN, role=Role.ADMIN), intent_id, "approve")
+    with pytest.raises(commands.RevisionMismatch):
+        commands.dispatch(intent_id)
+    assert "/key/delete" not in env.lite.paths()
+
+
+def test_the_model_allowlist_is_revalidated_at_execution(env):
+    from secure import commands
+
+    env.gate.policies.policies = [policy(policy_id="p-keys", resource_kind="llm_gateway_key", action_pattern="*")]
+    intent_id = json.loads(_create(env).body)["approval_request_id"]
+    commands.cast_vote(SimpleNamespace(principal=ADMIN, role=Role.ADMIN), intent_id, "approve")
+    env.lite.served = ["nova-lite"]  # nova-micro withdrawn while the request waited
+    # Execute the approved intent directly (the route would also refuse before dispatch).
+    with pytest.raises(commands.DefinitiveFailure) as e:
+        commands.dispatch(intent_id, transient={routes.KEY_RECIPIENT: True})
+    assert e.value.status_code == 409 and e.value.result["code"] == "model_not_served"
+    assert "/key/generate" not in env.lite.paths()
+
+
+def test_keys_are_actor_scoped_and_never_claim_a_team(env):
+    out = _create(env)
+    assert out["scope"] == "actor"
+    (gen,) = [c["body"] for c in env.lite.calls if c["path"] == "/key/generate"]
+    assert "team_id" not in gen and "user_id" not in gen
+
+
+# --------------------------------------------------------------------------- legacy write paths
+
+
+def test_the_legacy_config_write_is_closed_before_any_aws_call(env, monkeypatch):
+    called = []
+    monkeypatch.setattr(routes.aws_clients, "client", lambda *a, **k: called.append(a))
+    monkeypatch.setattr(routes, "_get_instance_by_id", lambda gid: called.append(gid))
+    with pytest.raises(HTTPException) as e:
+        routes.update_config("g", routes.ConfigUpdate(config_yaml="model_list: []\n"))
+    assert e.value.status_code == 503 and e.value.detail["code"] == "approval_gate_not_configured" and called == []
+
+
+def test_a_securestring_config_is_unsupported_not_parsed(env, monkeypatch):
+    monkeypatch.setattr(env.ssm, "get_parameter", lambda Name: {"Parameter": {"Type": "SecureString", "Value": "AQICAH...", "Version": 2}})
+    res = routes.get_binding_telemetry(env.a.id)
+    assert res.state.value == "unavailable" and res.source.reason == "config_securestring_unsupported"
+
+
+# --------------------------------------------------------------------------- telemetry contracts (offline)
+
+
+def _playground(env, monkeypatch, headers=None, **body):
+    sent = {}
+
+    def fake_fetch(url, *, method, body, headers, timeout, require_ok):
+        sent.update(url=url, body=json.loads(body), headers=headers)
+        return SimpleNamespace(status=200, json=lambda: {"choices": [{"message": {"content": "ok"}}]})
+
+    monkeypatch.setattr(routes, "_gateway_fetch", fake_fetch)
+    monkeypatch.setattr(routes, "authenticated_principal", lambda r: r.headers.get("x-test-principal"))
+    req = routes.BindingPlaygroundRequest(model="nova-micro", messages=[{"role": "user", "content": "PII-MARKER-4242"}],
+                                          virtual_key="sk-scoped", **body)
+    request = SimpleNamespace(headers={"x-test-principal": OWNER, **(headers or {})})
+    return routes.binding_playground(env.a.id, req, request), sent
+
+
+def test_playground_stamps_server_side_request_id_and_test_provenance(env, monkeypatch):
+    out, sent = _playground(env, monkeypatch)
+    stamp = sent["body"]["metadata"]["spend_logs_metadata"]
+    assert stamp["ck_is_test"] is True and stamp["ck_integration_id"] == env.a.id
+    assert stamp["ck_request_id"].startswith("ck-") and out["ck_request_id"] == stamp["ck_request_id"]
+    assert sent["headers"]["Authorization"] == "Bearer sk-scoped" and MASTER not in json.dumps(sent)
+
+
+@pytest.mark.parametrize("extra", [{"metadata": {"ck_is_test": False}}, {"litellm_disabled_callbacks": ["langfuse_otel"]},
+                                   {"user": "someone-else"}, {"guardrails": []}, {"turn_off_message_logging": False}])
+def test_playground_refuses_client_telemetry_or_attribution_overrides(extra):
+    with pytest.raises(ValidationError):
+        routes.BindingPlaygroundRequest(model="m", messages=[{"role": "user", "content": "x"}], virtual_key="k", **extra)
+
+
+def test_playground_never_forwards_a_client_callback_disable_header(env, monkeypatch):
+    _, sent = _playground(env, monkeypatch, headers={"x-litellm-disable-callbacks": "langfuse_otel",
+                                                     "litellm-disable-message-redaction": "true"})
+    assert set(sent["headers"]) == {"Content-Type", "Authorization"}
+
+
+def test_prompt_content_reaches_no_log_or_audit(env, monkeypatch, caplog):
+    import logging
+
+    with caplog.at_level(logging.DEBUG):
+        _playground(env, monkeypatch)
+        _create(env)
+    assert "PII-MARKER-4242" not in caplog.text
+    assert "PII-MARKER-4242" not in json.dumps([e.model_dump() for e in env.audit.events], default=str)
+
+
+def test_a_langfuse_outage_keeps_usage_from_litellm_and_says_traces_are_unavailable(env):
+    env.lite.spend_rows = [{"request_id": "att-1", "model": "nova-micro", "prompt_tokens": 3, "completion_tokens": 2,
+                            "total_tokens": 5, "spend": 0.001, "startTime": NOW.isoformat(), "endTime": NOW.isoformat(),
+                            "metadata": {}}]
+    res = routes.get_binding_usage(env.a.id, 7)  # Langfuse answers 503 in this fixture
+    assert res.state.value == "live" and res.data.production.total_tokens == 5
+    assert res.data.trace_coverage.state.value == "unavailable" and res.data.trace_coverage.attempts_traced is None
+
 
 
 # --------------------------------------------------------------------------- readback

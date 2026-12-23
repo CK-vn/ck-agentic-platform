@@ -621,103 +621,16 @@ def _read_config(gateway_id: str) -> Dict[str, Any]:
 def update_config(gateway_id: str, req: ConfigUpdate, _=Depends(require_role(Role.OPERATOR))) -> Dict[str, Any]:
     """Write a new config.yaml to SSM and trigger an ECS service redeploy
     so the proxy picks it up. This keeps the container image immutable and
-    every edit lands in CloudTrail."""
-    if REDACTED in req.config_yaml:
-        # GET returns redacted values; writing that text back would replace a real secret
-        # with the marker. Reference secrets as os.environ/NAME instead.
-        raise HTTPException(status_code=400, detail="Config contains redacted secret values; use os.environ/ references")
-    inst = _get_instance_by_id(gateway_id)
+    every edit lands in CloudTrail.
 
-    # Primary path: write to SSM + redeploy ECS (production / Terraform-deployed)
-    if inst.config_parameter_name:
-        try:
-            ssm = aws_clients.client("ssm", _aws_region())
-            ssm.put_parameter(
-                Name=inst.config_parameter_name,
-                Value=req.config_yaml,
-                Overwrite=True,
-                Type="String",
-                Tier="Advanced",
-            )
-
-            ecs = aws_clients.client("ecs", _aws_region())
-            if inst.cluster_name and inst.service_name:
-                ecs.update_service(
-                    cluster=inst.cluster_name,
-                    service=inst.service_name,
-                    forceNewDeployment=True,
-                )
-
-            return {"status": "ok", "rollout": "ECS forceNewDeployment triggered"}
-        except Exception:
-            # As in get_config: the boto3 text names the parameter, the cluster and
-            # the account. The traceback is in the log, not in the response.
-            logger.exception("Failed to update LLM Gateway config")
-            raise HTTPException(status_code=500, detail="Config update failed")
-
-    # Fallback: push config via the gateway admin API (local dev / docker-compose)
-    endpoint = inst.endpoint or os.getenv("LITELLM_GATEWAY_URL", "")
-    master_key = os.getenv("LITELLM_MASTER_KEY", "")
-    s3_bucket = os.getenv("LITELLM_CONFIG_S3_BUCKET", "")
-    s3_prefix = os.getenv("LITELLM_CONFIG_S3_PREFIX", "litellm")
-
-    # Write to S3 + trigger ECS redeploy (AWS deployment without SSM)
-    if s3_bucket:
-        try:
-            s3 = aws_clients.client("s3", _aws_region())
-            s3_key = f"{s3_prefix}/config-latest.yaml"
-            version = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-            versioned_key = f"{s3_prefix}/config-{version}.yaml"
-
-            # Write both latest and versioned copy
-            s3.put_object(Bucket=s3_bucket, Key=s3_key, Body=req.config_yaml.encode())
-            s3.put_object(Bucket=s3_bucket, Key=versioned_key, Body=req.config_yaml.encode())
-            logger.info("Config written to s3://%s/%s", s3_bucket, s3_key)
-
-            # Trigger ECS rolling update so the gateway picks up the new config
-            ecs_cluster = inst.cluster_name or os.getenv("LITELLM_ECS_CLUSTER", "")
-            ecs_service = inst.service_name or os.getenv("LITELLM_ECS_SERVICE", "")
-            if ecs_cluster and ecs_service:
-                ecs = aws_clients.client("ecs", _aws_region())
-                ecs.update_service(
-                    cluster=ecs_cluster,
-                    service=ecs_service,
-                    forceNewDeployment=True,
-                )
-                return {"status": "ok", "rollout": "Config saved to S3 + ECS forceNewDeployment triggered"}
-            return {"status": "ok", "rollout": "Config saved to S3 (no ECS service to redeploy)"}
-        except Exception:
-            # The bucket name and the account id live in the boto3 message; keep both
-            # out of the response body.
-            logger.exception("S3 config update failed")
-            raise HTTPException(status_code=500, detail="Config update to S3 failed")
-
-    # Local dev fallback: push via gateway admin API
-    if endpoint:
-        try:
-            import json
-
-            # The response body is deliberately unread: this path only cares that the
-            # gateway accepted the push, which _gateway_fetch's status check asserts.
-            _gateway_fetch(
-                f"{endpoint}/config/update",
-                method="POST",
-                body=json.dumps({"config_yaml": req.config_yaml}),
-                headers={
-                    "Content-Type": "application/json",
-                    **({"Authorization": f"Bearer {master_key}"} if master_key else {}),
-                },
-                timeout=10,
-            )
-            return {"status": "ok", "rollout": "Config pushed to gateway (local dev)"}
-        except Exception as exc:
-            logger.warning("Fallback config update via gateway failed: %s", _fetch_log_detail(exc))
-            raise HTTPException(
-                status_code=500,
-                detail=f"Config update failed (fallback): {_fetch_reason(exc)}",
-            )
-
-    raise HTTPException(status_code=404, detail="Config parameter unknown for this gateway and gateway unreachable")
+    CLOSED: an arbitrary-YAML write plus forceNewDeployment is a protected production change
+    with no approval, no validated config and no audit. It answers 503 before any SSM, S3,
+    ECS or gateway call until a gated, validated config command exists. Config changes go
+    through a reviewed template deploy (approval-gated) instead."""
+    raise HTTPException(status_code=503, detail={
+        "code": "approval_gate_not_configured", "action": "llm_gateway.config.update",
+        "message": "Gateway config writes are unavailable here. Change config through a reviewed, approval-gated deploy.",
+    })
 
 
 # ---------------------------------------------------------------------------
@@ -790,40 +703,12 @@ def create_virtual_key(
     request: Request,
     _=Depends(require_role(Role.OPERATOR)),
 ) -> Dict[str, Any]:
-    # Attribution from the VERIFIED token only; a client-supplied created_by is dropped.
-    actor = authenticated_principal(request)
-    if not actor:
-        raise HTTPException(status_code=401, detail="Verified identity required")
-    inst = _get_instance_by_id(gateway_id)
-    if not inst.endpoint:
-        raise HTTPException(status_code=503, detail="Gateway endpoint unavailable")
-
-    master_key = _resolve_master_key(inst)
-    try:
-        import json
-
-        payload = req.model_dump(exclude_none=True)
-        # LiteLLM /key/generate names the human-readable label `key_alias`, not
-        # `name`. Without this mapping the created key shows a blank alias in the UI.
-        if "name" in payload:
-            payload["key_alias"] = payload.pop("name")
-        payload["metadata"] = {**(payload.get("metadata") or {}), "created_by": actor}
-        return _gateway_json(
-            f"{inst.endpoint}/key/generate",
-            method="POST",
-            body=json.dumps(payload),
-            headers={
-                "Authorization": f"Bearer {master_key}",
-                "Content-Type": "application/json",
-            },
-            timeout=15,
-        )
-    except Exception as exc:
-        logger.exception("Virtual key create failed: %s", _fetch_log_detail(exc))
-        raise HTTPException(
-            status_code=502,
-            detail=f"LiteLLM /key/generate failed: {_fetch_reason(exc)}",
-        )
+    # CLOSED: this minted an unbounded key with the master key and no approval. Keys are
+    # issued only by POST /integrations/{id}/virtual-keys (bounded, gated, audited).
+    raise HTTPException(status_code=503, detail={
+        "code": "approval_gate_not_configured", "action": "llm_gateway.key.create.legacy",
+        "message": "Use /llm-gateway/integrations/{integration_id}/virtual-keys: keys are bounded and approval-gated.",
+    })
 
 
 _KEY_VALUE_FIELDS = ("key", "api_key", "master_key", "token")
@@ -1574,6 +1459,10 @@ def _run(intent: "commands.CommandIntent", transient: Optional[Dict[str, Any]] =
                 "audit": e.result.get("audit"), "written": False})
         except HTTPException:
             raise
+        except RotationIncomplete as e:
+            raise HTTPException(status_code=502, detail={
+                "code": "rotation_incomplete", "approval_request_id": intent.intent_id, "ledger": e.result,
+                "message": "The old key was not confirmed revoked, so the replacement was withheld and revoked. Reconcile; do not retry."})
         except Exception:
             # The executor's outcome is recorded as `unknown`; it is never retried blindly.
             raise HTTPException(status_code=502, detail={"code": "outcome_unknown", "approval_request_id": intent.intent_id,
@@ -1664,7 +1553,8 @@ def _audited(execute: Callable[["commands.ExecutionLease"], Dict[str, Any]]):
             exc.result["audit"] = _final(KEY_FAILED, lease, {"outcome": "no_write", "code": str(exc)[:80]})
             raise
         except BaseException as exc:
-            _final(KEY_UNKNOWN, lease, {"outcome": "unknown", "code": type(exc).__name__})
+            ledger = {k: v for k, v in (getattr(exc, "result", None) or {}).items() if k != "_key"}
+            _final(KEY_UNKNOWN, lease, {"outcome": "unknown", "code": type(exc).__name__, **ledger})
             raise
         safe = {k: v for k, v in result.items() if k in ("status", "key_id", "old_key_id", "old_key_revoked")}
         result["audit"] = _final(KEY_SUCCEEDED, lease, {"outcome": "succeeded", **safe})
@@ -1678,19 +1568,59 @@ def _definitive(exc: VendorFailure) -> bool:
     return exc.status is not None and 400 <= exc.status < 500 and exc.status not in (408, 429)
 
 
+def _revalidate(rt: GatewayRuntime, binding: IntegrationBinding, spec_fields: Dict[str, Any]) -> "gw.KeySpec":
+    """Bounds and model allowlist checked again at execution, not only before approval:
+    a model withdrawn from the gateway while the request waited is refused, not issued."""
+    try:
+        spec = gw.KeySpec(**spec_fields)
+    except Exception:
+        raise commands.DefinitiveFailure("key bounds no longer valid", {"code": "bounds_invalid"}, 409) from None
+    served = rt.litellm(binding).list_models()
+    if served.data is None:
+        raise commands.DefinitiveFailure("served models unavailable", {"code": "models_unavailable"}, 503)
+    if set(spec.models) - set(served.data):
+        raise commands.DefinitiveFailure("a requested model is no longer served", {"code": "model_not_served"}, 409)
+    return spec
+
+
 def _execute_create(lease: "commands.ExecutionLease") -> Dict[str, Any]:
     p = lease.payload
     rt = _runtime()
     binding = _write_binding(p["integration_id"])
+    spec = _revalidate(rt, binding, p["spec"])
     try:
-        out = rt.admin(binding).generate(gw.KeySpec(**p["spec"]), owner=p["owner"])
+        out = rt.admin(binding).generate(spec, owner=p["owner"])
     except VendorFailure as exc:
         if _definitive(exc):
             raise commands.DefinitiveFailure(f"LiteLLM refused the key: {exc.code}", status_code=502)
         raise
     view = gw.view_of({**out, "key_name": out.get("key_name") or f"sk-...{out['key'][-4:]}"}, now=rt.now(),
                       key_id=out["token_id"], privileged=True)
-    return {"status": "created", "key_id": out["token_id"], "key_view": view.model_dump(), "_key": out["key"]}
+    # scope=actor: no verified principal->team/use-case source exists, so a key is owned by
+    # its requester only and never claims team or use-case authorization.
+    return {"status": "created", "key_id": out["token_id"], "scope": "actor", "key_view": view.model_dump(), "_key": out["key"]}
+
+
+class RotationIncomplete(RuntimeError):
+    """Rotation stopped with the old key not confirmed revoked. Recorded `unknown` (reconcile),
+    never retried; the replacement's plaintext is never returned."""
+
+    def __init__(self, result: Dict[str, Any]):
+        super().__init__(result["code"])
+        self.result = result
+
+
+def _revoked(admin: "gw.GatewayAdmin", key_id: str) -> bool:
+    """Delete, then believe only the read-back: True when LiteLLM now reports it deleted."""
+    try:
+        admin.delete(key_id)
+    except VendorFailure:
+        pass
+    try:
+        info = admin.key_info(key_id)
+    except VendorFailure:
+        return False
+    return info is None or info.get("status") == "deleted"
 
 
 def _execute_revoke(lease: "commands.ExecutionLease") -> Dict[str, Any]:
@@ -1722,9 +1652,10 @@ def _execute_rotate(lease: "commands.ExecutionLease") -> Dict[str, Any]:
         # No unbounded replacement, and rotation never refills a spent budget.
         raise commands.DefinitiveFailure("key has no remaining lifetime or budget to carry over", status_code=409)
     try:
-        spec = gw.spec_from_row(info)
+        bounds = gw.spec_from_row(info).model_dump()
     except Exception:
-        raise commands.DefinitiveFailure("key is not bounded; revoke it and create a bounded key", status_code=409)
+        raise commands.DefinitiveFailure("key is not bounded; revoke it and create a bounded key", {"code": "unbounded_key"}, 409)
+    spec = _revalidate(rt, _write_binding(p["integration_id"]), bounds)
     try:
         out = admin.generate(spec, owner=p["owner"], rotated_from=p["key_id"], max_budget=round(remaining_budget, 6),
                              duration=f"{seconds}s", alias=gw.rotated_alias(spec.alias, now))
@@ -1732,17 +1663,18 @@ def _execute_rotate(lease: "commands.ExecutionLease") -> Dict[str, Any]:
         if _definitive(exc):
             raise commands.DefinitiveFailure(f"LiteLLM refused the replacement: {exc.code}", status_code=502)
         raise
-    try:
-        old_revoked = admin.delete(p["key_id"])
-    except VendorFailure:
-        old_revoked = False
-    view = gw.view_of({**out, "key_name": out.get("key_name") or f"sk-...{out['key'][-4:]}"}, now=now,
-                      key_id=out["token_id"], privileged=True)
-    return {
-        "status": "rotated" if old_revoked else "replacement_issued_old_key_still_active",
-        "key_id": out["token_id"], "old_key_id": p["key_id"], "old_key_revoked": old_revoked,
-        "key_view": view.model_dump(), "_key": out["key"],
-    }
+    new_id = out["token_id"]
+    if _revoked(admin, p["key_id"]):
+        view = gw.view_of({**out, "key_name": out.get("key_name") or f"sk-...{out['key'][-4:]}"}, now=now,
+                          key_id=new_id, privileged=True)
+        return {"status": "rotated", "key_id": new_id, "old_key_id": p["key_id"], "old_key_revoked": True,
+                "scope": "actor", "key_view": view.model_dump(), "_key": out["key"]}
+    # The old key may still be live: releasing the replacement would let both spend (up to
+    # twice the remaining budget). Withhold it, revoke it, and leave a reconcile ledger.
+    raise RotationIncomplete({
+        "code": "rotation_incomplete", "old_key_id": p["key_id"], "old_key_revoked": False,
+        "replacement_key_id": new_id, "replacement_revoked": _revoked(admin, new_id),
+    })
 
 
 # Only the canonical module registers: a harness that exec's a private copy of this file
@@ -1863,9 +1795,19 @@ def rotate_binding_key(
     return _key_command(integration_id, key_id, request, role, idempotency_key, KEY_ROTATE_ACTION, "rotate")
 
 
+class BindingPlaygroundRequest(BaseModel):
+    """extra=forbid: no client metadata, user, callbacks, guardrails or tags ride along."""
+
+    model_config = {"extra": "forbid"}
+    model: str = Field(min_length=1, max_length=128)
+    messages: List[Dict[str, str]] = Field(min_length=1, max_length=50)
+    max_tokens: int = Field(default=600, ge=1, le=4096)
+    virtual_key: str = Field(min_length=1, max_length=512)
+
+
 @router.post("/integrations/{integration_id}/playground")
 def binding_playground(
-    integration_id: str, req: PlaygroundRequest, request: Request, _=Depends(require_role(Role.OPERATOR)),
+    integration_id: str, req: BindingPlaygroundRequest, request: Request, _=Depends(require_role(Role.OPERATOR)),
 ) -> Dict[str, Any]:
     """Chat completion through ONE binding with the caller's scoped key (never the master)."""
     auth_key = (req.virtual_key or "").strip()
@@ -1876,11 +1818,19 @@ def binding_playground(
         raise HTTPException(status_code=401, detail="Verified identity required")
     binding = _write_binding(integration_id)
     import json
+    import uuid
 
+    # Server-stamped provenance. LiteLLM v1.106.6 persists request `metadata.spend_logs_metadata`
+    # into the spend-log row; the playground is test traffic by definition. Only CK's own
+    # headers are sent: nothing from the browser request (e.g. x-litellm-disable-callbacks)
+    # is forwarded.
+    ck_request_id = f"ck-{uuid.uuid4().hex}"
+    stamp = {"ck_request_id": ck_request_id, "ck_is_test": True, "ck_integration_id": binding.id}
     try:
         resp = _gateway_fetch(
             f"{binding.gateway_endpoint}/v1/chat/completions", method="POST",
-            body=json.dumps({"model": req.model, "messages": req.messages, "max_tokens": req.max_tokens, "user": actor}),
+            body=json.dumps({"model": req.model, "messages": req.messages, "max_tokens": req.max_tokens, "user": actor,
+                             "metadata": {"spend_logs_metadata": stamp}}),
             headers={"Content-Type": "application/json", "Authorization": f"Bearer {auth_key}"},
             timeout=60, require_ok=False,
         )
@@ -1888,5 +1838,7 @@ def binding_playground(
         logger.warning("Binding playground request failed: %s", _fetch_log_detail(exc))
         raise HTTPException(status_code=502, detail=f"Gateway request failed: {_fetch_reason(exc)}")
     if not (200 <= resp.status < 300):
-        raise HTTPException(status_code=502, detail={"code": f"upstream_{resp.status}", "message": _upstream_error_text(resp)})
-    return resp.json()
+        raise HTTPException(status_code=502, detail={"code": f"upstream_{resp.status}", "message": _upstream_error_text(resp),
+                                                     "ck_request_id": ck_request_id})
+    out = resp.json()
+    return {**out, "ck_request_id": ck_request_id} if isinstance(out, dict) else {"response": out, "ck_request_id": ck_request_id}

@@ -387,6 +387,10 @@ def read_config(binding: IntegrationBinding, ssm_client: Callable[[str], Any]) -
         code = (getattr(exc, "response", None) or {}).get("Error", {}).get("Code", "")
         raise VendorFailure({"AccessDeniedException": "config_access_denied", "ParameterNotFound": "config_missing"}.get(code, "config_unreadable")) from None
     param = resp.get("Parameter") or {}
+    if param.get("Type") == "SecureString":
+        # Read without decryption by design (the read role has no kms:Decrypt); an encrypted
+        # config is reported as unsupported, never parsed as ciphertext.
+        raise VendorFailure("config_securestring_unsupported")
     try:
         parsed = yaml.safe_load(param.get("Value") or "")
     except yaml.YAMLError:
