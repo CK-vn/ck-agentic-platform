@@ -6,10 +6,14 @@
  * saved guardrail version or on a temporary guardrail built from these thresholds. What
  * Bedrock returns is shown as returned; precision and recall appear only for a labeled
  * dataset with provenance. There is no tuning recommendation: a threshold is a policy choice.
+ *
+ * Below the runner, a corpus can also be stored as a durable run on a SAVED guardrail version
+ * (Secure T09): it is queued, executed by a worker and read back from the server on refresh.
  */
 
 import { useState } from 'react';
 import GuardrailCaseRunner from './GuardrailCaseRunner';
+import ValidationRunPanel from './ValidationRunPanel';
 
 interface Props {
   initialGroundingThreshold?: number;
@@ -139,6 +143,8 @@ export default function GroundingThresholdTuner({
           contextual_grounding: { enabled: true, grounding_threshold: groundingThreshold, relevance_threshold: relevanceThreshold },
         })}
       />
+
+      <ValidationRunPanel caseKind="grounding" title="Stored grounding runs on a saved version" />
     </div>
   );
 }

@@ -21,7 +21,19 @@ client. Starting the pipeline is not enforcement: the GET stays `pending` / `rol
 until the gateway's own config, the running task image tag and the ECS rollout all match, and
 `enforcement` stays `unverified` until a canary.
 
-H (durable validation jobs) will add job routes here; this module holds no queue or worker.
+Durable validation jobs (Secure T09). Nothing here runs a job: the routes write a row, queue an id
+and read rows back. The run happens in `secure.worker` (Lambda).
+
+    POST /secure/datasets                              OPERATOR  new immutable dataset (version 1)
+    POST /secure/datasets/{id}/versions                OPERATOR  new immutable version of your dataset
+    GET  /secure/datasets, /secure/datasets/{id}/versions/{n}    VIEWER   yours (ADMIN: any); no text
+    POST /secure/validation-runs                       OPERATOR  202 + job; Idempotency-Key required
+    GET  /secure/validation-runs, /secure/validation-runs/{id}   VIEWER   SourceResult from the store
+    GET  /secure/jobs/{id}                             VIEWER    SourceResult of the job alone
+    POST /secure/jobs/{id}/cancel | retry | reconcile  OPERATOR  owner or ADMIN, strict audit first
+
+A job that is not yours reads exactly like one that does not exist (404). Every state change a
+client can ask for is audited strictly BEFORE it is written (503 and nothing changed otherwise).
 """
 
 from __future__ import annotations
@@ -37,8 +49,8 @@ from pydantic import BaseModel, ConfigDict, Field
 from api.routes import guardrails as gr_route
 from core import aws_clients
 from core.rbac import Role, require_role
-from secure import commands, guardrail_audit as audit, guardrails as sg
-from secure.contracts import SourceMeta, live, not_configured, unavailable
+from secure import commands, guardrail_audit as audit, guardrails as sg, jobs, validation as val
+from secure.contracts import SourceMeta, live, not_configured, partial, unavailable
 from secure.registry import BindingInvalid, BindingNotFound, RegistryError, StoreNotConfigured
 
 logger = logging.getLogger(__name__)
@@ -244,3 +256,180 @@ def rollout_guardrail_binding(
                                                          "message": "The request could not be audited. Nothing was done."}) from None
     return gr_route._run_intent(intent, extra={"binding_revision": payload["binding"]["revision"],
                                                "enforcement": "pending_readback"})
+
+
+# =========================================================================== durable validation jobs (T09)
+
+
+def _job_http(e: jobs.JobError) -> HTTPException:
+    return HTTPException(status_code=e.status, detail=e.detail())
+
+
+def _ops_meta() -> SourceMeta:
+    return SourceMeta(system="ck-secure-operations", region="n/a", fetched_at=_now(), complete=True)
+
+
+def _source(data: Any, job_state: Optional[str] = None) -> Any:
+    """A job read is `live` (what the store holds), or `partial` for a run that finished incompletely.
+
+    A job whose state is `failed` is still a successful READ: the store answered. The failure is in
+    the data, never turned into an empty or zero result."""
+    meta = _ops_meta().model_copy(update={"last_success_at": _now()})
+    if job_state in (jobs.PARTIAL, jobs.DEAD_LETTERED):
+        return partial(data, meta, "run_incomplete" if job_state == jobs.PARTIAL else "run_dead_lettered").model_dump(mode="json")
+    return live(data, meta).model_dump(mode="json")
+
+
+def _store_unavailable(exc: jobs.StoreFailure) -> Any:
+    return unavailable(_ops_meta(), exc.code).model_dump(mode="json")
+
+
+@router.post("/datasets")
+def create_dataset(declaration: val.DatasetDeclaration, request: Request,
+                   idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
+                   role=Depends(require_role(Role.OPERATOR))) -> JSONResponse:
+    actor = gr_route._actor(request, role)
+    key = gr_route._idem(idempotency_key)
+    try:
+        row = jobs.create_dataset_version(actor, declaration, key)
+    except jobs.JobError as e:
+        raise _job_http(e)
+    return JSONResponse(status_code=201, content=jsonable(row))
+
+
+@router.post("/datasets/{dataset_id}/versions")
+def create_dataset_version(dataset_id: str, declaration: val.DatasetDeclaration, request: Request,
+                           idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
+                           role=Depends(require_role(Role.OPERATOR))) -> JSONResponse:
+    actor = gr_route._actor(request, role)
+    key = gr_route._idem(idempotency_key)
+    try:
+        row = jobs.create_dataset_version(actor, declaration, key, dataset_id=dataset_id)
+    except jobs.JobError as e:
+        raise _job_http(e)
+    return JSONResponse(status_code=201, content=jsonable(row))
+
+
+@router.get("/datasets")
+def list_my_datasets(request: Request, role=Depends(require_role(Role.VIEWER))) -> Any:
+    actor = gr_route._actor(request, role)
+    try:
+        return _source(jobs.list_datasets(actor))
+    except jobs.StoreFailure as exc:
+        return _store_unavailable(exc)
+    except jobs.JobError as e:
+        raise _job_http(e)
+
+
+@router.get("/datasets/{dataset_id}/versions/{version}")
+def get_dataset(dataset_id: str, version: int, request: Request, role=Depends(require_role(Role.VIEWER))) -> Any:
+    actor = gr_route._actor(request, role)
+    try:
+        row = jobs.get_dataset_version(actor, dataset_id, version)
+    except jobs.StoreFailure as exc:
+        return _store_unavailable(exc)
+    if row is None:
+        raise HTTPException(status_code=404, detail="dataset_not_found")
+    return _source(row)
+
+
+class RunRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")  # no team_id, key, model, kind or budget from the client
+
+    template_id: str = Field(..., min_length=1, max_length=128)
+    version: str = Field(..., min_length=1, max_length=8, description="published number, or DRAFT (test traffic)")
+    direction: Literal["INPUT", "OUTPUT"] = "INPUT"
+    dataset_id: str = Field(..., min_length=1, max_length=64)
+    dataset_version: int = Field(..., ge=1)
+    integration_id: Optional[str] = Field(default=None, max_length=128, description="bind to this integration's guardrail version and Langfuse project")
+
+
+@router.post("/validation-runs")
+def submit_validation_run(req: RunRequest, request: Request,
+                          idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
+                          role=Depends(require_role(Role.OPERATOR))) -> JSONResponse:
+    """Admit a run and return 202. The kind comes from the dataset, the actor from the verified token."""
+    actor = gr_route._actor(request, role)
+    key = gr_route._idem(idempotency_key)
+    svc = gr_route.get_service()
+    template = gr_route._tracked(svc, req.template_id)
+    try:
+        ref = jobs.payload_ref_for(actor, req.dataset_id, req.dataset_version)
+        meta = jobs.get_dataset_version(actor, req.dataset_id, req.dataset_version)
+        target = {"guardrail_id": template.guardrail_id, "version": req.version, "direction": req.direction,
+                  "template_id": req.template_id, "integration_id": req.integration_id}
+        job = jobs.submit_job(actor, jobs.KIND_PREFIX + meta["evaluation_kind"], f"{template.guardrail_id}:{req.version}", ref, key, target=target)
+    except jobs.JobError as e:
+        raise _job_http(e)
+    except jobs.StoreFailure as exc:
+        raise HTTPException(status_code=503, detail={"code": exc.code, "message": "the operations store is unavailable; nothing was queued"})
+    return JSONResponse(status_code=202, content=jsonable(job.model_dump(mode="json")),
+                        headers={"Location": f"/api/v1/secure/validation-runs/{job.id}"})
+
+
+@router.get("/validation-runs")
+def list_validation_runs(request: Request, role=Depends(require_role(Role.VIEWER))) -> Any:
+    actor = gr_route._actor(request, role)
+    try:
+        return _source(jobs.list_jobs(actor))
+    except jobs.StoreFailure as exc:
+        return _store_unavailable(exc)
+    except jobs.JobError as e:
+        raise _job_http(e)
+
+
+@router.get("/validation-runs/{job_id}")
+def get_validation_run(job_id: str, request: Request, role=Depends(require_role(Role.VIEWER))) -> Any:
+    """The job, its per-case ledger (no text) and its score ledger, read from the store on every call."""
+    actor = gr_route._actor(request, role)
+    try:
+        detail = jobs.get_job_detail(actor, job_id)
+    except jobs.StoreFailure as exc:
+        return _store_unavailable(exc)
+    if detail is None:
+        raise HTTPException(status_code=404, detail="job_not_found")
+    return _source({"job": detail["job"].model_dump(mode="json"), "cases": detail["cases"], "scores": detail["scores"]}, detail["job"].state)
+
+
+@router.get("/jobs/{job_id}")
+def get_job(job_id: str, request: Request, role=Depends(require_role(Role.VIEWER))) -> Any:
+    actor = gr_route._actor(request, role)
+    try:
+        job = jobs.get_job(actor, job_id)
+    except jobs.StoreFailure as exc:
+        return _store_unavailable(exc)
+    if job is None:
+        raise HTTPException(status_code=404, detail="job_not_found")
+    return _source(job.model_dump(mode="json"), job.state)
+
+
+def _job_command(fn: Any, job_id: str, request: Request, role: Any, status: int = 200) -> JSONResponse:
+    actor = gr_route._actor(request, role)
+    try:
+        job = fn(actor, job_id)
+    except jobs.JobError as e:
+        raise _job_http(e)
+    except jobs.StoreFailure as exc:
+        raise HTTPException(status_code=503, detail={"code": exc.code, "message": "the operations store is unavailable; the outcome is not known"})
+    return JSONResponse(status_code=status, content=jsonable(job.model_dump(mode="json")))
+
+
+@router.post("/jobs/{job_id}/cancel")
+def cancel_job(job_id: str, request: Request, role=Depends(require_role(Role.OPERATOR))) -> JSONResponse:
+    return _job_command(jobs.cancel_job, job_id, request, role)
+
+
+@router.post("/jobs/{job_id}/retry")
+def retry_job(job_id: str, request: Request, role=Depends(require_role(Role.OPERATOR))) -> JSONResponse:
+    return _job_command(jobs.retry_job, job_id, request, role, status=202)
+
+
+@router.post("/jobs/{job_id}/reconcile")
+def reconcile_job(job_id: str, request: Request, role=Depends(require_role(Role.OPERATOR))) -> JSONResponse:
+    return _job_command(jobs.reconcile_job, job_id, request, role)
+
+
+def jsonable(obj: Any) -> Any:
+    from fastapi.encoders import jsonable_encoder
+
+    return jsonable_encoder(obj)

@@ -1,0 +1,24 @@
+# Secure validation worker: AWS Lambda container image (Secure T09).
+#
+# Handler: secure.worker.handler (SQS jobs queue, SQS dead-letter queue, EventBridge schedule).
+# The same backend source and pinned requirements as backend/Dockerfile, on the Lambda Python 3.12
+# runtime base. Build from the repository root:
+#
+#   docker build --platform linux/amd64 -f platform/control_plane/backend/Dockerfile.secure-worker \
+#     --build-arg AVA_BUILD_COMMIT="$(git rev-parse HEAD)" -t <ecr-repo>:secure-worker-<sha> .
+#
+# NOT BUILT, PUSHED OR DEPLOYED BY THE CHANGE THAT ADDED IT. Whether every import resolves on the
+# Lambda runtime is exercised only offline (tests import `secure.worker` from source). Deploy by
+# passing the pushed image URI as `SecureWorkerImageUri` of the runtime stack; until then no
+# worker exists and `POST /secure/validation-runs` answers 503 worker_not_configured.
+FROM public.ecr.aws/lambda/python:3.12
+
+ARG AVA_BUILD_COMMIT=""
+LABEL org.opencontainers.image.revision="${AVA_BUILD_COMMIT}"
+
+COPY platform/control_plane/backend/requirements.txt /tmp/requirements.txt
+RUN pip install --no-cache-dir -r /tmp/requirements.txt --target "${LAMBDA_TASK_ROOT}" && rm -f /tmp/requirements.txt
+
+COPY platform/control_plane/backend/src/ ${LAMBDA_TASK_ROOT}/
+
+CMD ["secure.worker.handler"]

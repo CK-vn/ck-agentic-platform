@@ -127,6 +127,39 @@ The older `fdn-*-langfuse*`,
 `InfrastructureDeploymentPipeline` are unchanged; narrowing them to the exact ARNs is a
 follow-up once both gateways are bound.
 
+### Secure validation jobs (T09)
+
+`service.json` always creates the jobs queue `ck-agentic-platform-secure-jobs` and its dead-letter queue
+(`...-secure-jobs-dlq`, retained, 14 days). Both use SSE and deny non-TLS. The queue carries a job id and nothing
+else. Visibility is 1800 s (six times the worker timeout, so a redelivery cannot overlap a live lease), and
+`maxReceiveCount` is 3. The API task may only `sqs:SendMessage` to the jobs queue.
+
+The worker is a Lambda **container image** and does not exist until an image is supplied:
+
+| Parameter | Effect |
+|---|---|
+| `SecureWorkerImageUri` | Empty (default): no worker, schedule or mappings are created, and the API answers `503 worker_not_configured` to `POST /secure/validation-runs` instead of queueing into the void. Set to the ECR URI of `backend/Dockerfile.secure-worker` to create them. |
+| `SecureWorkerLangfuseSecretArns` | Full ARNs of Langfuse **project** key secrets the worker may read (`secretsmanager:GetSecretValue`, nothing else). Never a gateway master key secret. Empty: the worker records no scores and says `not_configured`. |
+
+With an image: function `ck-agentic-platform-secure-worker` (timeout 300 s, reserved concurrency 2, no VPC), event
+source mappings for the queue and the DLQ (batch size 1, `ReportBatchItemFailures`, maximum concurrency 2), and an
+EventBridge rule `rate(5 minutes)` that sends unsent job messages, settles abandoned jobs from the ledger and deletes
+expired temporary guardrail drafts (`GuardrailToolsService.reconcile_temp_drafts`). The worker role has one statement
+group per source: queues by ARN, the operations table (item actions, no Scan), the integrations table (read), the
+audit table (PutItem), `s3:GetObject` on `secure-jobs/datasets/*` of the artifacts bucket only, `bedrock:ApplyGuardrail`
+in the governed regions, and the temp-draft cleanup (guardrails table Scan/Get/Put, `bedrock:ListGuardrails` on `*`
+because AWS has no resource scoping for it, Get/Delete on guardrail ARNs in the governed regions; IAM cannot limit
+deletes to the `ck-tmp-` name, so the code deletes only guardrails named by a ledger row).
+`SecureJobsDlq` messages are consumed by the same function, which marks the job `dead_lettered`; a redrive is
+`POST /secure/jobs/{id}/retry` and resumes without re-sending any case already sent.
+
+The operations table now has `TimeToLiveSpecification` on `ttl` (jobs, case and score rows, actor indexes and daily
+counters: 90 days). Dataset rows carry no `ttl`: a reference must outlive the runs that cite it. The dataset text is in
+the artifacts bucket under `secure-jobs/datasets/` (encrypted, referenced by key and SHA-256). **Not changed here:** the
+existing task-role grant on the whole artifacts bucket, and any bucket lifecycle rule for that prefix.
+
+Nothing in this section was applied or deployed, and the worker image was not built or run on Lambda.
+
 ## Verification and recovery
 
 Verify public ping, rejection of anonymous protected requests, authenticated

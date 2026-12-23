@@ -102,6 +102,9 @@ env_tables['GOVERN_KILLSWITCH_TABLE_NAME']=PREFIX+'-harness-killswitch'
 for env_key, suffix in [('SECURE_INTEGRATIONS_TABLE_NAME','secure-integrations'),('SECURE_OPERATIONS_TABLE_NAME','secure-operations')]:
     logical='Table'+''.join(p.title() for p in suffix.split('-'))
     r[logical]=retain(resource('DynamoDB::Table',TableName=PREFIX+'-'+suffix,BillingMode='PAY_PER_REQUEST',AttributeDefinitions=[{'AttributeName':k,'AttributeType':'S'} for k in ['pk','sk']],KeySchema=[{'AttributeName':'pk','KeyType':'HASH'},{'AttributeName':'sk','KeyType':'RANGE'}],SSESpecification={'SSEEnabled':True},PointInTimeRecoverySpecification={'PointInTimeRecoveryEnabled':True}))
+    if suffix=='secure-operations':
+        # Rows carry `ttl` (epoch seconds) except datasets, which must outlive the runs that cite them.
+        r[logical]['Properties']['TimeToLiveSpecification']={'AttributeName':'ttl','Enabled':True}
     table_keys[suffix]=logical
     env_tables[env_key]=PREFIX+'-'+suffix
 # Reuse the repository's signup and login-audit trigger implementations.
@@ -138,8 +141,15 @@ for name, text in [
     ('SecureRolloutServiceArns','ECS service ARNs a future approved rollout may update. Leave empty until the rollout lane ships'),
 ]:
     params[name]={'Type':'CommaDelimitedList','Default':'','Description':text}
+# Secure T09 durable validation jobs. The worker is a Lambda container image: nothing is created for it until
+# an image URI is supplied (SecureWorkerImageUri), and the API refuses new runs (503 worker_not_configured)
+# until then. The queue and DLQ always exist, so the API can be deployed first.
+params['SecureWorkerImageUri']={'Type':'String','Default':'','Description':'ECR image URI of the Secure validation worker (backend/Dockerfile.secure-worker). Empty = no worker, no job runs'}
+params['SecureWorkerLangfuseSecretArns']={'Type':'CommaDelimitedList','Default':'','Description':'Full ARNs of the Langfuse PROJECT key secrets the worker may read to record scores. Never a gateway master key secret. Empty = no score recording'}
 has=lambda n:{'Fn::Not':[{'Fn::Equals':[{'Fn::Join':['',ref(n)]},'']}]}
 conditions={'HasSecureSecrets':has('SecureGatewaySecretArns'),'HasSecureConfigParams':has('SecureConfigParameterArns'),'HasSecureRolloutParams':has('SecureRolloutParameterArns'),'HasSecureRolloutServices':has('SecureRolloutServiceArns')}
+conditions['HasSecureWorker']={'Fn::Not':[{'Fn::Equals':[ref('SecureWorkerImageUri'),'']}]}
+conditions['HasSecureWorkerLangfuse']=has('SecureWorkerLangfuseSecretArns')
 conditions['HasSecureReads']={'Fn::Or':[{'Condition':'HasSecureSecrets'},{'Condition':'HasSecureConfigParams'}]}
 conditions['HasSecureRollout']={'Fn::Or':[{'Condition':'HasSecureRolloutParams'},{'Condition':'HasSecureRolloutServices'}]}
 NO=ref('AWS::NoValue')
@@ -232,7 +242,53 @@ r['TaskRole']['Properties']['Policies'].append(iff('HasSecureRollout',{'PolicyNa
     iff('HasSecureRolloutParams', stmt(['ssm:PutParameter'], ref('SecureRolloutParameterArns'))),
     iff('HasSecureRolloutServices', stmt(['ecs:UpdateService'], ref('SecureRolloutServiceArns'))),
 ])}))
-env={**env_tables,'ENVIRONMENT':'production','USE_DEV_AUTH':'false','DEBUG':'false','EXPOSE_FASTAPI_DOCS':'false','AWS_REGION':'us-east-1','AWS_DEFAULT_REGION':'us-east-1','GOVERN_AWS_REGION':GOVERNED_REGION,'CONTROL_PLANE_TABLE_REGION':'us-east-1','REGION_TIERS_EXPECTED':'control=us-east-1,governed=us-east-1','COGNITO_REGION':'us-east-1','COGNITO_USER_POOL_ID':ref('UserPoolId'),'COGNITO_CLIENT_ID':ref('UserClientId'),'DB_HOST':ref('DatabaseHost'),'CORS_ORIGINS':json.dumps([SITE]),'S3_BUCKET_NAME':ref('ArtifactsBucket'),'PROJECT_ARCHIVES_BUCKET':ref('ArtifactsBucket'),'S3_DELIVERY_BUCKET':ref('ArtifactsBucket'),'ADVPO_BUCKET':ref('ArtifactsBucket'),'SERVICE_APPROVAL_BUCKET':ref('ArtifactsBucket'),'HARNESS_AUDIT_BUCKET':ref('ArtifactsBucket'),'STATE_MACHINE_ARN':ref('DeploymentStateMachineArn'),'CONTROL_PLANE_VPC_ID':''}
+# ---- Secure T09: durable validation jobs (secure/jobs.py, secure/worker.py) ----
+# Queue carries a job id and nothing else (secure.worker.parse_message refuses any other body). Visibility 1800 s is
+# 6x the 300 s function timeout, so a redelivery never overlaps a live worker's lease (330 s). maxReceiveCount 3
+# equals the job's max_attempts. The DLQ is also an event source, so it needs the same visibility. Both queues are SSE and refuse non-TLS. The DLQ is kept (14 days) as evidence.
+JOBS_Q=sub('arn:${AWS::Partition}:sqs:${AWS::Region}:${AWS::AccountId}:'+PREFIX+'-secure-jobs')
+r['SecureJobsDlq']=retain(resource('SQS::Queue',QueueName=PREFIX+'-secure-jobs-dlq',MessageRetentionPeriod=1209600,VisibilityTimeout=1800,SqsManagedSseEnabled=True))
+r['SecureJobsQueue']=resource('SQS::Queue',QueueName=PREFIX+'-secure-jobs',MessageRetentionPeriod=345600,VisibilityTimeout=1800,ReceiveMessageWaitTimeSeconds=20,SqsManagedSseEnabled=True,RedrivePolicy={'deadLetterTargetArn':get('SecureJobsDlq'),'maxReceiveCount':3})
+for _q in ('SecureJobsQueue','SecureJobsDlq'):
+    r[_q+'Policy']=resource('SQS::QueuePolicy',Queues=[ref(_q)],PolicyDocument=policy([{'Effect':'Deny','Principal':'*','Action':'sqs:*','Resource':get(_q),'Condition':{'Bool':{'aws:SecureTransport':'false'}}}]))
+# The API only enqueues. It cannot receive, delete or purge.
+r['TaskRole']['Properties']['Policies'].append({'PolicyName':'SecureJobsEnqueue','PolicyDocument':policy([stmt(['sqs:SendMessage'],get('SecureJobsQueue'))])})
+JOBS_PREFIX=sub('arn:${AWS::Partition}:s3:::${ArtifactsBucket}/secure-jobs/datasets/*')
+tbl=lambda suffix: sub('arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/'+PREFIX+'-'+suffix)
+worker_policies=[
+    {'PolicyName':'SecureJobsQueues','PolicyDocument':policy([stmt(['sqs:ReceiveMessage','sqs:DeleteMessage','sqs:GetQueueAttributes'],[get('SecureJobsQueue'),get('SecureJobsDlq')]),stmt(['sqs:SendMessage'],get('SecureJobsQueue'))])},
+    # Exact tables, item-level actions only: no Scan, no batch, no table administration.
+    {'PolicyName':'SecureJobsOperationsStore','PolicyDocument':policy([stmt(['dynamodb:GetItem','dynamodb:PutItem','dynamodb:UpdateItem','dynamodb:DeleteItem','dynamodb:Query'],tbl('secure-operations'))])},
+    {'PolicyName':'SecureJobsRegistryRead','PolicyDocument':policy([stmt(['dynamodb:GetItem','dynamodb:Query'],tbl('secure-integrations'))])},
+    {'PolicyName':'SecureJobsAudit','PolicyDocument':policy([stmt(['dynamodb:PutItem'],tbl('govern-audit'))])},
+    # Read only, and only the dataset prefix the API writes. Objects are SSE-AES256 under the bucket default.
+    {'PolicyName':'SecureJobsPayloads','PolicyDocument':policy([stmt(['s3:GetObject'],JOBS_PREFIX)])},
+    {'PolicyName':'SecureJobsGuardrailRuntime','PolicyDocument':policy([{**stmt(['bedrock:ApplyGuardrail'],sub('arn:${AWS::Partition}:bedrock:*:${AWS::AccountId}:guardrail/*')),'Condition':GOVERNED_ONLY}])},
+    # Scheduled temporary-draft cleanup (GuardrailToolsService.reconcile_temp_drafts). The ledger lives in the
+    # guardrails table (Scan with a pk filter, then PutItem per row). IAM cannot restrict DeleteGuardrail to the
+    # `ck-tmp-` name, so that limit is enforced in code: only guardrails named by a ledger row are deleted.
+    {'PolicyName':'SecureTempDraftCleanup','PolicyDocument':policy([
+        stmt(['dynamodb:Scan','dynamodb:GetItem','dynamodb:PutItem'],tbl('guardrails')),
+        {**stmt(['bedrock:ListGuardrails']),'Condition':GOVERNED_ONLY},
+        {**stmt(['bedrock:GetGuardrail','bedrock:DeleteGuardrail'],sub('arn:${AWS::Partition}:bedrock:*:${AWS::AccountId}:guardrail/*')),'Condition':GOVERNED_ONLY}])},
+    # Langfuse PROJECT keys only, by exact ARN. The gateway master key secrets are never granted here.
+    iff('HasSecureWorkerLangfuse',{'PolicyName':'SecureJobsLangfuseScores','PolicyDocument':policy([stmt(['secretsmanager:GetSecretValue'],ref('SecureWorkerLangfuseSecretArns'))])}),
+    {'PolicyName':'SecureWorkerLogs','PolicyDocument':policy([stmt(['logs:CreateLogStream','logs:PutLogEvents'],{'Fn::Sub':'${SecureWorkerLogs.Arn}:*'})])},
+]
+r['SecureWorkerLogs']={**resource('Logs::LogGroup',LogGroupName='/aws/lambda/'+PREFIX+'-secure-worker',RetentionInDays=30),'Condition':'HasSecureWorker'}
+r['SecureWorkerRole']={**resource('IAM::Role',AssumeRolePolicyDocument=trust('lambda.amazonaws.com'),Policies=worker_policies),'Condition':'HasSecureWorker'}
+worker_env={**{k:v for k,v in env_tables.items() if k in ('SECURE_OPERATIONS_TABLE_NAME','SECURE_INTEGRATIONS_TABLE_NAME','GOVERN_AUDIT_TABLE_NAME','GUARDRAILS_TABLE_NAME')},
+    'ENVIRONMENT':'production','USE_DEV_AUTH':'false','DEBUG':'false','GOVERN_AWS_REGION':GOVERNED_REGION,'CONTROL_PLANE_TABLE_REGION':'us-east-1','REGION_TIERS_EXPECTED':'control=us-east-1,governed=us-east-1',
+    'SECURE_JOBS_BUCKET':ref('ArtifactsBucket'),'SECURE_JOBS_QUEUE_URL':ref('SecureJobsQueue'),'SECURE_JOBS_DLQ_ARN':get('SecureJobsDlq'),'SECURE_JOBS_WORKER_ENABLED':'true'}
+# 300 s timeout and reserved concurrency 2 (design spec section 4). No VpcConfig: Bedrock, DynamoDB, S3, SQS and
+# Langfuse are public authenticated endpoints, so the worker needs no VPC dependency.
+r['SecureWorker']={**resource('Lambda::Function',FunctionName=PREFIX+'-secure-worker',PackageType='Image',Code={'ImageUri':ref('SecureWorkerImageUri')},ImageConfig={'Command':['secure.worker.handler']},Architectures=['x86_64'],Timeout=300,MemorySize=1024,ReservedConcurrentExecutions=2,Role=get('SecureWorkerRole'),Environment={'Variables':worker_env},Tags=[{'Key':'managed-by','Value':'control-plane'},{'Key':'ck:owner','Value':'secure-validation'}]),'Condition':'HasSecureWorker','DependsOn':'SecureWorkerLogs'}
+for _name,_q in (('SecureWorkerJobsMapping','SecureJobsQueue'),('SecureWorkerDlqMapping','SecureJobsDlq')):
+    # Batch size 1 and ReportBatchItemFailures: one job per invocation, and a failure retries only that message.
+    r[_name]={**resource('Lambda::EventSourceMapping',EventSourceArn=get(_q),FunctionName=ref('SecureWorker'),BatchSize=1,Enabled=True,FunctionResponseTypes=['ReportBatchItemFailures'],ScalingConfig={'MaximumConcurrency':2}),'Condition':'HasSecureWorker'}
+r['SecureWorkerSchedule']={**resource('Events::Rule',Name=PREFIX+'-secure-reconcile',Description='Secure validation: send unsent job messages, settle abandoned jobs, delete expired temporary guardrail drafts',ScheduleExpression='rate(5 minutes)',State='ENABLED',Targets=[{'Id':'secure-reconcile','Arn':get('SecureWorker'),'Input':json.dumps({'source':'aws.events','detail-type':'Scheduled Event'})}]),'Condition':'HasSecureWorker'}
+r['SecureWorkerSchedulePermission']={**resource('Lambda::Permission',Action='lambda:InvokeFunction',FunctionName=ref('SecureWorker'),Principal='events.amazonaws.com',SourceArn=get('SecureWorkerSchedule')),'Condition':'HasSecureWorker'}
+env={**env_tables,'ENVIRONMENT':'production','USE_DEV_AUTH':'false','DEBUG':'false','EXPOSE_FASTAPI_DOCS':'false','AWS_REGION':'us-east-1','AWS_DEFAULT_REGION':'us-east-1','GOVERN_AWS_REGION':GOVERNED_REGION,'CONTROL_PLANE_TABLE_REGION':'us-east-1','REGION_TIERS_EXPECTED':'control=us-east-1,governed=us-east-1','COGNITO_REGION':'us-east-1','COGNITO_USER_POOL_ID':ref('UserPoolId'),'COGNITO_CLIENT_ID':ref('UserClientId'),'DB_HOST':ref('DatabaseHost'),'CORS_ORIGINS':json.dumps([SITE]),'S3_BUCKET_NAME':ref('ArtifactsBucket'),'PROJECT_ARCHIVES_BUCKET':ref('ArtifactsBucket'),'S3_DELIVERY_BUCKET':ref('ArtifactsBucket'),'ADVPO_BUCKET':ref('ArtifactsBucket'),'SERVICE_APPROVAL_BUCKET':ref('ArtifactsBucket'),'HARNESS_AUDIT_BUCKET':ref('ArtifactsBucket'),'STATE_MACHINE_ARN':ref('DeploymentStateMachineArn'),'CONTROL_PLANE_VPC_ID':'','SECURE_JOBS_BUCKET':ref('ArtifactsBucket'),'SECURE_JOBS_QUEUE_URL':ref('SecureJobsQueue'),'SECURE_JOBS_WORKER_ENABLED':{'Fn::If':['HasSecureWorker','true','false']}}
 r['Task']=resource('ECS::TaskDefinition',Family=PREFIX,RequiresCompatibilities=['FARGATE'],NetworkMode='awsvpc',Cpu='1024',Memory='3072',ExecutionRoleArn=get('ExecutionRole'),TaskRoleArn=get('TaskRole'),RuntimePlatform={'CpuArchitecture':'X86_64','OperatingSystemFamily':'LINUX'},ContainerDefinitions=[{'Name':'backend','Image':ref('ImageUri'),'Essential':True,'PortMappings':[{'ContainerPort':8000,'Protocol':'tcp'}],'Command':['python','/app/src/deployment_start.py'],'Environment':[{'Name':k,'Value':v} for k,v in env.items()],'Secrets':[{'Name':'DB_USERNAME','ValueFrom':{'Fn::Join':['',[ref('DatabaseSecretArn'),':username::']]}},{'Name':'DB_PASSWORD','ValueFrom':{'Fn::Join':['',[ref('DatabaseSecretArn'),':password::']]}},{'Name':'FSI_APP_SIGNING_SECRET','ValueFrom':ref('SigningSecretArn')}],'LogConfiguration':{'LogDriver':'awslogs','Options':{'awslogs-group':ref('Logs'),'awslogs-region':ref('AWS::Region'),'awslogs-stream-prefix':'backend'}},'HealthCheck':{'Command':['CMD-SHELL','curl -fsS http://localhost:8000/ping || exit 1'],'Interval':30,'Timeout':5,'Retries':3,'StartPeriod':120}}])
 r['Alb']=resource('ElasticLoadBalancingV2::LoadBalancer',Scheme='internal',Subnets=split('PrivateSubnets'),SecurityGroups=[ref('AlbSecurityGroup')],Type='application')
 r['TargetGroup']=resource('ElasticLoadBalancingV2::TargetGroup',VpcId=ref('VpcId'),Port=8000,Protocol='HTTP',TargetType='ip',HealthCheckPath='/ping',HealthCheckIntervalSeconds=30,HealthyThresholdCount=2,UnhealthyThresholdCount=3,TargetGroupAttributes=[{'Key':'deregistration_delay.timeout_seconds','Value':'30'}])
@@ -245,5 +301,5 @@ r['JwtAuthorizer']=resource('ApiGatewayV2::Authorizer',ApiId=ref('HttpApi'),Name
 r['ProtectedApiRoute']=resource('ApiGatewayV2::Route',ApiId=ref('HttpApi'),RouteKey='ANY /api/{proxy+}',AuthorizationType='JWT',AuthorizerId=ref('JwtAuthorizer'),Target={'Fn::Join':['/',['integrations',ref('ApiIntegration')]]})
 r['PublicPingRoute']=resource('ApiGatewayV2::Route',ApiId=ref('HttpApi'),RouteKey='GET /api/v1/ping',AuthorizationType='NONE',Target={'Fn::Join':['/',['integrations',ref('ApiIntegration')]]})
 r['Stage']=resource('ApiGatewayV2::Stage',ApiId=ref('HttpApi'),StageName='$default',AutoDeploy=True,DefaultRouteSettings={'ThrottlingBurstLimit':100,'ThrottlingRateLimit':50})
-write('service.json',{'AWSTemplateFormatVersion':'2010-09-09','Description':'Authenticated CK control-plane backend on ECS Fargate behind HTTPS API Gateway and private ALB','Parameters':params,'Conditions':conditions,'Resources':r,'Outputs':{'ApiUrl':output(get('HttpApi','ApiEndpoint')),'ClusterName':output(ref('Cluster')),'ServiceName':output(get('Service','Name')),'TaskRoleArn':output(get('TaskRole'))}})
+write('service.json',{'AWSTemplateFormatVersion':'2010-09-09','Description':'Authenticated CK control-plane backend on ECS Fargate behind HTTPS API Gateway and private ALB','Parameters':params,'Conditions':conditions,'Resources':r,'Outputs':{'ApiUrl':output(get('HttpApi','ApiEndpoint')),'ClusterName':output(ref('Cluster')),'ServiceName':output(get('Service','Name')),'TaskRoleArn':output(get('TaskRole')),'SecureJobsQueueUrl':output(ref('SecureJobsQueue')),'SecureJobsDlqArn':output(get('SecureJobsDlq'))}})
 print(f'Generated runtime stack: {len(r)} resources.')

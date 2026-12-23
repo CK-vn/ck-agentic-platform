@@ -141,7 +141,6 @@ describe('rendered Secure routes carry no fabricated data', () => {
     ['GuardrailMetricsDashboard', GuardrailMetricsDashboard as ComponentType<object>],
     ['GuardrailRealtimeFeed', GuardrailRealtimeFeed as ComponentType<object>],
     ['GuardrailAlerting', GuardrailAlerting as ComponentType<object>],
-    ['GuardrailTestSuite', GuardrailTestSuite as ComponentType<object>],
     ['GuardrailComplianceReports', GuardrailComplianceReports as ComponentType<object>],
     ['GuardrailAuditTrail', GuardrailAuditTrail as ComponentType<object>],
     ['PolicyObservability', PolicyObservability as ComponentType<object>],
@@ -265,6 +264,19 @@ describe('rendered Secure routes carry no fabricated data', () => {
   });
 });
 
+describe('T09 validation panel', () => {
+  it('GuardrailTestSuite is the real stored-run panel: a form and no result, rate or fake state before a run', () => {
+    const out = html(GuardrailTestSuite as ComponentType<object>);
+    expect(out).toContain('data-testid="validation-run-panel"');
+    expect(out).not.toContain('Not configured');
+    expect(out).not.toContain('data-testid="run-detail"');
+    expect(out).not.toContain('data-testid="run-metrics');
+    expect(out).not.toMatch(/\d+(\.\d+)?\s*(ms|%)/);
+    for (const lit of INVENTED_LITERALS) expect(out).not.toContain(lit);
+    expect(out).toMatch(/<button[^>]*disabled[^>]*>Submit 1 case as a stored run/);  // nothing to submit yet
+  });
+});
+
 describe('T08 tool panels read real sources and invent nothing', () => {
   const TOOLS: [string, ComponentType<object>][] = [
     ['GuardrailVersionHistory', GuardrailVersionHistory as ComponentType<object>],
@@ -375,9 +387,10 @@ describe('active import closure of /secure/guardrails* and /secure/policy*', () 
         if (new RegExp(`\\b${id}\\b`).test(code)) offenders.push(`${f}: ${id}`);
       }
       // T08 replaced the blanket precision/f1 ban with a provenance rule: a rate may be read
-      // in exactly one component, `EvalMetricsView`, which renders it only from server
-      // metrics that carry dataset provenance (behavior pinned in the T08 describe above).
-      if (!f.endsWith('/GuardrailCaseRunner.tsx')) {
+      // only in `EvalMetricsView` and, for stored runs (T09), `RunMetrics`. Both render a rate only
+      // from server metrics that carry dataset provenance (behavior pinned in the describes above and
+      // in secure-validation-runs.test.tsx).
+      if (!f.endsWith('/GuardrailCaseRunner.tsx') && !f.endsWith('/ValidationRunPanel.tsx')) {
         for (const id of ['precision', 'recall', 'f1']) {
           if (new RegExp(`\\b${id}\\b`).test(code)) offenders.push(`${f}: ${id} outside EvalMetricsView`);
         }
@@ -397,7 +410,7 @@ describe('active import closure of /secure/guardrails* and /secure/policy*', () 
   });
 
   it('every mounted Secure panel that has no source is wired to SourceState', () => {
-    for (const name of ['GuardrailMetricsDashboard', 'GuardrailRealtimeFeed', 'GuardrailAlerting', 'GuardrailTestSuite',
+    for (const name of ['GuardrailMetricsDashboard', 'GuardrailRealtimeFeed', 'GuardrailAlerting',
       'GuardrailComplianceReports', 'GuardrailAuditTrail', 'PolicyObservability', 'PolicyPlayground', 'PolicyTools']) {
       const hit = secureFiles.find(([f]) => f.endsWith(`/${name}.tsx`));
       expect(hit, `${name} must be in the closure`).toBeTruthy();
