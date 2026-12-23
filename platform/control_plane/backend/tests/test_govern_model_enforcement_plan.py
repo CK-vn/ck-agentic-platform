@@ -22,8 +22,10 @@ import os
 import re
 
 import pytest
+from botocore.exceptions import ClientError
 
 from models.govern_model_enforcement import (
+    ATTACHMENT_UNKNOWN_STATEMENT,
     MODEL_DENY_ACTIONS,
     MODEL_DENY_POLICY_NAME,
     NEVER_DENY_ROLE_PREFIXES,
@@ -85,6 +87,20 @@ def _spine(rows, *, live=True, approvals=True, invocations=True, retirements=Tru
     )
 
 
+class _Iam:
+    """`iam:GetRolePolicy` for a known set of attached roles; `denied` roles are unreadable."""
+
+    def __init__(self, attached=(), denied=()):
+        self.attached, self.denied = attached, denied
+
+    def get_role_policy(self, RoleName, PolicyName):
+        assert PolicyName == MODEL_DENY_POLICY_NAME
+        if RoleName in self.attached:
+            return {"RoleName": RoleName, "PolicyName": PolicyName}
+        code = "AccessDenied" if RoleName in self.denied else "NoSuchEntity"
+        raise ClientError({"Error": {"Code": code}}, "GetRolePolicy")
+
+
 def _plan(
     monkeypatch,
     rows,
@@ -102,6 +118,7 @@ def _plan(
     own_err=None,
     own_non_role=False,
     spine_kwargs=None,
+    iam=None,
 ) -> ModelDenyPlanResponse:
     """Build a plan with every AWS read stubbed. No AWS call is made by any test here.
 
@@ -114,7 +131,15 @@ def _plan(
 
     The traffic object is None iff `log_roles` is None, mirroring the service: there is one
     representation of "the log read did not answer", not two.
+
+    IAM answers "no such policy" for every role unless `iam` says otherwise, so the real
+    `_read_attachment` runs. Any other client is an AWS call this helper forgot to stub.
     """
+    def client(service, *_args, **_kwargs):
+        assert service == "iam", f"unstubbed AWS client: {service}"
+        return iam or _Iam()
+
+    monkeypatch.setattr(svc_mod.aws_clients, "client", client)
     s = GovernModelEnforcementService(region="us-east-1")
     if log_roles is None:
         traffic = None
@@ -1023,6 +1048,26 @@ def test_enforced_and_attached_are_literal_false_not_computed(monkeypatch):
     assert p.attached is False
     assert p.statement == NOT_ENFORCED_STATEMENT
     assert "NOTHING IS ATTACHED AND NOTHING IS ENFORCED" in p.statement
+
+
+def test_attachment_is_read_from_iam_not_assumed(monkeypatch):
+    """The other two answers, so the False above cannot come from a constant."""
+    role = "AmazonBedrockAgentCoreSDKRuntime-us-east-1-aaa"
+
+    def plan(iam):
+        return _plan(
+            monkeypatch, [_row("anthropic.claude-x-v1:0", gate="fail")],
+            log_roles={role: []}, fleet_roles={}, iam=iam,
+        )
+
+    on = plan(_Iam(attached=[role]))
+    assert on.attached is True
+    assert on.attached_roles == [role]
+    assert "NOTHING IS ATTACHED" not in on.statement
+
+    unknown = plan(_Iam(denied=[role]))
+    assert unknown.attached is None, "an unreadable role is unknown, never 'not attached'"
+    assert unknown.statement == ATTACHMENT_UNKNOWN_STATEMENT
 
 
 def test_not_enforced_statement_does_not_deny_the_apply_path_that_exists():

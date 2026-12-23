@@ -78,7 +78,7 @@ git push origin feature/my-feature-name
 **Required Approval:**
 - **ALL pull requests require approval from @vivibui**
 - No direct pushes to `main` branch are allowed
-- No CI/CD checks required (manual review only)
+- The `CI required` check must pass ([what it runs](../platform/docs/architecture/github-actions-cicd.md#ci))
 
 **Review Timeline:**
 - Initial review typically within 2-3 business days

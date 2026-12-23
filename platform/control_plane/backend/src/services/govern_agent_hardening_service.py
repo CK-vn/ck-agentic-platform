@@ -57,6 +57,7 @@ NON_SETTABLE_FIELDS: Set[str] = {
     "createdAt",
     "failureReason",
     "lastUpdatedAt",
+    "quarantineStatus",  # in the model as of botocore 1.45.6
     "status",
     "workloadIdentityDetails",
 }

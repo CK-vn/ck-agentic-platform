@@ -477,7 +477,9 @@ describe('the reports hook gates every figure on the payload that produced it', 
     // (avgCompliancePct, totalControls, assessedControls, autoDetectedControls).
     expect(count(hook, 'postureRead')).toBe(5);
     // The three gates that used OBJECT PRESENCE as a liveness test must not come back.
-    expect(count(hook, 'complianceData.posture\n      ? Math.round')).toBe(0);
+    // Anchored on the `=`: without it the first needle also matches the tail of the gated form.
+    expect(count(squash(hook), '= complianceData.posture ? Math.round')).toBe(0);
+    expect(count(squash(hook), '= postureRead && complianceData.posture ? Math.round')).toBe(1);
     expect(count(hook, 'autoDetectedControls: complianceData.posture')).toBe(0);
     expect(count(hook, 'postureRead && complianceData.posture')).toBe(2);
   });

@@ -269,9 +269,19 @@ class PathJail:
             Tuple of (resolved_path, is_symlink)
 
         Raises:
-            PathJailViolation if symlink points outside jail
+            PathJailViolation if the path is a forbidden symlink or cannot be examined
         """
-        is_symlink = path.is_symlink()
+        try:
+            is_symlink = path.is_symlink()
+        except OSError as e:
+            # e.g. PermissionError below a directory this user may not search. A path that
+            # cannot be examined cannot be shown to be inside the jail, so it is refused.
+            raise PathJailViolation(
+                str(path),
+                PathJailViolationType.NOT_ALLOWED,
+                f"Cannot examine path: {path} - {e}",
+                self.root,
+            )
 
         if is_symlink and not self.follow_symlinks:
             raise PathJailViolation(

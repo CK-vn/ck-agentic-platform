@@ -537,24 +537,20 @@ export default function UseCasePipeline({ data, stages, onMoved }: Props) {
           12 lanes were fully visible, and "Risk Assessed" / "Threat Modeled" / "Evaluated"
           were clipped mid-word. A lane whose name you cannot read is not carrying its stage.
 
-          So a lane that holds NO rows renders NARROW (`w-20`) and a lane that holds rows
-          renders at full width.
+          So a lane that holds NO rows renders NARROW and a lane that holds rows renders wide.
 
-          THE PIXELS ARE NOT THE TAILWIND DEFAULTS, AND GETTING THAT WRONG IS HOW THIS CHANGE
-          GETS SIZED AGAINST THE WRONG BUDGET. `src/index.css:46` sets `html { font-size:
-          14.4px }` - a deliberate 90% scale on the whole app - so every rem-based utility is
-          90% of its documented value here: `w-52` is 13rem = 187.2px (NOT 208), `w-20` is
-          5rem = 72px (NOT 80), `gap-1.5` is 0.375rem = 5.4px (NOT 6).
-          That basis is what RECONCILES the measurement above, which is why it is stated
-          rather than assumed: 12 x 187.2 + 11 x 5.4 = 2305.8px, i.e. the 2306px that was
-          measured, and 1226 / 192.6 = 6.4, i.e. the 6 fully-visible lanes. At 16px/rem the
-          same board would compute to 2562px and 5 visible, matching neither reading.
+          THE PIXELS FOLLOW THE ROOT FONT. The readings above predate 2026-12-21, when the root
+          in `src/index.css` went from 14.4px to 16px; the lanes were `w-52`/`w-20` then and are
+          proportional with floors now. Every current figure in this file is at the 16px root:
+          `min-w-[4.5rem]` is 72px, `min-w-[11.5rem]` is 184px and `gap-1.5` is 6px, so the board
+          needs 184 + 11 x 72 + 11 x 6 = 1042px with one stage occupied, and 112px more for each
+          further occupied stage.
 
-          So the arithmetic for the one-occupied estate that exists today is
-          187.2 + 11 x 72 + 11 x 5.4 = 1038.6px against a 1226px scroller - it fits with
-          ~187px spare. As more stages become occupied the board WILL scroll again (three
-          occupied computes to 1269px, just past the scroller) and that is correct: the width
-          tracks the content rather than hiding it.
+          MEASURED 2026-12-23 in a browser with synthetic rows. At 1440x900 the lanes have 1178px
+          (1172px when the board also scrolls vertically): two occupied stages need 1154px and
+          all twelve lanes show; three need 1266px, so the board scrolls and 10 of 12 show. At
+          1756x906 they have 1494px, which holds five occupied stages (1490px) but not six
+          (1602px). Scrolling then is correct: the width tracks the content rather than hiding it.
 
           WHAT MAKES THIS DIFFERENT FROM THE REVERTED COLLAPSE, which is the whole point:
           every lane STAYS IN ITS LIFECYCLE POSITION in the one horizontal sequence. No side
@@ -590,10 +586,9 @@ export default function UseCasePipeline({ data, stages, onMoved }: Props) {
           had stopped being tall.
 
           `max-h` RATHER THAN `h`, because it must bind only when it is needed. At 906px the
-          cap computes to ~589px against a 429px board, so it does not apply and the behaviour
-          is byte-for-byte what it was - no scrollbar, no nested scroll region, nothing for a
-          reader to notice. At 620px it computes to ~303px, binds, and the board scrolls itself
-          with its headers pinned while `<main>` no longer has to scroll past them.
+          cap computes to 554px (906 less 22rem), so a board shorter than that is byte-for-byte
+          what it was - no scrollbar, no nested scroll region, nothing for a reader to notice.
+          At 620px it computes to 268px, binds, and the board scrolls itself with its headers pinned while `<main>` no longer has to scroll past them.
 
           AND THIS IS NOT THE `max-h-[22rem]` THAT WAS DELETED. That cap was on each lane BODY,
           so every lane scrolled independently and a card could hide inside a column - twelve
@@ -603,7 +598,7 @@ export default function UseCasePipeline({ data, stages, onMoved }: Props) {
       <div className="pb-2 -mx-1 px-1 overflow-x-auto max-h-[calc(100vh-22rem)]">
         {/* LANES FLEX TO FILL, THEY NO LONGER CARRY A FIXED WIDTH - and the reason is that
             fixed widths cannot win here. Measured at 1440x900 against the live response while
-            they were `w-52`/`w-20`: content came to 1038px inside a 1226px scroller, so the
+            they were `w-52`/`w-20` on a 14.4px root, as is everything in the table below: content came to 1038px inside a 1226px scroller, so the
             board left 188px UNUSED on the right while squeezing eleven lanes to 72px. The
             width that is right depends on how many stages hold rows, which is data, so a
             constant was always going to be wrong in one direction or the other - it overflowed
@@ -626,14 +621,14 @@ export default function UseCasePipeline({ data, stages, onMoved }: Props) {
             only achieved one. `flex-[2]` gets both - 2.00x and nothing unused.
 
             AS STAGES FILL, THE FLOORS TAKE OVER AND THE BOARD SCROLLS, which is correct: at 3
-            occupied it needs 1256px, at 6 it needs 1442px, at 12 it needs 2047px. So the lanes
+            occupied it needs 1266px, at 6 it needs 1602px, at 12 it needs 2274px. So the lanes
             flex while there is slack and scroll once there is not, driven by content rather
             than by a constant.
 
             `min-w-max` IS GONE AND `overflow-x-auto` STAYS, which is not a contradiction. The
             per-lane `min-w-*` floors are what make the container exceed the scroller once
             enough stages hold rows - twelve occupied lanes floor at 11.5rem each, which is far
-            wider than 1226px - so horizontal scrolling still happens exactly when it should,
+            wider than the scroller - so horizontal scrolling still happens exactly when it should,
             driven by content rather than by a constant. */}
         {/* `items-stretch`, NOT `items-start`, AND THE STICKY HEADER IS WHY. A sticky box is
             bounded by its own containing block: it can only hold position while its parent is
@@ -664,9 +659,9 @@ export default function UseCasePipeline({ data, stages, onMoved }: Props) {
             const laneIsEmpty = rows.length === 0;
             // Width depends on `laneIsEmpty` and on nothing else - not on `selected`, not on
             // `isNextForSelected`, not on the drag. See the board comment above. The floor is
-            // what keeps a card readable: 11.5rem is 165.6px on this app's 14.4px root, enough
-            // for a wrapped two-line title and a chip row, and 4.5rem is 64.8px, enough for a
-            // truncated stage name over its count.
+            // what keeps a card readable: 11.5rem is 184px on this app's 16px root, enough
+            // for a wrapped two-line title and a chip row, and 4.5rem is 72px, enough for a
+            // wrapped stage name over its count.
             const laneWidth = laneIsEmpty
               ? 'min-w-[4.5rem]'
               : 'min-w-[11.5rem]';
@@ -754,9 +749,8 @@ export default function UseCasePipeline({ data, stages, onMoved }: Props) {
                         hardest to recover once scrolled away. */}
                     <div className={`sticky top-0 z-10 px-2 py-1.5 rounded-t-xl border-b ${tone.chip} border-b-slate-200/60`}>
                       {laneIsEmpty ? (
-                        /* THE NARROW HEADER, at 72px minus `px-2` (2 x 0.5rem = 14.4px) =
-                           ~58px of room. See the rem note on the board above: this app runs a
-                           14.4px root, so these are not the documented Tailwind pixels.
+                        /* THE NARROW HEADER, at 72px minus `px-2` (2 x 0.5rem = 16px) =
+                           56px of room, on the 16px root. See the note on the board above.
                            The icon goes, because a glyph plus a gap is a quarter of the line
                            and the stage name needs every pixel; the name truncates on one
                            line; the count and the badge stack beneath it. The operator chose a
@@ -768,14 +762,14 @@ export default function UseCasePipeline({ data, stages, onMoved }: Props) {
                               `truncate` with the full value on `title=` alone - which is
                               MOUSE-ONLY: a keyboard or touch user got `Risk Asse...` with no
                               way to see the rest. Two lines of 10px text fit a 4.5rem lane
-                              (64.8px on the 14.4px root), which is the narrowest a lane can
+                              (72px on the 16px root), which is the narrowest a lane can
                               get, so wrapping costs a line of height and removes the
                               dependency on hovering.
 
                               THIS BECAME NECESSARY WHEN THE LANE SHARE WENT PROPORTIONAL.
                               Truncation measured ZERO at the old constant share, because
                               empty lanes sat at 92-138px; a proportional share pushes them
-                              down to their 64.8px floor, where every multi-word stage name
+                              down to that 72px floor, where every multi-word stage name
                               would have clipped. The two changes are in one commit for that
                               reason - shipping the share alone would have reintroduced a
                               defect that measured clean. */}
@@ -846,12 +840,12 @@ export default function UseCasePipeline({ data, stages, onMoved }: Props) {
                         still earns its place on the board's own terms - a 352px band beats a
                         1386px one - which is why it stays.) */}
                     {/* THE EMPTY LANE'S BODY IS SHORT, AND THE OCCUPIED ONE'S IS NOT.
-                        `min-h-28` is 7rem = 100.8px on this app's 14.4px root, and it was
+                        `min-h-28` is 7rem = 112px on this app's 16px root, and it was
                         applied to both arms - so eleven empty lanes each stood 101px tall
-                        (measured in Chrome at 1440x900 on 2026-12-03) to say "none at this
+                        (measured on 2026-12-03, at the 14.4px root of the time) to say "none at this
                         stage" eleven times. An occupied lane still needs that floor, because
                         it is a drop target and a 40px landing strip is hard to hit; an empty
-                        lane is a drop target too, so its body keeps `min-h-10` (2.5rem = 36px)
+                        lane is a drop target too, so its body keeps `min-h-10` (2.5rem = 40px)
                         rather than collapsing to nothing.
                         THIS IS A SIZE CHANGE, NOT A CONTENT REMOVAL: the explicit zero in the
                         header and the "none at this stage" words below it both stay, because
@@ -885,15 +879,15 @@ export default function UseCasePipeline({ data, stages, onMoved }: Props) {
                         A `space-y` stack can only ever grow downwards, so the one stage with
                         content was the one stage that could not use the width.
 
-                        `auto-fill` with a 10.5rem minimum (151px on the 14.4px root) means the
+                        `auto-fill` with a 10.5rem minimum (168px on the 16px root) means the
                         lane fits as many card columns as its own width allows and no more - one
                         column in a narrow lane, two or three in a wide one - so the count is
                         derived from the measured width rather than hard-coded, and a lane that
                         is narrow because its stage is empty still renders a single column. */}
                     {/* THE GRID IS FOR THE OCCUPIED LANE ONLY, and applying it to both was a
                         real defect that only a screenshot caught. `minmax(10.5rem, 1fr)` sets a
-                        151px MINIMUM column, and an empty lane is 92px wide - so each empty
-                        lane's body overflowed its own lane by ~59px and its "none at this
+                        168px MINIMUM column, and an empty lane can be 72px wide - so each empty
+                        lane's body overflowed its own lane and its "none at this
                         stage" ran into the neighbouring lane's. A numeric check for truncated
                         headers reported zero and was correct: this was not truncation, it was a
                         grid column wider than its container, which is invisible to that test.
@@ -907,21 +901,12 @@ export default function UseCasePipeline({ data, stages, onMoved }: Props) {
                       }`}
                     >
                       {laneIsEmpty ? (
-                        /* STILL AN EXPLICIT "none at this stage", in 46.8px of room - this
+                        /* STILL AN EXPLICIT "none at this stage", in 52px of room - this
                            arm now only ever renders inside a narrow lane, so it is sized for
-                           one. The figure is derived, not estimated, on the same 14.4px root
-                           as the board comment above: the lane floor is `min-w-[4.5rem]` =
-                           64.8px, this body's `p-1.5` takes 5.4px each side and the notice's
-                           own `px-1` takes 3.6px each side, so 64.8 - 10.8 - 7.2 = 46.8px of
-                           text width.
-                           THE 54px THIS SAID UNTIL 2026-12-07 WAS STALE, AND IT IS WORTH
-                           NAMING THE SHAPE: it derived from "the lane is `w-20` = 72px", but
-                           no `w-20` is on this element any more - the empty arm has been
-                           `min-w-[4.5rem]` since the lanes went proportional, so the budget
-                           had been 46.8px for as long as the comment claimed 54. A figure
-                           that justifies leaving something alone is the one most likely to be
-                           invalidated by a change to what it measures. (An earlier "~47px"
-                           matched no padding on this element and was right by accident.)
+                           one. The figure is derived, not estimated, on the 16px root: the lane
+                           floor is `min-w-[4.5rem]` = 72px, this body's `p-1.5` takes 6px each
+                           side and the notice's own `px-1` takes 4px each side, so
+                           72 - 12 - 8 = 52px of text width, which is what a browser measures.
                            Blank space here would read as a rendering failure rather than
                            as a stage nothing has reached, and the header's zero beside it is
                            a finding. The `title=` repeats the full stage name AND its
@@ -983,11 +968,8 @@ export default function UseCasePipeline({ data, stages, onMoved }: Props) {
 
       {/* ── THE SELECTED USE CASE, IN THE SHARED MODAL DRAWER ──
           NOT IN A LANE, AND NOT UNDER THE BOARD EITHER. Inside a lane there
-          would be 187.2px of room for a surface that needs the width, so a lane was never a
-          candidate.
-          (187.2px, not 208: `w-52` is 13rem against this app's 14.4px root - see the board
-          comment above. Two comments in this file said 208 while that one insisted on 187.2,
-          which is a contradiction a reader has to resolve by measuring.)
+          can be as little as 184px of room for a surface that needs the width, so a lane was
+          never a candidate.
 
           UNDER THE BOARD WAS THE SHAPE THAT SHIPPED, AND THE MEASUREMENT IS WHY IT IS GONE.
           Chrome at 1440x900 against the live backend, 2026-12-03: the inline panel opened at
@@ -1353,12 +1335,10 @@ function RevalidationChip({ row }: { row: UseCasePortfolioRow }) {
   //
   // So `unknown` DOES get a chip - but only when a tier exists. When `risk_tier` is null
   // the TierChip beside it already renders "not tiered", which is the reason for the
-  // unknown; a second chip saying so would be the same fact twice on a chip row 162px wide.
-  // (That figure read "44px" until 2026-12-03, which was the Tailwind token `w-44` misread as
-  // a pixel count. Derived on the same 14.4px root as the board comment: a `w-52` lane is
-  // 187.2px, the lane body's `p-1.5` takes 5.4px each side and the card's `px-2` takes 7.2px
-  // each side, so 187.2 - 10.8 - 14.4 = 162px. A compact tray card is `w-44` = 158.4px, less
-  // the same `px-2`, so 144px - narrower still, and neither is 44.)
+  // unknown; a second chip saying so would be the same fact twice on a chip row 154px wide.
+  // (An occupied lane's floor is `min-w-[11.5rem]` = 184px; the lane body's `p-1.5` takes 6px
+  // each side, the card's border 1px and its `px-2` 8px, so 184 - 12 - 2 - 16 = 154px. A tray
+  // card is `w-44` = 176px, less the same border and padding, so 158px.)
   // Absence of this chip therefore means exactly one of: current, or the tier chip has
   // already said why we cannot tell.
   const status = row.revalidation_status;
@@ -1429,8 +1409,7 @@ function PipelineCard({
       {/* ── WHAT A CARD CARRIES, AND WHY IT IS THIS LITTLE ──
           A card answers two questions: WHICH ONE IS THIS, and DOES IT NEED ME MORE THAN ITS
           NEIGHBOURS. Only a field that VARIES across the board can answer the second one;
-          anything constant is decoration competing for a 187.2px lane (`w-52` at this app's
-          14.4px root; this said 208px, the figure the board comment above expressly rejects).
+          anything constant is decoration competing for a lane that can be 184px wide.
 
           MEASURED 2026-12-02 over all 14 rows, which is what settled this rather than taste:
 
