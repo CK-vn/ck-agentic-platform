@@ -5,30 +5,29 @@
 # RUNTIME MATCHES THE BACKEND. backend/Dockerfile is python:3.11-slim, so this is the Lambda Python 3.11 base. A 3.12 base
 # would run the same source on an interpreter and wheel set nobody tested.
 #
-# DEPENDENCIES. Default: backend/requirements.txt, the file the backend image installs today (unhashed: the hashed lock from the
-# CI work is not in this tree). When `backend/requirements.lock` exists, build with
-#   --build-arg REQUIREMENTS=platform/control_plane/backend/requirements.lock --build-arg REQUIRE_HASHES=--require-hashes
-# so the worker contains exactly the versions CI tested. Build from the repository root:
+# DEPENDENCIES. Always the hashed CI lock (backend/requirements.lock, the same file backend/Dockerfile installs), with --require-hashes fixed in the
+# RUN below: there is no unhashed default and no build arg to switch hashes off, so the worker holds exactly the versions CI tested. A lock that
+# does not resolve on Python 3.11 / this platform fails the build; it is never loosened. Build from the repository root:
 #
 #   docker build --platform linux/amd64 -f platform/control_plane/backend/Dockerfile.secure-worker \
 #     --build-arg AVA_BUILD_COMMIT="$(git rev-parse HEAD)" -t <ecr-repo>:secure-worker-<sha> .
 #
-# VERIFY BEFORE PUSHING: backend/scripts/verify-secure-worker-image.sh builds this file and runs the import-closure and cold-start
-# probe INSIDE the image. Without a Docker daemon, backend/scripts/verify_secure_worker_package.py builds the same layout
-# (copied src + installed dependencies, nothing else on the path) and runs the same probe.
+# VERIFY BEFORE PUSHING: backend/scripts/verify-secure-worker-image.sh builds this file and runs the import-closure, lock-pin and cold-start
+# probe INSIDE the image. Without a Docker daemon, backend/scripts/verify_secure_worker_package.py --install builds the same layout
+# (copied src + the locked dependencies, nothing else on the path) and runs the same probe.
 #
 # NOT BUILT, PUSHED OR DEPLOYED BY THE CHANGE THAT ADDED IT. Deploy by passing the pushed image URI as `SecureWorkerImageUri` of the runtime stack;
 # until then no worker exists and `POST /secure/validation-runs` answers 503 worker_not_configured.
-FROM public.ecr.aws/lambda/python:3.11
+# verify-secure-worker-image.sh passes the exact digest; the tag default is for a plain `docker build`.
+ARG BASE_IMAGE=public.ecr.aws/lambda/python:3.11
+FROM ${BASE_IMAGE}
 
 ARG AVA_BUILD_COMMIT=""
 LABEL org.opencontainers.image.revision="${AVA_BUILD_COMMIT}"
 
-ARG REQUIREMENTS=platform/control_plane/backend/requirements.txt
-ARG REQUIRE_HASHES=""
-# Kept outside the task root so the in-image probe can check the import closure against what was declared.
-COPY ${REQUIREMENTS} /opt/requirements.txt
-RUN pip install --no-cache-dir ${REQUIRE_HASHES} -r /opt/requirements.txt --target "${LAMBDA_TASK_ROOT}"
+# Kept outside the task root so the in-image probe can check the installed versions and the import closure against the lock.
+COPY platform/control_plane/backend/requirements.lock /opt/requirements.lock
+RUN pip install --no-cache-dir --require-hashes -r /opt/requirements.lock --target "${LAMBDA_TASK_ROOT}"
 
 # Source only: no tests, no caches. This is exactly what the offline package check copies.
 COPY platform/control_plane/backend/src/ ${LAMBDA_TASK_ROOT}/
