@@ -82,12 +82,23 @@ def analyze():
 
     # Which distributions does the closure use, and does the requirements file account for each?
     norm = lambda n: re.sub(r"[-_.]+", "-", n).lower()
-    declared = set()
+    declared, pins = set(), {}
     for line in open(req_file, encoding="utf-8"):
         line = line.split("#", 1)[0].strip()
         m = re.match(r"([A-Za-z0-9][A-Za-z0-9._-]*)", line)
         if m and not line.startswith("-"):
             declared.add(norm(m.group(1)))
+            pm = re.match(r"[A-Za-z0-9][A-Za-z0-9._-]*==([^\s\\;]+)", line)
+            if pm:
+                pins[norm(m.group(1))] = pm.group(1)
+    # A lock pins every distribution: each must be installed at exactly that version (a lock that was quietly not honoured fails here).
+    for name, ver in sorted(pins.items()):
+        try:
+            got = md.version(name)
+        except md.PackageNotFoundError:
+            fail(f"{name}=={ver} is pinned by the requirements file but not installed")
+        if got != ver:
+            fail(f"{name} is {got}, the requirements file pins {ver}")
     dist_of = md.packages_distributions()
     used = sorted({norm(d) for top in third for d in dist_of.get(top, [])})
     def reach(name, seen):
@@ -178,7 +189,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--python", required=True, help="interpreter to run the probe with (3.11 to match the backend image)")
     ap.add_argument("--src", default=str(BACKEND / "src"))
-    ap.add_argument("--requirements", default=str(BACKEND / "requirements.txt"))
+    ap.add_argument("--requirements", default=str(BACKEND / "requirements.lock"), help="the hashed lock the worker image installs (default)")
     ap.add_argument("--site", help="directory holding the installed dependencies (like pip install --target)")
     ap.add_argument("--install", action="store_true", help="install --requirements into a clean --site (needs network; uv or pip)")
     ap.add_argument("--allow-python-mismatch", action="store_true", help="run on another minor version (reported, never silent)")
@@ -220,9 +231,12 @@ def main(argv: Optional[List[str]] = None) -> int:
             pass
         elif args.install:
             site.mkdir(parents=True, exist_ok=True)
+            if "--hash=sha256:" not in Path(args.requirements).read_text(encoding="utf-8"):
+                print(f"setup error: {args.requirements} has no hashes; the worker installs a hashed lock and this check will not resolve anything unhashed", file=sys.stderr)
+                return 2
             tool = shutil.which("uv")
-            cmd = ([tool, "pip", "install", "--quiet", "--python", str(py), "--target", str(site), "-r", args.requirements] if tool else
-                   [str(py), "-m", "pip", "install", "--quiet", "--target", str(site), "-r", args.requirements])
+            cmd = ([tool, "pip", "install", "--quiet", "--require-hashes", "--python", str(py), "--target", str(site), "-r", args.requirements] if tool else
+                   [str(py), "-m", "pip", "install", "--quiet", "--require-hashes", "--target", str(site), "-r", args.requirements])
             if run(cmd).returncode != 0:
                 print("setup error: installing the requirements failed", file=sys.stderr)
                 return 2

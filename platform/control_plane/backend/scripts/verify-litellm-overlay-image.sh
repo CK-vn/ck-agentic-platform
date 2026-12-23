@@ -18,6 +18,8 @@ ref="${REF:-HEAD}"
 sha="$(git -C "$repo" rev-parse --verify "$ref^{commit}" 2>/dev/null)" || { echo "setup error: $ref is not a commit" >&2; exit 2; }
 platform="${PLATFORM:-linux/amd64}"
 version="${LITELLM_VERSION:-v1.106.6}"
+# Exact base image (linux/amd64 index digest of the pinned release), not a moving tag. Override with LITELLM_DIGEST only to verify a newer pin.
+digest="${LITELLM_DIGEST:-sha256:7ef0e78fe00ad5ea7ea45666cc1d1f02cb7076aee69091543bf397de52db33ce}"
 rt="platform/control_plane/templates/llm-gateway/runtime"
 probe="$here/litellm_overlay_probe.py"
 [ -f "$probe" ] || { echo "setup error: $probe is missing" >&2; exit 2; }
@@ -39,10 +41,10 @@ echo "ref $ref = $sha"
 echo "tree  $rt = $(git -C "$repo" rev-parse "$sha:$rt")"
 echo "module sha256 = $module_sha256"
 
-"$DOCKER" build --platform "$platform" --build-arg LITELLM_VERSION="$version" -t "$tag" "$@" "$ctx/$rt" \
+"$DOCKER" build --platform "$platform" --build-arg LITELLM_VERSION="$version@$digest" -t "$tag" "$@" "$ctx/$rt" \
   || { echo "FAILED: the overlay image did not build" >&2; exit 1; }
 echo "image $("$DOCKER" image inspect --format 'id={{.Id}} os/arch={{.Os}}/{{.Architecture}} size={{.Size}}' "$tag")"
-echo "base  $("$DOCKER" image inspect --format '{{index .RepoDigests 0}}' "ghcr.io/berriai/litellm-database:$version" 2>/dev/null || echo 'digest unavailable') (ghcr.io/berriai/litellm-database:$version)"
+echo "base  ghcr.io/berriai/litellm-database:$version@$digest"
 
 # Mapping the Bedrock runtime name to loopback is what lets the real proxy and boto3 talk to the in-container fake.
 ctr="$("$DOCKER" create --platform "$platform" --network none --add-host bedrock-runtime.us-east-1.amazonaws.com:127.0.0.1 \

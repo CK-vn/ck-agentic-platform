@@ -23,6 +23,8 @@ sha="$(git -C "$repo" rev-parse --verify "$ref^{commit}" 2>/dev/null)" || { echo
 platform="${PLATFORM:-linux/amd64}"
 be="platform/control_plane/backend"
 probe="$here/verify_secure_worker_package.py"
+# Exact base image (Lambda Python 3.11, amd64 index), not a moving tag. Override with BASE_IMAGE only to verify a newer pin.
+base="${BASE_IMAGE:-public.ecr.aws/lambda/python:3.11@sha256:0140f355eecd3de698dac44b989644e37ac1eb0638859eb1183f77763f6b2157}"
 smoke="$here/lambda_runtime_smoke.py"
 for f in "$probe" "$smoke"; do [ -f "$f" ] || { echo "setup error: $f is missing" >&2; exit 2; }; done
 git -C "$repo" cat-file -e "$sha:$be/Dockerfile.secure-worker" 2>/dev/null || { echo "setup error: $ref has no $be/Dockerfile.secure-worker" >&2; exit 2; }
@@ -40,13 +42,15 @@ tag="secure-worker-verify:$(printf %.12s "$sha")"
 containers=""
 trap cleanup EXIT
 
-files=("$be/Dockerfile.secure-worker" "$be/requirements.txt" "$be/src")
-git -C "$repo" cat-file -e "$sha:$be/requirements.lock" 2>/dev/null && files+=("$be/requirements.lock")
+# The worker installs the hashed lock only; a ref without it cannot be verified (never fall back to an unhashed file).
+git -C "$repo" cat-file -e "$sha:$be/requirements.lock" 2>/dev/null || { echo "setup error: $ref has no $be/requirements.lock; the worker image requires the hashed lock" >&2; exit 2; }
+files=("$be/Dockerfile.secure-worker" "$be/requirements.lock" "$be/src")
 git -C "$repo" archive "$sha" "${files[@]}" | tar -x -C "$ctx"
 echo "ref $ref = $sha"
+echo "base image $base"
 for f in "${files[@]}"; do echo "tree  $f = $(git -C "$repo" rev-parse "$sha:$f")"; done
 
-"$DOCKER" build --platform "$platform" -f "$ctx/$be/Dockerfile.secure-worker" --build-arg AVA_BUILD_COMMIT="$sha" -t "$tag" "$@" "$ctx" \
+"$DOCKER" build --platform "$platform" -f "$ctx/$be/Dockerfile.secure-worker" --build-arg BASE_IMAGE="$base" --build-arg AVA_BUILD_COMMIT="$sha" -t "$tag" "$@" "$ctx" \
   || { echo "FAILED: the image did not build" >&2; exit 1; }
 echo "image $("$DOCKER" image inspect --format 'id={{.Id}} os/arch={{.Os}}/{{.Architecture}} size={{.Size}}' "$tag")"
 echo "base  $("$DOCKER" image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$tag") (revision label)"
@@ -56,7 +60,7 @@ names="$(cd "$ctx/$be/src" && find . -mindepth 1 -maxdepth 1 \( -type d -o -name
 
 # 1. The package probe, with the image's own interpreter. No bind mount, no network, no inherited environment.
 c="$("$DOCKER" create --platform "$platform" --network none --entrypoint /var/lang/bin/python "$tag" \
-      /verify_secure_worker_package.py --python /var/lang/bin/python --in-image /var/task --local-names "$names" --requirements /opt/requirements.txt)"
+      /verify_secure_worker_package.py --python /var/lang/bin/python --in-image /var/task --local-names "$names" --requirements /opt/requirements.lock)"
 containers="$c"
 "$DOCKER" cp "$probe" "$c:/verify_secure_worker_package.py" >/dev/null
 if ! "$DOCKER" start -a "$c"; then echo "FAILED: the package probe failed inside the image" >&2; exit 1; fi

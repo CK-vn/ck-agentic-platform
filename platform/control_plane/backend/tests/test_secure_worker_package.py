@@ -28,7 +28,9 @@ pytestmark = pytest.mark.skipif(not (BACKEND / "src" / "secure" / "worker.py").i
 
 
 def harness(*extra: str, src: Path = BACKEND / "src", site: str = SITE):
-    cmd = [sys.executable, str(SCRIPT), "--python", sys.executable, "--src", str(src), "--site", site, "--allow-python-mismatch", *extra]
+    # The host environment is not the locked image, so its versions are compared with the floors in requirements.txt, not the lock's pins.
+    cmd = [sys.executable, str(SCRIPT), "--python", sys.executable, "--src", str(src), "--site", site, "--allow-python-mismatch",
+           "--requirements", str(BACKEND / "requirements.txt"), *extra]
     return subprocess.run(cmd, capture_output=True, text=True, cwd="/")  # not the repository: the check must not depend on it
 
 
@@ -227,3 +229,36 @@ def test_a_maintenance_function_that_accepts_one_marker_is_refused_by_the_packag
     worker.write_text(text.replace(guard, 'if event.get("source") != SCHEDULE_SOURCE and event.get("detail-type") != SCHEDULE_DETAIL_TYPE:'))
     r = harness(src=src_copy)
     assert r.returncode == 1 and "accepted" in r.stdout
+
+
+def test_the_worker_installs_only_the_hashed_lock():
+    docker = (BACKEND / "Dockerfile.secure-worker").read_text()
+    run = [line for line in docker.splitlines() if line.startswith("RUN pip install")]
+    assert len(run) == 1 and "--require-hashes" in run[0] and "/opt/requirements.lock" in run[0]
+    assert "REQUIRE_HASHES" not in docker and "requirements.txt" not in "\n".join(line for line in docker.splitlines() if line.startswith(("COPY", "RUN", "ARG")))
+    assert str(SCRIPT.read_text()).count("--require-hashes") == 2  # both install paths (uv and pip) of the offline check
+    lock = (BACKEND / "requirements.lock").read_text()
+    assert "--hash=sha256:" in lock and "boto3==1.45.6" in lock
+
+
+def test_an_unhashed_requirements_file_is_never_installed_by_the_offline_check(tmp_path):
+    req = tmp_path / "r.txt"
+    req.write_text("boto3>=1.34\n")
+    r = harness("--install", "--requirements", str(req), site=str(tmp_path / "s"))
+    assert r.returncode == 2 and "no hashes" in r.stderr
+
+
+def test_an_installed_version_that_differs_from_the_lock_pin_is_refused(tmp_path):
+    req = tmp_path / "r.txt"
+    import importlib.metadata as md
+    req.write_text(f"pydantic=={md.version('pydantic')}x\nboto3\n")
+    r = harness("--requirements", str(req))
+    assert r.returncode == 1 and "pins" in (r.stdout + r.stderr)
+
+
+def test_the_image_gate_refuses_a_ref_without_the_lock(tmp_path):
+    env = _fake_docker(tmp_path)
+    r = subprocess.run(["bash", str(IMAGE_SCRIPT)], capture_output=True, text=True, env={**env, "REF": "0bbcf8ea87aa2b346c082ed31b4b6d5b2a1e06f8"}, cwd=str(BACKEND))
+    if r.returncode == 2 and "is not a commit" in r.stderr:
+        pytest.skip("the pre-lock commit is not in this clone")
+    assert r.returncode == 2 and "requires the hashed lock" in r.stderr
