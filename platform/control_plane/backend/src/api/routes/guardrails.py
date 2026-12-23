@@ -42,7 +42,8 @@ def get_service() -> GuardrailService:
         # metrics in the governed region. Passing settings.AWS_REGION here (as this
         # site used to) sent the DynamoDB lookup and the Bedrock calls to the same
         # region, so a split deployment returned an empty 200 from both.
-        return GuardrailService(table_name=settings.GUARDRAILS_TABLE_NAME)
+        # auto_sync=False: this instance serves every GET; reads never discover or write.
+        return GuardrailService(table_name=settings.GUARDRAILS_TABLE_NAME, auto_sync=False)
 
     return aws_clients.process_cached("guardrails:get_service", _build)
 
@@ -63,25 +64,28 @@ def list_presets(_=Depends(require_role(Role.VIEWER))):
 # --- Discovery (must be before parameterized routes) ---
 
 @router.post("/discover")
-def discover_guardrails(_=Depends(require_role(Role.OPERATOR))):
+def discover_guardrails(request: Request, role=Depends(require_role(Role.OPERATOR))):
     """Discover and sync Bedrock Guardrails from AWS account.
 
     Lists all guardrails in the connected AWS account and imports any that
-    aren't already tracked in the inventory. Returns a summary of what was
-    discovered and synced.
+    aren't already tracked in the inventory. The only path that does (reads never
+    sync): a verified OPERATOR, and a strict durable audit event before the first
+    Bedrock call (503 with nothing imported when it cannot be written).
     """
-    svc = get_service()
-    return svc.discover_aws_guardrails()
+    actor = _actor(request, role)
+    try:
+        return audit.audited_discovery(get_service(), actor.principal)
+    except audit.AuditUnavailable as exc:
+        raise HTTPException(status_code=503, detail={"code": "audit_unavailable", "reason": exc.code,
+                                                     "message": "Discovery could not be audited. Nothing was imported."}) from None
 
 
 @router.get("/aws-summary")
 def get_aws_guardrails_summary(_=Depends(require_role(Role.VIEWER))):
     """Get a summary of guardrails in the AWS account vs tracked inventory.
 
-    NOTE: Guardrails are automatically synced from AWS:
-    - On backend startup
-    - Every 5 minutes when the guardrails list is queried
-    - Manually via POST /discover
+    NOTE: Guardrails are synced from AWS only by the explicit, audited POST /discover
+    (and the operator refresh in govern_data_sources). Reads never sync.
 
     This endpoint shows the current sync status without triggering a sync.
     """
@@ -169,7 +173,7 @@ def get_aws_guardrails_summary(_=Depends(require_role(Role.VIEWER))):
         seconds_since_sync = int(time.time() - last_sync) if last_sync > 0 else None
 
         return {
-            "auto_sync_enabled": True,
+            "auto_sync_enabled": False,
             "sync_interval_seconds": GuardrailService._SYNC_INTERVAL_SECONDS,
             "last_sync_seconds_ago": seconds_since_sync,
             # null, not 0, when the listing failed. A 0 there is an artifact of the failure

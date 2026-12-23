@@ -1522,17 +1522,12 @@ KEY_UNKNOWN = "secure.gateway.key.unknown"
 
 
 def _key_audit(event: str, *, actor: str, intent_id: str, action: str, target: str, details: Dict[str, Any]) -> None:
-    import json
+    from models.govern_audit import AuditCategory
 
-    from models.govern_audit import AuditCategory, AuditEventCreate, AuditSeverity
-
-    context = {"source": KEY_AUDIT_SOURCE, "intent_id": intent_id, "command": action, "target": target,
-               "is_test": False, **details}
-    audit.append_strict(AuditEventCreate(
-        category=AuditCategory.CONFIG, severity=AuditSeverity.MEDIUM, actor=(actor or "unknown")[:240],
-        summary=f"{event} {action}"[:500], action=event, evidence=intent_id[:500],
-        decision_context=json.dumps(context, sort_keys=True, default=str)[:4000],
-    ), created_by=actor or "unknown")
+    # Key commands are production configuration changes: is_test is False and immutable.
+    audit.append_strict(audit.command_event(event, source=KEY_AUDIT_SOURCE, category=AuditCategory.CONFIG, actor=actor,
+                                            intent_id=intent_id, action=action, target=target, details=details),
+                        created_by=actor or "unknown")
 
 
 def _final(event: str, lease: "commands.ExecutionLease", details: Dict[str, Any]) -> str:

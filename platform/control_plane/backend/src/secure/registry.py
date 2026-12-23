@@ -48,6 +48,53 @@ _IDENTITY = (
 )
 
 
+# ----------------------------------------------------------------------------- persisted deployment shape
+
+#: Deployment rows persist `aws_region` (models.deployment.Deployment; DeploymentService._to_item).
+#: That is the AUTHORITATIVE field. `region` is a LEGACY key kept only for rows written before
+#: `aws_region` existed or by older fixtures: it is honoured when `aws_region` is absent, ignored
+#: when equal, and a disagreement fails closed. No other fallback (not the control-plane region,
+#: not an ARN, not an output) is ever used to pick a region.
+AUTHORITATIVE_REGION_FIELD = "aws_region"
+LEGACY_REGION_FIELD = "region"
+_REGION = re.compile(r"^[a-z]{2}(-[a-z]+)+-\d$")
+
+
+def _region_field(value: Any) -> Tuple[Optional[str], bool]:
+    """(stripped string or None, ok). None/blank are absent; a non-string is not ok."""
+    if value is None:
+        return None, True
+    if not isinstance(value, str):
+        return None, False
+    value = value.strip()
+    return (value or None), True
+
+
+def deployment_region(rec: Mapping[str, Any]) -> Tuple[Optional[str], Optional[str]]:
+    """The region of a persisted deployment record: (region, None) or (None, reason code).
+
+    Reasons: `region_missing` (neither field present), `region_conflict` (both present and
+    different), `region_invalid` (a non-string or an unrecognised region name)."""
+    auth, ok_a = _region_field(rec.get(AUTHORITATIVE_REGION_FIELD))
+    legacy, ok_l = _region_field(rec.get(LEGACY_REGION_FIELD))
+    if not (ok_a and ok_l):
+        return None, "region_invalid"
+    if auth and legacy and auth != legacy:
+        return None, "region_conflict"
+    region = auth or legacy
+    if not region:
+        return None, "region_missing"
+    if not _REGION.match(region):
+        return None, "region_invalid"
+    return region, None
+
+
+def is_deployed(rec: Mapping[str, Any]) -> bool:
+    """`status` is a DeploymentStatus member in a freshly serialized item and a plain string once read back."""
+    status = rec.get("status")
+    return str(getattr(status, "value", status) or "").lower() == "deployed"
+
+
 # ----------------------------------------------------------------------------- errors
 
 
@@ -538,15 +585,21 @@ class IntegrationRegistry:
             records = self._deployments.list_gateway_records()
         except Exception:  # noqa: BLE001
             raise RegistryError("deployments_unreadable") from None
-        records = sorted(
-            (r for r in records if r.get("template_id") == GATEWAY_TEMPLATE and str(r.get("status", "")).lower() == "deployed"),
-            key=lambda r: (str(r.get("region")), str(r.get("deployment_id"))),
-        )
+        prepared = []
+        for r in records:
+            if r.get("template_id") == GATEWAY_TEMPLATE and is_deployed(r):
+                region, reason = deployment_region(r)
+                prepared.append((r, region, reason))
+        prepared.sort(key=lambda t: (t[1] or "", str(t[0].get("deployment_id"))))
         candidates: List[Candidate] = []
         bindings: Dict[str, IntegrationBinding] = {}
         entries: List[PlanEntry] = []
-        for rec in records:
-            cand, binding, discovered = self._resolve(rec)
+        for rec, region, reason in prepared:
+            if reason:  # the row's region cannot be established: report it, derive nothing from it
+                gid = rec.get("deployment_id")
+                candidates.append(Candidate(gateway_id=gid if isinstance(gid, str) else None, status="unresolved", reason=reason))
+                continue
+            cand, binding, discovered = self._resolve({**rec, LEGACY_REGION_FIELD: region})
             candidates.append(cand)
             if binding is not None and cand.action in ("create", "update") and discovered is not None:
                 bindings[binding.id] = binding
@@ -709,7 +762,10 @@ class AwsInventory:
         self._client, self._max = client, max_pages
 
     def find_ecs_service(self, rec: Mapping[str, Any]) -> Union[EcsMatch, str]:
-        region, outputs = rec["region"], rec.get("outputs") or {}
+        region, reason = deployment_region(rec)
+        if reason:
+            return reason
+        outputs = rec.get("outputs") or {}
         params = rec.get("parameters") or {}
         project = params.get("project_name") or rec.get("project_name")
         env = params.get("environment")
@@ -793,8 +849,16 @@ class FoundationLangfuseDirectory:
 
     def resolve(self, region: str) -> Union[LangfuseRef, str]:
         try:
-            recs = [r for r in self._records() if str(r.get("status", "")).lower() == "deployed" and r.get("region") == region
-                    and (r.get("outputs") or {}).get("langfuse_host") and (r.get("outputs") or {}).get("langfuse_secret_name")]
+            recs = []
+            for r in self._records():
+                out = r.get("outputs") or {}
+                if not (is_deployed(r) and out.get("langfuse_host") and out.get("langfuse_secret_name")):
+                    continue  # not a usable Langfuse source, whatever its region
+                row_region, reason = deployment_region(r)
+                if reason:  # could be this region's: never skip it silently
+                    return "langfuse_record_invalid"
+                if row_region == region:
+                    recs.append(r)
             if not recs:
                 return "langfuse_not_found"
             if len(recs) > 1:
