@@ -625,3 +625,61 @@ def test_readback_before_the_config_changed_is_pending(rollout, monkeypatch):
     tag = sg.expected_image_tag(str(TEMPLATE_DIR), "v1.106.6")
     d = readback(rollout, monkeypatch, Ecs(tag), config=_config(version="2", revision=1))
     assert d["state"] == "pending" and d["template_parameters"]["attach_guardrail_version"] == "3"
+
+
+# ----------------------------------------------------------------------------- the real redeploy archive
+
+
+def _real_archive(parameters):
+    """The bytes S3DeliveryService really uploads for the llm-gateway template (S3 replaced only)."""
+    import io
+    import zipfile
+
+    from services.s3_delivery_service import S3DeliveryService
+    from services.substitution_service import SubstitutionService
+    from services.zip_service import ZipService
+
+    svc = S3DeliveryService.__new__(S3DeliveryService)
+    svc.s3, svc.substitution, svc.zipper = MagicMock(), SubstitutionService(), ZipService()
+    key = svc.deliver_template(template_path=str(TEMPLATE_DIR), template_id="llm-gateway", deployment_id="gw-alpha",
+                               iac_path="iac/terraform", parameters=parameters, s3_bucket="bucket")
+    (call,) = svc.s3.put_object.call_args_list
+    assert call.kwargs["Key"] == key
+    return zipfile.ZipFile(io.BytesIO(call.kwargs["Body"]))
+
+
+def test_redeploy_archive_carries_the_runtime_overlay_where_terraform_reads_it_and_the_numeric_binding(tmp_path):
+    import json as _json
+    import posixpath
+
+    b = make_binding()
+    params = {"project_name": "gw", "litellm_version": "v1.106.6", "master_key_secret_arn": b.master_secret_arn,
+              "enabled_models": ["us.amazon.nova-pro-v1:0"],
+              **sg.template_parameters(_gb(numeric_version=3, revision=7, mode="observe"))}
+    z = _real_archive(params)
+    names = set(z.namelist())
+    # Terraform: local.runtime_dir = "${path.module}/../../../../runtime", path.module = iac/terraform/modules/litellm
+    runtime_dir = posixpath.normpath(posixpath.join("iac/terraform/modules/litellm", "../../../../runtime"))
+    assert runtime_dir == "runtime"
+    for f in ("Dockerfile", "ck_secure_guardrails.py"):
+        assert f"{runtime_dir}/{f}" in names
+        # Byte-identical to the repo, so the image tag Terraform hashes is the one readback expects.
+        assert z.read(f"{runtime_dir}/{f}") == (TEMPLATE_DIR / "runtime" / f).read_bytes(), f"{f} rewritten by packaging"
+    assert "iac/terraform/modules/litellm/ecr.tf" in names and "iac/terraform/modules/litellm/config.tf" in names
+
+    z.extractall(tmp_path)
+    assert sg.expected_image_tag(str(tmp_path), "v1.106.6") == sg.expected_image_tag(str(TEMPLATE_DIR), "v1.106.6")
+
+    tfvars = _json.loads(z.read("iac/terraform/deploy.auto.tfvars.json"))
+    assert tfvars["attach_guardrail_id"] == GID and tfvars["attach_guardrail_version"] == "3"
+    assert tfvars["guardrail_binding_revision"] == 7 and tfvars["guardrail_mode"] == "observe"
+    assert tfvars["require_mandatory_guardrail"] is True
+    assert tfvars["master_key_secret_arn"] == b.master_secret_arn and "master_key" not in tfvars
+
+    from secure.secrets import find_raw_secret_parameters
+
+    # Every tfvars copy the archive carries (root + iac root) holds references only, no raw secret.
+    copies = [n for n in names if n.endswith("deploy.auto.tfvars.json")]
+    assert set(copies) == {"deploy.auto.tfvars.json", "iac/terraform/deploy.auto.tfvars.json"}
+    for n in copies:
+        assert find_raw_secret_parameters(_json.loads(z.read(n))) == [], n
