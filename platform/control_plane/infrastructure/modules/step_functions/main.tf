@@ -406,7 +406,7 @@ resource "aws_sfn_state_machine" "deployment" {
       NormalizeBuildInput = {
         Type = "Pass"
         Parameters = {
-          "result.$" = "States.JsonMerge(States.StringToJson('{\"s3_bucket\":\"\",\"s3_key\":\"\",\"codecommit_repo\":\"\",\"codecommit_branch\":\"\"}'), $, false)"
+          "result.$" = "States.JsonMerge(States.StringToJson('{\"s3_bucket\":\"\",\"s3_key\":\"\",\"codecommit_repo\":\"\",\"codecommit_branch\":\"\",\"codecommit_commit\":\"\"}'), $, false)"
         }
         OutputPath = "$.result"
         Next       = "InvokeCodeBuild"
@@ -428,6 +428,9 @@ resource "aws_sfn_state_machine" "deployment" {
             { Name = "ARCHIVE_KEY", "Value.$" = "$.s3_key", Type = "PLAINTEXT" },
             { Name = "CODECOMMIT_REPO", "Value.$" = "$.codecommit_repo", Type = "PLAINTEXT" },
             { Name = "CODECOMMIT_BRANCH", "Value.$" = "$.codecommit_branch", Type = "PLAINTEXT" },
+            # The approved immutable commit. The buildspec builds exactly this SHA and
+            # fails closed when it is empty, malformed or unfetchable.
+            { Name = "CODECOMMIT_COMMIT", "Value.$" = "$.codecommit_commit", Type = "PLAINTEXT" },
             { Name = "DEPLOYMENTS_TABLE", Value = var.deployments_table_name, Type = "PLAINTEXT" },
             { Name = "USE_CASE_ID", "Value.$" = "$.parameters.USE_CASE_ID", Type = "PLAINTEXT" },
             { Name = "FRAMEWORK", "Value.$" = "$.parameters.FRAMEWORK", Type = "PLAINTEXT" },

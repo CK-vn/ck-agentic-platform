@@ -54,27 +54,49 @@ phases:
       - echo "Deployment $DEPLOYMENT_ID for template $TEMPLATE_ID (IaC=$IAC_TYPE)"
       - mkdir -p /tmp/workspace
       - |
-        if [ -n "$CODECOMMIT_REPO" ] && [ -n "$CODECOMMIT_BRANCH" ]; then
+        if [ -n "$CODECOMMIT_REPO" ]; then
+          # >>> approved-git-source
+          # The approval binds ONE immutable commit. Build exactly that commit, never the
+          # branch tip: no branch clone, no re-resolving, no fallback when the fetch fails,
+          # and nothing from the repository (hooks, scripts) runs before HEAD is verified.
           echo "=== CodeCommit Source Detected ==="
           echo "Repository: $CODECOMMIT_REPO"
-          echo "Branch: $CODECOMMIT_BRANCH"
-          echo "Commit: ${CODECOMMIT_COMMIT:-HEAD}"
-          if ! command -v git &>/dev/null; then
+          echo "Branch (informational only): $CODECOMMIT_BRANCH"
+          echo "Approved commit: ${CODECOMMIT_COMMIT:-<missing>}"
+          case "$CODECOMMIT_COMMIT" in
+            *[!0-9a-f]*|"") echo "ERROR: approved commit is missing or malformed; refusing to build" >&2; exit 1 ;;
+          esac
+          if [ "${#CODECOMMIT_COMMIT}" -ne 40 ]; then
+            echo "ERROR: approved commit is not a full 40-hex SHA; refusing to build" >&2; exit 1
+          fi
+          if ! command -v git >/dev/null 2>&1; then
             yum install -y git 2>/dev/null || apt-get install -y git 2>/dev/null || true
           fi
           git config --global credential.helper '!aws codecommit credential-helper $@'
           git config --global credential.UseHttpPath true
-          REPO_URL=$(aws codecommit get-repository --repository-name "$CODECOMMIT_REPO" --region ${AWS_TARGET_REGION:-us-east-1} --query 'repositoryMetadata.cloneUrlHttp' --output text)
-          echo "Cloning from $REPO_URL..."
-          git clone --depth 1 --branch "$CODECOMMIT_BRANCH" "$REPO_URL" /tmp/workspace
-
-          if [ -n "$CODECOMMIT_COMMIT" ]; then
-            cd /tmp/workspace
-            git fetch --depth 1 origin "$CODECOMMIT_COMMIT"
-            git checkout "$CODECOMMIT_COMMIT"
-            cd /tmp
+          REPO_URL=$(aws codecommit get-repository --repository-name "$CODECOMMIT_REPO" --region ${AWS_TARGET_REGION:-us-east-1} --query 'repositoryMetadata.cloneUrlHttp' --output text) \
+            || { echo "ERROR: CodeCommit repository could not be resolved" >&2; exit 1; }
+          if [ -z "$REPO_URL" ] || [ "$REPO_URL" = "None" ]; then
+            echo "ERROR: CodeCommit repository has no clone URL" >&2; exit 1
           fi
-          echo "Source fetched from CodeCommit"
+          # Hooks are disabled for every git call (core.hooksPath) and the repo is created
+          # with an empty template, so no hook exists either way.
+          g() { git -C /tmp/workspace -c core.hooksPath=/dev/null -c advice.detachedHead=false "$@"; }
+          rm -rf /tmp/workspace && git -c core.hooksPath=/dev/null init -q --template= /tmp/workspace \
+            && g remote add origin "$REPO_URL" \
+            || { echo "ERROR: could not prepare the source workspace" >&2; exit 1; }
+          echo "Fetching approved commit $CODECOMMIT_COMMIT..."
+          g fetch -q --no-tags --no-recurse-submodules --depth 1 origin "$CODECOMMIT_COMMIT" \
+            || { echo "ERROR: approved commit could not be fetched; refusing to build" >&2; exit 1; }
+          g checkout -q --detach "$CODECOMMIT_COMMIT" \
+            || { echo "ERROR: approved commit could not be checked out" >&2; exit 1; }
+          HEAD_SHA=$(g rev-parse --verify -q "HEAD^{commit}")
+          if [ "$HEAD_SHA" != "$CODECOMMIT_COMMIT" ]; then
+            echo "ERROR: workspace HEAD ${HEAD_SHA:-<none>} is not the approved commit" >&2; exit 1
+          fi
+          echo "Source verified at approved commit $HEAD_SHA"
+          : > /tmp/source_verified
+          # <<< approved-git-source
           ls -la /tmp/workspace/
         elif [ -n "$ARCHIVE_BUCKET" ] && [ -n "$ARCHIVE_KEY" ]; then
           echo "=== S3 Archive Source Detected ==="
@@ -83,6 +105,7 @@ phases:
           aws s3 cp s3://$ARCHIVE_BUCKET/$ARCHIVE_KEY /tmp/template.zip
           unzip -o /tmp/template.zip -d /tmp/workspace
           echo "Template extracted from S3"
+          : > /tmp/source_verified
           ls -la /tmp/workspace/
         else
           echo "ERROR: No valid source specified (neither CodeCommit nor S3 archive)"
@@ -114,6 +137,9 @@ phases:
         PYEOF
   build:
     commands:
+      # Defense in depth: nothing builds unless the source step verified the workspace.
+      - |
+        test -f /tmp/source_verified || { echo "ERROR: source was not verified; refusing to build" >&2; exit 1; }
       - cd /tmp/workspace
       - |
         if [ "${ACTION:-deploy}" = "destroy" ] && [ -f "/tmp/workspace/destroy.sh" ]; then

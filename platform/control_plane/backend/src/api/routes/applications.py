@@ -4,6 +4,7 @@ from fastapi import APIRouter, Header, HTTPException, Request
 from pydantic import BaseModel, Field, field_validator
 from typing import Optional, Dict, Any, List
 import logging
+import re
 import os
 import io
 import zipfile
@@ -454,9 +455,14 @@ def _resolve_commit(repo: str, branch: str) -> str:
         commit = str(cc.get_branch(repositoryName=repo, branchName=branch)["branch"]["commitId"])
     except Exception as e:  # noqa: BLE001 - an unresolvable branch cannot be pinned: refuse
         raise HTTPException(status_code=503, detail=f"CodeCommit branch could not be resolved ({type(e).__name__})") from None
-    if not commit:
-        raise HTTPException(status_code=503, detail="CodeCommit branch has no commit")
+    if not is_full_commit(commit):
+        raise HTTPException(status_code=503, detail="CodeCommit branch has no full commit id")
     return commit
+
+
+def is_full_commit(value: object) -> bool:
+    """A full lowercase 40-hex SHA-1: the only form an approval may bind and CodeBuild builds."""
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{40}", value) is not None
 
 
 def _deploy_foundry_from_git_now(req: FoundryDeployFromGitRequest, created_by: str,
@@ -486,7 +492,7 @@ def _deploy_foundry_from_git_now(req: FoundryDeployFromGitRequest, created_by: s
         raise HTTPException(status_code=500, detail=f"CodeCommit verification failed: {e}")
     # The branch must still point at the APPROVED commit; otherwise nothing runs (no write
     # has happened yet, so this is a definitive refusal).
-    if approved_commit is None or _resolve_commit(req.codecommit_repo, req.codecommit_branch) != approved_commit:
+    if not is_full_commit(approved_commit) or _resolve_commit(req.codecommit_repo, req.codecommit_branch) != approved_commit:
         raise HTTPException(status_code=409, detail="The branch moved since approval; request a new approval")
 
     git_params = {
@@ -564,8 +570,8 @@ def _deploy_foundry_from_git_now(req: FoundryDeployFromGitRequest, created_by: s
             "aws_region": req.aws_region,
             "codecommit_repo": req.codecommit_repo,
             "codecommit_branch": req.codecommit_branch,
-            # The approved commit. CodeBuild clones the branch; the executor verified the
-            # branch still pointed here immediately before this start.
+            # The approved commit. CodeBuild fetches and checks out exactly this SHA and
+            # verifies HEAD before any build step; the branch is informational only.
             "codecommit_commit": approved_commit,
             "parameters": FoundryPipelineInput.from_dict(deploy_req.parameters).to_sfn_parameters(),
             "target_account_id": None,

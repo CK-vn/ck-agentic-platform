@@ -10,6 +10,7 @@ helpers without a claimed lease must fail before the first side effect.
 
 from __future__ import annotations
 
+import json
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
@@ -38,6 +39,8 @@ class _Client:
     def __getattr__(self, name):
         def call(*a, **kw):
             self.world.calls.append((self.service, name))
+            if name == "start_execution":
+                self.world.sfn_inputs.append(json.loads(kw["input"]))
             return {
                 "create_secret": {"ARN": "arn:aws:secretsmanager:us-east-1:000000000000:secret:ck-secure-input/x"},
                 "get_caller_identity": {"Account": "000000000000"},
@@ -75,7 +78,8 @@ class _Table:
 class World:
     def __init__(self):
         self.calls = []
-        self.commit = "c0ffee01"
+        self.sfn_inputs = []
+        self.commit = "c0ffee01" * 5
 
     def writes(self):
         return [c for c in self.calls if c[1] in WRITE_CALLS]
@@ -202,6 +206,23 @@ def test_shared_service_refuses_without_a_lease(world):
     assert world.writes() == []
 
 
+def test_approved_git_deploy_hands_codebuild_the_approved_commit_not_the_branch(world):
+    r = _post(world, "foundry_git")
+    (rid,) = list(world.gate.table.rows)
+    r = world.client.post(f"/approval-requests/{rid}/approve", json={}, headers={"x-test-principal": APPROVER})
+    assert r.status_code == 200, r.text
+    (sfn,) = world.sfn_inputs
+    assert sfn["codecommit_commit"] == "c0ffee01" * 5 and sfn["codecommit_branch"] == "main"
+
+
+@pytest.mark.parametrize("commit", ["", "c0ffee01", "C0FFEE01" * 5, "main", ("c0ffee01" * 5) + "\nmain"])
+def test_git_deploy_refuses_a_branch_that_does_not_resolve_to_a_full_commit(world, commit):
+    world.commit = commit
+    r = _post(world, "foundry_git")
+    assert r.status_code == 503
+    assert world.gate.table.rows == {} and world.writes() == [] and world.sfn_inputs == []
+
+
 def test_gateway_key_provisioning_refuses_without_a_lease(world):
     from services.llm_gateway_provisioning import LLMGatewayProvisioningService
 
@@ -214,7 +235,7 @@ def test_gateway_key_provisioning_refuses_without_a_lease(world):
 @pytest.mark.parametrize("call", [
     lambda: applications._deploy_foundry_now(applications.FoundryDeployRequest(deployment_name="d", use_case_name="kyc"), REQUESTER),
     lambda: applications._deploy_foundry_from_git_now(applications.FoundryDeployFromGitRequest(
-        deployment_name="d", use_case_name="kyc", codecommit_repo="r"), REQUESTER, approved_commit="c0ffee01"),
+        deployment_name="d", use_case_name="kyc", codecommit_repo="r"), REQUESTER, approved_commit="c0ffee01" * 5),
     lambda: app_factory._deploy_submission_now("sub-1", REQUESTER),
     lambda: frontier_agents._deploy_frontier_now(frontier_agents.FrontierAgentDeployRequest(
         deployment_name="d", agent_id="aws-security"), REQUESTER),
@@ -361,8 +382,8 @@ def test_foundry_git_approval_is_pinned_to_the_commit(world):
     r = _post(world, "foundry_git")
     assert r.status_code == 202
     (rid,) = list(world.gate.table.rows)
-    assert world.gate.table.rows[rid]["command_payload"].count("c0ffee01") == 1
-    world.commit = "deadbeef"  # someone pushed to the branch after the request
+    assert world.gate.table.rows[rid]["command_payload"].count("c0ffee01" * 5) == 1
+    world.commit = "deadbeef" * 5  # someone pushed to the branch after the request
     r = world.client.post(f"/approval-requests/{rid}/approve", json={}, headers={"x-test-principal": APPROVER})
     assert r.status_code == 502 and "target changed" in r.text
     assert world.writes() == [] and ("litellm", "find_active_gateway") not in world.calls

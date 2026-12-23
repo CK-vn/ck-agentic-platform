@@ -425,6 +425,7 @@ def _run_route(coro_fn, req):
          patch.object(applications, "LangfuseProvisioningService", MagicMock()), \
          patch.object(applications, "LLMGatewayProvisioningService", MagicMock()):
         applications.LLMGatewayProvisioningService.return_value.provision_virtual_key.return_value = None
+        applications.aws_clients.client.return_value.get_branch.return_value = {"branch": {"commitId": "ab" * 20}}
         with pytest.raises(_Captured):
             coro_fn(req, "operator@example.com")
     assert fake.req is not None
