@@ -113,53 +113,104 @@ def test_a_python_other_than_the_runtime_is_refused_unless_acknowledged():
         assert r.returncode == 2 and "the worker image runs 3.11" in r.stderr
 
 
-# ---------------------------------------------------------------------------------------- the image gate
+# ---------------------------------------------------------------------------------------- the image gates (fake docker CLI)
+
+OVERLAY_SCRIPT = BACKEND / "scripts" / "verify-litellm-overlay-image.sh"
 
 
-def _fake_docker(tmp_path: Path, *, info: int, build: int = 0, run: int = 0) -> dict:
+def _fake_docker(tmp_path: Path, *, info: int = 0, build: int = 0, probe: int = 0, smoke: int = 0) -> dict:
+    """A docker that records every call and lists the build context it was handed. `start -a` is the probe, `exec` the smoke."""
+    log = tmp_path / "docker.log"
     bin_ = tmp_path / "docker"
     bin_.write_text(f"""#!/bin/sh
+echo "$@" >> {log}
 case "$1" in
   info) exit {info} ;;
-  build) exit {build} ;;
-  run) exit {run} ;;
+  build) for last; do :; done; (cd "$last" && find . -type f | sort | sed 's|^|CONTEXT |') >> {log}; exit {build} ;;
+  image) echo "id=sha256:fake os/arch=linux/amd64 size=1"; exit 0 ;;
+  create) echo fakectr; exit 0 ;;
+  start) if [ "$2" = "-a" ]; then exit {probe}; fi; exit 0 ;;
+  exec) exit {smoke} ;;
+  cp|rm|rmi|logs) exit 0 ;;
 esac
 exit 99
 """)
     bin_.chmod(bin_.stat().st_mode | stat.S_IEXEC)
-    return {**os.environ, "DOCKER": str(bin_)}
+    return {**os.environ, "DOCKER": str(bin_), "DOCKER_LOG": str(log)}
 
 
-def _image_gate(env):
-    return subprocess.run(["bash", str(IMAGE_SCRIPT)], capture_output=True, text=True, env=env, cwd=str(BACKEND))
+def _gate(script: Path, env: dict):
+    return subprocess.run(["bash", str(script)], capture_output=True, text=True, env=env, cwd=str(BACKEND))
 
 
-def test_without_a_docker_daemon_the_image_gate_is_pending_and_never_a_pass(tmp_path):
-    r = _image_gate(_fake_docker(tmp_path, info=1))
-    assert r.returncode == 3 and "PENDING" in r.stderr and "NOTHING was verified" in r.stderr
+@pytest.mark.parametrize("script", [IMAGE_SCRIPT, OVERLAY_SCRIPT])
+def test_without_a_docker_daemon_a_gate_is_pending_and_never_a_pass(tmp_path, script):
+    r = _gate(script, _fake_docker(tmp_path, info=1))
+    assert r.returncode == 3 and "PENDING" in r.stderr and "NOTHING" in r.stderr
+    assert "build" not in (tmp_path / "docker.log").read_text()  # nothing was built, nothing was started
 
 
-def test_a_failed_build_fails_the_image_gate(tmp_path):
-    r = _image_gate(_fake_docker(tmp_path, info=0, build=1))
+@pytest.mark.parametrize("script", [IMAGE_SCRIPT, OVERLAY_SCRIPT])
+def test_a_failed_build_fails_the_gate(tmp_path, script):
+    r = _gate(script, _fake_docker(tmp_path, build=1))
     assert r.returncode == 1 and "did not build" in r.stderr
 
 
-def test_a_failed_probe_in_the_image_fails_the_image_gate(tmp_path):
-    r = _image_gate(_fake_docker(tmp_path, info=0, build=0, run=1))
-    assert r.returncode == 1 and "probe failed inside the image" in r.stderr
+@pytest.mark.parametrize("script", [IMAGE_SCRIPT, OVERLAY_SCRIPT])
+def test_a_ref_that_does_not_exist_is_a_setup_error(tmp_path, script):
+    r = _gate(script, {**_fake_docker(tmp_path), "REF": "no-such-ref-anywhere"})
+    assert r.returncode == 2 and "is not a commit" in r.stderr
 
 
-def test_the_image_gate_passes_only_when_build_and_probe_both_pass(tmp_path):
-    r = _image_gate(_fake_docker(tmp_path, info=0))
-    assert r.returncode == 0 and "OK: the image built and the probe passed inside it" in r.stdout
+def test_a_failed_probe_in_the_worker_image_fails_the_gate(tmp_path):
+    r = _gate(IMAGE_SCRIPT, _fake_docker(tmp_path, probe=1))
+    assert r.returncode == 1 and "package probe failed inside the image" in r.stderr
 
 
-def test_the_real_image_gate_here_reports_pending_when_there_is_no_daemon():
+def test_a_handler_that_fails_through_the_lambda_entrypoint_fails_the_gate(tmp_path):
+    r = _gate(IMAGE_SCRIPT, _fake_docker(tmp_path, smoke=1))
+    assert r.returncode == 1 and "did not behave through the Lambda entrypoint" in r.stderr
+
+
+def test_a_failed_overlay_probe_fails_the_gate(tmp_path):
+    r = _gate(OVERLAY_SCRIPT, _fake_docker(tmp_path, probe=1))
+    assert r.returncode == 1 and "overlay probe failed inside the image" in r.stderr
+
+
+def test_the_worker_gate_passes_only_when_build_probe_and_both_handlers_pass_and_is_isolated(tmp_path):
+    env = _fake_docker(tmp_path)
+    r = _gate(IMAGE_SCRIPT, env)
+    assert r.returncode == 0 and "OK: the image built and the probe and both Lambda handlers passed" in r.stdout
+    log = Path(env["DOCKER_LOG"]).read_text()
+    context = [line.split()[1] for line in log.splitlines() if line.startswith("CONTEXT ")]
+    assert context and all(p.startswith(("./platform/control_plane/backend/src/", "./platform/control_plane/backend/Dockerfile.secure-worker", "./platform/control_plane/backend/requirements"))
+                           for p in context), context  # only what the Dockerfile copies, from `git archive`: no .git, .kiro, .env, working tree
+    creates = [line for line in log.splitlines() if line.startswith("create ")]
+    assert len(creates) == 3 and all("--network none" in c for c in creates)
+    assert not [line for line in log.splitlines() if any(f in line.split() for f in ("-v", "--volume", "--mount", "--env-file", "--network=host", "--privileged"))]
+    assert "AWS_PROFILE" not in log and "AWS_SESSION_TOKEN" not in log and "login" not in log and "push" not in log
+
+
+def test_the_overlay_gate_passes_only_when_build_and_probe_pass_and_is_isolated(tmp_path):
+    env = _fake_docker(tmp_path)
+    r = _gate(OVERLAY_SCRIPT, env)
+    assert r.returncode == 0 and "OK: the overlay image verified" in r.stdout and "module sha256 = " in r.stdout
+    log = Path(env["DOCKER_LOG"]).read_text()
+    context = [line.split()[1] for line in log.splitlines() if line.startswith("CONTEXT ")]
+    assert sorted(context) == ["./Dockerfile", "./ck_secure_guardrails.py", "./test_secure_guardrail_enforcement.py"]  # the runtime directory and nothing else
+    (create,) = [line for line in log.splitlines() if line.startswith("create ")]
+    assert "--network none" in create and "--add-host bedrock-runtime.us-east-1.amazonaws.com:127.0.0.1" in create
+    assert not [line for line in log.splitlines() if any(f in line.split() for f in ("-v", "--volume", "--mount", "--env-file", "--privileged"))]
+    assert "push" not in log and "login" not in log
+
+
+def test_the_real_image_gates_here_never_report_a_pass_without_a_daemon():
     """Run with the actual `docker` of this machine. Without a daemon the answer is 3, never 0."""
     if shutil.which("docker") and subprocess.run(["docker", "info"], capture_output=True).returncode == 0:
-        pytest.skip("a Docker daemon is available: run the gate itself to verify the image")
-    r = subprocess.run(["bash", str(IMAGE_SCRIPT)], capture_output=True, text=True, cwd=str(BACKEND))
-    assert r.returncode == 3 and "PENDING" in r.stderr
+        pytest.skip("a Docker daemon is available: run the gates themselves to verify the images")
+    for script in (IMAGE_SCRIPT, OVERLAY_SCRIPT):
+        r = subprocess.run(["bash", str(script)], capture_output=True, text=True, cwd=str(BACKEND))
+        assert r.returncode == 3 and "PENDING" in r.stderr
 
 
 def test_in_image_mode_needs_its_inputs():

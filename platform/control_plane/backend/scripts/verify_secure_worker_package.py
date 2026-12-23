@@ -40,7 +40,7 @@ import tempfile
 from pathlib import Path
 from typing import List, Optional
 
-BACKEND = Path(__file__).resolve().parents[1]
+BACKEND = Path(__file__).resolve().parent.parent  # (/ when the probe is copied to the image root)
 RUNTIME_PYTHON = (3, 11)  # backend/Dockerfile is python:3.11-slim; the worker image is the Lambda 3.11 base
 
 #: Loaded by nothing in the worker closure. If one appears, the closure grew a test or API dependency.
@@ -229,10 +229,14 @@ def main(argv: Optional[List[str]] = None) -> int:
         elif not args.site:
             print("setup error: give --site or --install", file=sys.stderr)
             return 2
-        env = {"PATH": os.environ.get("PATH", ""), "LAMBDA_TASK_ROOT": str(task), "AWS_REGION": "us-east-1", "AWS_DEFAULT_REGION": "us-east-1",
+        # In the image the container's own environment IS part of what is verified (the Dockerfile's ENV): keep it. Outside, start from nothing.
+        inherited = dict(os.environ) if args.in_image else {}
+        env = {**inherited, "PATH": os.environ.get("PATH", ""), "LAMBDA_TASK_ROOT": str(task), "AWS_REGION": "us-east-1", "AWS_DEFAULT_REGION": "us-east-1",
                "AWS_ACCESS_KEY_ID": "probe", "AWS_SECRET_ACCESS_KEY": "probe", "AWS_MAX_ATTEMPTS": "1", "AWS_EC2_METADATA_DISABLED": "true",
                "ENVIRONMENT": "production", "USE_DEV_AUTH": "false", "SECURE_JOBS_WORKER_ENABLED": "true", "SECURE_JOBS_BUCKET": "probe-bucket",
                "SECURE_JOBS_QUEUE_URL": "https://sqs.us-east-1.amazonaws.com/111111111111/probe", "SECURE_JOBS_DLQ_URL": "https://sqs.us-east-1.amazonaws.com/111111111111/probe-dlq"}
+        for var in ("PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP"):
+            env.pop(var, None)
         empty = work / "cwd"
         empty.mkdir()
         # -I: no PYTHONPATH, no user site, no cwd on the path. -S: no site-packages. The probe adds only the task root and the dependency dir.
