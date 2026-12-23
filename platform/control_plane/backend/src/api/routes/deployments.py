@@ -950,6 +950,11 @@ def list_deployments(
         raise
 
 
+#: Gated creates whose write-only inputs the requester re-types after approval. Each op
+#: names one deploy route; App Factory has no write-only inputs and is not resumable.
+RESUMABLE_OPS = ("create", "llm_gateway", "foundry", "foundry_git", "frontier")
+
+
 @router.get("/intents/{intent_id}")
 def get_deploy_intent_for_resume(
     intent_id: str,
@@ -988,7 +993,7 @@ def get_deploy_intent_for_resume(
     if commands.normalize_principal(row.get("requested_by")) != commands.normalize_principal(actor.principal):
         raise not_found
     payload = commands.payload_of(row)
-    if row.get("command_action") != _DEPLOY_ACTION or payload.get("op") != "create":
+    if row.get("command_action") != _DEPLOY_ACTION or payload.get("op") not in RESUMABLE_OPS:
         raise not_found
     write_only = commands.write_only_fields(row)
     req = dict(payload.get("request") or {})
@@ -1011,6 +1016,9 @@ def get_deploy_intent_for_resume(
         "expires_at": row.get("expires_at"),
         "policy_name": row.get("policy_name", ""),
         "deployment_id": (row.get("execution_result") or {}).get("deployment_id"),
+        # Server-owned route descriptor: the client resubmits to the route this op names
+        # (a fixed client table), never to a URL taken from data.
+        "route": payload.get("op"),
     }
 
 
