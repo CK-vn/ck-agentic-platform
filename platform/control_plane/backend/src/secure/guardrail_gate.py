@@ -181,7 +181,7 @@ def _execute_register(lease: "commands.ExecutionLease") -> Dict[str, Any]:
         _check_config_digest(p)
         return run(lease, is_test=False, details={"op": "import_create", "config_digest": p["config_digest"]},
                    work=lambda: tools.execute_import_create(p, lease.intent_id, lease.requested_by))
-    return run(lease, is_test=False, details={"op": "ar_create"}, work=lambda: tools.execute_ar_create(p, lease.intent_id))
+    return run(lease, is_test=False, details={"op": "ar_create"}, work=lambda: tools.execute_ar_create(p, lease.intent_id, lease.requested_by))
 
 
 def _execute_update(lease: "commands.ExecutionLease") -> Dict[str, Any]:

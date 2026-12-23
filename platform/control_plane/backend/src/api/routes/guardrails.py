@@ -823,20 +823,30 @@ class ArTestRequest(BaseModel):
 
 @router.get("/automated-reasoning/capability")
 def automated_reasoning_capability(tests: bool = Query(default=False, description="also require the test-workflow operations"),
+                                   ownership: bool = Query(default=False, description="also require the policy ownership check operations"),
                                    _=Depends(require_role(Role.VIEWER))):
     """Can this account, region and SDK use Automated Reasoning? One real read, no write.
 
     `data.capability.state` is available, permission_denied or unsupported with a reason
     code. A probe that could not complete is `state: unavailable`, not `unsupported`."""
-    return _tools().ar_capability(require_tests=tests)
+    return _tools().ar_capability(require_tests=tests, require_ownership=ownership)
 
 
-def _require_ar(tools: GuardrailToolsService, *, tests: bool = False) -> None:
-    blocked = tools.ar_available(require_tests=tests)
+def _require_ar(tools: GuardrailToolsService, *, tests: bool = False, ownership: bool = False) -> None:
+    blocked = tools.ar_available(require_tests=tests, require_ownership=ownership)
     if blocked:
         raise HTTPException(status_code=409, detail={
             "code": "capability_blocked", "capability": blocked,
             "message": "Automated Reasoning is not usable here (see GET /guardrails/automated-reasoning/capability)."})
+
+
+def _verify_policy(tools: GuardrailToolsService, policy_arn: str) -> None:
+    """Refuse an ARN that is not a control-plane-managed policy in this account and region,
+    BEFORE any intent exists. The executor repeats the check before its write."""
+    try:
+        tools.verify_ar_policy(policy_arn)
+    except ToolError as e:
+        raise _tool_http(e)
 
 
 @router.post("/automated-reasoning/policies")
@@ -866,6 +876,10 @@ def start_automated_reasoning_build(
 ):
     """Start an INGEST_CONTENT build workflow from a text document. Gated.
 
+    The policy must be one this control plane created (tags `managed-by`, `ck:owner`,
+    `ck:purpose`) in this account and governed region; any other ARN is refused (403) before
+    an intent exists and again before the write.
+
     The document is write-only input: the approval records its SHA-256 and name, not its
     text. After approval the requester resubmits the same request with the same
     Idempotency-Key and the run proceeds only if the text hashes to what was approved."""
@@ -875,7 +889,9 @@ def start_automated_reasoning_build(
     raw = req.document_text.encode()
     if len(raw) > _AR_DOC_MAX:
         raise HTTPException(status_code=400, detail=f"document_text is larger than {_AR_DOC_MAX} bytes")
-    _require_ar(_tools())
+    tools = _tools()
+    _require_ar(tools, ownership=True)
+    _verify_policy(tools, req.policy_arn)
     sha = hashlib.sha256(raw).hexdigest()
     payload = {"op": "ar_build", "policy_arn": req.policy_arn, "document_sha256": sha,
                "document_name": req.document_name, "write_only_fields": ["document_text"]}
@@ -916,7 +932,8 @@ def start_automated_reasoning_tests(
     if req.test_case_id and not _AR_TEST_CASE_ID.match(req.test_case_id):
         raise HTTPException(status_code=400, detail="test_case_id is malformed")
     tools = _tools()
-    _require_ar(tools, tests=True)
+    _require_ar(tools, tests=True, ownership=True)
+    _verify_policy(tools, req.policy_arn)
     try:
         status = str(tools.ar_build_raw(req.policy_arn, req.build_workflow_id).get("status"))
     except ToolError as e:

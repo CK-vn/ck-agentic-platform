@@ -380,7 +380,9 @@ def test_an_ambiguous_import_write_is_unknown_and_audited_as_such(importable):
 @pytest.fixture
 def ar(world):
     w = world
-    pol = w.bedrock.create_automated_reasoning_policy(name="refunds")
+    from services.guardrail_tools_service import ar_create_tags
+
+    pol = w.bedrock.create_automated_reasoning_policy(name="refunds", tags=ar_create_tags("alice@example.com"))
     build = w.bedrock.start_automated_reasoning_policy_build_workflow(
         policyArn=pol["policyArn"], buildWorkflowType="INGEST_CONTENT",
         sourceContent={"workflowContent": {"documents": [{"document": b"x", "documentContentType": "txt", "documentName": "p.txt"}]}})
@@ -464,3 +466,135 @@ def test_ar_test_inputs_are_validated_before_any_intent(ar):
     assert w.http.post("/guardrails/automated-reasoning/tests", json=gone, headers=h).status_code == 404
     assert w.http.post("/guardrails/automated-reasoning/tests", json=w.body, headers=_auth("tok-viewer")).status_code == 403
     assert not w.gate.table.rows and w.bedrock.ar_tests_started == []
+
+
+# ───────────────────────── Automated Reasoning: server-derived tags and ownership ─────────────────────────
+
+USED_BEDROCK_CALLS = {
+    "list_automated_reasoning_policies", "create_automated_reasoning_policy", "get_automated_reasoning_policy",
+    "list_tags_for_resource", "start_automated_reasoning_policy_build_workflow",
+    "get_automated_reasoning_policy_build_workflow", "start_automated_reasoning_policy_test_workflow",
+    "list_automated_reasoning_policy_test_results",
+}
+
+
+def test_ar_create_stamps_server_derived_tags_that_the_request_cannot_change(world):
+    w = world
+    body = {"name": "refunds", "tags": [{"key": "managed-by", "value": "someone-else"}], "kmsKeyId": "x"}
+    r = w.http.post("/guardrails/automated-reasoning/policies", json=body,
+                    headers={**_auth("tok-operator"), "Idempotency-Key": "ar-tags-0001"})
+    assert r.status_code == 202
+    approve_and_dispatch(w, r.json()["approval_request_id"])
+    (sent,) = [c[1] for c in w.bedrock.calls if c[0] == "create_automated_reasoning_policy"]
+    assert {t["key"]: t["value"] for t in sent["tags"]} == {
+        "managed-by": "control-plane", "ck:owner": "secure-guardrails",
+        "ck:purpose": "automated-reasoning-authoring", "ck:requested-by": "operator@example.com"}
+    assert "kmsKeyId" not in sent
+    (arn,) = w.bedrock.ar_tags
+    assert w.bedrock.ar_tags[arn] == sent["tags"]
+
+
+def test_requested_by_tag_is_made_a_legal_tag_value():
+    from services.guardrail_tools_service import ar_create_tags
+
+    tags = {t["key"]: t["value"] for t in ar_create_tags("alice@example.com (dev-auth, unverified)")}
+    import re
+
+    assert re.fullmatch(r"[a-zA-Z0-9\s._:/=+@-]*", tags["ck:requested-by"]) and len(tags["ck:requested-by"]) <= 256
+
+
+def _foreign(w, **kw):
+    """A policy that exists in AWS but was NOT created by the control plane."""
+    pol = w.bedrock.create_automated_reasoning_policy(name="someone-elses", tags=kw.get("tags", []))
+    return pol["policyArn"]
+
+
+@pytest.mark.parametrize("route_path,body_of", [
+    ("/guardrails/automated-reasoning/builds", lambda arn, b: {"policy_arn": arn, "document_text": "x", "document_name": "p.txt"}),
+    ("/guardrails/automated-reasoning/tests", lambda arn, b: {"policy_arn": arn, "build_workflow_id": b}),
+])
+@pytest.mark.parametrize("why", ["untagged", "wrong_value", "other_account", "other_region", "missing", "unverifiable"])
+def test_ar_build_and_test_refuse_a_policy_the_control_plane_did_not_create(ar, route_path, body_of, why):
+    w = ar
+    if why == "untagged":
+        arn, code, status = _foreign(w), "policy_not_managed", 403
+    elif why == "wrong_value":
+        arn, code, status = _foreign(w, tags=[{"key": "managed-by", "value": "terraform"}, {"key": "ck:owner", "value": "secure-guardrails"},
+                                              {"key": "ck:purpose", "value": "automated-reasoning-authoring"}]), "policy_not_managed", 403
+    elif why == "other_account":
+        arn, code, status = w.arn.replace(ACCOUNT, "999999999999"), "policy_scope_mismatch", 403
+    elif why == "other_region":
+        arn, code, status = w.arn.replace(REGION, "eu-west-1"), "policy_scope_mismatch", 403
+    elif why == "missing":
+        arn, code, status = w.arn[:-12] + "zzzzzzzzzzzz", "policy_not_found", 404
+    else:
+        arn, code, status = w.arn, "policy_unverifiable", 503
+        w.bedrock.fail["list_tags_for_resource"] = client_error("AccessDeniedException", "ListTagsForResource")
+    r = w.http.post(route_path, json=body_of(arn, w.build), headers=w.h)
+    assert r.status_code == status and r.json()["detail"]["code"] == code, r.text
+    assert not w.gate.table.rows and w.audit.events == []
+    assert w.bedrock.ar_tests_started == [] and not [c for c in w.bedrock.calls if "start_" in c[0]]
+
+
+def test_ownership_is_checked_again_before_the_write_and_a_refusal_is_a_definite_no_write(ar):
+    w = ar
+    r = w.http.post("/guardrails/automated-reasoning/tests", json=w.body, headers=w.h)
+    assert r.status_code == 202
+    w.bedrock.ar_tags[w.arn] = []                      # the tags were removed after the approval was requested
+    with pytest.raises(commands.DefinitiveFailure) as ei:
+        approve_and_dispatch(w, r.json()["approval_request_id"])
+    assert ei.value.result["code"] == "policy_not_managed"
+    assert w.bedrock.ar_tests_started == [] and w.audit.kinds == ["requested", "started", "failed"]
+    # Same for a build.
+    w.bedrock.ar_tags[w.arn] = ar_tags_of(w)
+    h2 = {**w.h, "Idempotency-Key": "ar-build-own-0001"}
+    b = {"policy_arn": w.arn, "document_text": "rules", "document_name": "p.txt"}
+    r = w.http.post("/guardrails/automated-reasoning/builds", json=b, headers=h2)
+    assert r.status_code == 202
+    w.bedrock.ar_tags[w.arn] = []
+    commands.cast_vote(commands.Actor("admin@example.com", rbac.Role.ADMIN), r.json()["approval_request_id"], "approved")
+    with pytest.raises(commands.DefinitiveFailure) as ei:
+        commands.dispatch(r.json()["approval_request_id"], transient={"document_text": "rules"})
+    assert ei.value.result["code"] == "policy_not_managed"
+    assert not [c for c in w.bedrock.calls if c[0] == "start_automated_reasoning_policy_build_workflow"][1:]
+
+
+def ar_tags_of(w):
+    from services.guardrail_tools_service import ar_create_tags
+
+    return ar_create_tags("alice@example.com")
+
+
+def test_ownership_check_operations_missing_from_the_sdk_block_the_capability(ar):
+    w = ar
+    w.svc.bedrock_client = WithoutOps(w.bedrock, {"list_tags_for_resource"})
+    b = {"policy_arn": w.arn, "document_text": "x", "document_name": "p.txt"}
+    r = w.http.post("/guardrails/automated-reasoning/builds", json=b, headers=w.h)
+    assert r.status_code == 409 and r.json()["detail"]["code"] == "capability_blocked"
+    cap = w.http.get("/guardrails/automated-reasoning/capability?ownership=true", headers=_auth("tok-viewer")).json()
+    assert cap["data"]["capability"]["reason"] == "sdk_without_ar_ownership_check"
+    # Creating (which sends tags on the call itself) does not depend on the read operations.
+    plain = w.http.get("/guardrails/automated-reasoning/capability", headers=_auth("tok-viewer")).json()
+    assert plain["data"]["capability"]["state"] == "available"
+
+
+def test_the_exact_bedrock_calls_in_use_are_the_documented_set(ar):
+    """The IAM contract: nothing outside this set is called, and in particular no test-case
+    authoring (CreateAutomatedReasoningPolicyTestCase and friends) is used."""
+    w = ar
+    w.bedrock.calls.clear()
+    w.http.get("/guardrails/automated-reasoning/capability?tests=true", headers=_auth("tok-viewer"))
+    r = w.http.post("/guardrails/automated-reasoning/policies", json={"name": "more"}, headers={**w.h, "Idempotency-Key": "ar-set-0001"})
+    approve_and_dispatch(w, r.json()["approval_request_id"])
+    b = {"policy_arn": w.arn, "document_text": "rules", "document_name": "p.txt"}
+    r = w.http.post("/guardrails/automated-reasoning/builds", json=b, headers={**w.h, "Idempotency-Key": "ar-set-0002"})
+    commands.cast_vote(commands.Actor("admin@example.com", rbac.Role.ADMIN), r.json()["approval_request_id"], "approved")
+    w.http.post("/guardrails/automated-reasoning/builds", json=b, headers={**w.h, "Idempotency-Key": "ar-set-0002"})
+    r = w.http.post("/guardrails/automated-reasoning/tests", json=w.body, headers={**w.h, "Idempotency-Key": "ar-set-0003"})
+    approve_and_dispatch(w, r.json()["approval_request_id"])
+    w.http.get("/guardrails/automated-reasoning/tests", params={"policy_arn": w.arn, "build_workflow_id": w.build}, headers=_auth("tok-viewer"))
+    used = {c[0] for c in w.bedrock.calls}
+    assert used <= USED_BEDROCK_CALLS, used - USED_BEDROCK_CALLS
+    assert {"create_automated_reasoning_policy", "start_automated_reasoning_policy_build_workflow",
+            "start_automated_reasoning_policy_test_workflow", "list_tags_for_resource"} <= used
+    assert not [u for u in used if "test_case" in u]

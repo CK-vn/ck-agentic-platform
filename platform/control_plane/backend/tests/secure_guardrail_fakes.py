@@ -78,6 +78,7 @@ class FakeBedrock:
         self.ar_policies: Dict[str, Dict[str, Any]] = {}
         self.ar_builds: Dict[str, Dict[str, Any]] = {}
         self.status_after_create = "READY"
+        self.ar_tags: Dict[str, List[Dict[str, str]]] = {}
         self.ar_tests_started: List[Dict[str, Any]] = []
         self.ar_test_results: Dict[str, List[Dict[str, Any]]] = {}
 
@@ -206,7 +207,24 @@ class FakeBedrock:
                "createdAt": dt.datetime(2026, 1, 1, tzinfo=dt.timezone.utc),
                "updatedAt": dt.datetime(2026, 1, 1, tzinfo=dt.timezone.utc)}
         self.ar_policies[arn] = row
+        self.ar_tags[arn] = list(kw.get("tags") or [])
         return dict(row)
+
+    def get_automated_reasoning_policy(self, **kw):
+        _validate(_BEDROCK, "GetAutomatedReasoningPolicy", kw)
+        self.calls.append(("get_automated_reasoning_policy", dict(kw)))
+        self._maybe_fail("get_automated_reasoning_policy")
+        base = kw["policyArn"].rsplit(":", 1)[0] if kw["policyArn"].count(":") > 5 else kw["policyArn"]
+        if base not in self.ar_policies:
+            raise client_error("ResourceNotFoundException", "GetAutomatedReasoningPolicy")
+        row = self.ar_policies[base]
+        return {**row, "definitionHash": "a" * 128}
+
+    def list_tags_for_resource(self, **kw):
+        _validate(_BEDROCK, "ListTagsForResource", kw)
+        self.calls.append(("list_tags_for_resource", dict(kw)))
+        self._maybe_fail("list_tags_for_resource")
+        return {"tags": copy.deepcopy(self.ar_tags.get(kw["resourceARN"], []))}
 
     def start_automated_reasoning_policy_build_workflow(self, **kw):
         _validate(_BEDROCK, "StartAutomatedReasoningPolicyBuildWorkflow", kw)
@@ -241,6 +259,14 @@ class FakeBedrock:
         self.calls.append(("list_automated_reasoning_policy_test_results", dict(kw)))
         self._maybe_fail("list_automated_reasoning_policy_test_results")
         return {"testResults": copy.deepcopy(self.ar_test_results.get(kw["buildWorkflowId"], []))}
+
+
+class FakeSts:
+    def __init__(self, account=ACCOUNT, partition="aws") -> None:
+        self.account, self.partition = account, partition
+
+    def get_caller_identity(self):
+        return {"Account": self.account, "Arn": f"arn:{self.partition}:sts::{self.account}:assumed-role/ck/session", "UserId": "x"}
 
 
 class WithoutOps:

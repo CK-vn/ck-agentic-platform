@@ -10,7 +10,7 @@ from fastapi.testclient import TestClient
 
 from secure_gate_fakes import install_gate, policy
 from secure_guardrail_fakes import (
-    ACCOUNT, REGION, FakeAudit, FakeBedrock, FakeRuntime, FakeTable, client_error, config_to_output,
+    ACCOUNT, REGION, FakeAudit, FakeSts, FakeBedrock, FakeRuntime, FakeTable, client_error, config_to_output,
 )
 
 import api.routes.guardrails as route
@@ -95,7 +95,7 @@ def build_world(monkeypatch):
     monkeypatch.setattr(audit_mod, "service_provider", lambda: fake_audit)
 
     def _client(name, region=None, **kw):
-        return {"bedrock": bedrock, "bedrock-runtime": runtime, "cloudwatch": object()}[name]
+        return {"bedrock": bedrock, "bedrock-runtime": runtime, "cloudwatch": object(), "sts": FakeSts()}[name]
 
     monkeypatch.setattr(aws_clients, "client", _client)
     monkeypatch.setattr(aws_clients, "resource", lambda name, region=None, **kw: type("R", (), {"Table": lambda s, n: table})())

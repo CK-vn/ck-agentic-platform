@@ -153,7 +153,7 @@ export default function AutomatedReasoningPanel() {
             <input aria-label="Policy ARN" className="block w-full max-w-xl rounded-lg border border-slate-300 px-2 py-1 text-sm font-mono" placeholder="Policy ARN" value={policyArn} onChange={(e) => setPolicyArn(e.target.value)} />
             <input aria-label="Document name" className="block w-full max-w-md rounded-lg border border-slate-300 px-2 py-1 text-sm" value={docName} onChange={(e) => setDocName(e.target.value)} />
             <textarea aria-label="Document text" className="w-full h-32 rounded-lg border border-slate-300 p-2 text-sm" placeholder="Plain text of the rules to ingest" value={docText} onChange={(e) => setDocText(e.target.value)} />
-            <p className="text-xs text-slate-500">The approval records the document's name and hash, not its text. After approval, submit again with the same text to start the build.</p>
+            <p className="text-xs text-slate-500">Only policies created from this page (tagged managed-by control-plane, in this account and region) can be built or tested; any other ARN is refused. The approval records the document's name and hash, not its text. After approval, submit again with the same text to start the build.</p>
             <button className="rounded-lg bg-blue-600 px-3 py-1.5 text-sm text-white disabled:opacity-50" disabled={!policyArn.trim() || !docText.trim() || busy} onClick={startBuild}>Submit build</button>
             <Outcome o={built} />
           </section>

@@ -47,6 +47,28 @@ _DEFINITIVE = {
 }
 
 
+#: Tags the control plane puts on every Automated Reasoning policy it creates. The first
+#: three are CONSTANTS, so IAM can pin them with aws:RequestTag and aws:ResourceTag; the
+#: fourth records who asked (a per-request value, so IAM can only restrict the KEY set).
+#: Build and test workflows run only on a policy that carries all three constants.
+AR_TAGS_BASE = {
+    "managed-by": "control-plane",
+    "ck:owner": "secure-guardrails",
+    "ck:purpose": "automated-reasoning-authoring",
+}
+AR_TAG_REQUESTED_BY = "ck:requested-by"
+_TAG_VALUE_BAD = re.compile(r"[^a-zA-Z0-9\s._:/=+@-]")
+_AR_ARN_PARTS = re.compile(
+    r"^arn:(aws[a-z-]*):bedrock:([a-z0-9-]{1,20}):(\d{12}):automated-reasoning-policy/([a-z0-9]{12})(?::([1-9][0-9]{0,11}))?$"
+)
+
+
+def ar_create_tags(requested_by: str) -> List[Dict[str, str]]:
+    """Server-derived tags for a new policy. Nothing here comes from the request body."""
+    who = _TAG_VALUE_BAD.sub("_", requested_by or "unknown")[:256]
+    return [{"key": k, "value": v} for k, v in AR_TAGS_BASE.items()] + [{"key": AR_TAG_REQUESTED_BY, "value": who}]
+
+
 class ToolError(Exception):
     """Carries the HTTP status and a machine code a route can surface."""
 
@@ -547,13 +569,17 @@ class GuardrailToolsService:
     #: capability, never a simulated job.
     _AR_TEST_OPS = ("start_automated_reasoning_policy_test_workflow", "list_automated_reasoning_policy_test_results")
 
-    def ar_capability(self, *, require_tests: bool = False) -> Dict[str, Any]:
+    _AR_OWNERSHIP_OPS = ("get_automated_reasoning_policy", "list_tags_for_resource")
+
+    def ar_capability(self, *, require_tests: bool = False, require_ownership: bool = False) -> Dict[str, Any]:
         """Probe ListAutomatedReasoningPolicies. One read, no write. With `require_tests`
         the installed SDK must also carry the test-workflow operations."""
         meta = self._meta()
         probe = getattr(self.bedrock, "list_automated_reasoning_policies", None)
         if probe is None:
             state, reason = contracts.CapabilityState.UNSUPPORTED, "sdk_without_automated_reasoning"
+        elif (require_tests or require_ownership) and not all(hasattr(self.bedrock, op) for op in self._AR_OWNERSHIP_OPS):
+            state, reason = contracts.CapabilityState.UNSUPPORTED, "sdk_without_ar_ownership_check"
         elif require_tests and not all(hasattr(self.bedrock, op) for op in self._AR_TEST_OPS):
             state, reason = contracts.CapabilityState.UNSUPPORTED, "sdk_without_ar_test_workflow"
         else:
@@ -573,16 +599,17 @@ class GuardrailToolsService:
         cap = contracts.Capability(name="automated_reasoning", state=state, reason=reason)
         return contracts.live({"capability": cap.model_dump(mode="json"), "region": self.region}, meta).model_dump(mode="json")
 
-    def ar_available(self, *, require_tests: bool = False) -> Optional[str]:
+    def ar_available(self, *, require_tests: bool = False, require_ownership: bool = False) -> Optional[str]:
         """None when AR can be used here, else the capability state name."""
-        res = self.ar_capability(require_tests=require_tests)
+        res = self.ar_capability(require_tests=require_tests, require_ownership=require_ownership)
         if res["state"] != "live":
             return res["source"].get("reason") or "unavailable"
         state = res["data"]["capability"]["state"]
         return None if state == "available" else state
 
-    def execute_ar_create(self, payload: Dict[str, Any], intent_id: str) -> Dict[str, Any]:
-        kw = {"name": payload["name"], "clientRequestToken": idempotency_token(intent_id)}
+    def execute_ar_create(self, payload: Dict[str, Any], intent_id: str, requested_by: str = "unknown") -> Dict[str, Any]:
+        kw = {"name": payload["name"], "clientRequestToken": idempotency_token(intent_id),
+              "tags": ar_create_tags(requested_by)}
         if payload.get("description"):
             kw["description"] = payload["description"]
         try:
@@ -595,9 +622,57 @@ class GuardrailToolsService:
             raise
         return {"policy_arn": resp["policyArn"], "version": resp.get("version")}
 
+    def _caller(self) -> "tuple[str, str]":
+        """(account id, partition) of the credentials this backend runs with."""
+        who = aws_clients.client("sts", self.region).get_caller_identity()
+        return str(who["Account"]), str(who["Arn"]).split(":")[1]
+
+    def verify_ar_policy(self, policy_arn: str) -> Dict[str, Any]:
+        """Is this policy one the control plane created, in this account and governed region?
+
+        Read-only (STS identity, GetAutomatedReasoningPolicy, ListTagsForResource). Run before
+        every build/test, at request time AND again inside the executor, so an arbitrary ARN
+        is never written to. ToolError: 400 malformed, 403 wrong account/region/partition or
+        not control-plane managed, 404 no such policy, 503 could not be verified."""
+        m = _AR_ARN_PARTS.match(policy_arn or "")
+        if not m:
+            raise ToolError(400, "policy_arn_invalid", "not an Automated Reasoning policy ARN")
+        partition, region, account, pid, version = m.groups()
+        if region != self.region:
+            raise ToolError(403, "policy_scope_mismatch", "the policy is not in the governed region")
+        try:
+            caller_account, caller_partition = self._caller()
+        except (ClientError, BotoCoreError, KeyError, IndexError) as e:
+            raise ToolError(503, "policy_unverifiable", "the caller identity could not be established") from e
+        if account != caller_account or partition != caller_partition:
+            raise ToolError(403, "policy_scope_mismatch", "the policy is not in this account")
+        base = f"arn:{partition}:bedrock:{region}:{account}:automated-reasoning-policy/{pid}"
+        try:
+            self.bedrock.get_automated_reasoning_policy(policyArn=policy_arn)
+            tags = self.bedrock.list_tags_for_resource(resourceARN=base).get("tags", [])
+        except ClientError as e:
+            if _code(e) == "ResourceNotFoundException":
+                raise ToolError(404, "policy_not_found", "no such Automated Reasoning policy") from e
+            raise ToolError(503, "policy_unverifiable", f"the policy could not be verified ({reason_code(e)})") from e
+        except (BotoCoreError, AttributeError) as e:
+            raise ToolError(503, "policy_unverifiable", f"the policy could not be verified ({reason_code(e)})") from e
+        have = {t.get("key"): t.get("value") for t in tags}
+        if any(have.get(k) != v for k, v in AR_TAGS_BASE.items()):
+            raise ToolError(403, "policy_not_managed",
+                            "this policy was not created by the control plane for guardrail authoring")
+        return {"policy_id": pid, "version": version, "requested_by": have.get(AR_TAG_REQUESTED_BY)}
+
+    def _verified_or_refuse(self, policy_arn: str) -> None:
+        """Executor-side check: a refusal is definite (nothing has been written yet)."""
+        try:
+            self.verify_ar_policy(policy_arn)
+        except ToolError as e:
+            raise DefinitiveFailure(e.message, {"code": e.code, "written": ""}, e.status) from None
+
     def execute_ar_build(self, payload: Dict[str, Any], intent_id: str, text: str) -> Dict[str, Any]:
         import hashlib
 
+        self._verified_or_refuse(payload["policy_arn"])
         if hashlib.sha256(text.encode()).hexdigest() != payload["document_sha256"]:
             raise DefinitiveFailure("the resubmitted document differs from the approved one, nothing sent", status_code=409)
         try:
@@ -650,6 +725,7 @@ class GuardrailToolsService:
             raise
 
     def execute_ar_test(self, payload: Dict[str, Any], intent_id: str) -> Dict[str, Any]:
+        self._verified_or_refuse(payload["policy_arn"])
         kw: Dict[str, Any] = {"policyArn": payload["policy_arn"], "buildWorkflowId": payload["build_workflow_id"],
                               "clientRequestToken": idempotency_token(intent_id)}
         if payload.get("test_case_id"):
