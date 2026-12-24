@@ -392,6 +392,8 @@ the connection at `SET` until the new tasks run. Afterwards `aws elasticache des
 `AuthTokenEnabled: true` and `TransitEncryptionMode: required`. How AWS treats an existing group was read in its
 documentation, not tried.
 
+### Going back
+
 To go back, release all of the parts in step 4 in their old version together. A gateway or foundation whose
 state was moved has to be moved back by hand first; the old build does not look at the new location.
 
