@@ -47,56 +47,68 @@ locals {
     var.authority == "gateway" ? [] : ["*-litellm-*"],
     var.authority == "foundation" ? [] : ["fdn-*", "foundation-langfuse*"],
   )
+  # EC2 ARNs hold no name, so the peers' networks are known by tag. Both templates tag everything
+  # with Module. The names are those of foundations deployed before theirs did.
+  peer_modules       = concat(var.authority == "gateway" ? [] : ["llm-gateway"], var.authority == "foundation" ? [] : ["foundation-stack"])
+  peer_network_names = var.authority == "foundation" ? [] : ["fdn-*", "foundation-*", "redis-client-sg", "redis-server-sg"]
 
   # Services whose ARNs carry the resource name. %s is the name pattern. The resource type is
   # always written out: IAM does not honour a wildcard there, so "*/%s" would protect nothing.
   # States and EventBridge are missing because `never` denies both services outright.
   named_arns = [
-    "arn:aws:codebuild:*:${local.acct}:project/%s",
-    "arn:aws:codebuild:*:${local.acct}:build/%s",
-    "arn:aws:lambda:*:${local.acct}:function:%s",
-    "arn:aws:lambda:*:${local.acct}:layer:%s",
-    "arn:aws:ecs:*:${local.acct}:cluster/%s",
-    "arn:aws:ecs:*:${local.acct}:service/%s",
-    "arn:aws:ecs:*:${local.acct}:task/%s",
-    "arn:aws:ecs:*:${local.acct}:task-definition/%s",
-    "arn:aws:ecr:*:${local.acct}:repository/%s",
-    "arn:aws:elasticloadbalancing:*:${local.acct}:loadbalancer/*/%s",
-    "arn:aws:elasticloadbalancing:*:${local.acct}:listener/*/%s",
-    "arn:aws:elasticloadbalancing:*:${local.acct}:listener-rule/*/%s",
-    "arn:aws:elasticloadbalancing:*:${local.acct}:targetgroup/%s",
-    "arn:aws:wafv2:*:${local.acct}:global/*/%s",
-    "arn:aws:wafv2:*:${local.acct}:regional/*/%s",
-    "arn:aws:secretsmanager:*:${local.acct}:secret:%s",
-    "arn:aws:ssm:*:${local.acct}:parameter/%s",
-    "arn:aws:cloudformation:*:${local.acct}:stack/%s",
-    "arn:aws:scheduler:*:${local.acct}:schedule/*/%s",
-    "arn:aws:sqs:*:${local.acct}:%s",
-    "arn:aws:rds:*:${local.acct}:db:%s",
-    "arn:aws:elasticache:*:${local.acct}:replicationgroup:%s",
-    "arn:aws:kms:*:${local.acct}:alias/%s",
-    "arn:aws:cloudwatch:*:${local.acct}:alarm:%s",
-    "arn:aws:cloudfront::${local.acct}:function/%s",
+    "arn:aws:codebuild:*:*:project/%s",
+    "arn:aws:codebuild:*:*:build/%s",
+    "arn:aws:lambda:*:*:function:%s",
+    "arn:aws:lambda:*:*:layer:%s",
+    "arn:aws:ecs:*:*:cluster/%s",
+    "arn:aws:ecs:*:*:service/%s",
+    "arn:aws:ecs:*:*:task/%s",
+    "arn:aws:ecs:*:*:task-definition/%s",
+    "arn:aws:ecr:*:*:repository/%s",
+    "arn:aws:elasticloadbalancing:*:*:loadbalancer/*/%s",
+    "arn:aws:elasticloadbalancing:*:*:listener/*/%s",
+    "arn:aws:elasticloadbalancing:*:*:listener-rule/*/%s",
+    "arn:aws:elasticloadbalancing:*:*:targetgroup/%s",
+    "arn:aws:wafv2:*:*:global/*/%s",
+    "arn:aws:wafv2:*:*:regional/*/%s",
+    "arn:aws:secretsmanager:*:*:secret:%s",
+    "arn:aws:ssm:*:*:parameter/%s",
+    "arn:aws:cloudformation:*:*:stack/%s",
+    "arn:aws:scheduler:*:*:schedule/*/%s",
+    "arn:aws:sqs:*:*:%s",
+    "arn:aws:rds:*:*:db:%s",
+    "arn:aws:rds:*:*:cluster:%s",
+    "arn:aws:rds:*:*:snapshot:*%s", # automated snapshots are called "rds:<database>-<time>"
+    "arn:aws:rds:*:*:cluster-snapshot:*%s",
+    "arn:aws:elasticache:*:*:replicationgroup:%s",
+    "arn:aws:kms:*:*:alias/%s",
+    "arn:aws:cloudwatch:*:*:alarm:%s",
+    "arn:aws:cloudfront::*:function/%s",
   ]
   peer_arns = [
-    "arn:aws:lambda:*:${local.acct}:function:%s",
-    "arn:aws:ecs:*:${local.acct}:cluster/%s",
-    "arn:aws:ecs:*:${local.acct}:service/%s",
-    "arn:aws:ecs:*:${local.acct}:task/%s",
-    "arn:aws:ecs:*:${local.acct}:task-definition/%s",
-    "arn:aws:ecr:*:${local.acct}:repository/%s",
-    "arn:aws:elasticloadbalancing:*:${local.acct}:loadbalancer/*/%s",
-    "arn:aws:elasticloadbalancing:*:${local.acct}:listener/*/%s",
-    "arn:aws:elasticloadbalancing:*:${local.acct}:listener-rule/*/%s",
-    "arn:aws:elasticloadbalancing:*:${local.acct}:targetgroup/%s",
-    "arn:aws:secretsmanager:*:${local.acct}:secret:%s",
-    "arn:aws:rds:*:${local.acct}:cluster:%s",
-    "arn:aws:rds:*:${local.acct}:db:%s",
-    "arn:aws:rds:*:${local.acct}:cluster-snapshot:%s",
-    "arn:aws:rds:*:${local.acct}:snapshot:%s",
-    "arn:aws:elasticache:*:${local.acct}:replicationgroup:%s",
-    "arn:aws:logs:*:${local.acct}:log-group:%s",
-    "arn:aws:cloudfront::${local.acct}:function/%s",
+    "arn:aws:lambda:*:*:function:%s",
+    "arn:aws:ecs:*:*:cluster/%s",
+    "arn:aws:ecs:*:*:service/%s",
+    "arn:aws:ecs:*:*:task/%s",
+    "arn:aws:ecs:*:*:task-definition/%s",
+    "arn:aws:ecr:*:*:repository/%s",
+    "arn:aws:elasticloadbalancing:*:*:loadbalancer/*/%s",
+    "arn:aws:elasticloadbalancing:*:*:listener/*/%s",
+    "arn:aws:elasticloadbalancing:*:*:listener-rule/*/%s",
+    "arn:aws:elasticloadbalancing:*:*:targetgroup/%s",
+    "arn:aws:secretsmanager:*:*:secret:%s",
+    "arn:aws:rds:*:*:cluster:%s",
+    "arn:aws:rds:*:*:db:%s",
+    "arn:aws:rds:*:*:cluster-snapshot:*%s", # also "rds:<cluster>-<time>", the automated ones
+    "arn:aws:rds:*:*:snapshot:*%s",
+    "arn:aws:rds:*:*:cluster-pg:%s",
+    "arn:aws:rds:*:*:subgrp:%s",
+    "arn:aws:elasticache:*:*:replicationgroup:%s",
+    "arn:aws:elasticache:*:*:cluster:%s",
+    "arn:aws:elasticache:*:*:snapshot:*%s", # also "automatic.<name>-<time>"
+    "arn:aws:elasticache:*:*:subnetgroup:%s",
+    "arn:aws:logs:*:*:log-group:*%s", # "/aws/ecs/<name>/...", "/aws/lambda/<region>.<name>..."
+    "arn:aws:cloudfront::*:function/%s",
     "arn:aws:s3:::%s",
   ]
 
@@ -104,11 +116,19 @@ locals {
   agentcore_names = flatten([for n in local.control_names : [n, replace(n, "-", "_")]])
   agentcore_arns  = [for pair in setproduct(["gateway", "policy-engine", "runtime"], local.agentcore_names) : "arn:aws:bedrock-agentcore:*:${local.acct}:${pair[0]}/${pair[1]}"]
 
+  # The forms each type accepts: a gateway no underscore, the other two no hyphen. The boundary has
+  # room for no more; the guard keeps every form.
+  agentcore_workload_arns = flatten([for n in local.control_names : [
+    "arn:aws:bedrock-agentcore:*:*:gateway/${n}",
+    "arn:aws:bedrock-agentcore:*:*:policy-engine/${replace(n, "-", "_")}", "arn:aws:bedrock-agentcore:*:*:runtime/${replace(n, "-", "_")}",
+  ]])
+
   # Control-plane resources whose ARN holds only an identifier.
   identified_arns = concat(
     var.control.cognito_user_pool_arns,
     var.control.cloudfront_distribution_arns,
     var.authority == "gateway" ? [] : var.gateway_distribution_arns,
+    var.authority == "foundation" ? [] : var.foundation_distribution_arns,
     flatten([for id in var.control.api_gateway_ids : ["arn:aws:apigateway:*::/apis/${id}", "arn:aws:apigateway:*::/apis/${id}/*"]]),
     [for id in var.control.vpc_link_ids : "arn:aws:apigateway:*::/vpclinks/${id}"],
     [for d in var.control.dns_names : "arn:aws:apigateway:*::/domainnames/${d}*"],
@@ -137,6 +157,17 @@ locals {
     "${local.secret}langfuse-*-keys-*",
     "${local.secret}dockerhub-credentials-*",
   ]
+
+  # Each edge gate has a signing key of its own (review finding L6). A build reads only the key of
+  # the gate its template deploys, so it cannot sign a token that another gate accepts.
+  signing_audiences = { shared = "fsi-app", gateway = "litellm-admin", foundation = "langfuse-admin", frontier = "" }
+  own_signing_secrets = compact([
+    local.signing_audiences[var.authority] == "" ? "" : "${local.secret}ck-edge-signing/${var.name_prefix}/${local.signing_audiences[var.authority]}-*",
+    var.signing_secret_arn,
+  ])
+  foreign_signing_secrets = [for a in ["fsi-app", "litellm-admin", "langfuse-admin"] : "${local.secret}ck-edge-signing/*/${a}-*" if a != local.signing_audiences[var.authority]]
+
+  own_guardrails = var.authority == "shared" ? var.own_guardrail_arns : []
 
   state_bucket  = trimprefix(var.state_backend_bucket_arn, "arn:aws:s3:::")
   state_objects = "${var.state_backend_bucket_arn}/*"
@@ -202,12 +233,15 @@ locals {
 
   ec2_changes = [
     "ec2:Modify*", "ec2:Delete*", "ec2:Replace*", "ec2:Authorize*", "ec2:Revoke*", "ec2:Update*", "ec2:Detach*",
-    "ec2:Associate*", "ec2:Attach*", "ec2:Disassociate*", "ec2:CreateRoute", "ec2:CreateTags", "ec2:CreateVpcEndpoint", "ec2:CreateVpcPeeringConnection", "ec2:Terminate*", "ec2:Stop*", "ec2:Reboot*",
+    "ec2:Associate*", "ec2:Attach*", "ec2:Disassociate*", "ec2:CreateRoute", "ec2:CreateTags", "ec2:CreateVpcEndpoint", "ec2:CreateVpcPeeringConnection", "ec2:Terminate*", "ec2:Stop*", "ec2:Reboot*", "ec2:CreateSubnet", "ec2:CreateFlowLogs",
   ]
+  # Being a member of a security group is what its peers trust.
+  ec2_joins       = ["ec2:RunInstances", "ec2:CreateNetworkInterface"]
+  security_groups = "arn:aws:ec2:*:*:security-group/*"
 
   # Rights no supported template needs that reach past the names above: calls that act as another
   # principal or with somebody else's role, and settings of the whole account or registry.
-  never = [
+  never = concat([
     "sts:AssumeRole*", "sts:GetFederationToken", "sts:GetSessionToken", "sts:TagSession",
     "states:*", "events:*", "pipes:*", "organizations:*", "account:*",
     "cloudformation:*ChangeSet", "cloudformation:*StackSet", "cloudformation:*StackInstances",
@@ -217,7 +251,20 @@ locals {
     "ecr:PutRegistry*", "ecr:DeleteRegistry*", "ecr:PutReplicationConfiguration", "ecr:*PullThroughCacheRule",
     "s3:*AccessPoint*", "s3:PutAccountPublicAccessBlock",
     "bedrock:*EnforcedGuardrailConfiguration", "bedrock:PutModelInvocationLoggingConfiguration", "bedrock:DeleteModelInvocationLoggingConfiguration",
-  ]
+    # Every way to turn somebody's snapshot or backup into data of one's own. A retained backup has
+    # only an identifier in its ARN, so names alone do not cover it.
+    "rds:Restore*", "rds:CopyDB*Snapshot", "rds:ModifyDB*SnapshotAttribute", "rds:StartExportTask",
+    "ec2:CreateTrafficMirror*",
+    # Account-wide, and IAM offers no resource to limit them to.
+    "logs:*AccountPolicy", "logs:DeleteResourcePolicy",
+    ],
+    # Log delivery of the shared templates may need AWS to add a resource policy for the caller.
+    var.authority == "shared" ? [] : ["logs:PutResourcePolicy"],
+    # The gateway and foundation templates retire their own task definitions; IAM cannot tell whose.
+    contains(["gateway", "foundation"], var.authority) ? [] : ["ecs:DeregisterTaskDefinition"],
+    # Private DNS and file systems belong to the foundation alone.
+    var.authority == "foundation" ? [] : ["elasticfilesystem:*", "route53:CreateHostedZone", "route53:AssociateVPCWithHostedZone"],
+  )
 
   # --------------------------------------------------------------------------
   # What a workload created by a build may do at most
@@ -247,7 +294,7 @@ locals {
       "kms:Decrypt", "kms:DescribeKey", "kms:Encrypt", "kms:GenerateDataKey*", "kms:ReEncrypt*",
       "lambda:InvokeFunction", "logs:FilterLogEvents", "logs:GetLogEvents", "rds-db:connect",
       "s3:DeleteObject", "s3:Get*", "s3:ListBucket", "s3:PutObject",
-      "ssm:GetParameter", "ssm:GetParameters", "ssm:GetParametersByPath",
+      "ssm:GetParameter*",
       "xray:Get*", "xray:Put*", "xray:UpdateTraceSegmentDestination",
     ])
     foundation = concat(local.workload_common, local.workload_vpc, local.workload_instance, [
@@ -276,21 +323,25 @@ locals {
   # of the gateway and of other people's requests are closed to it.
   workload_denied = concat(
     [for pair in setproduct([
-      "arn:aws:lambda:*:${local.acct}:function:%s", "arn:aws:codebuild:*:${local.acct}:project/%s", "arn:aws:ssm:*:${local.acct}:parameter/%s",
-      "arn:aws:secretsmanager:*:${local.acct}:secret:%s", "arn:aws:dynamodb:*:${local.acct}:table/%s", "arn:aws:s3:::%s",
-      "arn:aws:logs:*:${local.acct}:log-group:*%s", "arn:aws:ecr:*:${local.acct}:repository/%s", "arn:aws:cloudformation:*:${local.acct}:stack/%s",
+      "arn:aws:lambda:*:*:function:%s", "arn:aws:codebuild:*:*:project/%s", "arn:aws:ssm:*:*:parameter/%s",
+      "arn:aws:secretsmanager:*:*:secret:%s", "arn:aws:dynamodb:*:*:table/%s", "arn:aws:s3:::%s",
+      "arn:aws:logs:*:*:log-group:*%s", "arn:aws:ecr:*:*:repository/%s",
     ], local.control_names) : format(pair[0], pair[1])],
+    var.authority == "frontier" ? [for n in local.control_names : "arn:aws:cloudformation:*:*:stack/${n}"] : [],
     [var.state_backend_bucket_arn, "${var.state_backend_bucket_arn}/*", var.lock_table_arn, local.access_points, "arn:aws:s3:::fsi-*", "arn:aws:s3:::cdk-*"],
     var.control.agentcore_arns,
-    local.agentcore_arns,
+    local.agentcore_workload_arns,
     var.control.cognito_user_pool_arns,
-    flatten([for id in var.control.api_gateway_ids : ["arn:aws:execute-api:*:${local.acct}:${id}/*", "arn:aws:apigateway:*::/apis/${id}*"]]),
+    flatten([for id in var.control.api_gateway_ids : ["arn:aws:execute-api:*:*:${id}/*", "arn:aws:apigateway:*::/apis/${id}*"]]),
     var.authority == "gateway" ? [] : [
-      "arn:aws:secretsmanager:*:${local.acct}:secret:*-litellm-*",
-      "arn:aws:ssm:*:${local.acct}:parameter/*/litellm/*",
-      "arn:aws:logs:*:${local.acct}:log-group:*-litellm-*",
+      "arn:aws:secretsmanager:*:*:secret:*-litellm-*",
+      "arn:aws:ssm:*:*:parameter/*/litellm/*",
+      "arn:aws:logs:*:*:log-group:*-litellm-*",
     ],
-    var.authority == "foundation" ? [] : ["${local.secret}fdn-*", "${local.secret}foundation-langfuse*", "${local.secret}dockerhub-credentials-*"],
+    var.authority == "foundation" ? [] : concat(["${local.secret}dockerhub-credentials-*"], [for pair in setproduct([
+      "arn:aws:secretsmanager:*:*:secret:%s", "arn:aws:logs:*:*:log-group:*%s", "arn:aws:lambda:*:*:function:%s", "arn:aws:s3:::%s",
+    ], ["fdn-*", "foundation-langfuse*"]) : format(pair[0], pair[1])]),
+    ["${local.secret}ck-edge-signing/*"],
     # Only a workload of the shared build is issued a gateway key.
     var.authority == "shared" ? [] : ["${local.secret}llm-gateway-foundry-*"],
   )
@@ -509,14 +560,24 @@ locals {
       },
       {
         # For a control plane deployed by CloudFormation, whose generated names may lose the prefix.
-        # Nobody can write or remove an "aws:" tag. The signing secret must stay readable: CodeBuild
-        # puts it into the build's environment with this role.
+        # Nobody can write or remove an "aws:" tag. Reading secrets is decided by the next statement.
         Sid       = "ControlStacks"
         Effect    = "Deny"
         NotAction = "secretsmanager:GetSecretValue"
         Resource  = "*"
         Condition = { StringLike = { "aws:ResourceTag/aws:cloudformation:stack-name" = local.control_names } }
       },
+      merge(
+        {
+          # Of the secrets in those stacks, only this build's signing key: CodeBuild puts it into the
+          # build's environment with this role. The database password is in the same stack.
+          Sid       = "ControlStackSecrets"
+          Effect    = "Deny"
+          Action    = "secretsmanager:GetSecretValue"
+          Condition = { StringLike = { "aws:ResourceTag/aws:cloudformation:stack-name" = local.control_names } }
+        },
+        { for k, v in { NotResource = local.own_signing_secrets, Resource = length(local.own_signing_secrets) == 0 ? ["*"] : [] } : k => v if length(v) > 0 },
+      ),
       { Sid = "AccessPoints", Effect = "Deny", Action = "s3:*", Resource = local.access_points },
       {
         # Everything but the calls Terraform's own state needs.
@@ -536,14 +597,22 @@ locals {
       },
       {
         # Of those calls, only for Terraform lock rows. Their key is "<state bucket>/<state key>";
-        # a deployment, approval or lease row has another key and is refused, and so is no key.
+        # a deployment, approval or lease row has another key. One such key among others is enough
+        # to refuse the call, and so is no key at all (next statement).
         Sid      = "ControlRows"
         Effect   = "Deny"
         Action   = "dynamodb:*"
         Resource = concat([for n in local.control_names : "arn:aws:dynamodb:*:${local.acct}:table/${n}"], [var.lock_table_arn])
         Condition = {
-          "ForAllValues:StringNotLike" = { "dynamodb:LeadingKeys" = ["${local.state_bucket}/*"] }
+          "ForAnyValue:StringNotLike" = { "dynamodb:LeadingKeys" = [var.authority == "shared" ? "${local.state_bucket}/*" : "${local.state_bucket}/${local.own_state}/*"] }
         }
+      },
+      {
+        Sid       = "ControlRowsWithoutAKey"
+        Effect    = "Deny"
+        Action    = "dynamodb:*"
+        Resource  = concat([for n in local.control_names : "arn:aws:dynamodb:*:${local.acct}:table/${n}"], [var.lock_table_arn])
+        Condition = { Null = { "dynamodb:LeadingKeys" = "true" } }
       },
       {
         # What a build verifies and runs is never written by a build.
@@ -597,7 +666,7 @@ locals {
             "arn:aws:ecr:*:${local.acct}:repository/cached/*",
           ]
         },
-        { Sid = "IssuedSecrets", Effect = "Deny", Action = "secretsmanager:*", Resource = local.foreign_secrets },
+        { Sid = "IssuedSecrets", Effect = "Deny", Action = "secretsmanager:*", Resource = concat(local.foreign_secrets, local.foreign_signing_secrets) },
         {
           # EC2 ARNs hold no name. Changing the tag is denied with everything else, so it cannot
           # be removed first; adding it to a build's own resource only locks the build out.
@@ -607,15 +676,32 @@ locals {
           Resource  = "*"
           Condition = { StringLike = { "aws:ResourceTag/Name" = local.control_names } }
         },
+        {
+          Sid       = "ControlGroups"
+          Effect    = "Deny"
+          Action    = local.ec2_joins
+          Resource  = local.security_groups
+          Condition = { StringLike = { "aws:ResourceTag/Name" = local.control_names } }
+        },
+        merge(
+          {
+            # A guardrail's ARN holds only an identifier, and the LLM gateway's is one of them. So a
+            # build may create one, but change or delete only those listed as its own.
+            Sid    = "Guardrails"
+            Effect = "Deny"
+            Action = ["bedrock:UpdateGuardrail", "bedrock:DeleteGuardrail"]
+          },
+          { for k, v in { NotResource = local.own_guardrails, Resource = length(local.own_guardrails) == 0 ? ["*"] : [] } : k => v if length(v) > 0 },
+        ),
       ],
       [for s in [
         {
           Sid       = "OwnStagedReadOnly"
           Effect    = "Deny"
           NotAction = ["secretsmanager:GetSecretValue", "secretsmanager:DescribeSecret"]
-          Resource  = local.own_staged_secrets
+          Resource  = concat(local.own_staged_secrets, local.own_signing_secrets)
         },
-      ] : s if length(local.own_staged_secrets) > 0],
+      ] : s if length(concat(local.own_staged_secrets, local.own_signing_secrets)) > 0],
       [for s in [
         {
           Sid      = "ControlDns"
@@ -653,7 +739,7 @@ locals {
           Action = "*"
           Resource = concat(
             [for pair in setproduct(local.peer_arns, local.peer_names) : format(pair[0], pair[1])],
-            var.authority == "gateway" ? [] : ["arn:aws:ssm:*:${local.acct}:parameter/*/litellm/*"],
+            var.authority == "gateway" ? [] : ["arn:aws:ssm:*:*:parameter/*/litellm/*"],
             [for p in local.peers : "${var.state_backend_bucket_arn}/${p}/*"],
           )
         },
@@ -669,16 +755,45 @@ locals {
           }
         },
       ],
+      flatten([for by in [
+        { sid = "Tagged", condition = { StringEquals = { "aws:ResourceTag/Module" = local.peer_modules } }, values = local.peer_modules },
+        { sid = "Named", condition = { StringLike = { "aws:ResourceTag/Name" = local.peer_network_names } }, values = local.peer_network_names },
+        ] : [
+        { Sid = "OtherNetworks${by.sid}", Effect = "Deny", Action = local.ec2_changes, Resource = "*", Condition = by.condition },
+        { Sid = "OtherGroups${by.sid}", Effect = "Deny", Action = local.ec2_joins, Resource = local.security_groups, Condition = by.condition },
+      ] if length(by.values) > 0]),
       [for s in [
         {
-          Sid       = "GatewayNetwork"
+          Sid       = "FoundationDns"
           Effect    = "Deny"
-          Action    = local.ec2_changes
+          Action    = "route53:ChangeResourceRecordSets"
           Resource  = "*"
-          Condition = { StringEquals = { "aws:ResourceTag/Module" = "llm-gateway" } }
+          Condition = { "ForAnyValue:StringLike" = { "route53:ChangeResourceRecordSetsNormalizedRecordNames" = ["*fdn-*.local", "*foundation-*.local"] } }
         },
-      ] : s if var.authority != "gateway"],
+      ] : s if var.authority != "foundation"],
     )
+  }
+
+  # Gateways and foundations made before they had a build of their own left state, a checksum row
+  # and outputs at the shared build's keys (review finding B1). Whoever writes there chooses what an
+  # administrator moves; whoever reads there has the gateway's secrets. Closed to every build.
+  guard_old_state = {
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Sid      = "OldState"
+        Effect   = "Deny"
+        Action   = "s3:*"
+        Resource = flatten([for id in var.isolated_deployment_ids : ["${var.state_backend_bucket_arn}/deployments/${id}/*", "${var.state_backend_bucket_arn}/${id}/*"]])
+      },
+      {
+        Sid       = "OldStateRows"
+        Effect    = "Deny"
+        Action    = "dynamodb:*"
+        Resource  = var.lock_table_arn
+        Condition = { "ForAnyValue:StringLike" = { "dynamodb:LeadingKeys" = [for id in var.isolated_deployment_ids : "${local.state_bucket}/deployments/${id}/*"] } }
+      },
+    ]
   }
 
   guard_escalation = {
@@ -732,11 +847,17 @@ locals {
     Version = "2012-10-17"
     Statement = concat(
       [
-        { Sid = "Workload", Effect = "Allow", Action = local.workload, Resource = "*" },
+        { Effect = "Allow", Action = local.workload, Resource = "*" },
         # Apart from the rest: no workload may report as a gateway key cleanup.
         { Effect = "Allow", Action = "cloudwatch:PutMetricData", Resource = "*", Condition = { StringNotLike = { "cloudwatch:namespace" = "*-key-cleanup" } } },
-        { Sid = "ControlPlane", Effect = "Deny", Action = "*", Resource = local.workload_denied },
+        { Effect = "Deny", Action = "*", Resource = local.workload_denied },
+        { Effect = "Deny", Action = "*", Resource = "*", Condition = { StringLike = { "aws:ResourceTag/aws:cloudformation:stack-name" = local.control_names } } },
       ],
+      [for s in [
+        # Lambda makes a function's network interfaces with the function's own role.
+        { Effect = "Deny", Action = "ec2:CreateNetworkInterface", Resource = local.security_groups, Condition = { StringLike = { "aws:ResourceTag/Name" = concat(local.control_names, local.peer_network_names) } } },
+        { Effect = "Deny", Action = "ec2:CreateNetworkInterface", Resource = local.security_groups, Condition = { StringEquals = { "aws:ResourceTag/Module" = local.peer_modules } } },
+      ] : s if contains(local.workload, "ec2:CreateNetworkInterface")],
       [
         {
           Sid      = "StagedInputs"
@@ -754,7 +875,7 @@ locals {
     )
   }
 
-  identity_documents = {
+  identity_documents = merge({
     allow-provisioning = jsonencode(local.allow_provisioning)
     allow-iam          = jsonencode(local.allow_iam)
     guard-names        = jsonencode(local.guard_names)
@@ -762,7 +883,9 @@ locals {
     guard-control      = jsonencode(local.guard_control)
     guard-identified   = jsonencode(local.guard_identified)
     guard-escalation   = jsonencode(local.guard_escalation)
-  }
+    }, length(var.isolated_deployment_ids) == 0 ? {} : {
+    guard-old-state = jsonencode(local.guard_old_state)
+  })
 }
 
 resource "aws_iam_policy" "boundary" {

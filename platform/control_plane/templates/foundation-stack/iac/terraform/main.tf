@@ -10,6 +10,12 @@ terraform {
 
 provider "aws" {
   region = var.aws_region
+
+  # On everything, networks included: the platform keeps other builds away from EC2 resources by
+  # this tag, because their ARNs hold no name.
+  default_tags {
+    tags = { Module = "foundation-stack" }
+  }
 }
 
 # -----------------------------------------------------------------------------
@@ -22,7 +28,7 @@ locals {
 
 # -----------------------------------------------------------------------------
 # Langfuse init admin password: backend-created reference, or legacy raw input.
-# The langfuse module puts this value in the ECS task environment (LANGFUSE_INIT_USER_*),
+# The langfuse module puts this value in a secret that the ECS tasks refer to (LANGFUSE_INIT_USER_*),
 # so it is read here and therefore IS in this stack's Terraform state. Treat that state
 # as sensitive storage (encrypted backend, restricted IAM). It is no longer passed to any
 # CloudFront/Lambda@Edge code. The CodeBuild role needs secretsmanager:GetSecretValue on

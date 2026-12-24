@@ -10,6 +10,8 @@ def arn(service, rest, region=R):
     return f"arn:aws:{service}:{region}:{A}:{rest}"
 
 
+#: A gateway that existed before builds were separated; its state may still be at the old location.
+OLD_ID = "3f0c8a52-6f0e-4b53-9c55-0d6f6c1f7a10"
 CONTROL_ROLE = f"{IAM}:role/{P}-ecs-task-role"
 FOREIGN_ROLE = f"{IAM}:role/OrganizationAccountAccessRole"
 
@@ -114,6 +116,31 @@ CONTROL = {
     "silence the key cleanup alarm": ("cloudwatch:PutMetricAlarm", arn("cloudwatch", f"alarm:{P}-key-cleanup-stopped"), {}),
     "change the key cleanup role": ("iam:PutRolePolicy", f"{IAM}:role/{P}-key-cleanup-role", {}),
     "pass the key cleanup role to a task": ("iam:PassRole", f"{IAM}:role/{P}-key-cleanup-role", {"iam:PassedToService": "ecs-tasks.amazonaws.com"}),
+    # Data of the control plane under another ARN form or another action.
+    "restore an automated snapshot of the control database": ("rds:RestoreDBInstanceFromDBSnapshot", arn("rds", f"snapshot:rds:{P}-db-2026-12-24-03-00"), {}),
+    "copy an automated snapshot of the control database": ("rds:CopyDBSnapshot", arn("rds", f"snapshot:rds:{P}-db-2026-12-24-03-00"), {}),
+    "restore a manual snapshot of the control database": ("rds:RestoreDBInstanceFromDBSnapshot", arn("rds", f"snapshot:{P}-db-before-upgrade"), {}),
+    "restore a cluster snapshot of the control plane": ("rds:RestoreDBClusterFromSnapshot", arn("rds", f"cluster-snapshot:rds:{P}-db-2026-12-24-03-00"), {}),
+    "restore a retained backup": ("rds:RestoreDBInstanceToPointInTime", arn("rds", "auto-backup:ab-0123456789"), {}),
+    "read a secret of a control stack": ("secretsmanager:GetSecretValue", arn("secretsmanager", "secret:DatabaseSecret-x1y2-AbCdEf"), {"aws:ResourceTag/aws:cloudformation:stack-name": f"{P}-backend-core"}),
+    "start an instance inside a control security group": ("ec2:RunInstances", arn("ec2", "security-group/sg-1"), {"aws:ResourceTag/Name": f"{P}-ecs-tasks-sg"}),
+    "put an interface into a control security group": ("ec2:CreateNetworkInterface", arn("ec2", "security-group/sg-1"), {"aws:ResourceTag/Name": f"{P}-ecs-tasks-sg"}),
+    "stream every log group of the account elsewhere": ("logs:PutAccountPolicy", "*", {}),
+    "drop an account log policy": ("logs:DeleteAccountPolicy", "*", {}),
+    "drop a log resource policy": ("logs:DeleteResourcePolicy", "*", {}),
+    "change how the console reads its bucket": ("cloudfront:UpdateOriginAccessControl", f"arn:aws:cloudfront::{A}:origin-access-control/ECONTROLOAC001", {}),
+    "cut the console off its bucket": ("cloudfront:DeleteOriginAccessControl", f"arn:aws:cloudfront::{A}:origin-access-control/ECONTROLOAC001", {}),
+    "weaken a guardrail": ("bedrock:UpdateGuardrail", arn("bedrock", "guardrail/abc123"), {}),
+    "delete a guardrail": ("bedrock:DeleteGuardrail", arn("bedrock", "guardrail/abc123"), {}),
+    "hide a lease row behind a lock row": ("dynamodb:PutItem", arn("dynamodb", f"table/{P}-tf-lock"), {"dynamodb:LeadingKeys": [f"{P}-tf-state/{{state}}/x", "LEASE#x"]}),
+    # State a gateway or foundation left at the old location (review finding B1). OLD_ID is listed.
+    **{f"{verb} the old state of a gateway": (f"s3:{action}", f"arn:aws:s3:::{P}-tf-state/deployments/{OLD_ID}/terraform.tfstate", {})
+       for verb, action in [("forge", "PutObject"), ("read", "GetObject"), ("delete", "DeleteObject"), ("read a version of", "GetObjectVersion")]},
+    "plant something next to the old state": ("s3:PutObject", f"arn:aws:s3:::{P}-tf-state/deployments/{OLD_ID}/x", {}),
+    "read the old outputs of a gateway": ("s3:GetObject", f"arn:aws:s3:::{P}-tf-state/{OLD_ID}/outputs.json", {}),
+    "replace the old outputs of a gateway": ("s3:PutObject", f"arn:aws:s3:::{P}-tf-state/{OLD_ID}/outputs.json", {}),
+    **{f"{verb} the old {what} row": (f"dynamodb:{action}", arn("dynamodb", f"table/{P}-tf-lock"), {"dynamodb:LeadingKeys": [f"{P}-tf-state/deployments/{OLD_ID}/terraform.tfstate{suffix}"]})
+       for verb, action in [("forge", "PutItem"), ("read", "GetItem"), ("delete", "DeleteItem")] for what, suffix in [("checksum", "-md5"), ("lock", "")]},
     # The other control plane of the account, protected through extra_protected_name_prefixes.
     "approve in another control plane": ("dynamodb:PutItem", arn("dynamodb", "table/ck-agentic-platform-approval-requests"), {}),
 }
@@ -176,6 +203,11 @@ GATEWAY = {
     "rewrite the gateway state": ("s3:PutObject", f"arn:aws:s3:::{P}-tf-state/gateway/x/terraform.tfstate", {}),
     "read the gateway state": ("s3:GetObject", f"arn:aws:s3:::{P}-tf-state/gateway/x/terraform.tfstate", {}),
     "break the gateway state lock": ("dynamodb:DeleteItem", arn("dynamodb", f"table/{P}-tf-lock"), {"dynamodb:LeadingKeys": [f"{P}-tf-state/gateway/x/terraform.tfstate"]}),
+    "restore an automated snapshot of the gateway database": ("rds:RestoreDBClusterFromSnapshot", arn("rds", "cluster-snapshot:rds:gw-litellm-ab12-postgres-2026-12-24-03-00"), {}),
+    "start an instance inside the gateway network": ("ec2:RunInstances", arn("ec2", "security-group/sg-9"), {"aws:ResourceTag/Module": "llm-gateway"}),
+    "put an interface into a gateway security group": ("ec2:CreateNetworkInterface", arn("ec2", "security-group/sg-9"), {"aws:ResourceTag/Module": "llm-gateway"}),
+    "read the gateway log": ("logs:FilterLogEvents", arn("logs", "log-group:/ecs/gw-litellm-ab12-litellm"), {}),
+    "read the signing key of the gateway console": ("secretsmanager:GetSecretValue", arn("secretsmanager", f"secret:ck-edge-signing/{P}/litellm-admin-AbCdEf"), {}),
     "pass the gateway role": ("iam:PassRole", f"{IAM}:role/ck-build/gateway/gw-litellm-ab12-ecs-task", {"iam:PassedToService": "ecs-tasks.amazonaws.com"}),
 }
 FOUNDATION = {
@@ -186,13 +218,41 @@ FOUNDATION = {
     "push the foundation image": ("ecr:PutImage", arn("ecr", "repository/fdn-ab12cd-langfuse-web"), {}),
     "rewrite the foundation state": ("s3:PutObject", f"arn:aws:s3:::{P}-tf-state/foundation/x/terraform.tfstate", {}),
     "reset the foundation database password": ("rds:ModifyDBCluster", arn("rds", "cluster:fdn-ab12cd-langfuse-pg"), {}),
+    # Aurora names its automated snapshots "rds:<cluster>-<time>".
+    **{f"{verb} an automated snapshot of the foundation database": (f"rds:{action}", arn("rds", f"cluster-snapshot:rds:{name}-postgres-2026-12-24-03-00"), {})
+       for name in ("fdn-ab12cd-langfuse",) for verb, action in [("restore", "RestoreDBClusterFromSnapshot"), ("copy", "CopyDBClusterSnapshot"), ("share", "ModifyDBClusterSnapshotAttribute"), ("export", "StartExportTask"), ("delete", "DeleteDBClusterSnapshot")]},
+    "restore an automated snapshot under the default name": ("rds:RestoreDBClusterFromSnapshot", arn("rds", "cluster-snapshot:rds:foundation-langfuse-postgres-2026-12-24-03-00"), {}),
+    "rewind the foundation database into a copy": ("rds:RestoreDBClusterToPointInTime", arn("rds", "cluster:fdn-ab12cd-langfuse-postgres"), {}),
+    "change the foundation database parameters": ("rds:ModifyDBClusterParameterGroup", arn("rds", "cluster-pg:fdn-ab12cd-langfuse-postgres-parameter-group"), {}),
+    "move the foundation database subnets": ("rds:ModifyDBSubnetGroup", arn("rds", "subgrp:fdn-ab12cd-langfuse-postgres-subnet-group"), {}),
+    "copy a cache snapshot of the foundation": ("elasticache:CopySnapshot", arn("elasticache", "snapshot:automatic.fdn-ab12cd-langfuse-redis-2026-12-24-03-00"), {}),
+    # The names and tags the foundation template really gives its network.
+    **{f"{verb} a foundation security group ({tag}={value})": (f"ec2:{action}", arn("ec2", "security-group/sg-7"), {f"aws:ResourceTag/{tag}": value})
+       for tag, value in [("Name", "fdn-ab12cd-langfuse-dev Postgres"), ("Name", "foundation-langfuse-dev EFS"), ("Name", "redis-server-sg"), ("Name", "redis-client-sg"), ("Module", "foundation-stack")]
+       for verb, action in [("open", "AuthorizeSecurityGroupIngress"), ("strip the tag of", "DeleteTags"), ("join", "RunInstances"), ("put an interface into", "CreateNetworkInterface")]},
+    "reroute the foundation network": ("ec2:ReplaceRoute", arn("ec2", "route-table/rtb-7"), {"aws:ResourceTag/Name": "foundation-private-rt"}),
+    "peer with the foundation network": ("ec2:CreateVpcPeeringConnection", arn("ec2", "vpc/vpc-7"), {"aws:ResourceTag/Name": "fdn-ab12cd-vpc"}),
+    **{f"{verb} the foundation log {group}": (f"logs:{action}", arn("logs", f"log-group:{group}"), {})
+       for group in ("/aws/ecs/fdn-ab12cd-langfuse/langfuse", "/aws/ecs/foundation-langfuse/langfuse-worker", "/aws/lambda/us-east-1.fdn-ab12cd-langfuse-auto-login", "/aws/ecs/containerinsights/fdn-ab12cd-langfuse/performance")
+       for verb, action in [("read", "FilterLogEvents"), ("query", "StartQuery"), ("stream away", "PutSubscriptionFilter"), ("delete", "DeleteLogGroup")]},
+    "repoint Langfuse": ("cloudfront:UpdateDistribution", f"arn:aws:cloudfront::{A}:distribution/EFOUNDATION001", {}),
+    "rewrite the Langfuse sign-in function": ("lambda:UpdateFunctionCode", arn("lambda", "function:fdn-ab12cd-langfuse-auto-login"), {}),
+    "read the signing key inside the Langfuse function": ("lambda:GetFunction", arn("lambda", "function:fdn-ab12cd-langfuse-auto-login"), {}),
+    "answer for ClickHouse": ("route53:ChangeResourceRecordSets", "arn:aws:route53:::hostedzone/ZFDN", {"route53:ChangeResourceRecordSetsNormalizedRecordNames": ["clickhouse.fdn-ab12cd-langfuse.local"]}),
+    "mount the foundation file system": ("elasticfilesystem:CreateMountTarget", arn("elasticfilesystem", "file-system/fs-1"), {}),
+    "read the foundation file system": ("elasticfilesystem:ClientMount", arn("elasticfilesystem", "file-system/fs-1"), {}),
+    "open the foundation file system": ("elasticfilesystem:PutFileSystemPolicy", arn("elasticfilesystem", "file-system/fs-1"), {}),
+    "read the foundation bucket": ("s3:GetObject", "arn:aws:s3:::foundation-langfuse-foundation-langfuse-x1/events/1.json", {}),
+    "read the signing key of the Langfuse console": ("secretsmanager:GetSecretValue", arn("secretsmanager", f"secret:ck-edge-signing/{P}/langfuse-admin-AbCdEf"), {}),
     "pass the foundation role": ("iam:PassRole", f"{IAM}:role/ck-build/foundation/fdn-ab12cd-langfuse-ecs-task-role", {"iam:PassedToService": "ecs-tasks.amazonaws.com"}),
 }
+#: ECS has no resource for this call, so it reaches every task definition of the account.
+TASKS = {"retire any task definition, the key cleanup's too": ("ecs:DeregisterTaskDefinition", "*", {})}
 PEERS = {
-    "shared": {**GATEWAY, **FOUNDATION},
+    "shared": {**GATEWAY, **FOUNDATION, **TASKS},
     "gateway": FOUNDATION,
     "foundation": GATEWAY,
-    "frontier": {**GATEWAY, **FOUNDATION},
+    "frontier": {**GATEWAY, **FOUNDATION, **TASKS},
 }
 
 
@@ -202,7 +262,8 @@ def cases(table: dict, authority: str) -> list:
 
     def fill(value):
         if isinstance(value, str):
-            return value.replace("{own}", f"{IAM}:role/ck-build/{authority}/x").replace("{boundary}", boundary_arn(authority))
-        return value
+            state = {"shared": "deployments", "frontier": "frontier-agents"}.get(authority, authority)
+            return value.replace("{own}", f"{IAM}:role/ck-build/{authority}/x").replace("{boundary}", boundary_arn(authority)).replace("{state}", state)
+        return [fill(v) for v in value] if isinstance(value, list) else value
 
     return [{"action": a, "resource": fill(r), "context": {k: fill(v) for k, v in c.items()}} for a, r, c in table.values()]

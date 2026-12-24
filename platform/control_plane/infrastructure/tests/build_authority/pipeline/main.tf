@@ -44,7 +44,12 @@ module "codebuild" {
   project_archives_bucket_arn = "arn:aws:s3:::${local.prefix}-project-archives"
   state_backend_bucket_arn    = "arn:aws:s3:::${local.prefix}-tf-state"
   lock_table_arn              = "${local.table}-tf-lock"
-  fsi_app_signing_secret      = "not-a-secret"
+  isolated_deployment_ids     = ["gateway-made-before-the-split"]
+  signing_secrets = {
+    shared     = "ck-edge-signing/${local.prefix}/fsi-app"
+    gateway    = "ck-edge-signing/${local.prefix}/litellm-admin"
+    foundation = "ck-edge-signing/${local.prefix}/langfuse-admin"
+  }
 }
 
 module "step_functions" {
@@ -86,4 +91,5 @@ module "frontier" {
   deployments_table_arn       = "${local.table}-deployments"
   deployments_table_name      = "${local.prefix}-deployments"
   lock_table_arn              = "${local.table}-tf-lock"
+  isolated_deployment_ids     = ["gateway-made-before-the-split"]
 }

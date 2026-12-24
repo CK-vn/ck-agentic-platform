@@ -263,6 +263,30 @@
       "DeletionPolicy": "Retain",
       "UpdateReplacePolicy": "Retain"
     },
+    "LangfuseSigningSecret": {
+      "Type": "AWS::SecretsManager::Secret",
+      "Properties": {
+        "Name": "ck-edge-signing/ck-agentic-platform/langfuse-admin",
+        "GenerateSecretString": {
+          "PasswordLength": 64,
+          "ExcludePunctuation": true
+        }
+      },
+      "DeletionPolicy": "Retain",
+      "UpdateReplacePolicy": "Retain"
+    },
+    "LitellmSigningSecret": {
+      "Type": "AWS::SecretsManager::Secret",
+      "Properties": {
+        "Name": "ck-edge-signing/ck-agentic-platform/litellm-admin",
+        "GenerateSecretString": {
+          "PasswordLength": 64,
+          "ExcludePunctuation": true
+        }
+      },
+      "DeletionPolicy": "Retain",
+      "UpdateReplacePolicy": "Retain"
+    },
     "DatabaseSubnets": {
       "Type": "AWS::RDS::DBSubnetGroup",
       "Properties": {
@@ -2231,6 +2255,16 @@
     "SigningSecretArn": {
       "Value": {
         "Ref": "SigningSecret"
+      }
+    },
+    "LangfuseSigningSecretArn": {
+      "Value": {
+        "Ref": "LangfuseSigningSecret"
+      }
+    },
+    "LitellmSigningSecretArn": {
+      "Value": {
+        "Ref": "LitellmSigningSecret"
       }
     },
     "ArtifactsBucket": {

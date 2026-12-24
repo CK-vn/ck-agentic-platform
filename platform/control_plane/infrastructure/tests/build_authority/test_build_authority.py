@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import re
+import uuid
 from pathlib import Path
 
 import pytest
@@ -16,11 +17,13 @@ import pytest
 from attacks import CONTROL, ESCALATION, IAM, PEERS, cases
 from policies import ACCOUNT, AUTHORITIES, HERE, PREFIX, boundary_arn, build_decides, created_role_decides, rendered
 
+#: The guardrail a market-surveillance deployment made, listed as docs/secure-build-boundary.md asks.
+GUARDRAIL = f"arn:aws:bedrock:us-east-1:{ACCOUNT}:guardrail/abc123def456"
 REQUIRED = json.loads((HERE / "required_actions.json").read_text())
 #: Resource names a template uses, where the policies are scoped to a name.
 NAMES = {
     "fsi-foundry": {"*": "ava-kyc-strands-useast1", "StackName": "ava-kyc-strands-agentcore-runtime-useast1"},
-    "market-surveillance": {"*": "market-surveillance-dev"},
+    "market-surveillance": {"*": "market-surveillance-dev", "GuardrailId": "abc123def456"},
     "sales-recommend": {"*": "sales-recommend-ab12", "ProjectName": "sales-recommend-ab12-wiki-generator"},
     "foundation-stack": {"*": "fdn-ab12cd-langfuse"},
     "llm-gateway": {"*": "gw-litellm-ab12"},
@@ -57,7 +60,8 @@ def required_cases(template: str) -> list:
 @pytest.mark.parametrize("template", sorted(REQUIRED))
 def test_a_supported_template_can_do_everything_it_needs(template):
     asked = required_cases(template)
-    answers = build_decides(REQUIRED[template]["authority"], asked)
+    listed = json.dumps({"own_guardrail_arns": [GUARDRAIL]}) if template == "market-surveillance" else "{}"
+    answers = build_decides(REQUIRED[template]["authority"], asked, listed)
     refused = {c["action"]: (a["decision"], a.get("resources")) for c, a in zip(asked, answers) if a["decision"] not in ("Allowed", "UnknownAction")}
     assert refused == {}
     unknown = [c["action"] for c, a in zip(asked, answers) if a["decision"] == "UnknownAction"]
@@ -152,6 +156,7 @@ WORKLOAD = {
     "foundation": [
         ("s3:GetObject s3:PutObject s3:DeleteObject s3:ListBucket secretsmanager:GetSecretValue logs:PutLogEvents ecr:BatchGetImage", {"*": "fdn-ab12cd-langfuse"}),
         ("secretsmanager:GetSecretValue", {"*": "dockerhub-credentials-AbCdEf"}),
+        ("elasticfilesystem:ClientMount elasticfilesystem:ClientWrite elasticfilesystem:ClientRootAccess", {"*": "fs-0123456789abcdef0"}),
     ],
     "frontier": [
         ("lambda:InvokeFunction lambda:InvokeFunctionUrl execute-api:Invoke logs:FilterLogEvents ec2:DescribeInstances", {"*": "devops-ab12"}),
@@ -191,7 +196,9 @@ def documents(variables="{}"):
 
 
 def test_the_documents_fit_with_two_further_prefixes():
-    sizes = {n: len(t) for n, t in documents(json.dumps({"extra_protected_name_prefixes": ["ck-agentic-platform", "another-control-plane-dev-123456"]}))}
+    full = {"extra_protected_name_prefixes": ["ck-agentic-platform", "another-control-plane-dev-123456"],
+            "isolated_deployment_ids": [str(uuid.UUID(int=i + 1)) for i in range(15)], "own_guardrail_arns": [GUARDRAIL]}
+    sizes = {n: len(t) for n, t in documents(json.dumps(full))}
     assert {n: s for n, s in sizes.items() if s > 6144} == {}
 
 
@@ -209,8 +216,42 @@ def test_no_statement_relies_on_a_wildcard_iam_does_not_honour():
                     _, partition, service, _region, _account, resource = value.split(":", 5)
                     kind = re.split("[/:]", resource, maxsplit=1)
                     if "*" in partition + service or (len(kind) == 2 and service != "s3" and "*" in kind[0]):
-                        bad.append((name, statement["Sid"], value))
+                        bad.append((name, statement.get("Sid"), value))
     assert bad == [] and seen > 300
+
+
+@pytest.mark.parametrize("authority", AUTHORITIES)
+def test_a_build_reads_the_signing_key_of_its_own_gate_and_no_other(authority):
+    """A build that could read another gate's key could sign itself in there (review finding L6)."""
+    own = {"shared": "fsi-app", "gateway": "litellm-admin", "foundation": "langfuse-admin"}.get(authority)
+    audiences = ["fsi-app", "litellm-admin", "langfuse-admin"]
+    asked = [{"action": "secretsmanager:GetSecretValue", "resource": f"arn:aws:secretsmanager:us-east-1:{ACCOUNT}:secret:ck-edge-signing/{PREFIX}/{a}-AbCdEf"}
+             for a in audiences]
+    # As the keys are in the control plane's own CloudFormation stack on that path.
+    tagged = [{**c, "context": {"aws:ResourceTag/aws:cloudformation:stack-name": f"{PREFIX}-core"}} for c in asked]
+    for cases_ in (asked, tagged):
+        assert [a for a, answer in zip(audiences, build_decides(authority, cases_)) if answer["decision"] == "Allowed"] == ([own] if own else [])
+        assert {a["decision"] for a in created_role_decides(authority, cases_)} <= {"ExplicitlyDenied", "ImplicitlyDenied"}
+
+
+@pytest.mark.parametrize("action", ["bedrock:UpdateGuardrail", "bedrock:DeleteGuardrail"])
+def test_the_shared_build_changes_only_a_guardrail_that_was_listed(action):
+    """Its ARN does not say whose a guardrail is, so without a list the answer is no."""
+    other = {"action": action, "resource": GUARDRAIL.replace("abc123def456", "zzz999zzz999")}
+    asked = [{"action": action, "resource": GUARDRAIL}, other]
+    listed = json.dumps({"own_guardrail_arns": [GUARDRAIL]})
+    assert [a["decision"] for a in build_decides("shared", asked, listed)] == ["Allowed", "ExplicitlyDenied"]
+    assert [a["decision"] for a in build_decides("shared", asked)] == ["ExplicitlyDenied"] * 2
+
+
+@pytest.mark.parametrize("variables, message", [
+    ({"own_guardrail_arns": [f"arn:aws:bedrock:us-east-1:{ACCOUNT}:guardrail/*"]}, "exact guardrail ARNs"),
+    ({"isolated_deployment_ids": ["*"]}, "literal deployment ids"),
+    ({"isolated_deployment_ids": [f"deployment-{i}" for i in range(16)]}, "At most 15"),
+])
+def test_a_list_that_would_not_mean_what_it_says_is_refused(variables, message):
+    with pytest.raises(AssertionError, match="(?s)" + message):
+        rendered(json.dumps(variables))
 
 
 def test_a_name_prefix_that_would_widen_or_empty_the_guard_is_refused():

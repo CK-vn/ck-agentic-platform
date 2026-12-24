@@ -37,6 +37,9 @@ resource "aws_cloudwatch_log_group" "ecs" {
 # Task Definition
 # ------------------------------------------------------------------------------
 resource "aws_ecs_task_definition" "ui" {
+  # Old revisions stay registered (skip_destroy). IAM cannot limit ecs:DeregisterTaskDefinition to
+  # one's own, so the platform's build may not call it (docs/secure-build-boundary.md).
+  skip_destroy             = true
   family                   = "${var.project}-${var.environment}-ui"
   network_mode             = "awsvpc"
   requires_compatibilities = ["FARGATE"]

@@ -27,7 +27,7 @@ resource "aws_ecs_task_definition" "langfuse_worker" {
           "awslogs-stream-prefix" = "ecs"
         }
       }
-      environment = [
+      environment = concat([
         {
           name  = "NODE_ENV"
           value = "production"
@@ -165,10 +165,6 @@ resource "aws_ecs_task_definition" "langfuse_worker" {
           value = local.langfuse_public_key
         },
         {
-          name  = "LANGFUSE_INIT_PROJECT_SECRET_KEY"
-          value = local.langfuse_secret_key
-        },
-        {
           name  = "CLICKHOUSE_CLUSTER_ENABLED"
           value = "false"
         },
@@ -181,16 +177,8 @@ resource "aws_ecs_task_definition" "langfuse_worker" {
           value = var.langfuse_init_user_name
         },
         {
-          name  = "LANGFUSE_INIT_USER_PASSWORD"
-          value = var.langfuse_init_user_password
-        },
-        {
           name  = "AUTH_CUSTOM_CLIENT_ID"
           value = local.enable_sso ? aws_cognito_user_pool_client.langfuse[0].id : ""
-        },
-        {
-          name  = "AUTH_CUSTOM_CLIENT_SECRET"
-          value = local.enable_sso ? aws_cognito_user_pool_client.langfuse[0].client_secret : ""
         },
         {
           name  = "AUTH_CUSTOM_ISSUER"
@@ -204,8 +192,8 @@ resource "aws_ecs_task_definition" "langfuse_worker" {
           name  = "AUTH_DISABLE_USERNAME_PASSWORD"
           value = local.enable_sso ? "true" : "false"
         }
-      ]
-      secrets = [
+      ], local.sso_environment)
+      secrets = concat([
         {
           name      = "DATABASE_PASSWORD"
           valueFrom = "${aws_secretsmanager_secret.langfuse.arn}:postgres_password::"
@@ -230,14 +218,14 @@ resource "aws_ecs_task_definition" "langfuse_worker" {
           name      = "ENCRYPTION_KEY"
           valueFrom = "${aws_secretsmanager_secret.langfuse.arn}:encryption_key::"
         }
-      ]
+      ], local.init_secrets, local.sso_secrets)
     }
     ],
   )
   runtime_platform {
     cpu_architecture = "X86_64"
   }
-  depends_on = [time_sleep.wait_30_seconds, null_resource.push_images]
+  depends_on = [time_sleep.wait_30_seconds, null_resource.push_images, aws_iam_role_policy.ecs_secrets_access]
   tags = {
     Name = "${local.tag_name} Langfuse Task"
   }
@@ -412,10 +400,6 @@ resource "aws_ecs_task_definition" "langfuse" {
           value = local.langfuse_public_key
         },
         {
-          name  = "LANGFUSE_INIT_PROJECT_SECRET_KEY"
-          value = local.langfuse_secret_key
-        },
-        {
           name  = "CLICKHOUSE_CLUSTER_ENABLED"
           value = "false"
         },
@@ -426,14 +410,9 @@ resource "aws_ecs_task_definition" "langfuse" {
         {
           name  = "LANGFUSE_INIT_USER_NAME"
           value = var.langfuse_init_user_name
-        },
-        {
-          name  = "LANGFUSE_INIT_USER_PASSWORD"
-          value = var.langfuse_init_user_password
         }
-
       ]
-      secrets = [
+      secrets = concat([
         {
           name      = "DATABASE_PASSWORD"
           valueFrom = "${aws_secretsmanager_secret.langfuse.arn}:postgres_password::"
@@ -458,7 +437,7 @@ resource "aws_ecs_task_definition" "langfuse" {
           name      = "ENCRYPTION_KEY"
           valueFrom = "${aws_secretsmanager_secret.langfuse.arn}:encryption_key::"
         }
-      ]
+      ], local.init_secrets)
       # healthCheck = {
       #   command     = ["CMD-SHELL", "curl -f http://localhost:3000/api/public/health || exit 1"]
       #   interval    = 30
@@ -472,7 +451,7 @@ resource "aws_ecs_task_definition" "langfuse" {
   runtime_platform {
     cpu_architecture = "X86_64"
   }
-  depends_on = [aws_ecs_task_definition.langfuse_worker, null_resource.push_images]
+  depends_on = [aws_ecs_task_definition.langfuse_worker, null_resource.push_images, aws_iam_role_policy.ecs_secrets_access]
   tags = {
     Name = "${local.tag_name} Langfuse Task"
   }
@@ -556,6 +535,12 @@ resource "aws_ecs_task_definition" "clickhouse" {
     efs_volume_configuration {
       file_system_id = aws_efs_file_system.clickhouse.id
       root_directory = "/"
+
+      # The file system answers only this task role (aws_efs_file_system_policy below).
+      transit_encryption = "ENABLED"
+      authorization_config {
+        iam = "ENABLED"
+      }
     }
   }
 
@@ -751,16 +736,50 @@ resource "aws_efs_mount_target" "clickhouse" {
   security_groups = [aws_security_group.efs.id]
 }
 
+# NFS has no login of its own: without this, whoever reaches port 2049 reads every trace. A security
+# group alone is not enough, because ECS puts any task into the groups its service names. Written
+# after the service, so that ClickHouse already mounts with its role when anonymous mounts end.
+resource "aws_efs_file_system_policy" "clickhouse" {
+  file_system_id = aws_efs_file_system.clickhouse.id
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Sid       = "ClickHouseTask"
+        Effect    = "Allow"
+        Principal = { AWS = aws_iam_role.ecs_task_role.arn }
+        Action = [
+          "elasticfilesystem:ClientMount",
+          "elasticfilesystem:ClientWrite",
+          "elasticfilesystem:ClientRootAccess"
+        ]
+        Resource = aws_efs_file_system.clickhouse.arn
+      },
+      {
+        Sid       = "OnlyEncrypted"
+        Effect    = "Deny"
+        Principal = { AWS = "*" }
+        Action    = "*"
+        Resource  = aws_efs_file_system.clickhouse.arn
+        Condition = { Bool = { "aws:SecureTransport" = "false" } }
+      }
+    ]
+  })
+
+  depends_on = [aws_ecs_service.clickhouse]
+}
+
 resource "aws_security_group" "efs" {
   name        = "${var.name}-efs"
   description = "Security group for EFS mount targets"
   vpc_id      = data.aws_vpc.vpc.id
 
   ingress {
-    from_port   = 2049
-    to_port     = 2049
-    protocol    = "tcp"
-    cidr_blocks = [data.aws_vpc.vpc.cidr_block]
+    from_port       = 2049
+    to_port         = 2049
+    protocol        = "tcp"
+    security_groups = [aws_security_group.ecs_tasks.id]
   }
 
   egress {

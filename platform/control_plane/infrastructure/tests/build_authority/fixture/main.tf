@@ -22,6 +22,16 @@ variable "extra_protected_name_prefixes" {
   default = ["ck-agentic-platform"]
 }
 
+variable "own_guardrail_arns" {
+  type    = list(string)
+  default = []
+}
+
+variable "isolated_deployment_ids" {
+  type    = list(string)
+  default = ["3f0c8a52-6f0e-4b53-9c55-0d6f6c1f7a10"]
+}
+
 variable "legacy_iam_arns" {
   type    = list(string)
   default = []
@@ -47,6 +57,9 @@ module "authority" {
   lock_table_arn                = "arn:aws:dynamodb:us-east-1:${local.account}:table/${local.prefix}-tf-lock"
   extra_protected_name_prefixes = var.extra_protected_name_prefixes
   legacy_iam_arns               = var.legacy_iam_arns
+  own_guardrail_arns            = var.own_guardrail_arns
+  isolated_deployment_ids       = var.isolated_deployment_ids
+  foundation_distribution_arns  = ["arn:aws:cloudfront::${local.account}:distribution/EFOUNDATION001"]
   gateway_distribution_arns     = ["arn:aws:cloudfront::${local.account}:distribution/EGATEWAY000001"]
 
   control = {
@@ -55,6 +68,7 @@ module "authority" {
     api_gateway_ids              = ["ctlapi0001"]
     vpc_link_ids                 = ["ctllink001"]
     agentcore_arns               = ["arn:aws:bedrock-agentcore:us-east-1:${local.account}:registry/ctlregistry"]
+    other_arns                   = ["arn:aws:cloudfront::${local.account}:origin-access-control/ECONTROLOAC001"]
     vpc_ids                      = ["vpc-0control"]
     dns_names                    = ["console.example.com", "api.console.example.com"]
   }

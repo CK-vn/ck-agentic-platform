@@ -14,7 +14,7 @@ const crypto = require('crypto');
 // The file and function keep their old names so the Lambda@Edge resource is updated in
 // place rather than replaced.
 
-// AVA FSI SSO — shared HMAC secret (from CP terraform's random_password.fsi_app_signing_secret)
+// HMAC key for this console alone (the control plane's edge_signing.tf, audience langfuse-admin)
 // and AVA UI URL to redirect unauth'd browsers to. Empty signing_secret disables the gate
 // (Langfuse's own login still applies; nothing is auto-signed-in).
 const AVA_SIGNING_SECRET = ${jsonencode(signing_secret)};
@@ -119,7 +119,7 @@ function isAvaBypassPath(uri) {
 //
 // The timestamp bounds replay to a 5-minute window. Anyone without the secret
 // (i.e. anyone on the internet) cannot forge a valid header. Only backend code
-// running in-account with the fsi_app_signing_secret env var can.
+// holding this console's key can; the builds of FSI apps have another one.
 function verifyS2sHeader(request) {
   const h = request.headers['x-ava-s2s'];
   if (!h || !h[0] || !h[0].value) return false;

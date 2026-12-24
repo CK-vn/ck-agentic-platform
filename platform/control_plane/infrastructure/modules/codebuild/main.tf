@@ -86,6 +86,10 @@ module "authority" {
   control                       = var.control
   extra_protected_name_prefixes = var.extra_protected_name_prefixes
   gateway_distribution_arns     = var.gateway_distribution_arns
+  foundation_distribution_arns  = var.foundation_distribution_arns
+  isolated_deployment_ids       = var.isolated_deployment_ids
+  own_guardrail_arns            = var.own_guardrail_arns
+  signing_secret_arn            = startswith(var.signing_secrets[each.key], "arn:") ? var.signing_secrets[each.key] : ""
   legacy_iam_arns               = var.legacy_iam_arns
   tags                          = var.tags
 }
@@ -228,16 +232,12 @@ resource "aws_codebuild_project" "deployment" {
       value = var.agent_registry_arn
     }
 
-    # FSI Foundry SSO — buildspec forwards these into ui_iac/deploy.auto.tfvars.
-    # Empty values keep JWT auth disabled for backward compatibility. The Langfuse edge
-    # function of the foundation uses it too; the gateway has no use for it.
-    dynamic "environment_variable" {
-      for_each = each.key == "gateway" ? [] : [1]
-      content {
-        name  = "AVA_FSI_APP_SIGNING_SECRET"
-        value = var.fsi_app_signing_secret_arn != "" ? var.fsi_app_signing_secret_arn : var.fsi_app_signing_secret
-        type  = var.fsi_app_signing_secret_arn != "" ? "SECRETS_MANAGER" : "PLAINTEXT"
-      }
+    # The key of the edge gate this build's template deploys. The shared build gets the key of the
+    # FSI apps under its old name; it cannot read the other two.
+    environment_variable {
+      name  = each.key == "shared" ? "AVA_FSI_APP_SIGNING_SECRET" : "AVA_EDGE_SIGNING_SECRET"
+      value = var.signing_secrets[each.key]
+      type  = "SECRETS_MANAGER"
     }
 
     environment_variable {

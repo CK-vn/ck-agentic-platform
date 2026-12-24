@@ -25,7 +25,7 @@ import boto3
 import requests
 
 from core.config import settings
-from core import aws_clients
+from core import aws_clients, edge_signing
 
 logger = logging.getLogger(__name__)
 
@@ -41,11 +41,11 @@ class LangfuseProvisioningService:
         self._session = None
 
     def _s2s_header(self, url: str) -> dict:
-        """Sign the request path with fsi_app_signing_secret so the Langfuse
+        """Sign the request path with the Langfuse edge key so the Langfuse
         SSO gate lets this call through. Format matches verifyS2sHeader() in
         lambda_auto_login.js: '<unix_ts>.<hex(hmac-sha256(secret, ts + ':' + uri))>'.
         The 5-minute replay window matches the edge check."""
-        secret = settings.FSI_APP_SIGNING_SECRET or ""
+        secret = edge_signing.signing_key(edge_signing.LANGFUSE)
         if not secret:
             return {}
         uri = urlparse(url).path or "/"

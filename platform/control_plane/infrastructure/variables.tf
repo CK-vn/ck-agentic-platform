@@ -366,6 +366,24 @@ variable "build_gateway_distribution_arns" {
   default     = []
 }
 
+variable "build_foundation_distribution_arns" {
+  description = "CloudFront distributions of deployed foundations (Langfuse). Add each one after its deployment, like the gateways'."
+  type        = list(string)
+  default     = []
+}
+
+variable "build_isolated_deployment_ids" {
+  description = "Gateway and foundation deployments whose state was, or still is, at the old location. `python -m cli.migrate_state list` prints them. Fill this in BEFORE any state is moved: until then a shared build can replace that state."
+  type        = list(string)
+  default     = []
+}
+
+variable "build_shared_guardrail_arns" {
+  description = "Bedrock guardrails made by market-surveillance deployments. The shared build may change or delete these and no other, so list one before its redeploy or destroy."
+  type        = list(string)
+  default     = []
+}
+
 variable "build_legacy_iam_arns" {
   description = "Exact roles, policies and instance profiles of deployments made before builds had a boundary. Builds may only delete them. Empty this list when they are gone."
   type        = list(string)

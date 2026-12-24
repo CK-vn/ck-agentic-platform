@@ -170,7 +170,7 @@ variable "additional_ingress_cidrs" {
 }
 
 variable "fsi_app_signing_secret" {
-  description = "Shared HMAC secret used by the AVA SSO gate CloudFront Function on the LLM Gateway distribution. Leave empty to disable the gate."
+  description = "Key with which the AVA backend signs tokens for the LiteLLM console, and no other; the CloudFront Function on the gateway distribution verifies them. Leave empty to disable the gate."
   type        = string
   default     = ""
   sensitive   = true

@@ -62,6 +62,18 @@ variable "gateway_distribution_arns" {
   default     = []
 }
 
+variable "foundation_distribution_arns" {
+  description = "CloudFront distributions of deployed foundations, which only the foundation build may change."
+  type        = list(string)
+  default     = []
+}
+
+variable "isolated_deployment_ids" {
+  description = "Gateway and foundation deployments whose state was, or still is, at the old location, closed to every build."
+  type        = list(string)
+  default     = []
+}
+
 variable "legacy_iam_arns" {
   description = "Exact roles, policies and instance profiles of deployments made before builds had a boundary. Builds may only delete them."
   type        = list(string)

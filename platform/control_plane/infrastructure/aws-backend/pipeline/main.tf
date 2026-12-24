@@ -20,7 +20,7 @@ variable "frontend_url" {
 # What the CloudFormation stack does not export and no name protects. Give every value that exists:
 # the rollout checklist is in docs/secure-build-boundary.md.
 variable "protected_identifiers" {
-  description = "Control-plane resources whose ARN holds only an identifier: API Gateway API and VPC link ids, CloudFront distribution ARNs, AgentCore ARNs, DNS names, and any other exact ARN."
+  description = "Control-plane resources whose ARN holds only an identifier: API Gateway API and VPC link ids, CloudFront distribution ARNs, AgentCore ARNs, DNS names, and any other exact ARN (other_arns: also the origin access control of the console's distribution)."
   type = object({
     api_gateway_ids              = list(string)
     vpc_link_ids                 = list(string)
@@ -32,6 +32,21 @@ variable "protected_identifiers" {
 }
 variable "build_gateway_distribution_arns" {
   description = "CloudFront distributions of deployed LLM gateways."
+  type        = list(string)
+  default     = []
+}
+variable "build_foundation_distribution_arns" {
+  description = "CloudFront distributions of deployed foundations (Langfuse). Add each one after its deployment, like the gateways'."
+  type        = list(string)
+  default     = []
+}
+variable "build_isolated_deployment_ids" {
+  description = "Gateway and foundation deployments whose state was, or still is, at the old location. `python -m cli.migrate_state list` prints them. Fill this in BEFORE any state is moved: until then a shared build can replace that state."
+  type        = list(string)
+  default     = []
+}
+variable "build_shared_guardrail_arns" {
+  description = "Bedrock guardrails made by market-surveillance deployments. The shared build may change or delete these and no other, so list one before its redeploy or destroy."
   type        = list(string)
   default     = []
 }
@@ -70,11 +85,18 @@ module "codebuild" {
   control                       = merge(var.protected_identifiers, { cognito_user_pool_arns = ["arn:aws:cognito-idp:us-east-1:${local.account}:userpool/${local.outputs.UserPoolId}"], vpc_ids = [local.outputs.VpcId] })
   extra_protected_name_prefixes = []
   gateway_distribution_arns     = var.build_gateway_distribution_arns
+  foundation_distribution_arns  = var.build_foundation_distribution_arns
+  isolated_deployment_ids       = var.build_isolated_deployment_ids
+  own_guardrail_arns            = var.build_shared_guardrail_arns
   legacy_iam_arns               = var.build_legacy_iam_arns
   lock_table_arn                = module.state_backend.lock_table_arn
-  fsi_app_signing_secret_arn    = local.outputs.SigningSecretArn
-  ava_ui_login_url              = "${trimsuffix(var.frontend_url, "/")}/"
-  tags                          = local.tags
+  signing_secrets = {
+    shared     = local.outputs.SigningSecretArn
+    gateway    = local.outputs.LitellmSigningSecretArn
+    foundation = local.outputs.LangfuseSigningSecretArn
+  }
+  ava_ui_login_url = "${trimsuffix(var.frontend_url, "/")}/"
+  tags             = local.tags
 }
 module "pipeline" {
   source                         = "../../modules/step_functions"

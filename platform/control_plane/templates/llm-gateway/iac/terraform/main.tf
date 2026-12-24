@@ -10,6 +10,12 @@ terraform {
 
 provider "aws" {
   region = var.aws_region
+
+  # On everything, networks included: the platform keeps other builds away from EC2 resources by
+  # this tag, because their ARNs hold no name.
+  default_tags {
+    tags = { Module = "llm-gateway" }
+  }
 }
 
 # -----------------------------------------------------------------------------

@@ -97,6 +97,45 @@ variable "gateway_distribution_arns" {
   }
 }
 
+variable "foundation_distribution_arns" {
+  description = "CloudFront distributions of deployed foundations (Langfuse), listed like gateway_distribution_arns."
+  type        = list(string)
+  default     = []
+
+  validation {
+    condition     = alltrue([for a in var.foundation_distribution_arns : can(regex("^arn:aws:cloudfront::[0-9]{12}:distribution/[A-Z0-9]+$", a))])
+    error_message = "foundation_distribution_arns must be exact CloudFront distribution ARNs."
+  }
+}
+
+variable "isolated_deployment_ids" {
+  description = "Gateway and foundation deployments made before they had a build of their own. Their state, checksum row and outputs at the old location are closed to every build. `python -m cli.migrate_state list` prints them. An entry may go once its old copies are purged."
+  type        = list(string)
+  default     = []
+
+  validation {
+    condition     = length(var.isolated_deployment_ids) <= 15 && alltrue([for i in var.isolated_deployment_ids : can(regex("^[A-Za-z0-9][A-Za-z0-9-]{4,63}$", i))])
+    error_message = "At most 15 literal deployment ids: more would not fit the IAM policy size limit."
+  }
+}
+
+variable "own_guardrail_arns" {
+  description = "Bedrock guardrails that templates of the shared build made. It may change and delete these and no other: a guardrail's ARN says nothing about whose it is."
+  type        = list(string)
+  default     = []
+
+  validation {
+    condition     = alltrue([for a in var.own_guardrail_arns : can(regex("^arn:aws:bedrock:[a-z0-9-]+:[0-9]{12}:guardrail/[a-z0-9]+$", a))])
+    error_message = "own_guardrail_arns must be exact guardrail ARNs."
+  }
+}
+
+variable "signing_secret_arn" {
+  description = "This build's edge signing key, when its name does not follow ck-edge-signing/<name_prefix>/<audience>."
+  type        = string
+  default     = ""
+}
+
 variable "legacy_iam_arns" {
   description = "Exact roles, policies and instance profiles created before builds had an IAM path and a permissions boundary. A build may only DELETE these."
   type        = list(string)
