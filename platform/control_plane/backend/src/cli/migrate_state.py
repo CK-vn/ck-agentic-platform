@@ -34,6 +34,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import secrets
 import sys
 from datetime import datetime, timezone
@@ -80,6 +81,17 @@ def _moment(text: str) -> datetime:
     if moment > datetime.now(timezone.utc):
         raise Refused("--protected-since is in the future")
     return moment.replace(microsecond=0)                                     # S3 keeps whole seconds
+
+
+def _own_name(deployment_id: str, project: Any) -> "re.Pattern[str]":
+    """Finds a name the two templates give this deployment: `<project>-litellm-<suffix>`, `<project>-langfuse`,
+    `<project>-sg` or `/<project>/`, or its id. Only whole parts of a value count: project `gw` is not named
+    by `other-gw-litellm-ffff` or `gw-2-litellm-ffff`. A hint for the reader, never proof of ownership."""
+    names = [re.escape(deployment_id)]
+    if project:
+        p = re.escape(str(project))
+        names += [f"{p}-litellm-[0-9a-f]{{4}}", f"{p}-langfuse", f"{p}-sg", f"(?<=/){p}(?=/)"]
+    return re.compile(rf"(?:^|(?<=[:/]))(?:{'|'.join(names)})(?![A-Za-z0-9_])")
 
 
 def unmoved() -> List[Dict[str, Any]]:
@@ -179,13 +191,13 @@ class Migration:
             claims = template.check(state, account)
         except Mismatch as e:
             raise Refused(f"the state is not one this template makes: {e}") from None
-        own = [str(n) for n in (self.id, (row.get("parameters") or {}).get("project_name")) if n]
+        own = _own_name(self.id, (row.get("parameters") or {}).get("project_name"))
         for claim in claims:
             values = [v for k, v in claim.items() if k != "address" and isinstance(v, str)]
             control = next((name for name in self.control_names() if any(name in v for v in values)), None)
             if control:
                 raise Refused(f"{shown(claim['address'])} points at the control plane's {shown(control)}")
-            claim["names_this_deployment"] = any(name in v for name in own for v in values)
+            claim["names_this_deployment"] = any(own.search(v) for v in values)
         return {**summary, **contents(state), "account": account, "claims": claims}
 
     def control_names(self) -> List[str]:

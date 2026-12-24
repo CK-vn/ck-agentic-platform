@@ -508,9 +508,24 @@ def test_both_templates_are_read_completely(template):
     import re
 
     root = Path(template_state.__file__).resolve().parents[3] / "templates" / template / "iac/terraform"
-    text = "".join(f.read_text() for f in root.rglob("*.tf") if ".terraform" not in f.parts)
+    # Counted per file: joined, a file without a final newline hides the first block of the next one.
+    declared = sum(len(re.findall(r'^(?:resource|data) "', f.read_text(), re.M))
+                   for f in sorted(root.rglob("*.tf")) if ".terraform" not in f.parts)
     t = template_state.Template(root)
-    assert len(t.resources) == len(re.findall(r'^(?:resource|data) "', text, re.M)) > 50
+    assert len(t.resources) == declared > 50
+
+
+@pytest.mark.parametrize("project, value, own", [
+    ("gw", f"arn:aws:ecr:us-east-1:{ACCOUNT}:repository/gw-litellm-ab12", True), ("gw", "gw-litellm-ab12-postgres-1", True),
+    ("gw", "/gw/prod/litellm/config.yaml", True), ("obs", "/aws/ecs/obs-langfuse/clickhouse", True), ("obs", "obs-langfuse.local", True),
+    ("gw", f"arn:aws:secretsmanager:us-east-1:{ACCOUNT}:secret:gw-old", True),
+    # The reviewer's case, then the other ways one project's name is part of another's.
+    ("gw", "other-gw-litellm-ffff-postgres", False), ("gw", "gw-2-litellm-ffff", False), ("gw", "gw2-litellm-ffff", False),
+    ("gw", "/other/gw-x/config.yaml", False), ("gw", "gw-old2-litellm-ffff", False), ("obs", "obs-langfuse2", False),
+    ("g.", "gw-litellm-ab12", False), (None, "None-litellm-ab12", False), ("", "-litellm-ab12", False),
+])
+def test_only_a_whole_name_counts_as_naming_this_deployment(project, value, own):
+    assert bool(migrate_state._own_name(ID, project).search(value)) is own
 
 
 # --- stopped halfway: the lease stays ------------------------------------------------------------
