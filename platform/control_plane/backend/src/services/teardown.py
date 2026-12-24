@@ -65,6 +65,14 @@ def build_parameters(deployment: Deployment) -> Dict[str, str]:
     ).to_sfn_parameters()
 
 
+def method(deployment: Deployment, template: Any) -> str:
+    """How the build would tear this record down; the approval names it (secure.approval_review)."""
+    if is_foundry(deployment):
+        return "foundry-stages"
+    path = str(getattr(template, "path", "") or "")
+    return "destroy-script" if path and (Path(path) / "destroy.sh").is_file() else "terraform"
+
+
 def _refusal(code: str, message: str, **extra: Any) -> Dict[str, Any]:
     return {"code": code, "message": message, **extra}
 

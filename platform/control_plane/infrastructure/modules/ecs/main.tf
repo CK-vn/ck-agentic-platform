@@ -1309,12 +1309,10 @@ resource "aws_iam_role_policy" "ecs_task_agentcore_policy" {
 }
 
 # Policy for Secrets Manager access (Langfuse project provisioning +
-# LLM Gateway virtual-key lifecycle). DeleteSecret is required by the
-# offboarding path in services/llm_gateway_provisioning.py -- when a
-# use case is destroyed, the CP revokes the LiteLLM virtual key AND
-# deletes the corresponding Secrets Manager secret so a redeploy mints
-# fresh credentials instead of reusing a key that has been purged from
-# LiteLLM's DB.
+# LLM Gateway virtual-key lifecycle). DeleteSecret is needed when a deploy
+# fails before its pipeline starts: the backend then revokes the key it just
+# minted and deletes the key's secret. Keys of destroyed deployments are
+# revoked by the scheduled task in key_cleanup.tf, which has its own role.
 resource "aws_iam_role_policy" "ecs_task_secrets_manager" {
   name = "secrets-manager-access"
   role = aws_iam_role.ecs_task.id

@@ -434,7 +434,7 @@ def _provisioning_service(endpoint: str) -> LLMGatewayProvisioningService:
     svc.region = "us-east-1"
     svc.deployments_table_name = "deployments"
     svc._sm = _FakeSecretsManager()
-    svc._ddb = None  # unused: _cached_gateway short-circuits find_active_gateway
+    svc._ddb = MagicMock()  # only the key row is written there; _cached_gateway answers for the gateway
     svc._cached_gateway = {
         "deployment_id": "d1",
         "endpoint": endpoint,
@@ -518,7 +518,7 @@ def test_revoke_virtual_key_refuses_the_redirect():
         with _serving(_redirect_to(f"{attacker.url}/key/delete")) as gateway:
             svc = _provisioning_service(gateway.url)
             deleted = _owned_key(svc)
-            assert _revoke(svc) == "kept"
+            assert _revoke(svc).outcome == "retry"
 
     # Not revoked, so the secret stays: it is the only way to revoke the key later.
     assert deleted == []
@@ -535,7 +535,7 @@ def test_revoke_virtual_key_deletes_on_200():
     with _serving(_json_ok({"deleted": 1})) as gateway:
         svc = _provisioning_service(gateway.url)
         deleted = _owned_key(svc)
-        assert _revoke(svc) == "revoked"
+        assert _revoke(svc).outcome == "revoked"
 
     assert gateway.received[0]["path"] == "/key/delete"
     assert json.loads(gateway.received[0]["body"]) == {"keys": ["vk-old"]}

@@ -11,7 +11,7 @@ import pytest
 
 from secure_executor_harness import Job
 from secure_gate_fakes import policy
-from test_secure_destroy_teardown import (approve_last, assert_no_deploy, destroy, destroyed_stages,  # noqa: F401
+from test_secure_destroy_teardown import (approve_last, assert_no_deploy, confirm, destroy, destroyed_stages,  # noqa: F401
                                           require_approval, set_status, state, world)
 from test_secure_guardrail_enforcement import TEMPLATE_DIR, released_template
 from secure_alt_deploy_world import REQUESTER
@@ -78,9 +78,8 @@ def test_an_approved_foundry_deployment_is_built_torn_down_and_only_then_loses_i
     headers = {"x-test-principal": REQUESTER}
     assert world.http.get(path, headers=headers).status_code == 200
     assert revocations() == []                                    # the record is not yet `destroyed`
-    set_status(world, did, "destroyed")                           # what the state machine writes on success
-    for _ in range(3):
-        assert world.http.get(path, headers=headers).status_code == 200
+    confirm(world, did)                                           # what the state machine writes on success, then the schedule
+    assert world.http.get(path, headers=headers).status_code == 200
     assert len(revocations()) == 1
 
 

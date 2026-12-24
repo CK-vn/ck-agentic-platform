@@ -23,7 +23,7 @@ const REVIEW: ApprovalReview = {
   fields: [{ name: 'deployment_name', value: 'kyc-1' }],
   parameters: [{ name: 'tenant', value: 'visible-marker' }, { name: 'api_token', withheld: 'sensitive' },
     { name: 'note', value: 'long', truncated: true }, { name: 'blank', value: '' }],
-  platform: [{ name: 'vpc_id', value: 'vpc-1' }], omitted: 0,
+  platform: [{ name: 'vpc_id', value: 'vpc-1' }], omitted: 0, target: [], gateway_image: {},
   write_only_inputs: ['master_key'], not_shown: ['surprise'], warnings: [],
 };
 const row = (over: Partial<ApprovalRequest>) => ({ request_id: 'cmd-1', ...over }) as ApprovalRequest;
@@ -46,6 +46,33 @@ describe('F5: the approval review', () => {
     expect(visible).toContain(warning);
     expect(reviewPromptLines(row({ review }))).toContain('direct Bedrock, no gateway');
     expect(reviewPromptLines(row({ review }))).toContain(warning);
+  });
+
+  it('shows the image a gateway runs, whole, in the details and in the confirm prompt', () => {
+    const digest = `sha256:${'1234567890ab'.repeat(5)}cdef`;
+    const review: ApprovalReview = { ...REVIEW, gateway_image: { repository: 'overlay', digest, source_tag: 'v1-ck-1' } };
+    expect(html({ review })).toContain(`overlay@${digest}`);
+    expect(html({ review })).toContain('v1-ck-1');
+    expect(reviewPromptLines(row({ review }))).toContain(`Gateway image: overlay@${digest}`);
+    expect(html({ review: REVIEW })).not.toContain('Gateway image');
+    expect(reviewPromptLines(row({ review: REVIEW }))).not.toContain('Gateway image');
+  });
+
+  it('shows what a destroy removes, where, and the data loss, outside the details and in the prompt', () => {
+    const warning = 'Its S3 buckets are emptied first, with every version of every object. It cannot be undone.';
+    const review: ApprovalReview = {
+      ...REVIEW, operation: 'destroy', title: 'Destroy an existing deployment', fields: [], parameters: [], platform: [],
+      source: { kind: 'existing-deployment', deployment_id: 'dep-1' }, model_access: { mode: 'not-applicable' }, warnings: [warning],
+      target: [{ name: 'deployment_name', value: 'kyc-eu' }, { name: 'template_id', value: 'foundry-kyc' },
+        { name: 'aws_region', value: 'eu-west-1' }, { name: 'target_account_id', value: '********9012' }],
+    };
+    const [visible, details] = html({ review }).split('<details');
+    const prompt = reviewPromptLines(row({ review }));
+    for (const text of ['kyc-eu, foundry-kyc, eu-west-1', warning]) {
+      expect(visible).toContain(text);
+      expect(prompt).toContain(text);
+    }
+    for (const text of ['dep-1', '********9012', 'target_account_id']) expect(details).toContain(text);
   });
 
   it('flags an unrecorded route, and never invents one', () => {

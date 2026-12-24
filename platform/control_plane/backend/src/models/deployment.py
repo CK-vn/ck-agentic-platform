@@ -311,8 +311,8 @@ class Deployment(BaseModel):
     s3_key: Optional[str] = None
     # SHA-256 of the bundle last uploaded to `s3_key`; the build refuses any other bytes.
     s3_sha256: Optional[str] = None
-    # The one gateway-key revocation of a destroyed deployment: who has it in hand, and how it
-    # ended. Server-owned and omitted from the item while unset.
+    # Written by the earlier revoke-on-read, which no longer exists (the key's own GWKEY row holds
+    # cleanup state). Declared so that saving an old record does not drop them. Never read.
     gateway_key_claimed_at: Optional[str] = None
     gateway_key_outcome: Optional[str] = None
     # Token of the latest run admitted for this record (services/state_lock.py). The state machine

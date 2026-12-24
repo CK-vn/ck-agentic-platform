@@ -600,7 +600,7 @@ def rollout_revision(integration_id: str, expected_version: Optional[int] = None
     dep_rev = deployments_provider()._deployment_revision({"op": "redeploy", "deployment_id": deployment.deployment_id})
     return commands.revision_of({"op": ROLLOUT, "integration_id": binding.id, "binding_version": binding.binding_version,
                                  "binding": desired.model_dump(), "deployment_revision": dep_rev, "image_tag": image.source_tag,
-                                 "image_digest": image.digest})
+                                 "image_repository": image.repository, "image_digest": image.digest})
 
 
 def plan_guardrail_rollout(actor: Any, integration_id: str, *, idempotency_key: str, bedrock: Any
@@ -609,7 +609,7 @@ def plan_guardrail_rollout(actor: Any, integration_id: str, *, idempotency_key: 
     published_ready(bedrock, desired.guardrail_id, desired.numeric_version)
     payload = {"op": ROLLOUT, "integration_id": binding.id, "expected_version": binding.binding_version,
                "deployment_id": deployment.deployment_id, "binding": desired.model_dump(), "image_tag": image.source_tag,
-               "image_digest": image.digest}
+               "image_repository": image.repository, "image_digest": image.digest}
     intent = commands.prepare_command(
         actor, ACT_DEPLOY, integration_id, rollout_revision(integration_id), idempotency_key, payload=payload,
         label=f"roll out {desired.guardrail_id} v{desired.numeric_version} r{desired.revision} to {binding.gateway_id}",
@@ -627,8 +627,8 @@ def _execute_rollout(lease: "commands.ExecutionLease") -> Dict[str, Any]:
             binding, desired, deployment, template, image = _rollout_target(p["integration_id"], int(p["expected_version"]))
         except GuardrailError as e:  # read-only preflight: nothing written
             raise commands.DefinitiveFailure(e.code, {"code": e.code, "written": ""}, e.status) from None
-        # `.get`: a row approved before the digest was bound names no image and does not run.
-        if desired.model_dump() != p["binding"] or image.source_tag != p["image_tag"] or image.digest != p.get("image_digest"):
+        # `.get`: a row approved before the image was bound names none and does not run.
+        if desired.model_dump() != p["binding"] or tuple(image) != (p.get("image_repository"), p["image_tag"], p.get("image_digest")):
             raise commands.DefinitiveFailure("requires_new_approval", {"code": "requires_new_approval", "written": ""}, 409)
         params = template_parameters(desired)
         deployment.parameters = {**(deployment.parameters or {}), **params}

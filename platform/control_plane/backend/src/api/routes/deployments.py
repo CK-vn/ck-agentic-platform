@@ -20,7 +20,7 @@ from concurrent.futures import ThreadPoolExecutor
 from botocore.config import Config
 from botocore.exceptions import ClientError
 
-from datetime import datetime, timedelta
+from datetime import datetime
 from models.deployment import (
     Deployment,
     DeploymentCreate,
@@ -470,15 +470,17 @@ def _template_contract(template) -> "deploy_inputs.OpInputs":
         raise HTTPException(status_code=503, detail="The template's inputs could not be read; nothing was written") from None
 
 
-def _require_released_gateway_image(template, parameters: Optional[Dict[str, Any]]) -> None:
+def _require_released_gateway_image(template, parameters: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     """Refuse a gateway deploy that has no released image before anybody approves it (review F6).
-    Terraform refuses it too; there is no fallback to an image tag or to a build. Destroy is not gated."""
+    Terraform refuses it too; there is no fallback to an image tag or to a build. Destroy is not gated.
+
+    Returns {"gateway_image": ...}, the image an approval binds and shows; {} for other templates."""
     if template.metadata.id != "llm-gateway":
-        return
+        return {}
     from secure import guardrails, litellm_pin
 
     try:
-        guardrails.expected_image(template.path, (parameters or {}).get("litellm_version"))
+        return {"gateway_image": guardrails.expected_image(template.path, (parameters or {}).get("litellm_version"))._asdict()}
     except litellm_pin.PinError as e:
         raise HTTPException(status_code=409, detail={"code": e.code, "message": str(e)}) from None
     except OSError:
@@ -494,7 +496,7 @@ def _create_facts(template, schema: "deploy_inputs.OpInputs", request: Dict[str,
         facts["dependency_outputs"] = deploy_inputs.safe_outputs(
             get_deploy_svc().resolve_dependencies(template.metadata.dependencies), schema)
     if template.metadata.id == "llm-gateway":
-        _require_released_gateway_image(template, request.get("parameters"))
+        facts.update(_require_released_gateway_image(template, request.get("parameters")))
         references = deploy_inputs.gateway_langfuse_references(
             request.get("parameters") or {}, region=request["aws_region"], account=_get_current_account)
         if references:
@@ -1263,7 +1265,6 @@ def get_deployment_status(deployment_id: str, _=RBACDepends(require_role(Role.VI
     deployment = svc.get_deployment(deployment_id)
     if not deployment:
         raise HTTPException(status_code=404, detail="Deployment not found")
-    _revoke_key_after_teardown(deployment)
 
     return {
         "deployment_id": deployment.deployment_id,
@@ -1335,6 +1336,32 @@ def get_runtime_logs(deployment_id: str, _=RBACDepends(require_role(Role.VIEWER)
         raise HTTPException(status_code=500, detail=detail)
 
 
+def _existing_facts(op: str, deployment: Deployment) -> Dict[str, Any]:
+    """What a redeploy or destroy acts on, for the approver. Approved with the request."""
+    template = None if teardown.is_foundry(deployment) else get_catalog().get_template(deployment.template_id)
+    named = {k: getattr(deployment, k) for k in (
+        "deployment_name", "template_id", "framework_id", "iac_type", "aws_region", "target_account_id", "target_role_arn")}
+    if teardown.is_foundry(deployment):
+        named["use_case_name"] = _foundry_source_names(deployment)[0]
+    facts: Dict[str, Any] = {"existing": {**{k: v for k, v in named.items() if v}, "status": teardown.status_of(deployment)}}
+    if op == "destroy":
+        facts["teardown"] = teardown.method(deployment, template)
+    elif template:
+        facts.update(_require_released_gateway_image(template, deployment.parameters))
+    return deploy_inputs.snapshot(facts)
+
+
+def _existing_revision(payload: Dict[str, Any]) -> str:
+    """`_deployment_revision` plus the facts the approver saw. They must still be true, and a
+    request from before they were recorded does not run."""
+    base = _deployment_revision(payload)
+    facts = _existing_facts(payload["op"], get_deploy_svc().get_deployment(payload["deployment_id"]))
+    if payload.get("server") != facts:
+        raise commands.RequiresNewApproval("the deployment or its gateway image is not the one this request describes; "
+                                           "nothing was written, a new approval is required")
+    return commands.revision_of({"deployment": base, "facts": facts})
+
+
 @router.post("/{deployment_id}/destroy", status_code=200)
 def destroy_deployment(
     deployment_id: str,
@@ -1357,7 +1384,7 @@ def destroy_deployment(
     teardown runs when quorum is reached; nothing is repackaged or started before that.
     """
     deployment = _destroy_preflight(deployment_id)
-    payload = {"op": "destroy", "deployment_id": deployment.deployment_id}
+    payload = {"op": "destroy", "deployment_id": deployment.deployment_id, "server": _existing_facts("destroy", deployment)}
     outcome = _gate_existing(request, _, idempotency_key, _DELETE_ACTION, deployment, payload)
     if not isinstance(outcome, Deployment):
         return outcome
@@ -1370,7 +1397,7 @@ def _gate_existing(request, role, idempotency_key, action, deployment, payload):
             commands.actor_from_request(request, role),
             action,
             deployment.template_id or "unknown",
-            _deployment_revision(payload),
+            _existing_revision(payload),
             _idempotency_key(idempotency_key),
             payload=payload,
             label=deployment.deployment_name,
@@ -1535,70 +1562,6 @@ def _destroy_now(deployment_id: str) -> Deployment:
     return deployment
 
 
-#: A claim this old with no outcome belongs to a request that died; another read may take over.
-_KEY_CLAIM_TIMEOUT = timedelta(minutes=5)
-
-
-def _claim_key_revocation(svc, item_key: Dict[str, str]) -> bool:
-    """True for the one caller that may revoke now."""
-    now = datetime.utcnow()
-    try:
-        svc.table.update_item(
-            Key=item_key, UpdateExpression="SET gateway_key_claimed_at = :now",
-            ConditionExpression="attribute_not_exists(gateway_key_outcome) AND "
-                                "(attribute_not_exists(gateway_key_claimed_at) OR gateway_key_claimed_at < :stale)",
-            ExpressionAttributeValues={":now": now.isoformat(), ":stale": (now - _KEY_CLAIM_TIMEOUT).isoformat()})
-    except ClientError as exc:
-        if exc.response["Error"]["Code"] == "ConditionalCheckFailedException":
-            return False
-        raise
-    return True
-
-
-def _revoke_key_after_teardown(deployment: Deployment) -> None:
-    """Revoke the gateway key of a Foundry deployment that is confirmed destroyed, if the key is
-    provably its own.
-
-    Only the state machine writes `destroyed`, and only after a teardown build succeeded, so
-    this runs on reads of the record and never when a destroy merely starts. The service
-    decides from the secret's name and tags. There is one attempt: a conditional claim keeps
-    repeated and concurrent reads from making another, and the outcome is recorded with it. A
-    key the service keeps (shared by an older release, or its gateway cannot revoke it now) is
-    noted in the history once, because someone has to finish it by hand
-    (platform/control_plane/docs/llm-gateway-key-ownership.md)."""
-    from services import llm_gateway_provisioning as keys
-
-    params = deployment.parameters or {}
-    secret = params.get(deploy_inputs.GATEWAY_KEY_REF)
-    if (not secret or deployment.gateway_key_outcome or not teardown.is_foundry(deployment)
-            or teardown.status_of(deployment) != DeploymentStatus.DESTROYED.value):
-        return
-    try:
-        svc = get_deploy_svc()
-        item_key = {"pk": f"DEPLOY#{deployment.deployment_id}", "sk": "META"}
-        if not _claim_key_revocation(svc, item_key):
-            return
-        outcome = keys.LLMGatewayProvisioningService(
-            region=deployment.aws_region or settings.AWS_REGION, deployments_table_name=settings.DEPLOYMENTS_TABLE_NAME,
-        ).revoke_virtual_key(
-            secret_id=secret, use_case_name=deployment.template_id.removeprefix("foundry-"),
-            framework=params.get("FRAMEWORK") or deployment.framework_id or "strands",
-            deployment_id=deployment.deployment_id)
-        update, values = "SET gateway_key_outcome = :outcome", {":outcome": outcome}
-        if outcome == keys.KEY_KEPT:
-            entry = StatusHistoryEntry(
-                status=DeploymentStatus.DESTROYED.value, timestamp=datetime.utcnow().isoformat(),
-                message="The LLM gateway key was not revoked and may still work: it is shared, not provably this "
-                        "deployment's, or its gateway is unavailable. An operator must revoke it.")
-            update += ", status_history = list_append(status_history, :entry)"
-            values[":entry"] = [entry.dict()]
-        svc.table.update_item(Key=item_key, UpdateExpression=update,
-                              ConditionExpression="attribute_not_exists(gateway_key_outcome)",
-                              ExpressionAttributeValues=values)
-    except Exception as exc:  # noqa: BLE001 - never fails the read
-        logger.warning("LLM Gateway revoke failed (non-fatal): %s", type(exc).__name__)
-
-
 @router.post("/{deployment_id}/redeploy", status_code=200)
 def redeploy_deployment(
     deployment_id: str,
@@ -1610,8 +1573,7 @@ def redeploy_deployment(
 
     Secure T04: gated as `application:deploy` (op=redeploy) before repackaging."""
     deployment, _template = _redeploy_preflight(deployment_id)
-    _require_released_gateway_image(_template, deployment.parameters)
-    payload = {"op": "redeploy", "deployment_id": deployment.deployment_id}
+    payload = {"op": "redeploy", "deployment_id": deployment.deployment_id, "server": _existing_facts("redeploy", deployment)}
     outcome = _gate_existing(request, _, idempotency_key, _DEPLOY_ACTION, deployment, payload)
     if not isinstance(outcome, Deployment):
         return outcome
@@ -1730,8 +1692,8 @@ def redeploy_now(deployment, template) -> Dict[str, Any]:
     return {"deployment_id": deployment_id, "execution_arn": deployment.execution_arn or "", "_deployment": deployment}
 
 
-deploy_admission.register_op("redeploy", _execute_redeploy, _deployment_revision)
-deploy_admission.register_delete(_execute_destroy, _deployment_revision)
+deploy_admission.register_op("redeploy", _execute_redeploy, _existing_revision)
+deploy_admission.register_delete(_execute_destroy, _existing_revision)
 
 
 class TestDeploymentRequest(BaseModel):
@@ -2077,7 +2039,6 @@ def get_deployment(deployment_id: str, _=RBACDepends(require_role(Role.VIEWER)))
     deployment = svc.get_deployment(deployment_id)
     if not deployment:
         raise HTTPException(status_code=404, detail="Deployment not found")
-    _revoke_key_after_teardown(deployment)
     return DeploymentResponse(**deployment.dict())
 
 

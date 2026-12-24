@@ -17,6 +17,9 @@ ONE KEY, ONE OWNER. A key's secret is named by a hash of the full identity (use 
 framework, deployment id, gateway) and tagged with it. A key is reused, revoked or deleted
 only when every tag matches. Keys from before this rule were shared by all deployments of a
 use case; they are never adopted and never revoked here (platform/control_plane/docs/llm-gateway-key-ownership.md).
+
+This module makes ONE attempt to mint or revoke. When to revoke, retries and the record of what
+happened belong to `services.gateway_key_cleanup`.
 """
 
 from __future__ import annotations
@@ -25,12 +28,14 @@ import hashlib
 import json
 import logging
 import re
-from typing import Any, Dict, List, Mapping, Optional
+from typing import Any, Dict, List, Mapping, NamedTuple, Optional
 
 from core import safe_fetch
 from core.safe_fetch import SafeFetchError
 from core import aws_clients
+from core.config import settings
 from secure.commands import CommandError
+from services import gateway_key_ledger as ledger
 
 logger = logging.getLogger(__name__)
 
@@ -41,8 +46,19 @@ KEY_MANAGED_BY = "ava-llm-gateway-provisioning"
 #: `purpose` tag. Shared keys from before one-key-one-owner do not carry it.
 KEY_PURPOSE = "foundry-virtual-key"
 
-#: Outcomes of `revoke_virtual_key`.
-KEY_REVOKED, KEY_ABSENT, KEY_KEPT = "revoked", "absent", "kept"
+#: Outcomes of `revoke_virtual_key`. `kept` is final: the key is not provably this deployment's.
+#: `retry` is not: the key may still work, and another attempt may succeed.
+KEY_REVOKED, KEY_ABSENT, KEY_KEPT, KEY_RETRY = "revoked", "absent", "kept", "retry"
+
+_PROVISIONED_BY = "ava-control-plane"
+_KEY_HASH = re.compile(r"^[0-9a-f]{64}$")
+
+
+class Revocation(NamedTuple):
+    """How one attempt ended, and why, as a fixed code that is safe to store and show."""
+
+    outcome: str
+    code: str
 
 
 class GatewayNotReady(CommandError):
@@ -72,6 +88,11 @@ def _key_tags(use_case_name: str, framework: str, deployment_id: str, gateway: M
         "gateway_deployment_id": str(gateway.get("deployment_id") or ""),
         "gateway_endpoint": str(gateway.get("endpoint") or ""),
     }
+
+
+def key_alias(secret_name: str) -> str:
+    """The key's name on the gateway. As unique as the secret's, so it finds a key whose value was lost."""
+    return secret_name.removeprefix("llm-gateway-")
 
 
 def _tags_of(description: Mapping[str, Any]) -> Dict[str, str]:
@@ -212,15 +233,23 @@ class LLMGatewayProvisioningService:
         if not master_key:
             return None
 
+        # Before the mint, so that no key can exist without a row that gets it cleaned up,
+        # whatever happens to this process next.
+        if not ledger.open_row(
+                self._ddb, deployment_id=deployment_id, use_case=use_case_name, framework=framework, region=self.region,
+                secret_name=secret_name, gateway=gateway, state_machine_arn=settings.STATE_MACHINE_ARN or ""):
+            logger.warning("llm_gateway_provisioning: deployment %s already has a key row; nothing was minted", deployment_id)
+            return None
+
         # Mint the virtual key via LiteLLM admin API
         try:
             payload = {
-                "key_alias": secret_name.removeprefix("llm-gateway-"),
+                "key_alias": key_alias(secret_name),
                 "metadata": {
                     "use_case": use_case_name,
                     "framework": framework,
                     "deployment_id": deployment_id,
-                    "provisioned_by": "ava-control-plane",
+                    "provisioned_by": _PROVISIONED_BY,
                 },
                 "max_budget": max_budget_usd,
                 "budget_duration": budget_duration,
@@ -337,12 +366,22 @@ class LLMGatewayProvisioningService:
         return (found.get("Name") == secret_name and not found.get("DeletedDate") and all(tags.values())
                 and all(actual.get(k) == v for k, v in tags.items()))
 
-    def _stored_key(self, secret_arn: str, tags: Mapping[str, str]) -> str:
-        """The key, only when the stored document names the same owner and gateway as the tags."""
+    def _document_key(self, secret_arn: str, tags: Mapping[str, str]) -> str:
+        """The key, or "" when the stored document names another owner or gateway than the tags.
+        Raises when it cannot be read."""
+        text = self._sm.get_secret_value(SecretId=secret_arn)["SecretString"]
         try:
-            data = json.loads(self._sm.get_secret_value(SecretId=secret_arn)["SecretString"])
-            same = all(data.get(k) == tags[k] for k in ("use_case", "framework", "deployment_id", "gateway_endpoint"))
-            return str(data.get("key") or "") if same else ""
+            data = json.loads(text)
+        except ValueError:
+            return ""
+        same = isinstance(data, dict) and all(
+            data.get(k) == tags[k] for k in ("use_case", "framework", "deployment_id", "gateway_endpoint"))
+        return str(data.get("key") or "") if same else ""
+
+    def _stored_key(self, secret_arn: str, tags: Mapping[str, str]) -> str:
+        """`_document_key`, with a failed read counted as "not proven"."""
+        try:
+            return self._document_key(secret_arn, tags)
         except Exception as exc:
             logger.warning("llm_gateway_provisioning: key secret read failed: %s", type(exc).__name__)
             return ""
@@ -383,48 +422,111 @@ class LLMGatewayProvisioningService:
             return False
         return True
 
+    def _admin_get(self, gateway: Mapping[str, str], master_key: str, path: str, params: Dict[str, str]) -> Any:
+        """(status, JSON body) of one gateway admin read, or None when there is no readable answer."""
+        try:
+            resp = safe_fetch.fetch_internal(
+                f"{gateway['endpoint'].rstrip('/')}{path}", params=params,
+                headers={"Authorization": f"Bearer {master_key}"}, timeout=10)
+            return None if resp.truncated else (resp.status, resp.json())
+        except Exception as exc:
+            logger.warning("llm_gateway_provisioning: %s failed: %s", path, type(exc).__name__)
+            return None
+
+    def _key_is_gone(self, gateway: Mapping[str, str], master_key: str, key_hash: str) -> bool:
+        """True only when LiteLLM itself says so (checked against the v1.106.6 source): the key is
+        in its archive of deleted keys, or its own error says the key is not in the database. A
+        bare 404 may come from a load balancer while the gateway restarts and proves nothing."""
+        answer = self._admin_get(gateway, master_key, "/key/info", {"key": key_hash})
+        if not answer or not isinstance(answer[1], dict):
+            return False
+        status, body = answer
+        if status == 200:
+            return isinstance(body.get("info"), dict) and body["info"].get("status") == "deleted"
+        error = body.get("error")
+        return status == 404 and isinstance(error, dict) and error.get("message") == "Key not found in database"
+
+    def _delete_and_confirm(self, gateway: Mapping[str, str], master_key: str, virtual_key: str, key_hash: str) -> bool:
+        """The key no longer works. A refused, lost or repeated delete is settled by asking."""
+        return self._delete_key(gateway, master_key, virtual_key) or self._key_is_gone(gateway, master_key, key_hash)
+
     # ------------------------------------------------------------------
     # Offboarding cleanup
     # ------------------------------------------------------------------
 
-    def revoke_virtual_key(self, *, secret_id: str, use_case_name: str, framework: str, deployment_id: str) -> str:
-        """Revoke the key this deployment owns, then delete its secret.
+    def revoke_virtual_key(self, *, secret_id: str, use_case_name: str, framework: str, deployment_id: str,
+                           minted_on: Optional[Mapping[str, str]] = None) -> Revocation:
+        """One attempt to revoke the key this deployment owns and then delete its secret.
 
-        `secret_id` is the reference on the deployment's own record. It is a claim, not a
-        proof: the secret's name and tags must name this deployment and the gateway that
-        minted the key. The key is sent only to that gateway. Never raises: destroy goes on.
-
-        Returns KEY_REVOKED, KEY_ABSENT (no such secret), or KEY_KEPT. Kept means the secret
-        is still there and the key may still be spendable: a shared key from before one
-        owner per key, another owner's key, or a gateway that cannot revoke it now. The
-        secret is kept because it is the only way to revoke the key later."""
+        `secret_id` is a claim, not a proof: the secret's name, tags and content must name this
+        deployment and the gateway that minted the key. The key is sent only to that gateway.
+        `minted_on` ({deployment_id, endpoint}, from the key's ledger row) lets a key be found by
+        its alias when its secret was never stored. Never raises, and safe to repeat: every step
+        ends in the same state however often it runs. The secret goes last, because it is the
+        only way to revoke the key later."""
         try:
-            return self._revoke(secret_id, use_case_name, framework, deployment_id)
+            return self._revoke(secret_id, use_case_name, framework, deployment_id, minted_on)
         except Exception as exc:
             logger.warning("llm_gateway_provisioning: revoke failed: %s", type(exc).__name__)
-            return KEY_KEPT
+            return Revocation(KEY_RETRY, "aws_unavailable")
 
-    def _revoke(self, secret_id: str, use_case_name: str, framework: str, deployment_id: str) -> str:
+    def _revoke(self, secret_id: str, use_case_name: str, framework: str, deployment_id: str,
+                minted_on: Optional[Mapping[str, str]]) -> Revocation:
         try:
             found = self._sm.describe_secret(SecretId=secret_id)
         except self._sm.exceptions.ResourceNotFoundException:
-            return KEY_ABSENT
+            return self._revoke_by_alias(use_case_name, framework, deployment_id, minted_on)
         actual = _tags_of(found)
-        minted_on = {"deployment_id": actual.get("gateway_deployment_id", ""), "endpoint": actual.get("gateway_endpoint", "")}
-        tags = _key_tags(use_case_name, framework, deployment_id, minted_on)
-        name = virtual_key_secret_name(use_case_name, framework, deployment_id, minted_on["deployment_id"])
+        gateway_id, endpoint = actual.get("gateway_deployment_id", ""), actual.get("gateway_endpoint", "")
+        tags = _key_tags(use_case_name, framework, deployment_id, {"deployment_id": gateway_id, "endpoint": endpoint})
+        name = virtual_key_secret_name(use_case_name, framework, deployment_id, gateway_id)
         if not self._proves(found, name, tags):
             logger.warning("llm_gateway_provisioning: key secret %s is not provably owned by deployment %s; left as is",
                            found.get("Name"), deployment_id)
-            return KEY_KEPT
-        gateway = self._minting_gateway(minted_on["deployment_id"], minted_on["endpoint"])
+            return Revocation(KEY_KEPT, "not_owned")
+        virtual_key = self._document_key(found["ARN"], tags)
+        if not virtual_key:
+            return Revocation(KEY_KEPT, "not_owned")
+        gateway = self._minting_gateway(gateway_id, endpoint)
         if gateway is None:
-            logger.warning("llm_gateway_provisioning: gateway %s cannot revoke key %s now", minted_on["deployment_id"], name)
-            return KEY_KEPT
+            logger.warning("llm_gateway_provisioning: gateway %s cannot revoke key %s now", gateway_id, name)
+            return Revocation(KEY_RETRY, "gateway_not_ready")
         if gateway:
-            virtual_key, master_key = self._stored_key(found["ARN"], tags), self._master_key(gateway)
-            if not virtual_key or not master_key or not self._delete_key(gateway, master_key, virtual_key):
-                return KEY_KEPT
+            master_key = self._master_key(gateway)
+            if not master_key:
+                return Revocation(KEY_RETRY, "gateway_credentials_unavailable")
+            if not self._delete_and_confirm(gateway, master_key, virtual_key, hashlib.sha256(virtual_key.encode()).hexdigest()):
+                return Revocation(KEY_RETRY, "gateway_did_not_confirm")
         self._sm.delete_secret(SecretId=found["ARN"], ForceDeleteWithoutRecovery=True)
         logger.info("llm_gateway_provisioning: revoked key and deleted secret %s", name)
-        return KEY_REVOKED
+        return Revocation(KEY_REVOKED, "gateway_confirmed" if gateway else "gateway_destroyed")
+
+    def _revoke_by_alias(self, use_case_name: str, framework: str, deployment_id: str,
+                         minted_on: Optional[Mapping[str, str]]) -> Revocation:
+        """No secret: the key was never minted, never stored, or is already gone. Ask its gateway."""
+        if not minted_on or not minted_on.get("deployment_id"):
+            return Revocation(KEY_ABSENT, "no_secret")
+        gateway = self._minting_gateway(minted_on["deployment_id"], minted_on["endpoint"])
+        if gateway is None:
+            return Revocation(KEY_RETRY, "gateway_not_ready")
+        if not gateway:
+            return Revocation(KEY_ABSENT, "gateway_destroyed")
+        master_key = self._master_key(gateway)
+        if not master_key:
+            return Revocation(KEY_RETRY, "gateway_credentials_unavailable")
+        alias = key_alias(virtual_key_secret_name(use_case_name, framework, deployment_id, minted_on["deployment_id"]))
+        answer = self._admin_get(gateway, master_key, "/key/list",
+                                 {"key_alias": alias, "return_full_object": "true", "page": "1", "size": "10"})
+        rows = answer[1].get("keys") if answer and answer[0] == 200 and isinstance(answer[1], dict) else None
+        if not isinstance(rows, list) or not all(isinstance(r, dict) for r in rows):
+            return Revocation(KEY_RETRY, "gateway_did_not_confirm")
+        if not rows:
+            return Revocation(KEY_ABSENT, "gateway_has_no_key")
+        for row in rows:
+            meta = row.get("metadata") if isinstance(row.get("metadata"), dict) else {}
+            if (row.get("key_alias") != alias or meta.get("deployment_id") != deployment_id
+                    or meta.get("provisioned_by") != _PROVISIONED_BY or not _KEY_HASH.match(str(row.get("token") or ""))):
+                return Revocation(KEY_KEPT, "not_owned")
+        if not all(self._delete_and_confirm(gateway, master_key, r["token"], r["token"]) for r in rows):
+            return Revocation(KEY_RETRY, "gateway_did_not_confirm")
+        return Revocation(KEY_REVOKED, "gateway_confirmed")

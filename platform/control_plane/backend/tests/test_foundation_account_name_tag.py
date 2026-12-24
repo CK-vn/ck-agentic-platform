@@ -618,27 +618,22 @@ class TestNothingRecomputes:
         """The lookup the old residual-exposure note named as the migration blocker. It uses
         the reference and the deployment id stored on the record, never a name, so nothing
         about it can be recomputed from the account."""
+        from services import gateway_key_cleanup as cleanup
+
         record = self._old_form_record("foundry-claims")
-        record.parameters = {"FRAMEWORK": "strands", "USE_CASE_ID": "claims", "LLM_GATEWAY_API_KEY_SECRET_ARN": "arn:stored"}
-        # The key goes only after the state machine has recorded a confirmed teardown.
-        record.status = DeploymentStatus.DESTROYED
-        svc = MagicMock()
-        svc.get_deployment.return_value = record
-        svc.table.scan.return_value = {"Items": []}
-        secrets_manager = MagicMock()
-        secrets_manager.describe_secret.return_value = {}
+        item = {**record.dict(), "status": "destroyed", "parameters": {
+            "FRAMEWORK": "strands", "USE_CASE_ID": "claims", "LLM_GATEWAY_API_KEY_SECRET_ARN": "arn:stored"}}
+        row = {"pk": f"DEPLOY#{record.deployment_id}", "key_region": "us-east-1", "key_secret_name": "named-in-the-row",
+               "key_use_case": "claims", "key_framework": "strands", "key_gateway_id": "", "key_gateway_endpoint": "",
+               "key_opened_at": "2026-01-01T00:00:00Z"}
         provisioner = MagicMock()
 
-        import services.llm_gateway_provisioning as gw
-
-        with patch.object(deployments, "get_deploy_svc", return_value=svc), \
-                patch.object(deployments.aws_clients, "client", return_value=secrets_manager), \
-                patch.object(gw, "LLMGatewayProvisioningService", return_value=provisioner):
-            deployments.get_deployment_status(record.deployment_id)
+        with patch.object(cleanup.keys, "LLMGatewayProvisioningService", return_value=provisioner):
+            cleanup._revoke(row, item)
 
         kwargs = provisioner.revoke_virtual_key.call_args.kwargs
         assert kwargs == {"secret_id": "arn:stored", "use_case_name": "claims", "framework": "strands",
-                          "deployment_id": record.deployment_id}
+                          "deployment_id": record.deployment_id, "minted_on": {"deployment_id": "", "endpoint": ""}}
 
     def test_no_consumer_rederives_a_name_from_the_account_id(self):
         """The structural floor under everything above. Walks the route module and fails on

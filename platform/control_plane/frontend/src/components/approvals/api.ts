@@ -220,6 +220,10 @@ export interface ApprovalReview {
     gateway_deployment_id?: string;
     endpoint?: string;
   };
+  /** The deployment a redeploy or destroy acts on, as recorded when it was requested. */
+  target?: ApprovalReviewItem[];
+  /** Set when this runs an LLM gateway: the released image, by digest. */
+  gateway_image?: { repository?: string; digest?: string; source_tag?: string };
   fields: ApprovalReviewItem[];
   parameters: ApprovalReviewItem[];
   platform: ApprovalReviewItem[];
@@ -230,7 +234,7 @@ export interface ApprovalReview {
 }
 
 export interface ApprovalRequest {
-  /** Deploy rows, and only for a caller who could vote on this row. */
+  /** Deploy, destroy and guardrail rows, and only for a caller who could vote on this row. */
   review?: ApprovalReview;
   /** Set instead of `review` when the caller cannot vote: the role that can see it. */
   review_requires_role?: string;

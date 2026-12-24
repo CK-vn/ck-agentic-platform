@@ -1,4 +1,4 @@
-"""What an approver sees before voting on a deploy (review finding F5).
+"""What an approver sees before voting on a deploy, a destroy or a guardrail change (F5, N7).
 
 Built on the server from the payload the approval binds, so the text on screen and the
 command that runs come from the same stored row. Three rules:
@@ -8,7 +8,8 @@ command that runs come from the same stored row. Three rules:
   returned.
 * No credentials. A value that is secret by its name or by its content is withheld, even if
   it should never have been stored. References to secrets are shown, account numbers cut.
-* Say what matters. Direct Bedrock access, cut values and rows that cannot run are warnings.
+* Say what matters. Direct Bedrock access, lost data, cut values and rows that cannot run are
+  warnings.
 
 Only someone who could vote gets it (`visible_to`); the vote routes require ADMIN.
 """
@@ -24,7 +25,8 @@ from secure import app_factory_gate, commands, deploy_inputs
 
 logger = logging.getLogger(__name__)
 
-ACTIONS = ("application:deploy", "application:delete")
+_GUARDRAIL = "guardrail:deploy"
+ACTIONS = ("application:deploy", "application:delete", _GUARDRAIL)
 MAX_ITEMS, MAX_CHARS = 200, 500
 
 _FOUNDRY_OPS = ("foundry", "foundry_git")
@@ -42,11 +44,29 @@ _FIELDS = frozenset({
     "litellm_version", "enabled_models", "attach_guardrail_id", "attach_guardrail_version", "langfuse_host",
     "existing_vpc_id", "cognito_user_pool_id", "master_key", "master_key_secret_arn",
 })
+_GUARDRAIL_OPERATIONS = {"bind": "Record the guardrail a gateway must use",
+                         "rollout": "Redeploy a gateway with its guardrail"}
+#: What a destroy does to data, by `services.teardown.method`.
+_DATA_LOSS = {
+    "foundry-stages": "This deletes the deployment's cloud resources and the data in them. Its S3 buckets are emptied "
+                      "first, with every version of every object, and its container images are deleted. It cannot be undone.",
+    "destroy-script": "This runs the template's destroy.sh, which deletes the deployment's cloud resources and can delete "
+                      "the data in them, with every version of every S3 object. It cannot be undone.",
+    "terraform": "This deletes every resource in the deployment's Terraform state and the data in them. S3 buckets the "
+                 "template allows to be deleted go with every version of every object. It cannot be undone.",
+}
 #: Approved server facts, and the ones whose content has its own place in the review.
 _PLATFORM_FACTS = ("foundation", "dependency_outputs", "references", "security_agent_application")
-_PLACED = frozenset({"gateway", "model_access", "codecommit_commit", "platform"})
+_PLACED = frozenset({"gateway", "model_access", "codecommit_commit", "platform", "gateway_image", "existing", "teardown"})
+_HASH = re.compile(r"(?:sha256:[0-9a-f]{64}|[0-9a-f]{40})")
 _ACCOUNT = re.compile(r"(?<!\d)\d{8}(\d{4})(?!\d)")
 _WRITE_ONLY = "__write_only__"
+
+
+#: Every key a review has.
+_EMPTY = {"operation": "unknown", "title": "Unreadable request", "revision": "", "source": {"kind": "unknown"},
+          "model_access": {"mode": "not-recorded"}, "target": [], "gateway_image": {}, "fields": [], "parameters": [],
+          "omitted": 0, "platform": [], "write_only_inputs": [], "not_shown": [], "warnings": []}
 
 
 def _text(value: Any) -> str:
@@ -54,6 +74,11 @@ def _text(value: Any) -> str:
     raw = {True: "true", False: "false"}[value] if isinstance(value, bool) else str(value)
     shown = "".join(c if c.isprintable() else c.encode("unicode_escape").decode() for c in raw[:MAX_CHARS + 1])
     return _ACCOUNT.sub(r"********\1", shown)
+
+
+def _hash(value: Any) -> str:
+    """An image digest or commit, whole: `_text` could take digits inside it for an account."""
+    return value if isinstance(value, str) and _HASH.fullmatch(value) else _text(value or "")
 
 
 def _items(path: str, key: str, value: Any) -> Iterator[Dict[str, Any]]:
@@ -107,15 +132,54 @@ def _source(op: str, payload: Mapping[str, Any], request: Mapping[str, Any], ser
         return {"kind": "existing-deployment", "deployment_id": _text(payload.get("deployment_id") or "")}
     if op == "foundry_git":
         return {"kind": "git-commit", "repository": _text(request.get("codecommit_repo") or ""),
-                "branch": _text(request.get("codecommit_branch") or ""), "commit": _text(server.get("codecommit_commit") or "")}
+                "branch": _text(request.get("codecommit_branch") or ""), "commit": _hash(server.get("codecommit_commit"))}
     # The files are hashed into the approval's revision; a changed file needs a new approval.
     return {"kind": "platform-files"}
+
+
+def _image(repository: Any, digest: Any, source_tag: Any, warnings: List[str]) -> Dict[str, str]:
+    if not (isinstance(digest, str) and digest.startswith("sha256:") and _HASH.fullmatch(digest) and repository):
+        warnings.append("This request does not record which gateway image runs. It cannot run; a new request is needed.")
+        return {}
+    return {"repository": _text(repository), "digest": digest, "source_tag": _text(source_tag or "")}
+
+
+def _build_guardrail(row: Mapping[str, Any], payload: Mapping[str, Any]) -> Dict[str, Any]:
+    """A guardrail binding, or the gateway redeploy that applies it."""
+    warnings: List[str] = []
+    op = payload.get("op") if payload.get("op") in _GUARDRAIL_OPERATIONS else ""
+    binding, deployment_id = _mapping(payload.get("binding")), _text(payload.get("deployment_id") or "")
+    known = {"op", "integration_id", "expected_version", "binding", "deployment_id"}
+    image: Dict[str, str] = {}
+    if op == "rollout":
+        known |= {"image_repository", "image_tag", "image_digest"}
+        image = _image(payload.get("image_repository"), payload.get("image_digest"), payload.get("image_tag"), warnings)
+        warnings.append("This redeploys the gateway. Every agent that uses it is affected, and it keeps the other parameters "
+                        "stored on the deployment: open the deployment to review them.")
+    elif op == "bind":
+        warnings.append("This only records the guardrail. The gateway enforces it after a separate, approved rollout.")
+    else:
+        warnings.append("This operation is not known to this version of the platform. Do not approve it.")
+    if binding.get("mode") == "observe":
+        warnings.append("In observe mode the guardrail reports what it finds and blocks nothing.")
+    names = ("guardrail_id", "numeric_version", "mode", "scope", "input_enabled", "output_enabled", "revision")
+    return {
+        **_EMPTY, "operation": f"guardrail_{op}" if op else "unknown", "title": _GUARDRAIL_OPERATIONS.get(op, "Unknown operation"),
+        "revision": str(row.get("command_revision") or ""),
+        "source": {"kind": "existing-deployment", "deployment_id": deployment_id} if deployment_id else {"kind": "platform-registry"},
+        "model_access": {"mode": "not-applicable"}, "gateway_image": image,
+        "fields": _rows({"integration_id": payload.get("integration_id") or "", **{n: binding[n] for n in names if n in binding}}),
+        "not_shown": sorted(deploy_inputs.label(str(n)) for n in (set(payload) - known) | (set(binding) - set(names) - {"scope_id"})),
+        "warnings": warnings,
+    }
 
 
 def _build(row: Mapping[str, Any]) -> Dict[str, Any]:
     payload = commands.payload_of(dict(row))
     if not isinstance(payload, dict):
         raise ValueError("payload is not an object")
+    if row.get("command_action") == _GUARDRAIL:
+        return _build_guardrail(row, payload)
     warnings: List[str] = []
     op = payload.get("op") if isinstance(payload.get("op"), str) else ""
     request, server = _mapping(payload.get("request")), _mapping(payload.get("server"))
@@ -126,8 +190,17 @@ def _build(row: Mapping[str, Any]) -> Dict[str, Any]:
         warnings.append("This operation is not known to this version of the platform. Do not approve it.")
     if op == "app_factory":
         warnings.append(f"{app_factory_gate.REASON} Approving this request runs nothing.")
-    if op in _EXISTING_OPS:
+    existing = _mapping(server.get("existing"))
+    if op in _EXISTING_OPS and not existing:
+        warnings.append("This request does not record what it acts on. It cannot run; a new request is needed.")
+    if op == "destroy" and existing:
+        warnings.append(_DATA_LOSS.get(str(server.get("teardown")), "How this is torn down is not recorded. Do not approve it."))
+    if op == "redeploy":
         warnings.append("This uses the parameters stored on the deployment. Open the deployment to review them.")
+    image = _mapping(server.get("gateway_image"))
+    deploys_gateway = op == "llm_gateway" or (
+        op in ("create", "redeploy") and "llm-gateway" in (request.get("template_id"), existing.get("template_id")))
+    gateway_image = _image(image.get("repository"), image.get("digest"), image.get("source_tag"), warnings) if deploys_gateway else {}
     model_access = _model_access(op, platform, warnings)
 
     fields = _rows({k: v for k, v in request.items() if k in _FIELDS and v not in (None, "")})
@@ -144,9 +217,10 @@ def _build(row: Mapping[str, Any]) -> Dict[str, Any]:
         set(facts) - set(_PLATFORM_FACTS) - _PLACED)
     names = payload.get("write_only_fields")
     return {
-        "operation": op if op in _OPERATIONS else "unknown", "title": _OPERATIONS.get(op, "Unknown operation"),
+        **_EMPTY, "operation": op if op in _OPERATIONS else "unknown", "title": _OPERATIONS.get(op, "Unknown operation"),
         "revision": str(row.get("command_revision") or ""),
         "source": _source(op, payload, request, server), "model_access": model_access,
+        "target": _rows(existing), "gateway_image": gateway_image,
         "fields": fields[:MAX_ITEMS], "parameters": parameters[:MAX_ITEMS], "omitted": omitted,
         "platform": context[:MAX_ITEMS],
         "write_only_inputs": [deploy_inputs.label(str(n)) for n in names] if isinstance(names, list) else [],
@@ -176,8 +250,6 @@ def row_for(row: Dict[str, Any], role: Optional[Role]) -> Dict[str, Any]:
         out["review"] = _build(row)
     except Exception as e:  # noqa: BLE001 - one bad row must not hide the queue, nor look normal
         logger.warning("approval review of %s could not be built: %s", row.get("request_id"), type(e).__name__)
-        out["review"] = {"operation": "unknown", "title": "Unreadable request", "revision": str(row.get("command_revision") or ""),
-                         "source": {"kind": "unknown"}, "model_access": {"mode": "not-recorded"}, "fields": [], "parameters": [],
-                         "omitted": 0, "platform": [], "write_only_inputs": [], "not_shown": [],
+        out["review"] = {**_EMPTY, "revision": str(row.get("command_revision") or ""),
                          "warnings": ["The stored request could not be read. Do not approve it."]}
     return out

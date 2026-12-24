@@ -19,11 +19,15 @@ A destroy never runs deploy code. The pipeline writes `destroyed`, with `destroy
 only after the teardown build succeeds. That means the build exited successfully, not that the
 account was inspected; section 9 lists what a successful build can leave behind.
 
-Only one pipeline run at a time works on a state (section 4). The LLM Gateway virtual key of a
-Foundry deployment is revoked on the first read of the record (`GET /deployments/{id}` or
-`/status`) after it becomes `destroyed`, and only if the key is provably that deployment's own
-(llm-gateway-key-ownership.md). Nobody reading the record means no revocation: after a
-teardown, open the deployment once and check its history.
+Only one pipeline run at a time works on a state (section 4). After a confirmed destroy, a
+scheduled task revokes the LLM Gateway virtual key of a Foundry deployment, normally within 15
+minutes, and only if the key is provably that deployment's own. The record's history says how it
+ended (llm-gateway-key-ownership.md). Nobody has to open the record, and opening it changes
+nothing.
+
+The approver of a destroy sees the deployment's name, template, region, account and status, and
+that its data is lost: S3 buckets are deleted with every version of every object. These facts are
+part of the approval; if one changes, a new approval is needed.
 
 ## 1. Inventory
 
@@ -99,7 +103,8 @@ deploy script for a destroy. Before rollout, reconcile each of them:
      `terraform plan -destroy`, read the plan, then `terraform destroy` in the order UI,
      runtime, infrastructure.
 4. Revoke the deployment's LLM Gateway key if it had one (`LLM_GATEWAY_API_KEY_SECRET_ARN`), as
-   described in llm-gateway-key-ownership.md. The platform revokes keys only for `destroyed` records.
+   described in llm-gateway-key-ownership.md. The platform revokes keys only after a teardown it
+   ran itself.
 5. Verify in the account that the resources are gone. The platform has no "mark destroyed"
    action; keep the record and note the ticket. A market-surveillance record therefore still
    holds the account's one slot: redeploy that record instead of creating another.
@@ -224,6 +229,7 @@ Nothing here has been applied to a live account. In order:
    | Deployment build commands | `infrastructure/modules/codebuild/buildspec.yml` |
    | Deployment state machine (passes `ARCHIVE_SHA256`, holds and releases the state lease) | `infrastructure/modules/step_functions/main.tf` |
    | Frontier build commands and state machine | `infrastructure/modules/frontier_agents_pipeline/` |
+   | Gateway key cleanup: schedule, task and its role | `infrastructure/modules/ecs/key_cleanup.tf` |
 
    The build refuses an S3 archive without a matching `ARCHIVE_SHA256`, so an old backend with
    the new build, or the new backend with an old state machine, fails every archive build
@@ -236,9 +242,12 @@ Nothing here has been applied to a live account. In order:
 3. IAM. In `infrastructure/modules/ecs` the backend task role already has the Secrets Manager
    actions that per-deployment keys use (`CreateSecret`, `TagResource`, `DescribeSecret`,
    `GetSecretValue`, `DeleteSecret`), and the CodeBuild role already has `ecr:*`.
-   `infrastructure/aws-backend/service.json` grants none of those actions for
-   `llm-gateway-foundry-*` secrets (it did not before this change either): grant them there
-   before using a gateway from that backend.
+   `infrastructure/aws-backend/service.json` and `infrastructure/environments/dev` grant none of
+   those actions for `llm-gateway-foundry-*` secrets (they did not before this change either), so
+   no key is issued from there, and they have no cleanup. Whoever adds the grants must add the
+   cleanup schedule and its role too, or keys of destroyed deployments stay valid.
+   The identity that applies `infrastructure/` needs to create IAM roles, an EventBridge Scheduler
+   schedule, an ECS task definition, a security group, a log group and CloudWatch alarms.
 4. To deploy or redeploy a gateway, an administrator also has to release its image first:
    the release repository stack, the release script, then the reviewed
    `litellm-overlay-release.json` (see "Releasing the gateway image" in
@@ -250,6 +259,14 @@ Nothing here has been applied to a live account. In order:
    applied in another region than requested.
 6. Approvals still pending from before the rollout were requested without these checks; read
    the inventory before approving them, or reject them and request again.
+
+6. Check the cleanup task. Without the state machine from step 2 nothing writes
+   `destroy_confirmed_at`, and no key of a destroyed deployment is ever revoked. After the first
+   scheduled run, `/ecs/<name prefix>-key-cleanup` must hold a line with `"ok": true`. An
+   `AccessDenied` there means the role's conditions, which were tested only against a model of
+   IAM, need a correction: do not widen the role to get past it. The `-key-cleanup-stopped` alarm is on until the
+   first sweep. Add an action to both alarms. Then destroy a throwaway Foundry deployment and check that its
+   history says the key was revoked.
 
 ## 9. Known limits
 
@@ -276,7 +293,8 @@ Access and ownership:
   platform's own requests, not against that role.
 - The state lease covers runs the platform starts. A `terraform` or script run by hand, or a
   build started directly in CodeBuild, takes none.
-- A destroyed deployment's gateway key is revoked when somebody next reads the record. A
-  destroyed record that nobody opens keeps its key until then.
+- A deployment whose pipeline ran and failed keeps its gateway key until it is destroyed.
+- The gateway key of a record marked `destroyed` by an earlier release is not revoked
+  automatically: that status did not prove a teardown (llm-gateway-key-ownership.md).
 - Market surveillance now has one fixed project name. A record made under another name
   refuses redeploy and needs a manual move.
