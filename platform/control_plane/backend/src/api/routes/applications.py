@@ -16,7 +16,8 @@ from services.deployment_service import DeploymentService, _get_current_account
 from services.pipeline_service import PipelineService
 from services.pipeline_inputs import FoundryPipelineInput
 from services.foundry_catalog import FoundryCatalog
-from services import foundry_bundle
+from services import foundry_bundle, gateway_key_cleanup
+from services.pipeline_start import StartRefused, never_started
 from services.s3_delivery_service import S3DeliveryService, record_bundle, upload_bundle
 from services.langfuse_provisioning import LangfuseProvisioningService
 from services.llm_gateway_provisioning import KeyOwnershipError, LLMGatewayProvisioningService
@@ -233,6 +234,7 @@ def _gateway_parameters(req, gateway: Optional[Dict[str, str]], deployment_id: s
     except KeyOwnershipError as e:
         raise HTTPException(status_code=409, detail=f"The deploy was stopped: {e}. No key was changed.") from None
     if not info or not info["virtual_key_secret_arn"]:
+        gateway_key_cleanup.abandon(deployment_id, "key_not_issued")
         raise HTTPException(status_code=502, detail=(
             "The approved LLM gateway did not issue a key. The deploy was stopped; it does not "
             "fall back to direct Bedrock."))
@@ -242,16 +244,35 @@ def _gateway_parameters(req, gateway: Optional[Dict[str, str]], deployment_id: s
 
 
 def _create_with_key(req, deploy_req: DeploymentCreate, created_by: str, deployment_id: str) -> Deployment:
-    """Create the record the key was minted for. Without a record nothing would ever revoke
-    the key, so a failed create revokes it now."""
+    """Create the record the key was minted for. No pipeline can start without it."""
     try:
         return get_deploy_svc().create_deployment(deploy_req, created_by=created_by, deployment_id=deployment_id)
     except BaseException:
-        secret = deploy_req.parameters.get(deploy_inputs.GATEWAY_KEY_REF)
-        if secret:
-            _key_service(req, {}).revoke_virtual_key(
-                secret_id=secret, use_case_name=req.use_case_name, framework=req.framework, deployment_id=deployment_id)
+        gateway_key_cleanup.abandon(deployment_id, "record_not_created")
         raise
+
+
+def _fail_before_pipeline(svc: DeploymentService, deployment_id: str, error: str, reason: str) -> None:
+    """The pipeline CERTAINLY never started: record the failure and give back the gateway key,
+    which nothing else would ever revoke."""
+    try:
+        svc.update_status(deployment_id, DeploymentStatus.FAILED, error_message=error)
+    finally:
+        gateway_key_cleanup.abandon(deployment_id, reason)
+
+
+def _start_failure(svc: DeploymentService, deployment_id: str, asked: bool, exc: Exception) -> HTTPException:
+    """The answer for a failed pipeline start. The key is given back only when it is certain that
+    nothing started. Otherwise the agent may be running with it, and the scheduled cleanup asks
+    Step Functions later."""
+    logger.error("Pipeline start failed: %s", exc)
+    if not asked or never_started(exc):
+        _fail_before_pipeline(svc, deployment_id, str(exc), "pipeline_not_started")
+    else:
+        svc.update_status(deployment_id, DeploymentStatus.FAILED, error_message=str(exc))
+    if isinstance(exc, StartRefused):
+        return HTTPException(status_code=409, detail=exc.detail)
+    return HTTPException(status_code=500, detail=f"Pipeline start failed: {exc}")
 
 
 def _deploy_foundry_now(req: FoundryDeployRequest, created_by: str, platform: Dict[str, Any]) -> Deployment:
@@ -369,10 +390,11 @@ def _deploy_foundry_now(req: FoundryDeployRequest, created_by: str, platform: Di
         logger.info(f"Packaged {req.deployment_pattern} to s3://{deployment.s3_bucket}/{s3_key}")
     except Exception as e:
         logger.error(f"Foundry packaging failed: {e}")
-        svc.update_status(deployment.deployment_id, DeploymentStatus.FAILED, error_message=str(e))
+        _fail_before_pipeline(svc, deployment.deployment_id, str(e), "packaging_failed")
         raise HTTPException(status_code=500, detail=f"Packaging failed: {e}")
 
     # Start the pipeline
+    asked = False
     try:
         pipeline_svc = get_pipeline_svc()
         # Build SF input directly (foundry use cases don't have template.json jobs)
@@ -398,17 +420,17 @@ def _deploy_foundry_now(req: FoundryDeployRequest, created_by: str, platform: Di
             },
         }
         execution_name = f"deploy-{deployment.deployment_id}"
+        asked = True
         response = pipeline_svc.sfn_client.start_execution(
             stateMachineArn=pipeline_svc.state_machine_arn,
             name=execution_name,
             input=json.dumps(sf_input),
         )
+        gateway_key_cleanup.pipeline_started(deployment.deployment_id)
         deployment.execution_arn = response["executionArn"]
         svc.table.put_item(Item=svc._to_item(deployment))
     except Exception as e:
-        logger.error(f"Pipeline start failed: {e}")
-        svc.update_status(deployment.deployment_id, DeploymentStatus.FAILED, error_message=str(e))
-        raise HTTPException(status_code=500, detail=f"Pipeline start failed: {e}")
+        raise _start_failure(svc, deployment.deployment_id, asked, e)
 
     return deployment
 
@@ -514,6 +536,7 @@ def _deploy_foundry_from_git_now(req: FoundryDeployFromGitRequest, created_by: s
     svc = get_deploy_svc()
     deployment = _create_with_key(req, deploy_req, created_by, deployment_id)
 
+    asked = False
     try:
         pipeline_svc = get_pipeline_svc()
         import json
@@ -540,17 +563,17 @@ def _deploy_foundry_from_git_now(req: FoundryDeployFromGitRequest, created_by: s
             },
         }
         execution_name = f"deploy-{deployment.deployment_id}"
+        asked = True
         response = pipeline_svc.sfn_client.start_execution(
             stateMachineArn=pipeline_svc.state_machine_arn,
             name=execution_name,
             input=json.dumps(sf_input),
         )
+        gateway_key_cleanup.pipeline_started(deployment.deployment_id)
         deployment.execution_arn = response["executionArn"]
         svc.table.put_item(Item=svc._to_item(deployment))
     except Exception as e:
-        logger.error(f"Pipeline start failed: {e}")
-        svc.update_status(deployment.deployment_id, DeploymentStatus.FAILED, error_message=str(e))
-        raise HTTPException(status_code=500, detail=f"Pipeline start failed: {e}")
+        raise _start_failure(svc, deployment.deployment_id, asked, e)
 
     return deployment
 

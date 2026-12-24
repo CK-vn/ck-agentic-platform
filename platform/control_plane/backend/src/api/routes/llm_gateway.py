@@ -411,12 +411,12 @@ def deploy(
     if req.master_key_secret_arn:
         _check_master_key_reference(req, request, role)
     template = gate.get_catalog().get_template("llm-gateway")
-    if template:  # a missing template is reported by the revision, as before
-        gate._require_released_gateway_image(template, {"litellm_version": req.litellm_version})
+    # A missing template is reported by the revision, as before.
+    image = gate._require_released_gateway_image(template, {"litellm_version": req.litellm_version}) if template else {}
     outcome = gate.gated_deploy(
         request, role, idempotency_key, op="llm_gateway", target="llm-gateway",
         request_body=req.model_dump(mode="json"), label=req.project_name,
-        justification=f"Deploy LLM Gateway '{req.project_name}'",
+        justification=f"Deploy LLM Gateway '{req.project_name}'", server_fields=lambda: image,
     )
     if not isinstance(outcome, Deployment):
         return outcome
@@ -504,6 +504,12 @@ def _gateway_deploy_revision(payload: Dict[str, Any]) -> str:
     template = deployments.get_catalog().get_template("llm-gateway")
     if not template:
         raise HTTPException(status_code=404, detail="llm-gateway template not found")
+    image = deployments._require_released_gateway_image(template, {"litellm_version": payload["request"].get("litellm_version")})
+    if payload.get("server") != image:
+        from secure import commands as _commands
+
+        raise _commands.RequiresNewApproval("the released gateway image is not the one this request names; nothing was "
+                                            "written, a new approval is required")
     return deployments.bound_revision(payload, paths=[template.path],
                                       extra={"template": [template.metadata.id, getattr(template.metadata, "version", "")]})
 

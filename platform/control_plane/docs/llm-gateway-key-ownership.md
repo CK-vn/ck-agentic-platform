@@ -35,22 +35,99 @@ revokes or deletes a key:
 `managed_by`, `purpose` (`foundry-virtual-key`), `use_case`, `framework`, `deployment_id`,
 `gateway_deployment_id`, `gateway_endpoint`
 
-Nothing is revoked when a destroy starts. The state machine marks the record `destroyed` only after
-the teardown build succeeds, and the next read of the deployment (`GET /deployments/{id}` or
-`/status`) then revokes its key. A failed or unfinished teardown keeps the key.
-
 The key is sent only to the gateway that issued it. The secret is deleted only after that gateway
-accepts the revocation, or when that gateway is `destroyed`. Otherwise the secret is kept and the
-deployment's history says, once, that the key was not revoked.
+confirms the key is gone, or when that gateway is `destroyed`.
 
-There is one attempt per deployment: a conditional claim on the record
-(`gateway_key_claimed_at`, `gateway_key_outcome`) stops repeated and concurrent reads. A claim
-older than five minutes with no outcome belongs to a request that died and is taken over. A recorded
-`kept` outcome is not retried; an operator revokes that key.
+## When a key is revoked
 
-Until somebody reads a destroyed deployment its key stays valid. A record the platform will not
-destroy (see secure-teardown-runbook.md) never becomes `destroyed`: revoke its key by hand after the
-manual teardown.
+Never by reading a deployment: no `GET` changes anything. A key is revoked in three cases only.
+
+| Case | Who revokes |
+|---|---|
+| The teardown build succeeded: the record is `destroyed` and has `destroy_confirmed_at`, which only the deployment state machine writes | the scheduled cleanup |
+| The deploy failed before its pipeline started (packaging failed, or Step Functions refused the start) | the backend at once; the cleanup if that fails |
+| The deploy left it open whether the pipeline started (a timeout, a crash), and Step Functions says, one hour to 30 days later, that the execution does not exist | the scheduled cleanup |
+
+Everything else keeps the key: a deploy whose pipeline ran and failed, a failed or unfinished
+teardown, and a record that is `destroyed` without `destroy_confirmed_at` (earlier releases could
+write that while resources kept running).
+
+### The key's row
+
+Each key has a row in the deployments table next to the deployment record: same `pk`
+(`DEPLOY#<id>`), `sk = GWKEY`. It is written before the key is minted, so an interrupted deploy
+cannot leave a key that nothing knows about. It holds names, times and result codes, never a key.
+
+| `key_state` | Meaning |
+|---|---|
+| `held` | a key may exist; not yet certain that a pipeline runs with it |
+| `in_use` | the deployment's pipeline started |
+| `due` | to be revoked; `key_next_attempt_at` says when the next attempt is |
+| `closed` | finished; see `key_outcome` |
+
+`key_events` lists every step. Two workers never act on one key together: an attempt first claims
+the row for ten minutes, and a claim whose worker died becomes free again. Each step is safe to repeat.
+
+| `key_outcome` | Meaning |
+|---|---|
+| `revoked` | the gateway confirmed it, or the gateway itself is destroyed; the secret is deleted |
+| `absent` | there was no key |
+| `kept` | the key is shared or not provably this deployment's. Final. An operator decides |
+| `unresolved` | 12 attempts over about two days failed. An operator settles it |
+
+The deployment's history gets one line when attempts start to fail and one when the cleanup ends. The
+governance audit log gets one event at the end (`secure.gateway_key.cleanup.succeeded` or
+`.failed`). If that log cannot be written, it is retried for seven days; the row keeps the full
+record either way.
+
+### The scheduled cleanup
+
+`infrastructure/modules/ecs/key_cleanup.tf` runs this every 15 minutes as its own Fargate task, with
+the backend's image:
+
+```bash
+python -m cli.gateway_key_cleanup                          # one sweep
+python -m cli.gateway_key_cleanup --retry <deployment id>  # new attempts for an `unresolved` key
+```
+
+It prints one JSON line with counts, for example
+`{"attention": 0, "event": "gateway_key_cleanup", "keys": {"in_use": 4, "revoked": 1}, "ok": true}`, and
+exits 0, or 1 when the table could not be read, a row failed, or `--retry` found no `unresolved` key.
+`--retry` also runs a sweep. Run it as that same task with the command overridden, so that it uses the
+same role. It needs `DEPLOYMENTS_TABLE_NAME`, `AWS_REGION` and `GOVERN_AUDIT_TABLE_NAME`, and
+`ENVIRONMENT` set as for the backend. It opens no port, and no HTTP route starts it.
+
+Its role, `<name prefix>-key-cleanup-role`, may:
+
+- read the deployments table (`Scan`, `GetItem`). IAM cannot limit a scan to some rows, so it can read
+  every deployment record, including parameters. Those hold secret references, not values;
+- `UpdateItem` on rows whose key starts with `DEPLOY#`, and only the `key_*` attributes and
+  `status_history`. It has no `PutItem` or `DeleteItem` there, and cannot change a deployment's status;
+- describe secrets named `llm-gateway-foundry-*`, and read and delete those tagged
+  `managed_by = ava-llm-gateway-provisioning`;
+- read gateway master keys, which is the only way to revoke a key;
+- `DescribeExecution` on the deployment state machine, and add to the governance audit table.
+
+The `key_*` list in `key_cleanup.tf` must equal `ATTRIBUTES` in `services/gateway_key_ledger.py`, and none
+of those names may become a field of a deployment record. A test checks both.
+
+Two alarms, without an action until an operator adds one:
+
+- `<name prefix>-key-cleanup-stopped`: no sweep finished without errors for an hour. It covers a
+  disabled schedule, a task that does not start, a crash and a denied call.
+- `<name prefix>-key-cleanup-attention`: a key ended `kept` in a sweep, is `unresolved`, or has been
+  `held` for more than 30 days without evidence. `unresolved` keeps it on until `--retry` settles it.
+
+### When an operator is needed
+
+- `unresolved`: fix the cause named in `key_code` (often a gateway that is not ready), then `--retry`.
+  If the key was removed by hand, `--retry` records it as `absent` or `revoked`.
+- `kept`: see "Keys from earlier releases".
+- `held` for more than 30 days: Step Functions no longer proves anything. Check whether the deployment
+  exists. If not, revoke the key in the gateway's admin UI and delete the secret.
+- A record the platform will not destroy (secure-teardown-runbook.md) never gets `destroy_confirmed_at`:
+  revoke its key by hand after the manual teardown. The same goes for a deployment record that was
+  deleted by hand.
 
 ## Keys from earlier releases
 
@@ -60,7 +137,10 @@ a key. It therefore never reuses, overwrites, revokes or deletes one.
 
 - Running deployments keep working on the shared key.
 - A new deployment gets its own key.
-- Destroying an old deployment leaves the shared key and writes a note in its history.
+- After a confirmed destroy of an old deployment, the cleanup adds a key row for it, finds that the key
+  is not provably its own, leaves it, and writes one note in its history (`kept`).
+- Records that an earlier release marked `destroyed` have no `destroy_confirmed_at`. The cleanup
+  ignores them; their keys are part of the steps below.
 
 To retire a shared key, an operator:
 

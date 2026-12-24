@@ -1,5 +1,5 @@
 import type { ApprovalRequest, ApprovalReview, ApprovalReviewItem } from './api';
-import { ROUTING } from './approvalReviewText';
+import { gatewayImage, ROUTING, targetLine } from './approvalReviewText';
 
 /**
  * What the approver is about to approve. Everything here comes from the server's `review`,
@@ -17,6 +17,7 @@ function source(review: ApprovalReview): string {
   if (s.kind === 'git-commit') return `Git commit ${s.commit} (${s.repository}, branch ${s.branch})`;
   if (s.kind === 'existing-deployment') return `Existing deployment ${s.deployment_id}`;
   if (s.kind === 'platform-files') return 'Files shipped with the platform. Their content is part of the revision below; a changed file needs a new approval.';
+  if (s.kind === 'platform-registry') return 'The integration registry of this platform';
   return 'Not recorded';
 }
 
@@ -49,13 +50,16 @@ export default function ApprovalReviewPanel({ r }: { r: ApprovalRequest }) {
     if (!r.review_requires_role) return null;
     return (
       <div className="mt-1 text-[10px] text-slate-500">
-        What this deploys is visible to approvers ({r.review_requires_role}).
+        What this runs is visible to approvers ({r.review_requires_role}).
       </div>
     );
   }
   const routing = ROUTING[review.model_access.mode];
+  const target = targetLine(review);
+  const image = gatewayImage(review);
   return (
     <div className="mt-1.5 space-y-1">
+      {target && <div className="text-[11px] text-slate-700 break-all">{target}</div>}
       {routing && (
         <span className={`inline-block text-[10px] font-semibold px-1.5 py-0.5 rounded border ${routing.cls}`}>{routing.label}</span>
       )}
@@ -70,7 +74,9 @@ export default function ApprovalReviewPanel({ r }: { r: ApprovalRequest }) {
           {review.model_access.mode === 'llm-gateway' && (
             <div className="break-all">Gateway: {review.model_access.endpoint} (deployment {review.model_access.gateway_deployment_id})</div>
           )}
+          {image && <div className="break-all">Gateway image: <span className="font-mono">{image}</span> (built from sources {review.gateway_image?.source_tag})</div>}
           <div className="break-all">Revision: <span className="font-mono">{review.revision}</span></div>
+          <Items title="Deployment" items={review.target ?? []} />
           <Items title="Request" items={review.fields} />
           <Items title="Parameters" items={review.parameters} />
           <Items title="Platform values this uses" items={review.platform} />

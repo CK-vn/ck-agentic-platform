@@ -504,8 +504,12 @@ def no_rollout_side_effects(w):
 
 
 def test_rollout_is_pending_with_zero_packaging_or_pipeline_calls(rollout):
+    from secure import approval_review
+
     r = roll(rollout)
     assert r.status_code == 202, r.text
+    review = approval_review._build(commands.get_intent(r.json()["approval_request_id"]).row)
+    assert review["gateway_image"]["digest"] == RELEASED and review["not_shown"] == [] and review["operation"] == "guardrail_rollout"
     no_rollout_side_effects(rollout)
 
 

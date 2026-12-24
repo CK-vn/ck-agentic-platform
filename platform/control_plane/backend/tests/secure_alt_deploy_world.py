@@ -208,7 +208,7 @@ class World:
         return self.approvals.scan()["Items"]
 
     def deployed_rows(self):
-        return [i for i in self.deployments.scan()["Items"] if i["deployment_id"] not in ("fdn-1", "gw-1", "gw-2")]
+        return [i for i in self.deployments.scan()["Items"] if i["sk"] == "META" and i["deployment_id"] not in ("fdn-1", "gw-1", "gw-2")]
 
     def persisted(self, caplog=None):
         """Every durable byte the backend produced, archives unpacked, plus its log lines."""

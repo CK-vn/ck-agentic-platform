@@ -9,69 +9,28 @@ from __future__ import annotations
 
 import json
 
-import boto3
 import pytest
 
-from secure_alt_deploy_world import ENDPOINT, FRAMEWORK, MASTER, REGION, REQUESTER, UC, _http, policy
-from test_secure_alt_deploy_secrets import world as _world  # noqa: F401 - fixture
-
-from core import safe_fetch
+from secure_alt_deploy_world import ENDPOINT, FRAMEWORK, MASTER, REGION, REQUESTER, UC
+from secure_gateway_key_world import (change, confirm_teardown, deploy_world, key_row, keys, record, sm, sweep,  # noqa: F401
+                                      world)
+import secure_gateway_key_world as gk
 
 OPS = ("foundry", "foundry_git")
 OTHER = "https://gateway-two.example.com"
 LEGACY_NAME = f"llm-gateway-foundry-{UC}-langchain_langgr-kyc_bank"
 
 
-@pytest.fixture
-def world(_world, monkeypatch):  # noqa: F811
-    """Auto-approved deploys; every gateway admin call is recorded and answered."""
-    _world.policies.policies = [policy(mode="auto_approve")]
-    _world.calls, _world.status = [], 200
-
-    def fetch(url, **kw):
-        _world.calls.append((url, json.loads(kw["body"]), kw["headers"]["Authorization"]))
-        resp = _http({"key": f"sk-virtual-{len(_world.calls):04d}"})
-        resp.status = _world.status if url.endswith("/key/delete") else 200
-        return resp
-
-    monkeypatch.setattr(safe_fetch, "fetch_internal", fetch)
-    return _world
+def deploy(world, name, op="foundry", **over):
+    return record(world, gk.deploy(world, name, op, **over))
 
 
-def _sm():
-    return boto3.client("secretsmanager", region_name=REGION)
-
-
-def keys():
-    """name -> (value, tags) of every virtual-key secret."""
-    return {s["Name"]: (json.loads(_sm().get_secret_value(SecretId=s["Name"])["SecretString"]),
-                        {t["Key"]: t["Value"] for t in s.get("Tags", [])})
-            for s in _sm().list_secrets()["SecretList"] if s["Name"].startswith("llm-gateway-foundry")}
-
-
-def deploy(world, name, op="foundry"):
-    r = world.post(op, key=f"idem-{op}-{name}-{len(world.sfn.inputs)}", deployment_name=name)
-    assert r.status_code == 201, r.text
-    row = next(d for d in world.deployed_rows() if d["deployment_id"] == r.json()["deployment_id"])
-    return row
-
-
-def update(world, row, **change):
-    world.deployments.put_item(Item={**row, **change})
-
-
-def fetch_row(world, row):
-    return world.deployments.get_item(Key={"pk": row["pk"], "sk": row["sk"]}, ConsistentRead=True)["Item"]
-
-
-def read(world, row, route="/status"):
-    r = world.http.get(f"/deployments/{row['deployment_id']}{route}", headers={"x-test-principal": REQUESTER})
-    assert r.status_code == 200, r.text
-    return r
+def update(world, row, **fields):
+    world.deployments.put_item(Item={**row, **fields})
 
 
 def start_destroy(world, row):
-    update(world, fetch_row(world, row), status="deployed")
+    change(world, row["deployment_id"], status="deployed")
     r = world.http.post(f"/deployments/{row['deployment_id']}/destroy",
                         headers={"x-test-principal": REQUESTER, "Idempotency-Key": f"idem-del-{row['deployment_id']}"[:60]})
     assert r.status_code in (200, 202), r.text
@@ -81,21 +40,16 @@ def start_destroy(world, row):
     assert world.sfn.inputs[-1]["action"] == "destroy"
 
 
-def confirm(world, row):
-    """What the state machine writes after the teardown build succeeds, then the UI polling."""
-    update(world, fetch_row(world, row), status="destroyed")
-    for route in ("/status", "", "/status"):
-        read(world, row, route)
-    return fetch_row(world, row)
-
-
 def destroy(world, row):
-    calls, held = len(world.calls), sorted(keys())
+    """The real destroy, then the schedule; the key goes only after the confirmed teardown."""
+    calls, held = len(world.lite.calls), sorted(keys())
     start_destroy(world, row)
-    read(world, row)
+    sweep()
     # A teardown that has only started, and may still fail, leaves the key alone.
-    assert len(world.calls) == calls and sorted(keys()) == held
-    return confirm(world, row)
+    assert len(world.lite.calls) == calls and sorted(keys()) == held
+    confirm_teardown(world, row["deployment_id"])
+    sweep(), sweep()
+    return record(world, row["deployment_id"])
 
 
 def assert_kept_once(row):
@@ -108,7 +62,7 @@ def secret_arn(row):
 
 
 def deleted(world):
-    return [(u, b["keys"]) for u, b, _ in world.calls if u.endswith("/key/delete")]
+    return world.lite.deleted
 
 
 def note(row):
@@ -118,10 +72,12 @@ def note(row):
 @pytest.mark.parametrize("second", ["team-b", "team-a"], ids=["other-name", "same-name"])
 @pytest.mark.parametrize("op", OPS)
 def test_each_deployment_of_a_use_case_gets_its_own_key(world, op, second):
-    a, b = deploy(world, "team-a", op), deploy(world, second, op)
+    a = deploy(world, "team-a", op)
+    change(world, a["deployment_id"], status="failed")  # one Terraform state: only one of them is live
+    b = deploy(world, second, op)
     assert secret_arn(a) != secret_arn(b) and len(keys()) == 2
     values = {v["key"] for v, _ in keys().values()}
-    assert len(values) == 2 and len(world.calls) == 2
+    assert len(values) == 2 and len(world.lite.calls) == 2
     assert {t["deployment_id"] for _, t in keys().values()} == {a["deployment_id"], b["deployment_id"]}
     for value, tags in keys().values():
         assert value["deployment_id"] == tags["deployment_id"]
@@ -131,9 +87,10 @@ def test_each_deployment_of_a_use_case_gets_its_own_key(world, op, second):
 
 @pytest.mark.parametrize("second", ["team-b", "team-a"], ids=["other-name", "same-name"])
 def test_destroying_one_deployment_leaves_the_others_key(world, second):
-    a, b = deploy(world, "team-a"), deploy(world, second)
-    mine = next(v["key"] for v, t in keys().values() if t["deployment_id"] == b["deployment_id"])
+    a = deploy(world, "team-a")
     update(world, a, status="failed")  # both share one Terraform state: only a lone live one is destroyed
+    b = deploy(world, second)
+    mine = next(v["key"] for v, t in keys().values() if t["deployment_id"] == b["deployment_id"])
     destroy(world, b)
     assert [t["deployment_id"] for _, t in keys().values()] == [a["deployment_id"]]
     assert deleted(world) == [(f"{ENDPOINT}/key/delete", [mine])]
@@ -153,7 +110,7 @@ def test_a_replaced_gateway_issues_its_own_key(world):
     b = deploy(world, "team-a")
     assert secret_arn(a) != secret_arn(b)
     assert world.sfn.inputs[-1]["parameters"]["LLM_GATEWAY_BASE_URL"] == OTHER
-    assert world.calls[-1][0] == f"{OTHER}/key/generate"
+    assert world.lite.calls[-1][1] == f"{OTHER}/key/generate"
 
 
 def test_a_key_of_a_destroyed_gateway_is_never_sent_to_its_replacement(world):
@@ -173,16 +130,16 @@ def test_a_key_whose_gateway_cannot_revoke_it_is_kept_and_reported(world, state)
     update(world, row, **state)
     after = destroy(world, a)
     assert deleted(world) == [] and len(keys()) == 1
-    assert_kept_once(after)
+    assert "not revoked yet" in note(after)
 
 
 def test_a_refused_revocation_keeps_the_secret(world):
     """Without the secret nobody could revoke the still-spendable key later."""
     a = deploy(world, "team-a")
-    world.status = 500
+    world.lite.fault("/key/delete", 500)
     after = destroy(world, a)
-    assert len(deleted(world)) == 1 and len(keys()) == 1  # one attempt, however many reads
-    assert_kept_once(after)
+    assert len(deleted(world)) == 1 and len(keys()) == 1
+    assert "not revoked yet" in note(after)
 
 
 def _legacy(world, name="team-a", **tags):
@@ -196,7 +153,7 @@ def _legacy(world, name="team-a", **tags):
 def test_a_legacy_shared_key_is_never_adopted(world):
     arn = _legacy(world)
     a = deploy(world, "team-a")
-    assert secret_arn(a) != arn and len(world.calls) == 1
+    assert secret_arn(a) != arn and len(world.lite.calls) == 1
     assert keys()[LEGACY_NAME][0]["key"] == "sk-legacy-shared-0001"
 
 
@@ -206,6 +163,7 @@ def test_destroying_a_legacy_deployment_leaves_the_shared_key(world, owner):
     a = deploy(world, "team-a")
     arn = _legacy(world, owner)
     update(world, a, parameters={**a["parameters"], "LLM_GATEWAY_API_KEY_SECRET_ARN": arn})
+    world.deployments.delete_item(Key={"pk": a["pk"], "sk": "GWKEY"})  # issued before key rows existed
     after = destroy(world, a)
     assert deleted(world) == [] and LEGACY_NAME in keys()
     assert_kept_once(after)
@@ -213,9 +171,10 @@ def test_destroying_a_legacy_deployment_leaves_the_shared_key(world, owner):
 
 
 def test_a_record_pointing_at_another_deployments_key_cannot_revoke_it(world):
-    a, b = deploy(world, "team-a"), deploy(world, "team-b")
-    update(world, b, parameters={**b["parameters"], "LLM_GATEWAY_API_KEY_SECRET_ARN": secret_arn(a)})
+    a = deploy(world, "team-a")
     update(world, a, status="failed")
+    b = deploy(world, "team-b")
+    update(world, b, parameters={**b["parameters"], "LLM_GATEWAY_API_KEY_SECRET_ARN": secret_arn(a)})
     after = destroy(world, b)
     assert deleted(world) == [] and len(keys()) == 2
     assert_kept_once(after)
@@ -225,67 +184,40 @@ def test_a_record_pointing_at_another_deployments_key_cannot_revoke_it(world):
                                  "gateway_deployment_id", "gateway_endpoint"])
 def test_a_key_with_one_wrong_tag_is_not_revoked(world, tag):
     a = deploy(world, "team-a")
-    _sm().tag_resource(SecretId=secret_arn(a), Tags=[{"Key": tag, "Value": "someone-elses"}])
+    sm().tag_resource(SecretId=secret_arn(a), Tags=[{"Key": tag, "Value": "someone-elses"}])
     destroy(world, a)
     assert deleted(world) == [] and len(keys()) == 1
 
 
 def test_a_deployment_without_a_gateway_key_revokes_nothing(world):
+    gateway = world.deployments.get_item(Key={"pk": "DEPLOY#gw-1", "sk": "META"})["Item"]
+    update(world, gateway, status="destroyed")
+    a = deploy(world, "team-a")
+    after = destroy(world, a)
+    assert world.lite.calls == [] and key_row(world, a["deployment_id"]) is None and "gateway key" not in note(after)
+
+
+def test_a_record_that_lost_its_reference_still_gives_its_own_key_back(world):
     a = deploy(world, "team-a")
     update(world, a, parameters={k: v for k, v in a["parameters"].items() if not k.startswith("LLM_GATEWAY")})
-    after = destroy(world, a)
-    assert deleted(world) == [] and len(keys()) == 1 and "not revoked" not in note(after)
+    destroy(world, a)
+    assert len(deleted(world)) == 1 and keys() == {}
 
 
 # --- composed with teardown: only after `destroyed`, once ----------------------------------
 
 
 def test_a_teardown_of_state_a_live_deployment_shares_is_refused_and_keeps_both_keys(world):
-    a, b = deploy(world, "team-a"), deploy(world, "team-b")
+    a = deploy(world, "team-a")
+    update(world, a, status="failed")
+    b = deploy(world, "team-b")
     update(world, b, status="deployed")
+    change(world, a["deployment_id"], status="deployed")  # records from before only one could be live
     r = world.http.post(f"/deployments/{b['deployment_id']}/destroy",
                         headers={"x-test-principal": REQUESTER, "Idempotency-Key": "idem-del-shared-1"})
     assert r.status_code == 409 and r.json()["detail"]["code"] == "destroy_shared_state", r.text
-    read(world, a), read(world, b)
+    sweep()
     assert deleted(world) == [] and len(keys()) == 2
-
-
-def test_reads_after_the_key_is_gone_have_no_effects(world):
-    a = deploy(world, "team-a")
-    destroy(world, a)
-    assert len(deleted(world)) == 1 and keys() == {}
-    world.ops.clear()
-    world.sfn.inputs.clear()
-    read(world, a), read(world, a, "")
-    assert world.writes() == [] and len(deleted(world)) == 1
-
-
-def test_a_record_saved_again_still_remembers_the_attempt(world):
-    from services.deployment_service import DeploymentService
-
-    a = deploy(world, "team-a")
-    world.status = 500
-    destroy(world, a)
-    svc = DeploymentService("deployments", REGION)
-    svc.table.put_item(Item=svc._to_item(svc.get_deployment(a["deployment_id"])))
-    read(world, a)
-    assert len(deleted(world)) == 1
-    assert_kept_once(fetch_row(world, a))
-
-
-def test_a_reader_does_not_repeat_an_attempt_another_has_in_hand(world):
-    from datetime import datetime, timedelta
-
-    a = deploy(world, "team-a")
-    start_destroy(world, a)
-    now = datetime.utcnow()
-    update(world, fetch_row(world, a), status="destroyed", gateway_key_claimed_at=now.isoformat())
-    read(world, a)
-    assert deleted(world) == [] and len(keys()) == 1
-    # A reader that died before recording an outcome does not leave the key for ever.
-    update(world, fetch_row(world, a), gateway_key_claimed_at=(now - timedelta(hours=1)).isoformat())
-    read(world, a), read(world, a)
-    assert len(deleted(world)) == 1 and keys() == {}
 
 
 # --- the service itself: reuse of an existing secret --------------------------------------
@@ -306,7 +238,7 @@ ME = {"use_case_name": UC, "framework": FRAMEWORK, "deployment_id": "dep-0001"}
 
 def test_the_owner_reuses_its_key(world, service):
     first = service.provision_virtual_key(**ME)
-    assert service.provision_virtual_key(**ME) == first and len(world.calls) == 1
+    assert service.provision_virtual_key(**ME) == first and len(world.lite.calls) == 1
 
 
 @pytest.mark.parametrize("tag", ["managed_by", "purpose", "use_case", "framework", "deployment_id",
@@ -315,12 +247,12 @@ def test_a_key_with_one_wrong_tag_is_not_reused_or_overwritten(world, service, t
     from services.llm_gateway_provisioning import KeyOwnershipError
 
     first = service.provision_virtual_key(**ME)
-    before = _sm().get_secret_value(SecretId=first["virtual_key_secret_arn"])["SecretString"]
-    _sm().tag_resource(SecretId=first["virtual_key_secret_arn"], Tags=[{"Key": tag, "Value": "someone-elses"}])
+    before = sm().get_secret_value(SecretId=first["virtual_key_secret_arn"])["SecretString"]
+    sm().tag_resource(SecretId=first["virtual_key_secret_arn"], Tags=[{"Key": tag, "Value": "someone-elses"}])
     with pytest.raises(KeyOwnershipError):
         service.provision_virtual_key(**ME)
-    assert _sm().get_secret_value(SecretId=first["virtual_key_secret_arn"])["SecretString"] == before
-    assert len(world.calls) == 1
+    assert sm().get_secret_value(SecretId=first["virtual_key_secret_arn"])["SecretString"] == before
+    assert len(world.lite.calls) == 1
 
 
 @pytest.mark.parametrize("change", [{"deployment_id": "dep-0002"}, {"gateway_endpoint": OTHER}, {"key": ""}])
@@ -328,11 +260,11 @@ def test_a_stored_document_that_disagrees_is_not_reused(world, service, change):
     from services.llm_gateway_provisioning import KeyOwnershipError
 
     arn = service.provision_virtual_key(**ME)["virtual_key_secret_arn"]
-    doc = json.loads(_sm().get_secret_value(SecretId=arn)["SecretString"])
-    _sm().put_secret_value(SecretId=arn, SecretString=json.dumps({**doc, **change}))
+    doc = json.loads(sm().get_secret_value(SecretId=arn)["SecretString"])
+    sm().put_secret_value(SecretId=arn, SecretString=json.dumps({**doc, **change}))
     with pytest.raises(KeyOwnershipError):
         service.provision_virtual_key(**ME)
-    assert len(world.calls) == 1
+    assert len(world.lite.calls) == 1
 
 
 def test_unreadable_metadata_is_not_an_absent_key(world, service, monkeypatch):
@@ -341,13 +273,22 @@ def test_unreadable_metadata_is_not_an_absent_key(world, service, monkeypatch):
     monkeypatch.setattr(service._sm, "describe_secret", lambda **kw: (_ for _ in ()).throw(TimeoutError()))
     with pytest.raises(KeyOwnershipError):
         service.provision_virtual_key(**ME)
-    assert world.calls == []
+    assert world.lite.calls == []
 
 
 def test_a_key_that_could_not_be_stored_is_revoked_not_left_spendable(world, service, monkeypatch):
     monkeypatch.setattr(service._sm, "create_secret", lambda **kw: (_ for _ in ()).throw(TimeoutError()))
     assert service.provision_virtual_key(**ME) is None
     assert deleted(world) == [(f"{ENDPOINT}/key/delete", ["sk-virtual-0001"])] and keys() == {}
+
+
+def test_a_failure_that_cannot_be_reached_from_the_gateway_leaves_a_row_to_finish_it(world, service, monkeypatch):
+    monkeypatch.setattr(service._sm, "create_secret", lambda **kw: (_ for _ in ()).throw(TimeoutError()))
+    world.lite.fault("/key/delete", 500)
+    assert service.provision_virtual_key(**ME) is None
+    assert len(world.lite.keys) == 1 and key_row(world, ME["deployment_id"])["key_state"] == "held"
+    world.clock.advance(hours=2)
+    assert sweep()[1]["keys"] == {"revoked": 1} and world.lite.keys == {}
 
 
 def test_a_deploy_whose_record_cannot_be_created_revokes_its_key(world, monkeypatch):

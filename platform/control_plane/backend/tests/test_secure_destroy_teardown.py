@@ -411,15 +411,26 @@ def test_a_failed_teardown_keeps_the_key(world):
     assert revocations(world) == [] and len(key_secrets()) == 1
 
 
+def confirm(world, did):
+    """What the state machine writes after the teardown build succeeded, then the schedule, twice."""
+    from services import gateway_key_cleanup
+
+    set_status(world, did, "destroyed")
+    world.deployments.update_item(Key={"pk": f"DEPLOY#{did}", "sk": "META"}, UpdateExpression="SET destroy_confirmed_at=:t",
+                                  ExpressionAttributeValues={":t": "2026-12-24T03:00:00.000Z"})
+    return [gateway_key_cleanup.sweep() for _ in range(2)]
+
+
 def test_a_confirmed_teardown_revokes_the_key_once(world):
     did = start_destroy(world)
     set_status(world, did, "destroyed")
     assert status(world, did).status_code == 200
-    assert status(world, did).status_code == 200
+    assert revocations(world) == [] and len(key_secrets()) == 1  # a read does nothing
+    assert confirm(world, did)[0] == {"revoked": 1}
     assert len(revocations(world)) == 1 and key_secrets() == []
 
 
-def test_a_key_another_deployment_owns_is_never_revoked_however_often_it_is_read(world):
+def test_a_key_another_deployment_owns_is_never_revoked(world):
     did = start_destroy(world)
     set_status(world, did, "destroyed")
     other = foundry(world, "team-a", "idem-again-0001")  # same use case and name: its own key
@@ -428,8 +439,7 @@ def test_a_key_another_deployment_owns_is_never_revoked_however_often_it_is_read
     stolen = {**rows[did]["parameters"],
               "LLM_GATEWAY_API_KEY_SECRET_ARN": rows[other]["parameters"]["LLM_GATEWAY_API_KEY_SECRET_ARN"]}
     world.deployments.put_item(Item={**rows[did], "parameters": stolen})
-    for _ in range(3):
-        assert status(world, did).status_code == 200
+    confirm(world, did)
     assert revocations(world) == [] and len(key_secrets()) == 2
     history = status(world, did).json()["status_history"]
     assert [h["status"] for h in history if "was not revoked" in str(h["message"])] == ["destroyed"]
