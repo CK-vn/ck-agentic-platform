@@ -186,7 +186,7 @@ def _gate_foundry(op: str, req, request: Request, role, idempotency_key: Optiona
             parameters={"USE_CASE_ID": req.use_case_name, "FRAMEWORK": req.framework})
 
     def refusal() -> Optional[Dict[str, Any]]:
-        return gate._network_refusal(f"foundry-{req.use_case_name}", None) or lease_refusal()
+        return gate._network_refusal(f"foundry-{req.use_case_name}", None, svc=get_deploy_svc()) or lease_refusal()
 
     def server() -> Dict[str, Any]:
         # Pin the approval to the commit the branch points at NOW, never the mutable branch,
@@ -209,7 +209,7 @@ def _refuse_unlisted_networks(use_case_name: str) -> None:
     """Again when an approved request runs, before anything is created for it."""
     from api.routes import deployments as gate
 
-    refused = gate._network_refusal(f"foundry-{use_case_name}", None)
+    refused = gate._network_refusal(f"foundry-{use_case_name}", None, svc=get_deploy_svc())
     if refused:
         raise commands.DefinitiveFailure(refused["message"], status_code=409)
 
@@ -356,7 +356,6 @@ def _deploy_foundry_now(req: FoundryDeployRequest, created_by: str, platform: Di
     # Every write below (Langfuse project, gateway key, bucket, row, archive, pipeline)
     # needs the claimed approval lease.
     deploy_admission.require((deploy_admission.ACTION_DEPLOY,))
-    _refuse_unlisted_networks(req.use_case_name)
 
     langfuse_host = foundation_outputs.get("langfuse_host")
     langfuse_secret_name = foundation_outputs.get("langfuse_secret_name")
@@ -537,7 +536,6 @@ def _deploy_foundry_from_git_now(req: FoundryDeployFromGitRequest, created_by: s
     # the Quick Deploy path — both route through the gateway when one is
     # deployed in the same account; otherwise no-op).
     deploy_admission.require((deploy_admission.ACTION_DEPLOY,))  # gateway key onward: claimed lease only
-    _refuse_unlisted_networks(req.use_case_name)
     deployment_id = str(uuid.uuid4())
     git_params.update(_gateway_parameters(req, platform["gateway"], deployment_id))
 
@@ -600,6 +598,7 @@ def _foundry_executor(model, run):
     def execute(lease) -> Dict[str, Any]:
         # No write-only inputs: the approved request is the whole request.
         req = model(**deploy_inputs.approved_request("foundry", lease.payload))
+        _refuse_unlisted_networks(req.use_case_name)
         deployment = run(req, lease.requested_by, _approved_platform(lease))
         return {"deployment_id": deployment.deployment_id, "execution_arn": deployment.execution_arn or "",
                 "_deployment": deployment}
@@ -665,6 +664,7 @@ def _foundry_git_revision(payload: Dict[str, Any]) -> str:
 def _execute_foundry_git(lease) -> Dict[str, Any]:
     req = FoundryDeployFromGitRequest(**deploy_inputs.approved_request("foundry_git", lease.payload))
     commit = (lease.payload.get("server") or {}).get("codecommit_commit")
+    _refuse_unlisted_networks(req.use_case_name)
     deployment = _deploy_foundry_from_git_now(req, lease.requested_by, _approved_platform(lease), approved_commit=commit)
     return {"deployment_id": deployment.deployment_id, "execution_arn": deployment.execution_arn or "",
             "_deployment": deployment}

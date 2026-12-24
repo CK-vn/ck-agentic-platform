@@ -434,6 +434,34 @@ def test_an_approval_given_before_a_peer_appeared_builds_nothing(world, monkeypa
     assert [i["deployment_id"] for i in world.deployed_rows()] == ["peer-1"]
 
 
+class _NoRecords:
+    """A deployment service that knows of no peer: what a gate reading the wrong one would see."""
+
+    class table:  # noqa: N801
+        @staticmethod
+        def scan(**_):
+            return {"Items": []}
+
+
+@pytest.mark.parametrize("approved_first", [False, True])
+@pytest.mark.parametrize("op", FOUNDRY_OPS)
+def test_the_foundry_routes_read_the_records_of_their_own_service(world, monkeypatch, op, approved_first):  # noqa: F811
+    from api.routes import deployments
+
+    _only(monkeypatch, "fdn-1,gw-1")
+    monkeypatch.setattr(deployments, "get_deploy_svc", lambda: _NoRecords())
+    if approved_first:
+        assert world.post(op).status_code == 202
+        _new_peer(world)
+        approve_last(world)
+        (row,) = world.approval_rows()
+        assert row["execution_state"] == "failed" and "peer-1" in row["execution_detail"], row
+    else:
+        _new_peer(world)
+        assert_refused(world, world.post(op), "peer_networks_not_listed")
+    assert world.sfn.inputs == [] and world.posts == []
+
+
 @pytest.mark.parametrize("claimed_first", [False, True])
 @pytest.mark.parametrize("action", ["deploy", "destroy"])
 def test_no_start_of_a_shared_build_passes_an_unlisted_peer(world, monkeypatch, action, claimed_first):  # noqa: F811
