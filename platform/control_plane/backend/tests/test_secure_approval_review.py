@@ -80,7 +80,7 @@ def test_a_git_deploy_names_the_commit(world):  # noqa: F811
     assert review["source"] == {"kind": "git-commit", "repository": "r", "branch": "main", "commit": "c0ffee01" * 5}
 
 
-def test_a_template_and_a_gateway_deploy_are_described(world, monkeypatch, tmp_path):  # noqa: F811
+def test_a_template_and_a_gateway_deploy_are_described(world, monkeypatch, tmp_path, released_gateway_image):  # noqa: F811
     from test_secure_template_secret_inputs import _catalog, _create
 
     review = _review(world, world.post("llm_gateway", master_key=RAW, enabled_models=["claude-a", "claude-b"]))
