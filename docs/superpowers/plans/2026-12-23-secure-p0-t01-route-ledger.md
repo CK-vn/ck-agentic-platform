@@ -24,8 +24,8 @@ State column: **real** = existing backend read/write, unchanged. **not_configure
 | | Import/Export | `GuardrailImportExport` | not_configured (no fake download or import success) | T08 |
 | | Reasoning Panel | `AutomatedReasoningPanel` | not_configured | T08 |
 | | Regex Builder | `RegexPatternBuilder` | static local tool, regex runs in the browser on user text; built-in sample text labeled | none |
-| | Topics Builder | `DeniedTopicsBuilder` | static drafting aid, nothing saved; simulated test (random confidence) removed, test pane is not_configured | T07/T09 |
-| | Grounding Tuner | `GroundingThresholdTuner` | static, labeled "illustrative only, invented scores"; recommendation text scoped to the illustrative examples | T09 |
+| | Topics Builder | `DeniedTopicsBuilder` | static drafting aid, nothing saved, no outcome shown; simulated test (random confidence) removed, test pane is not_configured | T07/T09 |
+| | Grounding Tuner | `GroundingThresholdTuner` | static threshold authoring only (two sliders + presets are settings, not measurements); invented example scores, pass/block counts, precision/F1, FP tags and recommendation removed; effect panel is not_configured | F/H real assessments with ground truth (T09) |
 | `/secure/guardrails/assignments` | n/a | redirect to observability | n/a | n/a |
 
 ## /secure/policy*
@@ -48,3 +48,7 @@ State column: **real** = existing backend read/write, unchanged. **not_configure
 ## Not changed on purpose
 
 `GuardrailLivePreview`, `GuardrailUseCaseMapping`, `GuardrailObservability`, `PolicyBuilder`, `PolicyTemplateList` are not imported by any route (static or API-backed). `GuardrailSelector` is used by `AppDeployCreate` (outside this lane).
+
+## Temporary P0 assertions
+
+The closure guard in `src/tests/secure-production-sources.test.ts` forbids identifiers such as `groundingScore`, `relevanceScore`, `isHallucination`, `falsePositives`, `truePositives`, `falseNegatives`, `precision` and `f1` in mounted Secure files. This is a P0-only stopgap that keeps invented assessment output out while no source exists. It must not block real metrics permanently. When F/H implement actual evaluation, they replace it with behavioral checks that such figures render only from a `SourceResult` with provenance (`isMeasured`, source, window) and real ground truth, and that unavailable/not_configured states show none.
