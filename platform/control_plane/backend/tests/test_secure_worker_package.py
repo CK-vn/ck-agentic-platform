@@ -262,3 +262,55 @@ def test_the_image_gate_refuses_a_ref_without_the_lock(tmp_path):
     if r.returncode == 2 and "is not a commit" in r.stderr:
         pytest.skip("the pre-lock commit is not in this clone")
     assert r.returncode == 2 and "requires the hashed lock" in r.stderr
+
+
+# The first lines of two real emulator crashes seen verifying 8a50c0e under amd64 emulation. The second names no emulator package at all.
+_EMULATOR_CRASH = """fatal error: 23 Dec 2026 22:27:24,710 [INFO] (rapid) INIT START(type: on-demand, phase: init)
+select on synctest channel from outside bubble
+
+goroutine 8 [running]:
+golang.a2z.com/LambdaRuntimeInterfaceEmulator/internal/lambda/rapidcore.initContext.Wait(...)
+"""
+_EMULATOR_ROUTER_CRASH = """fatal error: concurrent map writes
+
+goroutine 10 [running]:
+internal/runtime/maps.fatal({0x84cfd0?, 0xcb0638?})
+github.com/go-chi/chi/v5.(*Mux).routeHTTP(0x71dd2f00060, {0xce98e0, 0x71dd308e000}, 0x71dd308a140)
+"""
+
+
+def _failing_exec(tmp_path: Path, failures: int, logs: str, answer: str = "") -> dict:
+    """The fake docker whose `exec` fails `failures` times (printing `answer`) while `docker logs` returns `logs`."""
+    tmp_path.mkdir(exist_ok=True)
+    env = _fake_docker(tmp_path)
+    (tmp_path / "logs").write_text(logs)
+    count = tmp_path / "execs"
+    exec_case = f"""  exec) n=$(cat {count} 2>/dev/null || echo 0); echo $((n+1)) > {count}
+        if [ "$n" -lt {failures} ]; then echo "{answer}"; exit 1; fi; exit 0 ;;"""
+    fake = Path(env["DOCKER"])
+    fake.write_text(fake.read_text().replace("  exec) exit 0 ;;", exec_case)
+                    .replace("  cp|rm|rmi|logs) exit 0 ;;", f"  logs) cat {tmp_path / 'logs'}; exit 0 ;;\n  cp|rm|rmi) exit 0 ;;"))
+    return env
+
+
+@pytest.mark.parametrize("logs", [_EMULATOR_CRASH, _EMULATOR_CRASH + "goroutine frame\n" * 40000, _EMULATOR_ROUTER_CRASH],
+                         ids=["short-log", "long-log", "router-crash"])
+def test_one_emulator_crash_is_retried_and_reported(tmp_path, logs):
+    r = _gate(IMAGE_SCRIPT, _failing_exec(tmp_path, 1, logs))
+    assert r.returncode == 0, r.stderr[-2000:]
+    assert "RETRY 1/3: the runtime interface emulator itself crashed" in r.stderr
+
+
+def test_an_emulator_that_keeps_crashing_fails_the_gate(tmp_path):
+    r = _gate(IMAGE_SCRIPT, _failing_exec(tmp_path, 99, _EMULATOR_CRASH))
+    assert r.returncode == 1 and "crashed 3 times" in r.stderr
+
+
+@pytest.mark.parametrize("logs,answer", [
+    (_EMULATOR_CRASH, "FAIL x: got 1, want 2"),
+    ("[ERROR] fatal error: could not read the job store\n", ""),
+    ("fatal error: the handler printed this line itself\n", ""),
+], ids=["wrong-answer", "handler-log-mentions-it", "no-go-crash-dump"])
+def test_anything_else_that_fails_the_smoke_is_never_retried(tmp_path, logs, answer):
+    r = _gate(IMAGE_SCRIPT, _failing_exec(tmp_path, 1, logs, answer))
+    assert r.returncode == 1 and "RETRY" not in r.stderr and "did not behave through the Lambda entrypoint" in r.stderr

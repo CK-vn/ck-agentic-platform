@@ -67,24 +67,39 @@ if ! "$DOCKER" start -a "$c"; then echo "FAILED: the package probe failed inside
 "$DOCKER" rm -f "$c" >/dev/null; containers=""
 
 # 2. Both handlers through the real Lambda entrypoint (the base image's runtime interface emulator resolves `secure.worker.<name>` itself).
+# The base image's runtime interface emulator (a Go binary) intermittently dies with a Go runtime `fatal error` under amd64 emulation, before or while a
+# handler runs. That says nothing about the handler, so ONLY that crash (a Go crash dump in the container log: a line starting `fatal error:` AND a
+# `goroutine N` header, which the emulator, the only Go program there, prints and a Python handler does not; and no `FAIL ` line from the smoke) is
+# retried, up to 3 attempts, and every retry is printed. A handler that answers wrongly prints `FAIL ` and fails at once.
+# The whole log is matched with here-strings: under `pipefail` a `printf | grep -q` fails on a long dump, when grep exits before printf is done.
 run_smoke() {  # <handler command> <smoke mode>
-  local cmd="$1" mode="$2" name
-  name="$("$DOCKER" create --platform "$platform" --network none \
-      -e AWS_ACCESS_KEY_ID=probe -e AWS_SECRET_ACCESS_KEY=probe -e AWS_REGION=us-east-1 -e AWS_DEFAULT_REGION=us-east-1 -e AWS_MAX_ATTEMPTS=1 \
-      -e AWS_EC2_METADATA_DISABLED=true -e ENVIRONMENT=production -e USE_DEV_AUTH=false \
-      -e SECURE_OPERATIONS_TABLE_NAME=t-ops -e SECURE_INTEGRATIONS_TABLE_NAME=t-int -e GUARDRAILS_TABLE_NAME=t-gr \
-      -e SECURE_JOBS_WORKER_ENABLED=true -e SECURE_JOBS_BUCKET=probe-bucket \
-      -e SECURE_JOBS_QUEUE_URL=https://sqs.us-east-1.amazonaws.com/111111111111/probe -e SECURE_JOBS_DLQ_URL=https://sqs.us-east-1.amazonaws.com/111111111111/probe-dlq \
-      "$tag" "$cmd")"
-  containers="$name"
-  "$DOCKER" cp "$smoke" "$name:/lambda_runtime_smoke.py" >/dev/null
-  "$DOCKER" start "$name" >/dev/null
-  if ! "$DOCKER" exec "$name" /var/lang/bin/python /lambda_runtime_smoke.py "$mode"; then
-    echo "FAILED: $cmd did not behave through the Lambda entrypoint ($mode)" >&2
-    "$DOCKER" logs --tail 40 "$name" >&2 || true
-    exit 1
-  fi
-  "$DOCKER" rm -f "$name" >/dev/null; containers=""
+  local cmd="$1" mode="$2" name out rc attempt logs crash
+  for attempt in 1 2 3; do
+    name="$("$DOCKER" create --platform "$platform" --network none \
+        -e AWS_ACCESS_KEY_ID=probe -e AWS_SECRET_ACCESS_KEY=probe -e AWS_REGION=us-east-1 -e AWS_DEFAULT_REGION=us-east-1 -e AWS_MAX_ATTEMPTS=1 \
+        -e AWS_EC2_METADATA_DISABLED=true -e ENVIRONMENT=production -e USE_DEV_AUTH=false \
+        -e SECURE_OPERATIONS_TABLE_NAME=t-ops -e SECURE_INTEGRATIONS_TABLE_NAME=t-int -e GUARDRAILS_TABLE_NAME=t-gr \
+        -e SECURE_JOBS_WORKER_ENABLED=true -e SECURE_JOBS_BUCKET=probe-bucket \
+        -e SECURE_JOBS_QUEUE_URL=https://sqs.us-east-1.amazonaws.com/111111111111/probe -e SECURE_JOBS_DLQ_URL=https://sqs.us-east-1.amazonaws.com/111111111111/probe-dlq \
+        "$tag" "$cmd")"
+    containers="$name"
+    "$DOCKER" cp "$smoke" "$name:/lambda_runtime_smoke.py" >/dev/null
+    "$DOCKER" start "$name" >/dev/null
+    rc=0; out="$("$DOCKER" exec "$name" /var/lang/bin/python /lambda_runtime_smoke.py "$mode" 2>&1)" || rc=$?
+    printf '%s\n' "$out"
+    if [ "$rc" -eq 0 ]; then "$DOCKER" rm -f "$name" >/dev/null; containers=""; return 0; fi
+    logs="$("$DOCKER" logs "$name" 2>&1 || true)"
+    "$DOCKER" rm -f "$name" >/dev/null; containers=""
+    crash="$(grep -a -m1 '^fatal error:' <<<"$logs" || true)"
+    if grep -q '^FAIL ' <<<"$out" || [ -z "$crash" ] || ! grep -aqE '^goroutine [0-9]+ ' <<<"$logs"; then
+      echo "FAILED: $cmd did not behave through the Lambda entrypoint ($mode)" >&2
+      printf '%s\n' "$logs" | tail -40 >&2
+      exit 1
+    fi
+    echo "RETRY $attempt/3: the runtime interface emulator itself crashed (${crash:0:120}); the handler did not answer wrongly" >&2
+  done
+  echo "FAILED: the runtime interface emulator crashed 3 times for $cmd ($mode); nothing was verified for this handler" >&2
+  exit 1
 }
 run_smoke secure.worker.handler jobs
 run_smoke secure.worker.maintenance_handler maintenance
