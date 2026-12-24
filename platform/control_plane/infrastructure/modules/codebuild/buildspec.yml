@@ -131,7 +131,13 @@ phases:
           echo "=== S3 Archive Source Detected ==="
           echo "Bucket: $ARCHIVE_BUCKET"
           echo "Key: $ARCHIVE_KEY"
-          aws s3 cp "s3://$ARCHIVE_BUCKET/$ARCHIVE_KEY" /tmp/template.zip
+          aws s3 cp "s3://$ARCHIVE_BUCKET/$ARCHIVE_KEY" /tmp/template.zip \
+            || { echo "ERROR: the archive could not be downloaded" >&2; exit 1; }
+          # The server hashed the bytes it packaged for the approved command and passed the
+          # hash in the execution input. Anything else at this key is not unzipped.
+          python3 -c 'import hashlib, sys; sys.exit(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest() != sys.argv[2])' \
+            /tmp/template.zip "$ARCHIVE_SHA256" \
+            || { echo "ERROR: the archive does not match the approved bundle (ARCHIVE_SHA256); refusing to build" >&2; exit 1; }
           unzip -o /tmp/template.zip -d /tmp/workspace
           echo "Template extracted from S3"
           : > /tmp/source_verified
@@ -202,6 +208,9 @@ phases:
             printf '{"deployment_id":"%s","status":"failed","error":"destroy.sh exited with non-zero status"}\n' "$DEPLOYMENT_ID" > /tmp/outputs.json
             exit 1
           fi
+        elif [ "${ACTION:-deploy}" = "destroy" ] && [ -f "/tmp/workspace/deploy.sh" ]; then
+          echo "ERROR: this bundle has no destroy.sh, so there is no teardown to run. deploy.sh is never run for a destroy; remove the resources manually." >&2
+          exit 1
         elif [ -f "/tmp/workspace/deploy.sh" ]; then
           echo "Running deploy.sh"
           chmod +x /tmp/workspace/deploy.sh
@@ -264,6 +273,141 @@ phases:
                 "create_fleet_dashboard:=${CREATE_FLEET_DASHBOARD:-false}" \
                 "llm_gateway_base_url=${LLM_GATEWAY_BASE_URL:-}" \
                 "llm_gateway_api_key_secret_arn=${LLM_GATEWAY_API_KEY_SECRET_ARN:-}"
+              if [ "${ACTION:-deploy}" = "destroy" ]; then
+                # >>> multi-stage-teardown
+                # The deploy order reversed: UI, runtime, infrastructure. Nothing is applied.
+                # A stage is destroyed only when its own state holds resources, and only the
+                # buckets and repositories in that state are emptied. The first failure stops
+                # the build, so a partial teardown is recorded FAILED and can be run again.
+                cat > /tmp/tf_state.py << 'PYEOF'
+        import json, sys
+        raw = sys.stdin.read().strip()
+        state = json.loads(raw) if raw else {}
+        managed = [r for r in state.get("resources", []) if r.get("mode") == "managed"]
+        what = sys.argv[1]
+        if what == "count":
+            print(len(managed))
+        elif what == "output":
+            print((state.get("outputs", {}).get(sys.argv[2]) or {}).get("value", ""))
+        elif what == "addresses":
+            for r in managed:
+                if r.get("type") in sys.argv[2:]:
+                    print(".".join(filter(None, [r.get("module"), r["type"], r["name"]])))
+        else:
+            for r in managed:
+                if r.get("type") == what:
+                    for i in r.get("instances", []):
+                        value = (i.get("attributes") or {}).get(sys.argv[2])
+                        if value:
+                            print(value)
+        PYEOF
+                STATE_PREFIX="foundry/${USE_CASE_ID}/${FRAMEWORK}"
+                if [ -d /tmp/workspace/ui_iac ] && ! grep -rq 'backend "s3"' /tmp/workspace/ui_iac/*.tf 2>/dev/null; then
+                  printf 'terraform {\n  backend "s3" {}\n}\n' > /tmp/workspace/ui_iac/backend_override.tf
+                fi
+                # Read every stage's state before destroying anything.
+                TOTAL=0
+                for STAGE in ui_iac:ui runtime:runtime infra:infra; do
+                  DIR=${STAGE%:*}; KEY="$STATE_PREFIX/${STAGE#*:}/terraform.tfstate"
+                  : > "/tmp/state-$DIR.json"
+                  if [ -d "/tmp/workspace/$DIR" ]; then
+                    cd "/tmp/workspace/$DIR"
+                    terraform init -input=false \
+                      -backend-config="bucket=$STATE_BUCKET" \
+                      -backend-config="key=$KEY" \
+                      -backend-config="region=${CONTROL_PLANE_REGION:-$AWS_TARGET_REGION}" \
+                      -backend-config="dynamodb_table=$LOCK_TABLE" || exit 1
+                    terraform state pull > "/tmp/state-$DIR.json" || exit 1
+                  else
+                    # No configuration to destroy it with: it must be shown to hold nothing.
+                    # A listing or download that fails proves nothing.
+                    FOUND=$(aws s3api list-objects-v2 --bucket "$STATE_BUCKET" --prefix "$KEY" --query 'length(Contents || `[]`)' --output text) || exit 1
+                    if [ "$FOUND" != "0" ]; then aws s3 cp "s3://$STATE_BUCKET/$KEY" "/tmp/state-$DIR.json" || exit 1; fi
+                    [ "$(python3 /tmp/tf_state.py count < "/tmp/state-$DIR.json")" = "0" ] \
+                      || { echo "ERROR: $DIR state holds resources but the bundle has no configuration for them; tear down manually" >&2; exit 1; }
+                  fi
+                  COUNT=$(python3 /tmp/tf_state.py count < "/tmp/state-$DIR.json") || exit 1
+                  TOTAL=$((TOTAL + COUNT))
+                done
+                if [ "$TOTAL" -eq 0 ]; then
+                  echo "ERROR: no Terraform state holds any resource for this deployment; refusing to report it destroyed" >&2
+                  exit 1
+                fi
+                STATE_REGION=$(python3 /tmp/tf_state.py output aws_region < /tmp/state-infra.json)
+                if [ -n "$STATE_REGION" ] && [ "$STATE_REGION" != "$AWS_TARGET_REGION" ]; then
+                  echo "ERROR: this state was last applied in another region; refusing to destroy it" >&2
+                  exit 1
+                fi
+                empty_bucket() {
+                  aws s3api head-bucket --bucket "$1" >/dev/null 2>&1 || return 0
+                  echo "Emptying bucket $1 (every version)"
+                  ROUNDS=0
+                  while :; do
+                    ROUNDS=$((ROUNDS + 1))
+                    [ "$ROUNDS" -le 1000 ] || { echo "ERROR: bucket $1 did not empty" >&2; exit 1; }
+                    aws s3api list-object-versions --bucket "$1" --max-keys 500 --output json > /tmp/versions.json || exit 1
+                    BATCH=$(python3 -c 'import json, sys
+        raw = sys.stdin.read().strip()
+        page = json.loads(raw) if raw else {}
+        items = [{"Key": o["Key"], "VersionId": o["VersionId"]} for o in (page.get("Versions") or []) + (page.get("DeleteMarkers") or [])]
+        print(json.dumps({"Objects": items, "Quiet": True}) if items else "")' < /tmp/versions.json) || exit 1
+                    [ -n "$BATCH" ] || break
+                    RESULT=$(aws s3api delete-objects --bucket "$1" --delete "$BATCH" --output json) || exit 1
+                    case "$RESULT" in *'"Errors"'*) echo "ERROR: objects in $1 could not be deleted" >&2; exit 1 ;; esac
+                  done
+                }
+                empty_repository() {
+                  aws ecr describe-repositories --repository-names "$1" --region "$AWS_TARGET_REGION" >/dev/null 2>&1 || return 0
+                  echo "Deleting the images in $1"
+                  ROUNDS=0
+                  while :; do
+                    ROUNDS=$((ROUNDS + 1))
+                    [ "$ROUNDS" -le 100 ] || { echo "ERROR: repository $1 did not empty" >&2; exit 1; }
+                    IMAGES=$(aws ecr list-images --repository-name "$1" --region "$AWS_TARGET_REGION" --query 'imageIds[:100]' --output json) || exit 1
+                    case "$IMAGES" in ""|"[]"|null) break ;; esac
+                    aws ecr batch-delete-image --repository-name "$1" --region "$AWS_TARGET_REGION" --image-ids "$IMAGES" >/dev/null || exit 1
+                  done
+                }
+                destroy_stage() {
+                  if [ "$(python3 /tmp/tf_state.py count < "/tmp/state-$1.json")" = "0" ]; then
+                    echo "=== $1: nothing in state ==="; return 0
+                  fi
+                  echo "=== Destroying $1 ==="
+                  cd "/tmp/workspace/$1"
+                  # A plan that cannot be built must fail before state is edited or data deleted.
+                  terraform plan -destroy -input=false >/dev/null || { echo "ERROR: $1 cannot be planned for destroy" >&2; exit 1; }
+                  # Account-wide resources every deployment relies on are dropped from state, not deleted.
+                  for ADDRESS in $(python3 /tmp/tf_state.py addresses aws_xray_resource_policy aws_cloudwatch_dashboard < "/tmp/state-$1.json"); do
+                    terraform state rm "$ADDRESS" || exit 1
+                  done
+                  for BUCKET in $(python3 /tmp/tf_state.py aws_s3_bucket bucket < "/tmp/state-$1.json"); do empty_bucket "$BUCKET"; done
+                  for REPOSITORY in $(python3 /tmp/tf_state.py aws_ecr_repository name < "/tmp/state-$1.json"); do empty_repository "$REPOSITORY"; done
+                  terraform destroy -input=false -auto-approve || { echo "ERROR: $1 destroy failed" >&2; exit 1; }
+                }
+                # The runtime configuration reads the infrastructure outputs from a local file.
+                copy_infra_state() {
+                  aws s3 cp "s3://$STATE_BUCKET/$STATE_PREFIX/infra/terraform.tfstate" /tmp/workspace/infra/terraform.tfstate || exit 1
+                }
+                if [ -d /tmp/workspace/ui_iac ]; then
+                  RUNTIME_ARN=$(python3 /tmp/tf_state.py output agentcore_runtime_arn < /tmp/state-runtime.json)
+                  # Required with no default. During a teardown it only has to be well formed.
+                  python3 /tmp/write_tfvars.py /tmp/workspace/ui_iac \
+                    "aws_region=$AWS_TARGET_REGION" \
+                    "use_case_id=${USE_CASE_ID:-unknown}" \
+                    "use_case_name=${USE_CASE_ID:-unknown}" \
+                    "framework=${FRAMEWORK:-strands}" \
+                    "agentcore_runtime_arn=${RUNTIME_ARN:-arn:aws:bedrock-agentcore:${AWS_TARGET_REGION}:${ACCOUNT_ID}:runtime/pending-destroy}" \
+                    "fsi_app_signing_secret@AVA_FSI_APP_SIGNING_SECRET" \
+                    "ava_ui_login_url=${AVA_UI_LOGIN_URL:-}"
+                fi
+                destroy_stage ui_iac
+                if [ "$(python3 /tmp/tf_state.py count < /tmp/state-runtime.json)" != "0" ]; then copy_infra_state; fi
+                destroy_stage runtime
+                rm -f /tmp/workspace/infra/terraform.tfstate
+                destroy_stage infra
+                printf '{"deployment_id":"%s","status":"destroyed"}\n' "$DEPLOYMENT_ID" > /tmp/outputs.json
+                # <<< multi-stage-teardown
+              else
               echo "=== Stage 1: Infrastructure ==="
               cd /tmp/workspace/infra
               terraform init -input=false \
@@ -408,6 +552,7 @@ phases:
                 echo '{}' > /tmp/ui_outputs.json
               fi
               python3 /tmp/merge_outputs.py /tmp/infra_outputs.json /tmp/runtime_outputs.json /tmp/ui_outputs.json
+              fi
             else
               TF_DIR=$(find /tmp/workspace -name "*.tf" | sed 's|/[^/]*$||' | sort -u | head -1)
               if [ -z "$TF_DIR" ]; then echo "ERROR: No terraform files found"; exit 1; fi
@@ -433,6 +578,9 @@ phases:
             fi
             ;;
           cdk)
+            if [ "${ACTION:-deploy}" = "destroy" ]; then
+              echo "ERROR: no destroy.sh: there is no CDK teardown for this bundle. Remove the stacks manually." >&2; exit 1
+            fi
             CDK_DIR=$(find /tmp/workspace -name "cdk.json" | sed 's|/[^/]*$||' | head -1)
             if [ -z "$CDK_DIR" ]; then echo "ERROR: No cdk.json found"; exit 1; fi
             echo "CDK in $CDK_DIR"
@@ -445,6 +593,9 @@ phases:
             python3 /tmp/merge_outputs.py /tmp/cdk_outputs.json
             ;;
           cloudformation)
+            if [ "${ACTION:-deploy}" = "destroy" ]; then
+              echo "ERROR: no destroy.sh: there is no CloudFormation teardown for this bundle. Delete the stack manually." >&2; exit 1
+            fi
             CFN_TEMPLATE=$(find /tmp/workspace -name "template.yaml" -o -name "template.json" | head -1)
             if [ -z "$CFN_TEMPLATE" ]; then echo "ERROR: No CloudFormation template found"; exit 1; fi
             STACK_NAME="ava-${DEPLOYMENT_NAME}-${DEPLOYMENT_ID}"

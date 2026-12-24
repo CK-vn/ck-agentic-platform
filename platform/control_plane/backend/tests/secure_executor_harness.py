@@ -12,6 +12,7 @@ only change made to either.
 from __future__ import annotations
 
 import atexit
+import hashlib
 import io
 import json
 import os
@@ -63,6 +64,15 @@ case "$tool $*" in
   "aws sts get-caller-identity"*) echo 123456789012 ;;
   "aws configure export-credentials"*) exit 1 ;;
   "aws s3 cp s3://"*"/template.zip"*) cp "$ARCHIVE" "$4" ;;
+  "aws s3api get-object "*) for last; do :; done; cp "$ARCHIVE" "$last" ;;
+  "aws s3api list-object-versions"*) f="$HOME/versions/$4"; [ -f "$f" ] && cat "$f" && rm "$f" ;;
+  "aws s3api list-objects-v2"*) [ -f "$HOME/fail-list" ] && exit 254; [ -f "$HOME/orphan-ui.json" ] && echo 1 || echo 0 ;;
+  "aws s3 cp s3://"*"/ui/terraform.tfstate"*) [ -f "$HOME/fail-state-cp" ] && exit 1; [ -f "$HOME/orphan-ui.json" ] && cp "$HOME/orphan-ui.json" "$4" ;;
+  "aws ecr list-images"*) f="$HOME/images/$4"; if [ -f "$f" ]; then cat "$f"; rm "$f"; else echo '[]'; fi ;;
+  "terraform state pull"*) cat "$HOME/tfstate/${PWD##*/}.json" 2>/dev/null ;;
+  "terraform destroy"*) echo "${PWD##*/}" >> "$HOME/destroyed"; [ -f "$HOME/fail-${PWD##*/}" ] && exit 1 ;;
+  "npx cdk destroy"*) [ -f "$HOME/fail-cdk" ] && exit 1 ;;
+  "aws cloudformation wait stack-delete-complete"*) [ -f "$HOME/fail-wait" ] && exit 1 ;;
   "aws ssm get-parameters-by-path"*) echo 5 ;;
   "aws cloudformation describe-stacks"*"--output json"*) echo '[]' ;;
   "aws cloudfront list-distributions"*) echo E123 ;;
@@ -147,7 +157,13 @@ class Job:
                 except UnicodeDecodeError:
                     pass
                 z.writestr(name, data)
-        source = {"codecommit_repo": "", "codecommit_branch": "", "codecommit_commit": "", **execution_input}
+        # The defaults `NormalizeBuildInput` adds in the state machine.
+        source = {"codecommit_repo": "", "codecommit_branch": "", "codecommit_commit": "",
+                  "s3_sha256": "", "s3_version_id": "", **execution_input}
+        # The /tmp rewrite above changed the archive's bytes. Carry a digest that matched the
+        # ORIGINAL bytes over to the rewritten ones; one that did not match stays wrong.
+        if source["s3_sha256"] == hashlib.sha256(archive).hexdigest():
+            source["s3_sha256"] = hashlib.sha256((self.root / "archive.zip").read_bytes()).hexdigest()
         env = {}
         for name, path in SFN_ENV.items():
             value = source

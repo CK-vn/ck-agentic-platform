@@ -61,6 +61,12 @@ phases:
       - mkdir -p /tmp/workspace
       - echo "Downloading archive from s3://$ARCHIVE_BUCKET/$ARCHIVE_KEY"
       - aws s3 cp "s3://$ARCHIVE_BUCKET/$ARCHIVE_KEY" /tmp/archive.zip
+      # The server hashed the bytes it packaged for the approved command. Anything else at this
+      # key is not unzipped.
+      - |
+        python3 -c 'import hashlib, sys; sys.exit(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest() != sys.argv[2])' \
+          /tmp/archive.zip "$ARCHIVE_SHA256" \
+          || { echo "ERROR: the archive does not match the approved bundle (ARCHIVE_SHA256); refusing to build" >&2; exit 1; }
       - unzip -q /tmp/archive.zip -d /tmp/workspace
       - ls -la /tmp/workspace
 

@@ -11,6 +11,7 @@ import {
 } from '../api/client';
 import type { Template, DeploymentCreate as DeploymentCreateType } from '../types';
 import LoadingSpinner from './LoadingSpinner';
+import { projectNameFor } from '../lib/projectName';
 import ApprovalPendingNotice, { writeOnlyLabel } from './deployments/ApprovalPendingNotice';
 
 /**
@@ -528,7 +529,7 @@ export default function DeploymentCreate() {
                     <div>
                       <label className="label">Deployment Name *</label>
                       <input className="input-field" placeholder="my-agent-deployment"
-                        value={form.deployment_name} onChange={(e) => { const sanitized = e.target.value.toLowerCase().replace(/[^a-z0-9-]/g, '-'); setForm({ ...form, deployment_name: e.target.value, parameters: { ...form.parameters, project_name: sanitized } }); }} />
+                        value={form.deployment_name} onChange={(e) => setForm({ ...form, deployment_name: e.target.value, parameters: { ...form.parameters, project_name: projectNameFor(e.target.value, selectedTemplate.parameters) } })} />
                     </div>
 
                     <div>

@@ -60,9 +60,18 @@ def update(world, row, **change):
     world.deployments.put_item(Item={**row, **change})
 
 
-def destroy(world, row):
-    current = world.deployments.get_item(Key={"pk": row["pk"], "sk": row["sk"]})["Item"]
-    update(world, current, status="deployed")
+def fetch_row(world, row):
+    return world.deployments.get_item(Key={"pk": row["pk"], "sk": row["sk"]}, ConsistentRead=True)["Item"]
+
+
+def read(world, row, route="/status"):
+    r = world.http.get(f"/deployments/{row['deployment_id']}{route}", headers={"x-test-principal": REQUESTER})
+    assert r.status_code == 200, r.text
+    return r
+
+
+def start_destroy(world, row):
+    update(world, fetch_row(world, row), status="deployed")
     r = world.http.post(f"/deployments/{row['deployment_id']}/destroy",
                         headers={"x-test-principal": REQUESTER, "Idempotency-Key": f"idem-del-{row['deployment_id']}"[:60]})
     assert r.status_code in (200, 202), r.text
@@ -70,7 +79,28 @@ def destroy(world, row):
         a = world.approve(r.json()["approval_request_id"])
         assert a.status_code == 200, a.text
     assert world.sfn.inputs[-1]["action"] == "destroy"
-    return world.deployments.get_item(Key={"pk": row["pk"], "sk": row["sk"]})["Item"]
+
+
+def confirm(world, row):
+    """What the state machine writes after the teardown build succeeds, then the UI polling."""
+    update(world, fetch_row(world, row), status="destroyed")
+    for route in ("/status", "", "/status"):
+        read(world, row, route)
+    return fetch_row(world, row)
+
+
+def destroy(world, row):
+    calls, held = len(world.calls), sorted(keys())
+    start_destroy(world, row)
+    read(world, row)
+    # A teardown that has only started, and may still fail, leaves the key alone.
+    assert len(world.calls) == calls and sorted(keys()) == held
+    return confirm(world, row)
+
+
+def assert_kept_once(row):
+    notes = [h for h in row["status_history"] if "gateway key was not revoked" in str(h.get("message"))]
+    assert [h["status"] for h in notes] == ["destroyed"]
 
 
 def secret_arn(row):
@@ -103,6 +133,7 @@ def test_each_deployment_of_a_use_case_gets_its_own_key(world, op, second):
 def test_destroying_one_deployment_leaves_the_others_key(world, second):
     a, b = deploy(world, "team-a"), deploy(world, second)
     mine = next(v["key"] for v, t in keys().values() if t["deployment_id"] == b["deployment_id"])
+    update(world, a, status="failed")  # both share one Terraform state: only a lone live one is destroyed
     destroy(world, b)
     assert [t["deployment_id"] for _, t in keys().values()] == [a["deployment_id"]]
     assert deleted(world) == [(f"{ENDPOINT}/key/delete", [mine])]
@@ -142,7 +173,7 @@ def test_a_key_whose_gateway_cannot_revoke_it_is_kept_and_reported(world, state)
     update(world, row, **state)
     after = destroy(world, a)
     assert deleted(world) == [] and len(keys()) == 1
-    assert "gateway key was not revoked" in note(after)
+    assert_kept_once(after)
 
 
 def test_a_refused_revocation_keeps_the_secret(world):
@@ -150,8 +181,8 @@ def test_a_refused_revocation_keeps_the_secret(world):
     a = deploy(world, "team-a")
     world.status = 500
     after = destroy(world, a)
-    assert len(deleted(world)) == 1 and len(keys()) == 1
-    assert "gateway key was not revoked" in note(after)
+    assert len(deleted(world)) == 1 and len(keys()) == 1  # one attempt, however many reads
+    assert_kept_once(after)
 
 
 def _legacy(world, name="team-a", **tags):
@@ -177,14 +208,17 @@ def test_destroying_a_legacy_deployment_leaves_the_shared_key(world, owner):
     update(world, a, parameters={**a["parameters"], "LLM_GATEWAY_API_KEY_SECRET_ARN": arn})
     after = destroy(world, a)
     assert deleted(world) == [] and LEGACY_NAME in keys()
-    assert "gateway key was not revoked" in note(after) and "sk-legacy" not in json.dumps(after, default=str)
+    assert_kept_once(after)
+    assert "sk-legacy" not in json.dumps(after, default=str)
 
 
 def test_a_record_pointing_at_another_deployments_key_cannot_revoke_it(world):
     a, b = deploy(world, "team-a"), deploy(world, "team-b")
     update(world, b, parameters={**b["parameters"], "LLM_GATEWAY_API_KEY_SECRET_ARN": secret_arn(a)})
-    destroy(world, b)
+    update(world, a, status="failed")
+    after = destroy(world, b)
     assert deleted(world) == [] and len(keys()) == 2
+    assert_kept_once(after)
 
 
 @pytest.mark.parametrize("tag", ["managed_by", "purpose", "use_case", "framework", "deployment_id",
@@ -201,6 +235,57 @@ def test_a_deployment_without_a_gateway_key_revokes_nothing(world):
     update(world, a, parameters={k: v for k, v in a["parameters"].items() if not k.startswith("LLM_GATEWAY")})
     after = destroy(world, a)
     assert deleted(world) == [] and len(keys()) == 1 and "not revoked" not in note(after)
+
+
+# --- composed with teardown: only after `destroyed`, once ----------------------------------
+
+
+def test_a_teardown_of_state_a_live_deployment_shares_is_refused_and_keeps_both_keys(world):
+    a, b = deploy(world, "team-a"), deploy(world, "team-b")
+    update(world, b, status="deployed")
+    r = world.http.post(f"/deployments/{b['deployment_id']}/destroy",
+                        headers={"x-test-principal": REQUESTER, "Idempotency-Key": "idem-del-shared-1"})
+    assert r.status_code == 409 and r.json()["detail"]["code"] == "destroy_shared_state", r.text
+    read(world, a), read(world, b)
+    assert deleted(world) == [] and len(keys()) == 2
+
+
+def test_reads_after_the_key_is_gone_have_no_effects(world):
+    a = deploy(world, "team-a")
+    destroy(world, a)
+    assert len(deleted(world)) == 1 and keys() == {}
+    world.ops.clear()
+    world.sfn.inputs.clear()
+    read(world, a), read(world, a, "")
+    assert world.writes() == [] and len(deleted(world)) == 1
+
+
+def test_a_record_saved_again_still_remembers_the_attempt(world):
+    from services.deployment_service import DeploymentService
+
+    a = deploy(world, "team-a")
+    world.status = 500
+    destroy(world, a)
+    svc = DeploymentService("deployments", REGION)
+    svc.table.put_item(Item=svc._to_item(svc.get_deployment(a["deployment_id"])))
+    read(world, a)
+    assert len(deleted(world)) == 1
+    assert_kept_once(fetch_row(world, a))
+
+
+def test_a_reader_does_not_repeat_an_attempt_another_has_in_hand(world):
+    from datetime import datetime, timedelta
+
+    a = deploy(world, "team-a")
+    start_destroy(world, a)
+    now = datetime.utcnow()
+    update(world, fetch_row(world, a), status="destroyed", gateway_key_claimed_at=now.isoformat())
+    read(world, a)
+    assert deleted(world) == [] and len(keys()) == 1
+    # A reader that died before recording an outcome does not leave the key for ever.
+    update(world, fetch_row(world, a), gateway_key_claimed_at=(now - timedelta(hours=1)).isoformat())
+    read(world, a), read(world, a)
+    assert len(deleted(world)) == 1 and keys() == {}
 
 
 # --- the service itself: reuse of an existing secret --------------------------------------

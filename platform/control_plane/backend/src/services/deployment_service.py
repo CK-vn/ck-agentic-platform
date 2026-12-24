@@ -131,6 +131,10 @@ class DeploymentService:
         # paths writing NULL, and the next one added would default to wrong.
         if not item.get("scope_use_case_id"):
             item.pop("scope_use_case_id", None)
+        # The revocation claim is a conditional write on these being ABSENT; a NULL is not.
+        for marker in ("gateway_key_claimed_at", "gateway_key_outcome"):
+            if not item.get(marker):
+                item.pop(marker, None)
         return item
 
     def _from_item(self, item: dict) -> Deployment:

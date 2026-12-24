@@ -227,6 +227,21 @@ def _bad_identifiers(request: Mapping[str, Any]) -> Iterator[str]:
             yield f"parameters.{name}"
 
 
+def bad_build_values(*, deployment_id: str, iac_type: str, region: str, parameters: Mapping[str, Any]) -> list:
+    """Names of the values the shared build would refuse (`modules/codebuild/buildspec.yml`,
+    first pre_build command). For an operation on a STORED record, which `check_request` never saw."""
+    def word(value: Any, limit: int) -> bool:
+        return bool(re.fullmatch(r"(?:[A-Za-z0-9_][A-Za-z0-9_-]*)?", str(value))) and len(str(value)) <= limit
+
+    bad = [name for name, value, limit in (
+        ("deployment_id", deployment_id, 128), ("iac_type", iac_type, 64),
+        *((f"parameters.{n}", parameters.get(n, ""), 64) for n in sorted(_IDENTIFIERS))) if not word(value, limit)]
+    if not (isinstance(region, str) and _REGION.match(region)):
+        bad.append("aws_region")
+    bad += [f"parameters.{n}" for n in sorted(_FLAGS) if str(parameters.get(n, "")) not in ("", "true", "false")]
+    return bad
+
+
 def check_request(schema: OpInputs, request: Mapping[str, Any]) -> None:
     """Refuse a secret `schema` has no place for, and an identifier outside its grammar.
     Pure: makes no AWS call."""

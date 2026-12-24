@@ -35,9 +35,22 @@ revokes or deletes a key:
 `managed_by`, `purpose` (`foundry-virtual-key`), `use_case`, `framework`, `deployment_id`,
 `gateway_deployment_id`, `gateway_endpoint`
 
-On destroy, the key is sent only to the gateway that issued it. The secret is deleted only after that
-gateway accepts the revocation, or when that gateway is `destroyed`. Otherwise the secret is kept and
-the deployment's history says the key was not revoked.
+Nothing is revoked when a destroy starts. The state machine marks the record `destroyed` only after
+the teardown build succeeds, and the next read of the deployment (`GET /deployments/{id}` or
+`/status`) then revokes its key. A failed or unfinished teardown keeps the key.
+
+The key is sent only to the gateway that issued it. The secret is deleted only after that gateway
+accepts the revocation, or when that gateway is `destroyed`. Otherwise the secret is kept and the
+deployment's history says, once, that the key was not revoked.
+
+There is one attempt per deployment: a conditional claim on the record
+(`gateway_key_claimed_at`, `gateway_key_outcome`) stops repeated and concurrent reads. A claim
+older than five minutes with no outcome belongs to a request that died and is taken over. A recorded
+`kept` outcome is not retried; an operator revokes that key.
+
+Until somebody reads a destroyed deployment its key stays valid. A record the platform will not
+destroy (see secure-teardown-runbook.md) never becomes `destroyed`: revoke its key by hand after the
+manual teardown.
 
 ## Keys from earlier releases
 

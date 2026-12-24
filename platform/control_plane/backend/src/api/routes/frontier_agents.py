@@ -33,6 +33,7 @@ from models.deployment import Deployment, DeploymentCreate, DeploymentResponse, 
 from secure import commands, deploy_admission, deploy_inputs
 from services.deployment_service import DeploymentService
 from services.pipeline_service import PipelineService
+from services.s3_delivery_service import record_bundle, upload_bundle
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/frontier-agents", tags=["frontier-agents"])
@@ -401,12 +402,7 @@ def _deploy_frontier_now(req: "FrontierAgentDeployRequest", created_by: str,
                     zf.write(full, arc)
 
         s3_key = f"deployments/{deployment.deployment_id}/{req.agent_id}-{req.iac_type}.zip"
-        s3_client.put_object(
-            Bucket=deployment.s3_bucket,
-            Key=s3_key,
-            Body=buf.getvalue(),
-        )
-        deployment.s3_key = s3_key
+        record_bundle(deployment, upload_bundle(s3_client, deployment.s3_bucket, s3_key, buf.getvalue()))
         logger.info("Packaged %s to s3://%s/%s", iac_dir, deployment.s3_bucket, s3_key)
     except Exception:
         # The botocore text names the bucket and, on AccessDenied, the account id and
@@ -433,6 +429,7 @@ def _deploy_frontier_now(req: "FrontierAgentDeployRequest", created_by: str,
             "aws_region": req.aws_region,
             "s3_bucket": deployment.s3_bucket,
             "s3_key": deployment.s3_key,
+            "s3_sha256": deployment.s3_sha256,
             "parameters": parameters,
             "action": "deploy",
         }

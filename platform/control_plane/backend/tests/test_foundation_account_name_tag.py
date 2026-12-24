@@ -617,22 +617,22 @@ class TestNothingRecomputes:
         the reference and the deployment id stored on the record, never a name, so nothing
         about it can be recomputed from the account."""
         record = self._old_form_record("foundry-claims")
-        record.parameters = {"FRAMEWORK": "strands", "LLM_GATEWAY_API_KEY_SECRET_ARN": "arn:stored"}
+        record.parameters = {"FRAMEWORK": "strands", "USE_CASE_ID": "claims", "LLM_GATEWAY_API_KEY_SECRET_ARN": "arn:stored"}
+        # The key goes only after the state machine has recorded a confirmed teardown.
+        record.status = DeploymentStatus.DESTROYED
         svc = MagicMock()
         svc.get_deployment.return_value = record
-        svc.update_status.return_value = record
-        pipeline_svc = MagicMock()
-        pipeline_svc.sfn_client.start_execution.return_value = {
-            "executionArn": f"arn:aws:states:us-east-2:{ACCOUNT}:execution:ava:destroy-1"
-        }
+        svc.table.scan.return_value = {"Items": []}
+        secrets_manager = MagicMock()
+        secrets_manager.describe_secret.return_value = {}
         provisioner = MagicMock()
 
         import services.llm_gateway_provisioning as gw
 
         with patch.object(deployments, "get_deploy_svc", return_value=svc), \
-                patch.object(deployments, "get_pipeline_svc", return_value=pipeline_svc), \
+                patch.object(deployments.aws_clients, "client", return_value=secrets_manager), \
                 patch.object(gw, "LLMGatewayProvisioningService", return_value=provisioner):
-            deployments.destroy_deployment(record.deployment_id)
+            deployments.get_deployment_status(record.deployment_id)
 
         kwargs = provisioner.revoke_virtual_key.call_args.kwargs
         assert kwargs == {"secret_id": "arn:stored", "use_case_name": "claims", "framework": "strands",

@@ -42,7 +42,9 @@ def world(monkeypatch, caplog):
 
 
 def _params(template_id, **extra):
-    return {"project_name": "p1", **({"langfuse_admin_email": "ops@example.com"} if template_id == "foundation-stack" else {}), **extra}
+    # market-surveillance takes no other project_name than its own, so none is sent.
+    name = {} if template_id == "market-surveillance" else {"project_name": "p1"}
+    return {**name, **({"langfuse_admin_email": "ops@example.com"} if template_id == "foundation-stack" else {}), **extra}
 
 
 def _create(world, template_id, params=None, **over):
@@ -167,8 +169,9 @@ def test_the_same_templates_still_deploy_without_the_secret(world, template_id):
     r = world.approve()
     assert r.status_code == 200, r.text
     (row,) = world.deployed_rows()
-    assert row["parameters"]["project_name"] == "p1"
-    assert '"project_name": "p1"' in world.persisted()  # the tfvars in the real archive
+    name = _params(template_id).get("project_name")  # None where the template fixes it
+    assert row["parameters"].get("project_name") == name
+    assert name is None or f'"project_name": "{name}"' in world.persisted()  # the tfvars in the real archive
 
 
 @pytest.mark.parametrize("mode", ["require_approval", "auto_approve"])
@@ -286,10 +289,9 @@ def test_a_legacy_row_with_an_unsupported_secret_is_not_archived_again(world):
     r = world.http.post("/deployments/old-1/redeploy", headers=headers)
     assert r.status_code == 409 and r.json()["detail"]["fields"] == ["certificate_body"]
     assert world.writes() == []
-    # Teardown still works, from the bundle it already has.
-    assert world.http.post("/deployments/old-1/destroy", headers=headers).status_code == 202
-    assert PLAIN not in json.dumps(world.approval_rows(), default=str)
-    r = world.approve()
-    assert r.status_code == 200, r.text
+    # It has no destroy.sh: the old "teardown" ran deploy.sh from the stored bundle. Refused,
+    # still without archiving or storing the value again.
+    r = world.http.post("/deployments/old-1/destroy", headers=headers)
+    assert r.status_code == 409 and r.json()["detail"]["code"] == "destroy_unsupported" and PLAIN not in r.text
+    assert world.approval_rows() == [] and world.writes() == []
     assert world.s3.list_objects_v2(Bucket="legacy-bucket").get("Contents", []) == []
-    assert len(world.sfn.inputs) == 1 and PLAIN not in json.dumps(world.sfn.inputs)

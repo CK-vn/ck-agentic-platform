@@ -262,6 +262,7 @@ class PipelineService:
             "aws_region": deployment.aws_region,
             "s3_bucket": deployment.s3_bucket,
             "s3_key": deployment.s3_key,
+            "s3_sha256": deployment.s3_sha256 or "",
             "parameters": params,
             "target_account_id": deployment.target_account_id,
             "target_role_arn": deployment.target_role_arn,
