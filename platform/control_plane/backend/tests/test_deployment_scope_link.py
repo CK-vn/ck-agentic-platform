@@ -396,7 +396,7 @@ class _FakeDeploySvc:
         # skips the Langfuse provisioning branch.
         raise ValueError("no active foundation-stack deployment")
 
-    def create_deployment(self, req, created_by="system"):
+    def create_deployment(self, req, created_by="system", deployment_id=None):
         self.req = req
         raise _Captured()
 

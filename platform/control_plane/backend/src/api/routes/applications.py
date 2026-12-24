@@ -6,6 +6,7 @@ from typing import Optional, Dict, Any, List
 import logging
 import re
 import os
+import uuid
 import io
 import zipfile
 from pathlib import Path
@@ -20,7 +21,7 @@ from services.pipeline_inputs import FoundryPipelineInput
 from services.foundry_catalog import FoundryCatalog
 from services.s3_delivery_service import S3DeliveryService
 from services.langfuse_provisioning import LangfuseProvisioningService
-from services.llm_gateway_provisioning import LLMGatewayProvisioningService
+from services.llm_gateway_provisioning import KeyOwnershipError, LLMGatewayProvisioningService
 from core import aws_clients
 from core.config import settings
 from fastapi import Depends as RBACDepends
@@ -215,22 +216,24 @@ def _approved_platform(lease) -> Dict[str, Any]:
     return platform
 
 
-def _gateway_parameters(req, gateway: Optional[Dict[str, str]]) -> Dict[str, str]:
-    """Mint this deployment's virtual key on the APPROVED gateway.
+def _key_service(req, gateway: Dict[str, str]) -> LLMGatewayProvisioningService:
+    return LLMGatewayProvisioningService(
+        region=req.aws_region, deployments_table_name=settings.DEPLOYMENTS_TABLE_NAME, approved_gateway=gateway)
+
+
+def _gateway_parameters(req, gateway: Optional[Dict[str, str]], deployment_id: str) -> Dict[str, str]:
+    """Mint the virtual key of deployment `deployment_id` on the APPROVED gateway.
 
     No gateway in the approved plan: direct Bedrock, as approved. With one, a missing key
     stops the deploy. Going on without it would run the agent on direct Bedrock, outside the
     gateway's guardrails, budget and audit, which nobody approved."""
     if not gateway:
         return {}
-    info = LLMGatewayProvisioningService(
-        region=req.aws_region, deployments_table_name=settings.DEPLOYMENTS_TABLE_NAME, approved_gateway=gateway,
-    ).provision_virtual_key(
-        use_case_name=req.use_case_name, framework=req.framework,
-        # The deployment id does not exist yet: a stable id from name+framework, which destroy
-        # re-derives to find the same secret.
-        deployment_id=_gateway_key_id(req.model_dump()),
-    )
+    try:
+        info = _key_service(req, gateway).provision_virtual_key(
+            use_case_name=req.use_case_name, framework=req.framework, deployment_id=deployment_id)
+    except KeyOwnershipError as e:
+        raise HTTPException(status_code=409, detail=f"The deploy was stopped: {e}. No key was changed.") from None
     if not info or not info["virtual_key_secret_arn"]:
         raise HTTPException(status_code=502, detail=(
             "The approved LLM gateway did not issue a key. The deploy was stopped; it does not "
@@ -238,6 +241,19 @@ def _gateway_parameters(req, gateway: Optional[Dict[str, str]]) -> Dict[str, str
     logger.info("Provisioned LLM Gateway virtual key for %s: %s", req.use_case_name, info["virtual_key_secret_name"])
     return {"LLM_GATEWAY_BASE_URL": info["gateway_endpoint"],
             "LLM_GATEWAY_API_KEY_SECRET_ARN": info["virtual_key_secret_arn"]}
+
+
+def _create_with_key(req, deploy_req: DeploymentCreate, created_by: str, deployment_id: str) -> Deployment:
+    """Create the record the key was minted for. Without a record nothing would ever revoke
+    the key, so a failed create revokes it now."""
+    try:
+        return get_deploy_svc().create_deployment(deploy_req, created_by=created_by, deployment_id=deployment_id)
+    except BaseException:
+        secret = deploy_req.parameters.get(deploy_inputs.GATEWAY_KEY_REF)
+        if secret:
+            _key_service(req, {}).revoke_virtual_key(
+                secret_id=secret, use_case_name=req.use_case_name, framework=req.framework, deployment_id=deployment_id)
+        raise
 
 
 def _deploy_foundry_now(req: FoundryDeployRequest, created_by: str, platform: Dict[str, Any]) -> Deployment:
@@ -326,7 +342,8 @@ def _deploy_foundry_now(req: FoundryDeployRequest, created_by: str, platform: Di
 
     # The agent's foundations layer reads the key's secret ARN at runtime and routes all model
     # calls through the gateway.
-    merged_params.update(_gateway_parameters(req, platform["gateway"]))
+    deployment_id = str(uuid.uuid4())
+    merged_params.update(_gateway_parameters(req, platform["gateway"], deployment_id))
 
     # Create deployment using the existing deployment service
     deploy_req = DeploymentCreate(
@@ -343,7 +360,7 @@ def _deploy_foundry_now(req: FoundryDeployRequest, created_by: str, platform: Di
     )
 
     svc = get_deploy_svc()
-    deployment = svc.create_deployment(deploy_req, created_by=created_by)
+    deployment = _create_with_key(req, deploy_req, created_by, deployment_id)
 
     # Package the use case IaC + app source to S3
     try:
@@ -532,7 +549,8 @@ def _deploy_foundry_from_git_now(req: FoundryDeployFromGitRequest, created_by: s
     # the Quick Deploy path — both route through the gateway when one is
     # deployed in the same account; otherwise no-op).
     deploy_admission.require((deploy_admission.ACTION_DEPLOY,))  # gateway key onward: claimed lease only
-    git_params.update(_gateway_parameters(req, platform["gateway"]))
+    deployment_id = str(uuid.uuid4())
+    git_params.update(_gateway_parameters(req, platform["gateway"], deployment_id))
 
     deploy_req = DeploymentCreate(
         deployment_name=req.deployment_name,
@@ -546,7 +564,7 @@ def _deploy_foundry_from_git_now(req: FoundryDeployFromGitRequest, created_by: s
     )
 
     svc = get_deploy_svc()
-    deployment = svc.create_deployment(deploy_req, created_by=created_by)
+    deployment = _create_with_key(req, deploy_req, created_by, deployment_id)
 
     try:
         pipeline_svc = get_pipeline_svc()
@@ -589,11 +607,6 @@ def _deploy_foundry_from_git_now(req: FoundryDeployFromGitRequest, created_by: s
     return deployment
 
 
-def _gateway_key_id(request: Dict[str, Any]) -> str:
-    """Id the gateway virtual key is minted under, before a deployment id exists."""
-    return f"{request['use_case_name']}-{request['framework']}-{request['deployment_name']}"
-
-
 def _foundry_executor(model, run):
     def execute(lease) -> Dict[str, Any]:
         # No write-only inputs: the approved request is the whole request.
@@ -622,19 +635,22 @@ def _foundation_outputs() -> Dict[str, Any]:
 
 def _platform_facts(op: str, payload: Dict[str, Any]) -> Dict[str, Any]:
     """What a Foundry request resolves to on this platform, read-only: foundation outputs,
-    the active gateway, and the ARN behind every secret reference it carries. Raises when a
-    reference is out of scope or a fact cannot be read."""
+    where its model calls go, and the ARN behind every secret reference it carries. Raises
+    when a reference is out of scope or a fact cannot be read.
+
+    `model_access` states the routing in words an approval binds: "direct-bedrock" is only
+    ever recorded when no gateway exists (`read_active_gateway` raises on an unready one)."""
     request = deploy_inputs.approved_request(
         op, payload, sensitive=deploy_inputs.declared_sensitive([settings.FOUNDRY_IAC_PATH]))
+    deploy_inputs.refuse_routing(request.get("parameters") or {})
     foundation = _foundation_outputs()
     gateway = LLMGatewayProvisioningService(
         region=request["aws_region"], deployments_table_name=settings.DEPLOYMENTS_TABLE_NAME,
     ).read_active_gateway()
     return deploy_inputs.snapshot({
         "foundation": foundation, "gateway": gateway,
-        "references": deploy_inputs.foundry_references(
-            request, foundation=foundation, gateway=gateway, gateway_key_id=_gateway_key_id(request),
-            account=_get_current_account)})
+        "model_access": "llm-gateway" if gateway else "direct-bedrock",
+        "references": deploy_inputs.foundry_references(request, foundation=foundation, account=_get_current_account)})
 
 
 def _unchanged_platform(op: str, payload: Dict[str, Any]) -> Dict[str, Any]:

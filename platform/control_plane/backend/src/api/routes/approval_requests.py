@@ -37,7 +37,7 @@ from core.model_decision_store import (
     row_scope_use_case_id,
 )
 from core.use_case_scope import scope_item_attrs
-from secure import commands
+from secure import approval_review, commands
 
 # IMPORTED, NOT REDECLARED, and NOT from `core.use_case_scope` - it is not there.
 # `models/govern_use_case_lifecycle.py:52-59` and `models/evaluations.py:14-27` both record
@@ -341,9 +341,10 @@ def _review_body_attrs(value: Optional[str]) -> Dict[str, str]:
 @router.get("/list")
 def list_requests(
     status: Optional[str] = None,
-    _=RBACDepends(require_role(Role.VIEWER)),
+    role=RBACDepends(require_role(Role.VIEWER)),
 ):
-    """Return every request, or filter by status.
+    """Return every request, or filter by status. A deploy row carries its `review` for a
+    caller who could vote on it; everyone else gets `review_requires_role`.
 
     Kept as a full scan for v1 — expected volume is low (dozens per day
     at most). Add a GSI-backed status-first query when the queue grows
@@ -360,19 +361,19 @@ def list_requests(
             rows = [r for r in rows if r.get("status") == status]
         # Newest first — DDB scans are unordered.
         rows.sort(key=lambda r: r.get("created_at", ""), reverse=True)
-        return {"requests": [commands.public_row(r) for r in rows]}
+        return {"requests": [approval_review.row_for(r, role) for r in rows]}
     except ClientError as e:
         raise HTTPException(status_code=500, detail=str(e))
 
 
 @router.get("/{request_id}")
-def get_request(request_id: str, _=RBACDepends(require_role(Role.VIEWER))):
+def get_request(request_id: str, role=RBACDepends(require_role(Role.VIEWER))):
     try:
         resp = _table().get_item(Key={"request_id": request_id})
         item = resp.get("Item")
         if not item:
             raise HTTPException(status_code=404, detail=f"Approval request {request_id} not found")
-        return commands.public_row(item)
+        return approval_review.row_for(item, role)
     except ClientError as e:
         raise HTTPException(status_code=500, detail=str(e))
 

@@ -201,7 +201,39 @@ export interface ApprovalDecision {
   at: string;
 }
 
+/** One value of a review. Withheld items carry the reason and never a value. */
+export interface ApprovalReviewItem {
+  name: string;
+  value?: string;
+  withheld?: 'write-only' | 'sensitive';
+  truncated?: boolean;
+}
+
+/** Server-built from the payload the approval binds (`secure/approval_review.py`). Redacted. */
+export interface ApprovalReview {
+  operation: string;
+  title: string;
+  revision: string;
+  source: { kind: string; repository?: string; branch?: string; commit?: string; deployment_id?: string };
+  model_access: {
+    mode: 'llm-gateway' | 'direct-bedrock' | 'not-recorded' | 'template-defined' | 'not-applicable';
+    gateway_deployment_id?: string;
+    endpoint?: string;
+  };
+  fields: ApprovalReviewItem[];
+  parameters: ApprovalReviewItem[];
+  platform: ApprovalReviewItem[];
+  omitted: number;
+  write_only_inputs: string[];
+  not_shown: string[];
+  warnings: string[];
+}
+
 export interface ApprovalRequest {
+  /** Deploy rows, and only for a caller who could vote on this row. */
+  review?: ApprovalReview;
+  /** Set instead of `review` when the caller cannot vote: the role that can see it. */
+  review_requires_role?: string;
   request_id: string;
   resource_kind: string;
   resource_id: string;

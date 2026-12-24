@@ -3,6 +3,7 @@
 import boto3
 import logging
 import json
+import uuid
 from typing import Dict, List, Optional
 from datetime import datetime
 
@@ -137,13 +138,17 @@ class DeploymentService:
         item.pop("sk", None)
         return Deployment(**item)
 
-    def create_deployment(self, req: DeploymentCreate, created_by: str = "system") -> Deployment:
+    def create_deployment(self, req: DeploymentCreate, created_by: str = "system",
+                          deployment_id: Optional[str] = None) -> Deployment:
+        """`deployment_id`: the id to create under, for a caller that already tagged a
+        resource with it (the gateway key of a Foundry deploy)."""
         # ADMISSION FIRST (F1): Secrets Manager, the bucket and the deployment row are all
         # protected effects. Only an executor running under a claimed approval lease
         # (secure.deploy_admission) may pass; a caller "having checked" is not enough.
-        from secure import deploy_admission
+        from secure import app_factory_gate, deploy_admission
 
         deploy_admission.require((deploy_admission.ACTION_DEPLOY,))
+        app_factory_gate.refuse_template(req.template_id)
         # Foundry / Frontier / App Factory ids have no secret contract, so a raw secret that
         # reached this point would be persisted as is. The gate refuses it first; this is
         # the check nobody can route around.
@@ -179,6 +184,7 @@ class DeploymentService:
         s3.create_bucket(**create_args)
 
         deployment = Deployment(
+            deployment_id=deployment_id or str(uuid.uuid4()),
             deployment_name=req.deployment_name,
             template_id=req.template_id,
             iac_type=req.iac_type,

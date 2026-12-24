@@ -1,7 +1,7 @@
-import { useRef, useState } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
-import { appFactoryApi, newIdempotencyKey, type DeployApprovalPending } from '../api/client';
-import ApprovalPendingNotice from './deployments/ApprovalPendingNotice';
+import { useState } from 'react';
+import { Link } from 'react-router-dom';
+import { appFactoryApi, type AppFactorySubmitted } from '../api/client';
+import AppFactoryDeployNotice from './AppFactoryDeployNotice';
 
 const STEPS = [
   { id: 'problem', label: 'The Problem' },
@@ -79,15 +79,12 @@ export default function AppFactory() {
   const [step, setStep] = useState(0);
   const [form, setForm] = useState<FormData>(EMPTY);
   const [submitting, setSubmitting] = useState(false);
-  const [deploying, setDeploying] = useState(false);
   const [submitted, setSubmitted] = useState(false);
   const [error, setError] = useState('');
-  // Secure F1: approval-gated deploy. Same key for retries of this submission's deploy.
-  const [deployPending, setDeployPending] = useState<DeployApprovalPending | null>(null);
-  const deployKey = useRef<string>(newIdempotencyKey());
+  // Secure F1: the server refuses to deploy a submission and says why.
+  const [deployState, setDeployState] = useState<AppFactorySubmitted['deploy']>();
   const [submissionId, setSubmissionId] = useState('');
   const [catalogId, setCatalogId] = useState('');
-  const navigate = useNavigate();
 
   const set = (field: keyof FormData) => (e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>) =>
     setForm(f => ({ ...f, [field]: e.target.value }));
@@ -115,32 +112,15 @@ export default function AppFactory() {
         display_name: form.use_case_name,
         use_case_name: toUseCaseId(form.use_case_name),
       };
-      const result: any = await appFactoryApi.submit(payload);
+      const result = await appFactoryApi.submit(payload);
       setSubmissionId(result.submission_id);
       if (result.catalog_id) setCatalogId(result.catalog_id);
+      setDeployState(result.deploy);
       setSubmitted(true);
     } catch (err: any) {
       setError(err.message || 'Failed to submit. Please try again.');
     } finally {
       setSubmitting(false);
-    }
-  };
-
-  const handleDeploy = async () => {
-    setDeploying(true);
-    setError('');
-    try {
-      const outcome = await appFactoryApi.deploy(submissionId, deployKey.current);
-      if (outcome.kind === 'pending_approval') {
-        setDeployPending(outcome.pending);
-        setDeploying(false);
-        return;
-      }
-      // Navigate to the deployment detail page (same UI as all other deployments)
-      navigate(`/deployments/${outcome.deployment.deployment_id}`);
-    } catch (err: any) {
-      setError(err.message || 'Failed to start deployment. Please try again.');
-      setDeploying(false);
     }
   };
 
@@ -153,7 +133,7 @@ export default function AppFactory() {
           </svg>
         </div>
         <h2 className="text-2xl font-semibold text-slate-900 mb-2">Use case captured</h2>
-        <p className="text-slate-500 text-sm mb-1">Your requirements have been saved. Ready to generate and deploy?</p>
+        <p className="text-slate-500 text-sm mb-1">Your requirements have been saved.</p>
         {catalogId && (
           <p className="text-sm text-slate-600 mb-1">
             Catalog ID: <span className="font-mono font-semibold text-slate-900">{catalogId}</span>
@@ -161,7 +141,7 @@ export default function AppFactory() {
         )}
         <p className="text-xs text-slate-400 font-mono mb-8">{submissionId}</p>
 
-        {deployPending && <div className="mb-6 text-left"><ApprovalPendingNotice pending={deployPending} /></div>}
+        <div className="mb-6"><AppFactoryDeployNotice deploy={deployState} /></div>
         {error && (
           <div className="p-3 bg-red-50 border border-red-200 rounded-lg text-sm text-red-700 mb-6">{error}</div>
         )}
@@ -174,32 +154,12 @@ export default function AppFactory() {
             Submit another
           </button>
           <button
-            onClick={handleDeploy}
-            disabled={deploying}
-            className="px-5 py-2.5 text-sm font-medium text-white bg-emerald-600 rounded-lg hover:bg-emerald-700 transition-colors disabled:opacity-50 flex items-center gap-2"
+            disabled
+            className="px-5 py-2.5 text-sm font-medium text-white bg-emerald-600 rounded-lg disabled:opacity-50 disabled:cursor-not-allowed"
           >
-            {deploying ? (
-              <>
-                <svg className="w-4 h-4 animate-spin" fill="none" viewBox="0 0 24 24">
-                  <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
-                  <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z" />
-                </svg>
-                Starting...
-              </>
-            ) : (
-              <>
-                <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1.5}>
-                  <path strokeLinecap="round" strokeLinejoin="round" d="M15.59 14.37a6 6 0 01-5.84 7.38v-4.8m5.84-2.58a14.98 14.98 0 006.16-12.12A14.98 14.98 0 009.631 8.41m5.96 5.96a14.926 14.926 0 01-5.841 2.58m-.119-8.54a6 6 0 00-7.381 5.84h4.8m2.581-5.84a14.927 14.927 0 00-2.58 5.841m2.699 2.7c-.103.021-.207.041-.311.06a15.09 15.09 0 01-2.448-2.448 14.9 14.9 0 01.06-.312m-2.24 2.39a4.493 4.493 0 00-1.757 4.306 4.493 4.493 0 004.306-1.758M16.5 9a1.5 1.5 0 11-3 0 1.5 1.5 0 013 0z" />
-                </svg>
-                Generate &amp; Deploy
-              </>
-            )}
+            Generate &amp; Deploy
           </button>
         </div>
-        <p className="text-xs text-slate-400 mt-4">
-          This will generate the application code using AI and deploy it to AWS.
-          You can track progress on the deployment detail page.
-        </p>
       </div>
     );
   }
@@ -216,7 +176,8 @@ export default function AppFactory() {
         <div className="flex items-center gap-3 mt-3">
           <h1 className="text-3xl font-semibold text-slate-900 tracking-tight">App Factory</h1>
         </div>
-        <p className="text-slate-500 mt-2 max-w-2xl">Describe the application you want to build. We'll generate the code and deploy it to AWS automatically.</p>
+        <p className="text-slate-500 mt-2 max-w-2xl">Describe the application you want to build and save it as a submission.</p>
+        <div className="mt-4 max-w-2xl"><AppFactoryDeployNotice /></div>
       </div>
 
       {/* Progress */}

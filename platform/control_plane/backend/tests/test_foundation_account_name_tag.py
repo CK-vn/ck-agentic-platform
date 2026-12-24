@@ -612,13 +612,12 @@ class TestNothingRecomputes:
         assert "project_name" not in sfn_input["parameters"]
         assert "PROJECT_NAME" not in sfn_input["parameters"]
 
-    def test_the_secrets_manager_lookup_uses_the_stored_name_verbatim(self):
-        """The lookup the old residual-exposure note named as the migration blocker. Two
-        facts about it: it reads the STORED name (so it tracks whatever DynamoDB holds),
-        and it is gated on a `foundry-` template id while the rewrite fires only for
-        `type == "foundation"` - so it never sees a tagged name in the first place."""
+    def test_the_secrets_manager_lookup_uses_the_stored_reference_and_id(self):
+        """The lookup the old residual-exposure note named as the migration blocker. It uses
+        the reference and the deployment id stored on the record, never a name, so nothing
+        about it can be recomputed from the account."""
         record = self._old_form_record("foundry-claims")
-        record.parameters = {"FRAMEWORK": "strands"}
+        record.parameters = {"FRAMEWORK": "strands", "LLM_GATEWAY_API_KEY_SECRET_ARN": "arn:stored"}
         svc = MagicMock()
         svc.get_deployment.return_value = record
         svc.update_status.return_value = record
@@ -636,9 +635,8 @@ class TestNothingRecomputes:
             deployments.destroy_deployment(record.deployment_id)
 
         kwargs = provisioner.revoke_virtual_key.call_args.kwargs
-        assert kwargs["deployment_id"] == f"claims-strands-langfuse-{self.OLD_TAG}", (
-            "the synthetic id was rebuilt from something other than the stored name"
-        )
+        assert kwargs == {"secret_id": "arn:stored", "use_case_name": "claims", "framework": "strands",
+                          "deployment_id": record.deployment_id}
 
     def test_no_consumer_rederives_a_name_from_the_account_id(self):
         """The structural floor under everything above. Walks the route module and fails on

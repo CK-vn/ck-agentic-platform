@@ -34,6 +34,8 @@ import threading
 import types
 import urllib.request
 
+from unittest.mock import MagicMock
+
 import pytest
 
 from secure_gate_fakes import admit_deploy, end_admission
@@ -407,7 +409,7 @@ class _FakeSecretsManager:
         class ResourceNotFoundException(Exception):
             pass
 
-        class ResourceAlreadyExistsException(Exception):
+        class ResourceExistsException(Exception):
             pass
 
     def __init__(self):
@@ -416,6 +418,9 @@ class _FakeSecretsManager:
     def get_secret_value(self, SecretId=None):  # noqa: N803 (boto3 kwarg name)
         if SecretId == "arn:master":
             return {"SecretString": json.dumps({"master_key": MASTER_TOKEN})}
+        raise self.exceptions.ResourceNotFoundException()
+
+    def describe_secret(self, SecretId=None):  # noqa: N803
         raise self.exceptions.ResourceNotFoundException()
 
     def create_secret(self, Name=None, SecretString=None, Tags=None):  # noqa: N803
@@ -477,7 +482,30 @@ def test_provision_virtual_key_rejects_a_non_2xx_body():
         assert svc._sm.created == {}
 
 
-def test_revoke_virtual_key_refuses_the_redirect(monkeypatch):
+def _owned_key(svc) -> list:
+    """A key secret this deployment provably owns, on this gateway. Returns the deletions."""
+    from services.llm_gateway_provisioning import _key_tags, virtual_key_secret_name
+
+    gateway, deleted = svc._cached_gateway, []
+    tags = _key_tags("uc", "strands", "dep12345", gateway)
+    name = virtual_key_secret_name("uc", "strands", "dep12345", gateway["deployment_id"])
+    svc._sm.describe_secret = lambda SecretId=None: {
+        "Name": name, "ARN": f"arn:secret:{name}", "Tags": [{"Key": k, "Value": v} for k, v in tags.items()]}
+    svc._sm.get_secret_value = lambda SecretId=None: {"SecretString": json.dumps(
+        {"master_key": MASTER_TOKEN} if SecretId == "arn:master" else {**tags, "key": "vk-old"})}
+    svc._sm.delete_secret = lambda SecretId=None, ForceDeleteWithoutRecovery=None: deleted.append(SecretId)
+    record = {"deployment_id": "d1", "template_id": "llm-gateway", "status": "deployed", "outputs": {
+        "gateway_endpoint": gateway["endpoint"], "master_key_secret_arn": "arn:master"}}
+    svc._ddb = MagicMock()
+    svc._ddb.get_item.return_value = {"Item": record}
+    return deleted
+
+
+def _revoke(svc) -> str:
+    return svc.revoke_virtual_key(secret_id="arn:key", use_case_name="uc", framework="strands", deployment_id="dep12345")
+
+
+def test_revoke_virtual_key_refuses_the_redirect():
     """Offboarding is best-effort, so it must not raise - and must not leak the key.
 
     The fake dispatches on SecretId. Answering every lookup with the virtual-key
@@ -489,18 +517,11 @@ def test_revoke_virtual_key_refuses_the_redirect(monkeypatch):
     with _serving(_json_ok({"deleted": 1})) as attacker:
         with _serving(_redirect_to(f"{attacker.url}/key/delete")) as gateway:
             svc = _provisioning_service(gateway.url)
-            monkeypatch.setattr(
-                svc._sm,
-                "get_secret_value",
-                lambda SecretId=None: (
-                    {"SecretString": json.dumps({"master_key": MASTER_TOKEN})}
-                    if SecretId == "arn:master"
-                    else {"SecretString": json.dumps({"key": "vk-old"})}
-                ),
-            )
-            svc._sm.delete_secret = lambda SecretId=None, ForceDeleteWithoutRecovery=None: None
-            svc.revoke_virtual_key("uc", "strands", "dep12345")
+            deleted = _owned_key(svc)
+            assert _revoke(svc) == "kept"
 
+    # Not revoked, so the secret stays: it is the only way to revoke the key later.
+    assert deleted == []
     assert attacker.received == []
     sent = gateway.received[0]
     assert sent["method"] == "POST"
@@ -509,27 +530,16 @@ def test_revoke_virtual_key_refuses_the_redirect(monkeypatch):
     assert json.loads(sent["body"]) == {"keys": ["vk-old"]}
 
 
-def test_revoke_virtual_key_deletes_on_200(monkeypatch):
+def test_revoke_virtual_key_deletes_on_200():
     """The working path, so the redirect test above cannot pass by being a no-op."""
-    deleted: list = []
-
     with _serving(_json_ok({"deleted": 1})) as gateway:
         svc = _provisioning_service(gateway.url)
-        monkeypatch.setattr(
-            svc._sm,
-            "get_secret_value",
-            lambda SecretId=None: (
-                {"SecretString": json.dumps({"master_key": MASTER_TOKEN})}
-                if SecretId == "arn:master"
-                else {"SecretString": json.dumps({"key": "vk-old"})}
-            ),
-        )
-        svc._sm.delete_secret = lambda SecretId=None, ForceDeleteWithoutRecovery=None: deleted.append(SecretId)
-        svc.revoke_virtual_key("uc", "strands", "dep12345")
+        deleted = _owned_key(svc)
+        assert _revoke(svc) == "revoked"
 
     assert gateway.received[0]["path"] == "/key/delete"
     assert json.loads(gateway.received[0]["body"]) == {"keys": ["vk-old"]}
-    assert deleted == ["llm-gateway-foundry-uc-strands-dep12345"]
+    assert len(deleted) == 1 and deleted[0].startswith("arn:secret:llm-gateway-foundry-uc-strands-")
 
 
 # ---------------------------------------------------------------------------

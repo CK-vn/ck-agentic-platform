@@ -1,5 +1,7 @@
 # App Factory
 
+> **Deployment is turned off.** The Control Plane accepts and shows submissions, but refuses to deploy them, because one approval would cover code that has not been generated yet. The deploy flow below describes how the feature worked and is not reachable from the Control Plane. See [App Factory staged approval](../../platform/control_plane/docs/app-factory-staged-approval.md) for what has to exist before it can be turned back on.
+
 App Factory is the mechanism within AVA for turning a business stakeholder's idea into a deployable agentic application. A business user fills out a plain-language questionnaire in the Control Plane UI; the factory generates all the Python, React, Terraform, and sample data for the use case and deploys it to AWS AgentCore Runtime end-to-end.
 
 ---

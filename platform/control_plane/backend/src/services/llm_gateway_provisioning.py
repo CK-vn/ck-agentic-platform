@@ -9,24 +9,28 @@ stores the resulting Secrets Manager secret ARN, and the AgentCore
 runtime resolves the key from that ARN at runtime via
 foundations/src/utils/llm_gateway.py.
 
-When no LLM Gateway is deployed in the same account / region, the
-provisioning step is a no-op — Foundry use cases keep using direct
-Bedrock (unchanged behavior). This service is purely additive.
+When no LLM Gateway record exists (apart from destroyed ones), Foundry use cases use direct
+Bedrock, and the approval says so. A gateway that exists but is not ready is NOT "no
+gateway": `read_active_gateway` raises, and the deploy waits.
+
+ONE KEY, ONE OWNER. A key's secret is named by a hash of the full identity (use case,
+framework, deployment id, gateway) and tagged with it. A key is reused, revoked or deleted
+only when every tag matches. Keys from before this rule were shared by all deployments of a
+use case; they are never adopted and never revoked here (platform/control_plane/docs/llm-gateway-key-ownership.md).
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
-import os
 import re
-from typing import Dict, List, Optional
-
-import boto3
+from typing import Any, Dict, List, Mapping, Optional
 
 from core import safe_fetch
 from core.safe_fetch import SafeFetchError
 from core import aws_clients
+from secure.commands import CommandError
 
 logger = logging.getLogger(__name__)
 
@@ -34,11 +38,59 @@ logger = logging.getLogger(__name__)
 KEY_MANAGED_BY = "ava-llm-gateway-provisioning"
 
 
-def virtual_key_secret_name(use_case_name: str, framework: str, deployment_id: str) -> str:
-    """Secrets Manager name of a deployment's virtual key. Kept short and grep-friendly so
-    the agentcore IAM policy `secret:llm-gateway-*` matches."""
+#: `purpose` tag. Shared keys from before one-key-one-owner do not carry it.
+KEY_PURPOSE = "foundry-virtual-key"
+
+#: Outcomes of `revoke_virtual_key`.
+KEY_REVOKED, KEY_ABSENT, KEY_KEPT = "revoked", "absent", "kept"
+
+
+class GatewayNotReady(CommandError):
+    """A gateway exists but cannot be used now. Retryable, and never "no gateway"."""
+
+    status_code, code = 503, "llm_gateway_not_ready"
+
+
+class KeyOwnershipError(Exception):
+    """A key secret exists under this deployment's name but is not provably its own."""
+
+
+def virtual_key_secret_name(use_case_name: str, framework: str, deployment_id: str, gateway_id: str) -> str:
+    """Secrets Manager name of a deployment's virtual key. The readable parts are cut; the
+    hash covers the whole identity. The agentcore IAM policy needs the `llm-gateway-` prefix."""
     safe = lambda value, limit: re.sub(r"[^a-zA-Z0-9_-]", "-", value)[:limit]  # noqa: E731
-    return f"llm-gateway-foundry-{safe(use_case_name, 24)}-{safe(framework, 16)}-{safe(deployment_id, 8)}"
+    identity = json.dumps([KEY_PURPOSE, use_case_name, framework, deployment_id, gateway_id])
+    digest = hashlib.sha256(identity.encode()).hexdigest()[:40]
+    return f"llm-gateway-foundry-{safe(use_case_name, 24)}-{safe(framework, 16)}-{digest}"
+
+
+def _key_tags(use_case_name: str, framework: str, deployment_id: str, gateway: Mapping[str, str]) -> Dict[str, str]:
+    """Everything that must match before a key is reused, revoked or deleted."""
+    return {
+        "managed_by": KEY_MANAGED_BY, "purpose": KEY_PURPOSE, "use_case": use_case_name,
+        "framework": framework, "deployment_id": deployment_id,
+        "gateway_deployment_id": str(gateway.get("deployment_id") or ""),
+        "gateway_endpoint": str(gateway.get("endpoint") or ""),
+    }
+
+
+def _tags_of(description: Mapping[str, Any]) -> Dict[str, str]:
+    return {t["Key"]: t["Value"] for t in description.get("Tags") or []}
+
+
+def _gateway_of(record: Mapping[str, Any], region: str) -> Optional[Dict[str, str]]:
+    """The gateway a deployment record describes; None when its outputs are incomplete."""
+    outputs = record.get("outputs") or {}
+    endpoint, master = str(outputs.get("gateway_endpoint") or ""), str(outputs.get("master_key_secret_arn") or "")
+    if not endpoint or not master:
+        return None
+    return {"deployment_id": str(record.get("deployment_id", "")), "endpoint": endpoint,
+            "master_key_secret_arn": master, "region": str(record.get("region", region))}
+
+
+def _not_ready(reason: str) -> GatewayNotReady:
+    return GatewayNotReady(f"{reason}, then try again. Nothing was written, and the deploy does not fall back "
+                           "to direct Bedrock.", retryable=True)
 
 
 class LLMGatewayProvisioningService:
@@ -57,60 +109,57 @@ class LLMGatewayProvisioningService:
     # ------------------------------------------------------------------
 
     def find_active_gateway(self) -> Optional[Dict[str, str]]:
-        """Find the most recently deployed `llm-gateway` instance.
+        """The approved gateway when this service was given one, else `read_active_gateway`.
 
-        Returns a dict with endpoint, master_key_secret_arn, region — or
-        None if no gateway is deployed. Cached on the service instance
-        so repeat deploys in the same Control Plane request don't
-        re-scan DynamoDB.
-        """
-        if self._cached_gateway is not None:
-            return self._cached_gateway or None
-
-        try:
-            result = self.read_active_gateway()
-        except Exception as exc:
-            logger.warning("llm_gateway_provisioning: gateway discovery failed: %s", exc)
-            result = None
-        self._cached_gateway = result or {}
-        return result
+        A failed or inconclusive read RAISES: only a successful read may answer "none"."""
+        if self._cached_gateway is None:
+            self._cached_gateway = self.read_active_gateway() or {}
+        return self._cached_gateway or None
 
     def read_active_gateway(self) -> Optional[Dict[str, str]]:
-        """The gateway `find_active_gateway` selects, but a failed read RAISES.
+        """The one ready gateway, or None when no gateway record exists.
 
-        An approval binds this fact, and "could not read" must not be recorded as "there is
-        no gateway"."""
+        An approval binds this fact, and None means direct Bedrock, outside the gateway's
+        guardrails, budget and audit. So None needs every record to be `destroyed`. A record
+        that is pending, failed, incomplete or one of several raises GatewayNotReady, and an
+        unreadable table raises too."""
         query = {
-            "FilterExpression": "template_id = :t AND #s = :status",
-            "ExpressionAttributeNames": {"#s": "status"},
-            "ExpressionAttributeValues": {":t": "llm-gateway", ":status": "deployed"},
+            "FilterExpression": "template_id = :t",
+            "ExpressionAttributeValues": {":t": "llm-gateway"},
+            "ConsistentRead": True,  # a redeploy changes this record moments before a deploy reads it
         }
         resp = self._ddb.scan(**query)
         items = list(resp.get("Items") or [])
         while resp.get("LastEvaluatedKey"):
             resp = self._ddb.scan(**query, ExclusiveStartKey=resp["LastEvaluatedKey"])
             items += resp.get("Items") or []
-        if not items:
-            logger.info("llm_gateway_provisioning: no deployed gateway found")
+        live = [i for i in items if i.get("status") != "destroyed"]
+        if not live:
+            logger.info("llm_gateway_provisioning: no gateway record")
             return None
 
-        # Pick the most recently created
-        inst = max(items, key=lambda i: str(i.get("created_at", "")))
-        outputs = inst.get("outputs") or {}
-        endpoint = str(outputs.get("gateway_endpoint", ""))
-        master_secret = str(outputs.get("master_key_secret_arn", ""))
-        if not endpoint or not master_secret:
-            logger.warning(
-                "llm_gateway_provisioning: found gateway %s but outputs incomplete",
-                inst.get("deployment_id"),
-            )
+        states = ", ".join(sorted(f"{i.get('deployment_id')} ({i.get('status') or 'no status'})" for i in live))
+        if len(live) > 1:
+            raise _not_ready(f"More than one LLM gateway exists: {states}. Destroy the ones that are not in use")
+        (inst,) = live
+        if inst.get("status") != "deployed":
+            raise _not_ready(f"The LLM gateway is not ready: {states}. Wait for its deployment to finish, or "
+                             "redeploy or destroy it")
+        gateway = _gateway_of(inst, self.region)
+        if not gateway:
+            raise _not_ready(f"The LLM gateway {states} has not reported its endpoint and master key. Redeploy it")
+        return gateway
+
+    def _minting_gateway(self, gateway_id: str, endpoint: str) -> Optional[Dict[str, str]]:
+        """The gateway a key was minted on: {} when it was destroyed (its keys died with
+        it), None when it cannot be called as that same gateway now."""
+        item = self._ddb.get_item(Key={"pk": f"DEPLOY#{gateway_id}", "sk": "META"}, ConsistentRead=True).get("Item")
+        if not item or item.get("template_id") != "llm-gateway":
             return None
-        return {
-            "deployment_id": str(inst.get("deployment_id", "")),
-            "endpoint": endpoint,
-            "master_key_secret_arn": master_secret,
-            "region": str(inst.get("region", self.region)),
-        }
+        if item.get("status") == "destroyed":
+            return {}
+        gateway = _gateway_of(item, self.region) if item.get("status") == "deployed" else None
+        return gateway if gateway and gateway["endpoint"] == endpoint else None
 
     # ------------------------------------------------------------------
     # Virtual key lifecycle
@@ -125,13 +174,16 @@ class LLMGatewayProvisioningService:
         max_budget_usd: float = 100.0,
         budget_duration: str = "30d",
     ) -> Optional[Dict[str, str]]:
-        """Mint a virtual key on the gateway and write it to Secrets Manager.
+        """Mint this deployment's own key on the gateway and write it to Secrets Manager.
 
         Returns:
             dict with gateway_endpoint + virtual_key_secret_arn, or None
             if no gateway is deployed / minting failed. A caller whose approved
             plan has a gateway must treat None as a failed deploy, never as
             "skip gateway routing" (`applications._gateway_parameters`).
+
+        Raises KeyOwnershipError when a secret with this deployment's key name exists but is
+        not provably this deployment's; nothing is minted or overwritten.
 
         Raises secure.deploy_admission.NotAdmitted unless called under a claimed
         `application:deploy` approval lease (F1): minting a key and storing it in Secrets
@@ -145,35 +197,19 @@ class LLMGatewayProvisioningService:
         if not gateway:
             return None
 
-        secret_name = virtual_key_secret_name(use_case_name, framework, deployment_id)
+        secret_name = virtual_key_secret_name(use_case_name, framework, deployment_id, gateway.get("deployment_id", ""))
+        tags = _key_tags(use_case_name, framework, deployment_id, gateway)
+        existing = self._own_key(secret_name, tags)
+        if existing:
+            logger.info("llm_gateway_provisioning: reusing this deployment's key %s", secret_name)
+            return {
+                "gateway_endpoint": gateway["endpoint"],
+                "virtual_key_secret_arn": existing,
+                "virtual_key_secret_name": secret_name,
+            }
 
-        # Idempotency — if a secret already exists for this deployment,
-        # reuse it. Avoids leaking virtual keys on redeploy.
-        try:
-            existing = self._sm.get_secret_value(SecretId=secret_name)
-            data = json.loads(existing.get("SecretString", "{}"))
-            if data.get("key"):
-                logger.info("llm_gateway_provisioning: reusing existing key %s", secret_name)
-                return {
-                    "gateway_endpoint": gateway["endpoint"],
-                    "virtual_key_secret_arn": existing.get("ARN", ""),
-                    "virtual_key_secret_name": secret_name,
-                }
-        except self._sm.exceptions.ResourceNotFoundException:
-            pass
-        except Exception as exc:
-            logger.debug("llm_gateway_provisioning: secret check failed: %s", exc)
-
-        # Resolve the gateway master key so we can authenticate the
-        # /key/generate call.
-        try:
-            master = self._sm.get_secret_value(SecretId=gateway["master_key_secret_arn"])
-            master_key = json.loads(master["SecretString"]).get("master_key", "")
-            if not master_key:
-                logger.warning("llm_gateway_provisioning: master key empty")
-                return None
-        except Exception as exc:
-            logger.warning("llm_gateway_provisioning: master key fetch failed: %s", exc)
+        master_key = self._master_key(gateway)
+        if not master_key:
             return None
 
         # Mint the virtual key via LiteLLM admin API
@@ -259,21 +295,17 @@ class LLMGatewayProvisioningService:
 
         try:
             create_resp = self._sm.create_secret(
-                Name=secret_name,
-                SecretString=secret_value,
-                Tags=[
-                    {"Key": "use_case", "Value": use_case_name},
-                    {"Key": "framework", "Value": framework},
-                    {"Key": "deployment_id", "Value": deployment_id},
-                    {"Key": "managed_by", "Value": KEY_MANAGED_BY},
-                ],
+                Name=secret_name, SecretString=secret_value,
+                Tags=[{"Key": k, "Value": v} for k, v in tags.items()],
             )
             secret_arn = create_resp.get("ARN", "")
-        except self._sm.exceptions.ResourceAlreadyExistsException:
-            put_resp = self._sm.put_secret_value(SecretId=secret_name, SecretString=secret_value)
-            secret_arn = put_resp.get("ARN", "")
         except Exception as exc:
-            logger.warning("llm_gateway_provisioning: secret create failed: %s", exc)
+            # Includes "already exists": that secret is someone else's, so it is not
+            # overwritten. The key just minted would be spendable by nobody we know of.
+            logger.warning("llm_gateway_provisioning: secret create failed: %s", type(exc).__name__)
+            if not self._delete_key(gateway, master_key, virtual_key):
+                logger.error("llm_gateway_provisioning: the unstored key with alias %s is still active on the gateway",
+                             payload["key_alias"])
             return None
 
         logger.info(
@@ -286,79 +318,113 @@ class LLMGatewayProvisioningService:
             "virtual_key_secret_name": secret_name,
         }
 
+    def _own_key(self, secret_name: str, tags: Mapping[str, str]) -> Optional[str]:
+        """ARN of the existing key secret when it is provably this deployment's; None when
+        there is none. Unreadable or mismatching is neither, and raises."""
+        try:
+            found = self._sm.describe_secret(SecretId=secret_name)
+        except self._sm.exceptions.ResourceNotFoundException:
+            return None
+        except Exception as exc:
+            raise KeyOwnershipError(f"the key secret could not be checked ({type(exc).__name__})") from None
+        if not self._proves(found, secret_name, tags) or not self._stored_key(found["ARN"], tags):
+            raise KeyOwnershipError("the existing key secret does not belong to this deployment and gateway")
+        return found["ARN"]
+
+    @staticmethod
+    def _proves(found: Mapping[str, Any], secret_name: str, tags: Mapping[str, str]) -> bool:
+        actual = _tags_of(found)
+        return (found.get("Name") == secret_name and not found.get("DeletedDate") and all(tags.values())
+                and all(actual.get(k) == v for k, v in tags.items()))
+
+    def _stored_key(self, secret_arn: str, tags: Mapping[str, str]) -> str:
+        """The key, only when the stored document names the same owner and gateway as the tags."""
+        try:
+            data = json.loads(self._sm.get_secret_value(SecretId=secret_arn)["SecretString"])
+            same = all(data.get(k) == tags[k] for k in ("use_case", "framework", "deployment_id", "gateway_endpoint"))
+            return str(data.get("key") or "") if same else ""
+        except Exception as exc:
+            logger.warning("llm_gateway_provisioning: key secret read failed: %s", type(exc).__name__)
+            return ""
+
+    def _master_key(self, gateway: Mapping[str, str]) -> str:
+        """The gateway's admin key, or "" when it cannot be read."""
+        try:
+            master = self._sm.get_secret_value(SecretId=gateway["master_key_secret_arn"])
+            master_key = json.loads(master["SecretString"]).get("master_key", "")
+            if not master_key:
+                logger.warning("llm_gateway_provisioning: master key empty")
+            return master_key
+        except Exception as exc:
+            logger.warning("llm_gateway_provisioning: master key fetch failed: %s", type(exc).__name__)
+            return ""
+
+    def _delete_key(self, gateway: Mapping[str, str], master_key: str, virtual_key: str) -> bool:
+        """Revoke one key on `gateway`. True only when the gateway accepted it."""
+        try:
+            # Same reasoning as /key/generate above: a platform-configured endpoint whose
+            # address class proves nothing, and a redirect that must not become a hop
+            # carrying this Authorization header.
+            resp = safe_fetch.fetch_internal(
+                f"{gateway['endpoint'].rstrip('/')}/key/delete",
+                method="POST",
+                body=json.dumps({"keys": [virtual_key]}),
+                headers={"Authorization": f"Bearer {master_key}", "Content-Type": "application/json"},
+                timeout=10,
+            )
+        except SafeFetchError as exc:
+            logger.warning("llm_gateway_provisioning: /key/delete failed: %s (%s)", exc.reason, exc.detail)
+            return False
+        except Exception as exc:
+            logger.warning("llm_gateway_provisioning: /key/delete failed: %s", type(exc).__name__)
+            return False
+        if not 200 <= resp.status < 300:
+            logger.warning("llm_gateway_provisioning: /key/delete returned status %s", resp.status)
+            return False
+        return True
+
     # ------------------------------------------------------------------
     # Offboarding cleanup
     # ------------------------------------------------------------------
 
-    def revoke_virtual_key(self, use_case_name: str, framework: str, deployment_id: str) -> None:
-        """Delete the Secrets Manager secret + revoke the virtual key on the gateway.
+    def revoke_virtual_key(self, *, secret_id: str, use_case_name: str, framework: str, deployment_id: str) -> str:
+        """Revoke the key this deployment owns, then delete its secret.
 
-        Called from the offboarding pipeline so a destroyed use case doesn't
-        leave a spendable virtual key in circulation. Best-effort — failures
-        are logged but never block destroy.
-        """
-        secret_name = virtual_key_secret_name(use_case_name, framework, deployment_id)
+        `secret_id` is the reference on the deployment's own record. It is a claim, not a
+        proof: the secret's name and tags must name this deployment and the gateway that
+        minted the key. The key is sent only to that gateway. Never raises: destroy goes on.
 
-        # Fetch the virtual key for /key/delete before nuking the secret.
-        virtual_key: Optional[str] = None
+        Returns KEY_REVOKED, KEY_ABSENT (no such secret), or KEY_KEPT. Kept means the secret
+        is still there and the key may still be spendable: a shared key from before one
+        owner per key, another owner's key, or a gateway that cannot revoke it now. The
+        secret is kept because it is the only way to revoke the key later."""
         try:
-            existing = self._sm.get_secret_value(SecretId=secret_name)
-            virtual_key = json.loads(existing.get("SecretString", "{}")).get("key")
-        except Exception:
-            pass
-
-        # Revoke on the gateway.
-        gateway = self.find_active_gateway()
-        if gateway and virtual_key:
-            try:
-                master_resp = self._sm.get_secret_value(SecretId=gateway["master_key_secret_arn"])
-                master_key = json.loads(master_resp["SecretString"]).get("master_key", "")
-                if master_key:
-                    payload = {"keys": [virtual_key]}
-                    # Same reasoning as /key/generate above: a platform-configured
-                    # endpoint whose address class proves nothing, and a redirect that
-                    # must not become a hop carrying this Authorization header. The
-                    # response body is still discarded, but fetch_internal closes the
-                    # connection on its way out, which the bare urlopen(...).read() did
-                    # not.
-                    resp = safe_fetch.fetch_internal(
-                        f"{gateway['endpoint'].rstrip('/')}/key/delete",
-                        method="POST",
-                        body=json.dumps(payload),
-                        headers={
-                            "Authorization": f"Bearer {master_key}",
-                            "Content-Type": "application/json",
-                        },
-                        timeout=10,
-                    )
-                    # urlopen raised on 4xx/5xx, so the success log below only ever
-                    # printed after an accepted delete. Keep it that way: a key that is
-                    # still spendable must not be logged as revoked.
-                    if 200 <= resp.status < 300:
-                        logger.info(
-                            "llm_gateway_provisioning: revoked virtual key %s", secret_name
-                        )
-                    else:
-                        logger.warning(
-                            "llm_gateway_provisioning: /key/delete returned status %s for %s",
-                            resp.status,
-                            secret_name,
-                        )
-            except SafeFetchError as exc:
-                logger.warning(
-                    "llm_gateway_provisioning: /key/delete failed: %s (%s)", exc.reason, exc.detail
-                )
-            except Exception as exc:
-                logger.warning("llm_gateway_provisioning: /key/delete failed: %s", exc)
-
-        # Delete the secret.
-        try:
-            self._sm.delete_secret(
-                SecretId=secret_name,
-                ForceDeleteWithoutRecovery=True,
-            )
-            logger.info("llm_gateway_provisioning: deleted secret %s", secret_name)
-        except self._sm.exceptions.ResourceNotFoundException:
-            pass
+            return self._revoke(secret_id, use_case_name, framework, deployment_id)
         except Exception as exc:
-            logger.warning("llm_gateway_provisioning: secret delete failed: %s", exc)
+            logger.warning("llm_gateway_provisioning: revoke failed: %s", type(exc).__name__)
+            return KEY_KEPT
+
+    def _revoke(self, secret_id: str, use_case_name: str, framework: str, deployment_id: str) -> str:
+        try:
+            found = self._sm.describe_secret(SecretId=secret_id)
+        except self._sm.exceptions.ResourceNotFoundException:
+            return KEY_ABSENT
+        actual = _tags_of(found)
+        minted_on = {"deployment_id": actual.get("gateway_deployment_id", ""), "endpoint": actual.get("gateway_endpoint", "")}
+        tags = _key_tags(use_case_name, framework, deployment_id, minted_on)
+        name = virtual_key_secret_name(use_case_name, framework, deployment_id, minted_on["deployment_id"])
+        if not self._proves(found, name, tags):
+            logger.warning("llm_gateway_provisioning: key secret %s is not provably owned by deployment %s; left as is",
+                           found.get("Name"), deployment_id)
+            return KEY_KEPT
+        gateway = self._minting_gateway(minted_on["deployment_id"], minted_on["endpoint"])
+        if gateway is None:
+            logger.warning("llm_gateway_provisioning: gateway %s cannot revoke key %s now", minted_on["deployment_id"], name)
+            return KEY_KEPT
+        if gateway:
+            virtual_key, master_key = self._stored_key(found["ARN"], tags), self._master_key(gateway)
+            if not virtual_key or not master_key or not self._delete_key(gateway, master_key, virtual_key):
+                return KEY_KEPT
+        self._sm.delete_secret(SecretId=found["ARN"], ForceDeleteWithoutRecovery=True)
+        logger.info("llm_gateway_provisioning: revoked key and deleted secret %s", name)
+        return KEY_REVOKED

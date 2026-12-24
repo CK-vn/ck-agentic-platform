@@ -43,7 +43,7 @@ from core import aws_clients
 from core.security_utils import mask_aws_error
 from core.deployment_outputs import mask_outputs
 from secure import commands
-from secure import deploy_admission, deploy_inputs
+from secure import app_factory_gate, deploy_admission, deploy_inputs
 from secure import secrets as secure_secrets
 
 logger = logging.getLogger(__name__)
@@ -313,6 +313,7 @@ def create_deployment(
     * approval required -> 202 with the approval request id; the deploy runs when the
       final approving vote lands (POST /approval-requests/{id}/approve).
     """
+    _refuse_app_factory(req.template_id)
     catalog = get_catalog()
     template = catalog.get_template(req.template_id)
     if not template:
@@ -487,6 +488,13 @@ def _merge_write_only(body: Dict[str, Any], transient: Dict[str, Any]) -> Dict[s
 
 def _gate_http(e: "commands.CommandError") -> HTTPException:
     return HTTPException(status_code=e.status_code, detail=e.to_detail())
+
+
+def _refuse_app_factory(template_id: Optional[str]) -> None:
+    try:
+        app_factory_gate.refuse_template(template_id)
+    except commands.CommandError as e:
+        raise _gate_http(e) from None
 
 
 def _idempotency_key(header: Optional[str]) -> str:
@@ -716,10 +724,9 @@ def _execute_create(lease: "commands.ExecutionLease") -> Dict[str, Any]:
     #   - `project_name` never reaches the Step Functions input at all — PipelineInput emits
     #     a fixed key set that does not contain it;
     #   - the Secrets Manager id the old note named as the blocker does not in fact carry
-    #     the tag: `llm_gateway_provisioning` truncates the synthetic id to `[:8]`, which is
-    #     the head of the use-case name, and that path is gated on `template_id` starting
-    #     with "foundry-" while this rewrite only fires for `type == "foundation"`
-    #     (template id "foundation-stack"), so the two never meet.
+    #     the tag: `llm_gateway_provisioning` names a key by its deployment id, and that path
+    #     is gated on `template_id` starting with "foundry-" while this rewrite only fires
+    #     for `type == "foundation"` (template id "foundation-stack"), so the two never meet.
     # So changing generation affects NEW deployments only; existing records keep their
     # stored names and keep resolving. One consequence is worth knowing rather than
     # discovering: the first foundation deploy in an account that already ran one under the
@@ -1416,32 +1423,41 @@ def _destroy_now(deployment_id: str) -> Deployment:
             detail = _fail_deployment(svc, deployment.deployment_id, "Destroy pipeline failed")
             raise HTTPException(status_code=500, detail=detail)
 
-    # Best-effort: revoke the LLM Gateway virtual key + delete its Secrets
-    # Manager secret. Only applies to Foundry deployments where Round 2 of
-    # the gateway integration provisioned a per-deployment key. Failures
-    # here never block destroy — the IaC teardown is what matters.
-    if deployment.template_id and deployment.template_id.startswith("foundry-"):
-        try:
-            from services.llm_gateway_provisioning import LLMGatewayProvisioningService
-
-            use_case_name = deployment.template_id.replace("foundry-", "")
-            framework = (deployment.parameters or {}).get("FRAMEWORK") or deployment.framework_id or "strands"
-            # Mirror the synthetic id used at deploy time so we hit the
-            # same Secrets Manager name.
-            synthetic_deployment_id = f"{use_case_name}-{framework}-{deployment.deployment_name}"
-            gw_provisioner = LLMGatewayProvisioningService(
-                region=deployment.aws_region or settings.AWS_REGION,
-                deployments_table_name=settings.DEPLOYMENTS_TABLE_NAME,
-            )
-            gw_provisioner.revoke_virtual_key(
-                use_case_name=use_case_name,
-                framework=framework,
-                deployment_id=synthetic_deployment_id,
-            )
-        except Exception as exc:
-            logger.warning(f"LLM Gateway revoke failed (non-fatal): {exc}")
-
+    _revoke_gateway_key(svc, deployment)
     return deployment
+
+
+def _revoke_gateway_key(svc, deployment) -> None:
+    """Revoke the gateway key of a destroyed Foundry deployment, if it is provably its own.
+
+    The service decides from the secret's name and tags. A key it keeps (shared by an older
+    release, or its gateway cannot revoke it now) is written into the deployment's history,
+    because someone has to finish it by hand (platform/control_plane/docs/llm-gateway-key-ownership.md)."""
+    from services import llm_gateway_provisioning as keys
+
+    params = deployment.parameters or {}
+    secret = params.get(deploy_inputs.GATEWAY_KEY_REF)
+    if not secret or not str(deployment.template_id or "").startswith("foundry-"):
+        return
+    try:
+        outcome = keys.LLMGatewayProvisioningService(
+            region=deployment.aws_region or settings.AWS_REGION, deployments_table_name=settings.DEPLOYMENTS_TABLE_NAME,
+        ).revoke_virtual_key(
+            secret_id=secret, use_case_name=deployment.template_id.removeprefix("foundry-"),
+            framework=params.get("FRAMEWORK") or deployment.framework_id or "strands",
+            deployment_id=deployment.deployment_id)
+        if outcome == keys.KEY_KEPT:
+            entry = StatusHistoryEntry(
+                status=DeploymentStatus.DESTROYING.value, timestamp=datetime.utcnow().isoformat(),
+                message="The LLM gateway key was not revoked and may still work: it is shared, not provably this "
+                        "deployment's, or its gateway is unavailable. An operator must revoke it.")
+            # Append only: the destroy pipeline may be updating the same record by now.
+            svc.table.update_item(
+                Key={"pk": f"DEPLOY#{deployment.deployment_id}", "sk": "META"},
+                UpdateExpression="SET status_history = list_append(status_history, :e)",
+                ExpressionAttributeValues={":e": [entry.dict()]})
+    except Exception as exc:  # noqa: BLE001 - never blocks the teardown
+        logger.warning("LLM Gateway revoke failed (non-fatal): %s", type(exc).__name__)
 
 
 @router.post("/{deployment_id}/redeploy", status_code=200)
@@ -1467,6 +1483,7 @@ def _redeploy_preflight(deployment_id: str):
     deployment = svc.get_deployment(deployment_id)
     if not deployment:
         raise HTTPException(status_code=404, detail="Deployment not found")
+    _refuse_app_factory(deployment.template_id)
 
     current_status = DeploymentStatus(deployment.status)
     if current_status not in (DeploymentStatus.DEPLOYED, DeploymentStatus.FAILED):

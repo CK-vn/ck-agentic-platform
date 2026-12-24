@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { InternalAxiosRequestConfig } from 'axios';
 
-import client, { appFactoryApi, applicationsApi, frontierAgentsApi } from '../api/client';
+import client, { applicationsApi, frontierAgentsApi } from '../api/client';
 
 const PENDING = {
   status: 'pending_approval', approval_request_id: 'cmd-1', action: 'application:deploy', target: 'x',
@@ -37,17 +37,16 @@ const src = (f: string) => readFileSync(join(__dirname, '..', f), 'utf8');
 describe('F1: alternative deploy routes are approval outcomes', () => {
   it('every alternative deploy call maps 202 to pending_approval and sends an Idempotency-Key', async () => {
     const outs = [
-      await appFactoryApi.deploy('sub-1', 'k-app'),
       await applicationsApi.deployFoundry({ deployment_name: 'd', use_case_name: 'u', framework: 'f', deployment_pattern: 'agentcore', aws_region: 'us-east-1' }, 'k-fdy'),
       await applicationsApi.deployFoundryFromGit({ deployment_name: 'd', codecommit_repo: 'r', codecommit_branch: 'main', use_case_name: 'u', framework: 'f', deployment_pattern: 'agentcore', aws_region: 'us-east-1' }, 'k-git'),
       await frontierAgentsApi.deploy({ deployment_name: 'd', agent_id: 'a', iac_type: 'terraform', aws_region: 'us-east-1' }, 'k-fa'),
     ];
     expect(outs.every((o) => o.kind === 'pending_approval')).toBe(true);
-    expect(seen.map((c) => c.headers['Idempotency-Key'])).toEqual(['k-app', 'k-fdy', 'k-git', 'k-fa']);
+    expect(seen.map((c) => c.headers['Idempotency-Key'])).toEqual(['k-fdy', 'k-git', 'k-fa']);
   });
 
   it('every caller renders pending instead of navigating to a deployment', () => {
-    for (const f of ['components/AppFactory.tsx', 'components/AppDeployCreate.tsx',
+    for (const f of ['components/AppDeployCreate.tsx',
       'components/AwsDevOpsAgent.tsx', 'components/AwsSecurityAgent.tsx']) {
       const s = src(f);
       expect(s, f).toContain("outcome.kind === 'pending_approval'");

@@ -188,6 +188,10 @@ def _execute_deploy(lease: "commands.ExecutionLease") -> Dict[str, Any]:
     execute, revision = _OPS[lease.payload["op"]]
     try:
         unchanged = revision(lease.payload) == lease.revision
+    except commands.CommandError as exc:  # a reason written for the user, e.g. the gateway is not ready
+        raise commands.DefinitiveFailure(
+            f"requires_new_approval: {exc.message} Nothing was written; request a new approval",
+            status_code=409) from None
     except Exception as exc:  # noqa: BLE001 - cannot prove the target is unchanged: do not run
         raise commands.DefinitiveFailure(
             f"requires_new_approval: the approved target could not be confirmed ({type(exc).__name__}); "

@@ -123,12 +123,12 @@ def world(monkeypatch, tmp_path):
     return w
 
 
+# App Factory has no row: it refuses before the gate (test_secure_app_factory_deploy_disabled.py).
 ROUTES = {
     "llm_gateway": ("/llm-gateway/deploy", {"project_name": "gw", "master_key": RAW_MASTER}),
     "foundry": ("/applications/foundry/deploy", {"deployment_name": "d1", "use_case_name": "kyc"}),
     "foundry_git": ("/applications/foundry/deploy-from-git",
                     {"deployment_name": "d2", "use_case_name": "kyc", "codecommit_repo": "repo"}),
-    "app_factory": ("/app-factory/submissions/sub-1/deploy", None),
     "frontier": ("/frontier-agents/deploy", {"deployment_name": "d3", "agent_id": "aws-security"}),
 }
 
@@ -241,7 +241,6 @@ PLATFORM = {"foundation": {"langfuse_host": "https://lf.example.com", "langfuse_
     lambda: applications._deploy_foundry_now(applications.FoundryDeployRequest(deployment_name="d", use_case_name="kyc"), REQUESTER, PLATFORM),
     lambda: applications._deploy_foundry_from_git_now(applications.FoundryDeployFromGitRequest(
         deployment_name="d", use_case_name="kyc", codecommit_repo="r"), REQUESTER, PLATFORM, approved_commit="c0ffee01" * 5),
-    lambda: app_factory._deploy_submission_now("sub-1", REQUESTER),
     lambda: frontier_agents._deploy_frontier_now(frontier_agents.FrontierAgentDeployRequest(
         deployment_name="d", agent_id="aws-security"), REQUESTER),
     lambda: llm_gateway._deploy_gateway_now(llm_gateway.DeployRequest(master_key=RAW_MASTER), REQUESTER),
