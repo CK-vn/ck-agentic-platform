@@ -21,6 +21,8 @@ from secure_alt_deploy_world import (
 
 from secure import commands
 
+pytestmark = pytest.mark.usefixtures("released_gateway_image")
+
 RAW = "tok-typed-by-operator-Ferret7Granite"
 DYNAMIC = ("foundry", "foundry_git", "frontier")
 #: A well-formed gateway key, tagged for this very request. No request may name one.

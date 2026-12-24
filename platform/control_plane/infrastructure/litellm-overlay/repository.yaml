@@ -1,0 +1,70 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  ECR repository of the released LiteLLM gateway overlay image. An administrator deploys it
+  once per account and region that runs a gateway, before the first release
+  (backend/scripts/release-litellm-overlay.sh). It is not part of any template build.
+
+Parameters:
+  RepositoryName:
+    Type: String
+    # Must equal "repository" in templates/llm-gateway/litellm-overlay-release.json.
+    Default: ck-secure-litellm-overlay
+  ReleasePrincipalArns:
+    Type: CommaDelimitedList
+    Description: >-
+      IAM role ARNs that may push a release. For an assumed role give the role ARN, not the
+      session ARN. Never list a role that a template build can use.
+  SharedBuildRoleArns:
+    Type: CommaDelimitedList
+    Description: >-
+      IAM role ARNs of the shared template builds (the CodeBuild deployment role and any
+      cross-account deployment role).
+
+Resources:
+  Repository:
+    Type: AWS::ECR::Repository
+    # Running gateways pull these images by digest.
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      RepositoryName: !Ref RepositoryName
+      ImageTagMutability: IMMUTABLE
+      ImageScanningConfiguration:
+        ScanOnPush: true
+      EncryptionConfiguration:
+        EncryptionType: AES256
+      # Explicit denies win over the wide ecr:* of the shared build role. They protect
+      # availability and keep the repository clean. What a gateway may run does not rest on
+      # them: that is the digest committed to git.
+      RepositoryPolicyText:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: OnlyReleasePrincipalsPush
+            Effect: Deny
+            Principal: "*"
+            Action:
+              - ecr:CompleteLayerUpload
+              - ecr:InitiateLayerUpload
+              - ecr:PutImage
+              - ecr:UploadLayerPart
+            Condition:
+              ArnNotLike:
+                aws:PrincipalArn: !Ref ReleasePrincipalArns
+          - Sid: SharedBuildRoleCannotTamper
+            Effect: Deny
+            Principal: "*"
+            Action:
+              - ecr:BatchDeleteImage
+              - ecr:DeleteLifecyclePolicy
+              - ecr:DeleteRepository
+              - ecr:DeleteRepositoryPolicy
+              - ecr:PutImageTagMutability
+              - ecr:PutLifecyclePolicy
+              - ecr:SetRepositoryPolicy
+            Condition:
+              ArnLike:
+                aws:PrincipalArn: !Ref SharedBuildRoleArns
+
+Outputs:
+  RepositoryUri:
+    Value: !GetAtt Repository.RepositoryUri

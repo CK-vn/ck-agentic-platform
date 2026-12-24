@@ -27,6 +27,8 @@ from secure import deploy_inputs
 from services.template_catalog import TemplateCatalog
 from services.zip_service import ZipService
 
+pytestmark = pytest.mark.usefixtures("released_gateway_image")
+
 TFVARS = "deploy.auto.tfvars.json"
 REFERENCE = REPO / "applications" / "reference_implementations"
 #: The one raw secret the matrix supplies (the platform externalizes it). In no archive, ever.

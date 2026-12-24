@@ -410,6 +410,9 @@ def deploy(
         raise HTTPException(status_code=400, detail="attach_guardrail_version must be a published numeric version; DRAFT is never bound to gateway traffic")
     if req.master_key_secret_arn:
         _check_master_key_reference(req, request, role)
+    template = gate.get_catalog().get_template("llm-gateway")
+    if template:  # a missing template is reported by the revision, as before
+        gate._require_released_gateway_image(template, {"litellm_version": req.litellm_version})
     outcome = gate.gated_deploy(
         request, role, idempotency_key, op="llm_gateway", target="llm-gateway",
         request_body=req.model_dump(mode="json"), label=req.project_name,

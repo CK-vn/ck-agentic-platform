@@ -23,6 +23,8 @@ from api.routes import deployments
 from secure import commands
 from services.template_catalog import TemplateCatalog
 
+pytestmark = pytest.mark.usefixtures("released_gateway_image")
+
 #: Looks like nothing in particular: only the template's own declaration gives it away.
 PLAIN = "Marble Ferret Otter"
 RAW = "Granite7TypedByOperator"

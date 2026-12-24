@@ -1,8 +1,8 @@
-"""Secure review R3: the gateway image production builds is the exact upstream image that was reviewed.
+"""Secure review R3: the gateway image is built from the exact upstream image that was reviewed.
 
-One pin, `templates/llm-gateway/runtime/litellm-upstream.json`, decides the bytes. These tests run the REAL
-provisioner script out of `modules/litellm/ecr.tf` and the REAL `verify-litellm-overlay-image.sh` against a
-recording `docker`/`aws` (the only fakes), and compare the base image each one would build FROM. Nothing here
+One pin, `templates/llm-gateway/runtime/litellm-upstream.json`, decides the bytes. There is one build, the verifier's:
+`release-litellm-overlay.sh` pushes the image it checked, and a template build only runs a released digest
+(test_secure_overlay_release.py, review F6). These tests run the REAL verifier against a recording `docker`. Nothing here
 builds an image: the image proof is the verifier itself, run with a Docker daemon.
 """
 
@@ -13,7 +13,6 @@ import json
 import os
 import re
 import shutil
-import stat
 import subprocess
 from pathlib import Path
 
@@ -30,7 +29,6 @@ REVIEWED_VERSION = "v1.106.6"
 REVIEWED_DIGEST = "sha256:7ef0e78fe00ad5ea7ea45666cc1d1f02cb7076aee69091543bf397de52db33ce"
 REVIEWED_BASE = f"ghcr.io/berriai/litellm-database:{REVIEWED_VERSION}@{REVIEWED_DIGEST}"
 OTHER_DIGEST = "sha256:" + "ab" * 32
-REPO_URL = "111122223333.dkr.ecr.us-east-1.amazonaws.com/gw-litellm"
 
 pytestmark = pytest.mark.skipif(not TEMPLATE.is_dir() or not SCRIPTS.is_dir(), reason="needs a host checkout")
 
@@ -53,7 +51,7 @@ def set_pin(template: Path, **changes) -> None:
     path.write_text(json.dumps(pin, indent=2) + "\n")
 
 
-# ----------------------------------------------------------------------------- what Terraform computes and runs
+# ----------------------------------------------------------------------------- what Terraform computes
 
 
 def terraform_locals(template: Path) -> dict:
@@ -63,9 +61,7 @@ def terraform_locals(template: Path) -> dict:
     assert files, "ecr.tf hashes no runtime file"
     inner = "".join(hashlib.sha256((template / "runtime" / f).read_bytes()).hexdigest() for f in files)
     values = {"var.litellm_version": REVIEWED_VERSION, "local.runtime_dir": str(template / "runtime"),
-              "local.runtime_sha": hashlib.sha256(inner.encode()).hexdigest()[:12],
-              "aws_ecr_repository.litellm.repository_url": REPO_URL, "aws_ecr_repository.litellm.name": "gw-litellm",
-              "data.aws_region.current.region": "us-east-1", "data.aws_caller_identity.current.account_id": "111122223333"}
+              "local.runtime_sha": hashlib.sha256(inner.encode()).hexdigest()[:12]}
     if (template / PIN).is_file():
         values.update({f"local.upstream.{k}": v for k, v in json.loads((template / PIN).read_text()).items() if isinstance(v, str)})
     expr = re.search(r'^\s*image_tag\s*=\s*"(.*-ck-.*)"\s*$', text, re.M).group(1)
@@ -77,7 +73,7 @@ def interpolate(text: str, values: dict) -> str:
     return re.sub(r"\$\{([^}]+)\}", lambda m: values[m.group(1).strip()], text)  # KeyError: an expression this test does not model
 
 
-def fake_cli(tmp_path: Path, *, tag_exists: bool = False, push: int = 0) -> tuple:
+def fake_cli(tmp_path: Path) -> tuple:
     bin_ = tmp_path / "bin"
     bin_.mkdir(exist_ok=True)
     log = tmp_path / "calls.log"
@@ -87,30 +83,12 @@ echo "docker $*" >> {log}
 case "$1" in
   image) echo "id=sha256:fake" ;;
   create) echo fakectr ;;
-  login) cat >/dev/null ;;
-  push) exit {push} ;;
 esac
 exit 0
 """)
-    (bin_ / "aws").write_text(f"""#!/bin/sh
-echo "aws $*" >> {log}
-case "$*" in
-  *describe-images*) exit {0 if tag_exists else 254} ;;
-esac
-echo test-only
-""")
-    for f in bin_.iterdir():
-        f.chmod(f.stat().st_mode | stat.S_IEXEC)
+    (bin_ / "docker").chmod(0o755)
     env = {**os.environ, "PATH": f"{bin_}{os.pathsep}{os.environ['PATH']}", "DOCKER": str(bin_ / "docker")}
     return env, log
-
-
-def production_build(template: Path, tmp_path: Path, **kw):
-    """Run the push_image provisioner exactly as Terraform would hand it to the shell."""
-    command = re.search(r"command\s*=\s*<<-EOT\n(.*?)\n\s*EOT\n", (template / ECR).read_text(), re.S).group(1)
-    env, log = fake_cli(tmp_path, **kw)
-    r = subprocess.run(["/bin/sh", "-c", interpolate(command, terraform_locals(template))], capture_output=True, text=True, env=env)
-    return r, log.read_text().splitlines()
 
 
 def base_image(build_line: str, dockerfile: Path) -> str:
@@ -155,33 +133,29 @@ def verifier_build(template: Path, tmp_path: Path, args=(), **extra_env):
 # ----------------------------------------------------------------------------- one pin, same bytes everywhere
 
 
-def test_production_and_the_verifier_build_from_the_same_reviewed_digest(template, tmp_path):
-    prod, prod_calls = production_build(template, tmp_path)
-    assert prod.returncode == 0, prod.stderr
-    (prod_line,) = builds(prod_calls)
-    ver, ver_calls = verifier_build(template, tmp_path)
-    assert ver.returncode == 0, ver.stderr
-    (ver_line,) = builds(ver_calls)
-    dockerfile = template / "runtime" / "Dockerfile"
-    assert base_image(prod_line, dockerfile) == base_image(ver_line, dockerfile) == REVIEWED_BASE
-    assert "--platform linux/amd64" in prod_line and "--platform linux/amd64" in ver_line
+def test_the_one_build_starts_from_the_reviewed_digest(template, tmp_path):
+    r, calls = verifier_build(template, tmp_path)
+    assert r.returncode == 0, r.stderr
+    (line,) = builds(calls)
+    assert base_image(line, template / "runtime" / "Dockerfile") == REVIEWED_BASE and "--platform linux/amd64" in line
 
 
-def test_production_follows_a_new_reviewed_digest_and_so_does_the_verifier(template, tmp_path):
+def test_a_template_build_neither_builds_nor_pushes_the_gateway_image():
+    for tf in (TEMPLATE / "iac").rglob("*.tf"):
+        assert not re.search(r"docker\s+(build|push|tag|login)|put-image", tf.read_text()), tf.name
+
+
+def test_the_build_follows_a_new_reviewed_digest(template, tmp_path):
     set_pin(template, digest=OTHER_DIGEST)
-    _, prod_calls = production_build(template, tmp_path)
-    _, ver_calls = verifier_build(template, tmp_path)
-    dockerfile = template / "runtime" / "Dockerfile"
-    assert {base_image(builds(c)[0], dockerfile) for c in (prod_calls, ver_calls)} == {REVIEWED_BASE.replace(REVIEWED_DIGEST, OTHER_DIGEST)}
+    _, calls = verifier_build(template, tmp_path)
+    assert base_image(builds(calls)[0], template / "runtime" / "Dockerfile") == REVIEWED_BASE.replace(REVIEWED_DIGEST, OTHER_DIGEST)
 
 
-def test_the_expected_tag_is_the_tag_terraform_pushes_and_the_verifier_names(template, tmp_path):
+def test_the_source_tag_is_the_same_in_python_terraform_and_the_verifier(template, tmp_path):
     from secure import guardrails as sg
 
     tag = sg.expected_image_tag(str(template), REVIEWED_VERSION)
     assert tag == terraform_locals(template)["local.image_tag"]
-    _, calls = production_build(template, tmp_path)
-    assert f"docker push {REPO_URL}:{tag}" in calls
     ver, _ = verifier_build(template, tmp_path)
     assert f"production image tag = {tag}" in ver.stdout
 
@@ -257,27 +231,3 @@ def test_the_dockerfile_has_no_default_so_a_bare_tag_cannot_be_built():
     assert re.findall(r"^ARG (.+)$", text, re.M) == ["LITELLM_VERSION", "LITELLM_DIGEST"]
     # Without the digest the reference ends in "@": invalid to Docker, never a silent pull of the tag.
     assert base_image("docker build --build-arg LITELLM_VERSION=v1.106.6 .", TEMPLATE / "runtime" / "Dockerfile").endswith(":v1.106.6@")
-
-
-# ----------------------------------------------------------------------------- the pushed artifact is never overwritten
-
-
-def test_the_destination_tag_is_immutable_and_the_digest_triggers_a_build():
-    text = (TEMPLATE / ECR).read_text()
-    assert re.findall(r'^\s*image_tag_mutability\s*=\s*"(\w+)"', text, re.M) == ["IMMUTABLE"]
-    triggers = re.search(r"triggers\s*=\s*\{(.*?)\n\s*\}", text, re.S).group(1)
-    assert re.search(r"digest\s*=\s*local\.upstream\.digest", triggers) and re.search(r"image_tag\s*=\s*local\.image_tag", triggers)
-
-
-def test_a_redeploy_of_an_existing_tag_builds_and_pushes_nothing(template, tmp_path):
-    r, calls = production_build(template, tmp_path, tag_exists=True)
-    assert r.returncode == 0, r.stderr
-    assert [c for c in calls if c.startswith("docker")] == []
-    (look,) = calls
-    assert "describe-images" in look and f"imageTag={terraform_locals(template)['local.image_tag']}" in look
-
-
-def test_a_refused_push_fails_the_deploy(template, tmp_path):
-    """If the lookup could not see an existing tag, ECR refuses the immutable tag and the apply must stop."""
-    r, _ = production_build(template, tmp_path, push=1)
-    assert r.returncode != 0

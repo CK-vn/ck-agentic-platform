@@ -64,9 +64,11 @@ export interface EffectiveBinding {
   supported_paths: string[];
   streaming: 'buffered_full_scan' | 'not_applicable';
   template_parameters: Record<string, unknown> | null;
-  /** What ECS actually runs. `unknown` when it could not be read: never a match. */
-  runtime_image?: { image: 'matches' | 'mismatch' | 'unknown'; rollout: 'completed' | 'in_progress' | 'failed' | 'unknown'; image_tag: string | null } | null;
+  /** What ECS actually runs, by digest. `unknown` when it could not be read: never a match. A tag alone is a mismatch. */
+  runtime_image?: { image: 'matches' | 'mismatch' | 'unknown'; rollout: 'completed' | 'in_progress' | 'failed' | 'unknown'; image_digest: string | null } | null;
+  /** Names the reviewed sources; it does not identify an image. */
   expected_image_tag?: string | null;
+  expected_image_digest?: string | null;
   rollout_target_issue?: string | null;
 }
 
