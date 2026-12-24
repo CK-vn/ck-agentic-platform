@@ -161,7 +161,7 @@ resource "aws_ecs_task_definition" "litellm" {
   container_definitions = jsonencode([
     {
       name      = "litellm"
-      image     = "${aws_ecr_repository.litellm.repository_url}:${local.image_tag}"
+      image     = local.overlay_image
       essential = true
 
       portMappings = [{ containerPort = 4000, protocol = "tcp" }]
@@ -235,7 +235,7 @@ resource "aws_ecs_task_definition" "litellm" {
     cpu_architecture = "X86_64"
   }
 
-  depends_on = [null_resource.push_image]
+  depends_on = [null_resource.released_image]
   tags       = merge(local.common_tags, { Name = "${local.tag_name} Task" })
 }
 

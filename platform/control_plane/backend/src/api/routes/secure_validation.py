@@ -154,15 +154,15 @@ def get_guardrail_binding(integration_id: str, _=Depends(require_role(Role.VIEWE
     except VendorFailure as exc:
         return unavailable(meta, exc.code)
     eff = sg.effective_binding(binding, config, version)
-    tag, obs, reason = None, None, None
+    image, obs, reason = None, None, None
     if eff["desired"]:
         try:
-            _b, _d, _dep, _t, tag = sg._rollout_target(integration_id)
+            _b, _d, _dep, _t, image = sg._rollout_target(integration_id)
         except sg.GuardrailError as e:
             reason = e.code  # the expected image cannot be derived: never reported as a match
         modified = _config_modified(binding)
-        obs = sg.runtime_observation(_ecs(binding.region), binding, tag, modified)
-    data = {**sg.with_observation(eff, obs, tag), "rollout_target_issue": reason}
+        obs = sg.runtime_observation(_ecs(binding.region), binding, image.digest if image else None, modified)
+    data = {**sg.with_observation(eff, obs, image), "rollout_target_issue": reason}
     return live(data, meta.model_copy(update={"last_success_at": _now()}))
 
 

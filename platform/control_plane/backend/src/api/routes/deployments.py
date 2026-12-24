@@ -412,6 +412,21 @@ def _template_contract(template) -> "deploy_inputs.OpInputs":
         raise HTTPException(status_code=503, detail="The template's inputs could not be read; nothing was written") from None
 
 
+def _require_released_gateway_image(template, parameters: Optional[Dict[str, Any]]) -> None:
+    """Refuse a gateway deploy that has no released image before anybody approves it (review F6).
+    Terraform refuses it too; there is no fallback to an image tag or to a build. Destroy is not gated."""
+    if template.metadata.id != "llm-gateway":
+        return
+    from secure import guardrails, litellm_pin
+
+    try:
+        guardrails.expected_image(template.path, (parameters or {}).get("litellm_version"))
+    except litellm_pin.PinError as e:
+        raise HTTPException(status_code=409, detail={"code": e.code, "message": str(e)}) from None
+    except OSError:
+        raise HTTPException(status_code=503, detail={"code": "runtime_overlay_missing", "message": "The gateway template's runtime files could not be read."}) from None
+
+
 def _create_facts(template, schema: "deploy_inputs.OpInputs", request: Dict[str, Any]) -> Dict[str, Any]:
     """Server facts a create uses, read-only: foundation outputs and the secret behind each
     Langfuse reference. They are approved with the request and the executor uses THIS copy.
@@ -421,6 +436,7 @@ def _create_facts(template, schema: "deploy_inputs.OpInputs", request: Dict[str,
         facts["dependency_outputs"] = deploy_inputs.safe_outputs(
             get_deploy_svc().resolve_dependencies(template.metadata.dependencies), schema)
     if template.metadata.id == "llm-gateway":
+        _require_released_gateway_image(template, request.get("parameters"))
         references = deploy_inputs.gateway_langfuse_references(
             request.get("parameters") or {}, region=request["aws_region"], account=_get_current_account)
         if references:
@@ -1455,6 +1471,7 @@ def redeploy_deployment(
 
     Secure T04: gated as `application:deploy` (op=redeploy) before repackaging."""
     deployment, _template = _redeploy_preflight(deployment_id)
+    _require_released_gateway_image(_template, deployment.parameters)
     payload = {"op": "redeploy", "deployment_id": deployment.deployment_id}
     outcome = _gate_existing(request, _, idempotency_key, _DEPLOY_ACTION, deployment, payload)
     if not isinstance(outcome, Deployment):
@@ -1495,6 +1512,7 @@ def _execute_redeploy(lease: "commands.ExecutionLease") -> Dict[str, Any]:
     deployment_id = lease.payload["deployment_id"]
     try:
         deployment, template = _redeploy_preflight(deployment_id)
+        _require_released_gateway_image(template, deployment.parameters)
     except HTTPException as e:
         raise commands.DefinitiveFailure(str(e.detail), status_code=e.status_code)
     return redeploy_now(deployment, template)  # requires the claimed lease for this deployment

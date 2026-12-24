@@ -62,6 +62,8 @@ variables {
   enabled_models        = ["us.amazon.nova-pro-v1:0"]
   litellm_version       = "v1.106.6"
   master_key_secret_arn = "arn:aws:secretsmanager:us-east-1:111122223333:secret:gw-master-AbCdEf"
+  # A release of the current sources. The committed record may hold no digest yet.
+  overlay_release = { repository = "ck-secure-litellm-overlay", source_tag = "v1.106.6-ck-50723036cb13", digest = "sha256:1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a" }
 }
 
 run "binds_numeric_version_default_on_pre_and_post_call" {
@@ -107,26 +109,47 @@ run "binds_numeric_version_default_on_pre_and_post_call" {
     error_message = "readiness requires the loaded binding"
   }
   assert {
-    condition     = strcontains(jsondecode(aws_ecs_task_definition.litellm.container_definitions)[0].image, ":v1.106.6-ck-")
-    error_message = "the overlay image of the pinned release"
+    condition     = strcontains(jsondecode(aws_ecs_task_definition.litellm.container_definitions)[0].image, "@sha256:")
+    error_message = "the released overlay image, by digest"
   }
 }
 
-# Secure review R3: the image is built from, tagged by and triggered on the reviewed upstream digest.
-run "image_is_the_overlay_of_the_reviewed_digest_in_an_immutable_repository" {
+# Reviews R3 and F6: ECS runs the released digest. The per-gateway repository, where anybody
+# with ECR rights could push under the predictable tag, is not what the task runs.
+run "ecs_runs_the_released_digest_and_no_tag" {
   command = plan
   assert {
-    condition     = null_resource.push_image.triggers.digest == "sha256:7ef0e78fe00ad5ea7ea45666cc1d1f02cb7076aee69091543bf397de52db33ce"
-    error_message = "the reviewed upstream digest triggers the build"
+    condition     = jsondecode(aws_ecs_task_definition.litellm.container_definitions)[0].image == "111122223333.dkr.ecr.us-east-1.amazonaws.com/ck-secure-litellm-overlay@sha256:1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a"
+    error_message = "the released digest, in the release repository"
   }
   assert {
-    condition     = jsondecode(aws_ecs_task_definition.litellm.container_definitions)[0].image == "${aws_ecr_repository.litellm.repository_url}:${null_resource.push_image.triggers.image_tag}"
-    error_message = "ECS runs exactly the tag that was pushed"
+    condition     = null_resource.released_image.triggers.image == jsondecode(aws_ecs_task_definition.litellm.container_definitions)[0].image
+    error_message = "the confirmed image is the one that runs"
   }
-  assert {
-    condition     = aws_ecr_repository.litellm.image_tag_mutability == "IMMUTABLE"
-    error_message = "a pushed overlay is never overwritten"
+}
+
+run "an_unreleased_image_is_refused" {
+  command = plan
+  variables {
+    overlay_release = { repository = "ck-secure-litellm-overlay", source_tag = "v1.106.6-ck-50723036cb13", digest = "" }
   }
+  expect_failures = [null_resource.released_image]
+}
+
+run "a_tag_instead_of_a_digest_is_refused" {
+  command = plan
+  variables {
+    overlay_release = { repository = "ck-secure-litellm-overlay", source_tag = "v1.106.6-ck-50723036cb13", digest = "v1.106.6-ck-50723036cb13" }
+  }
+  expect_failures = [null_resource.released_image]
+}
+
+run "an_image_released_from_other_sources_is_refused" {
+  command = plan
+  variables {
+    overlay_release = { repository = "ck-secure-litellm-overlay", source_tag = "v1.106.6-ck-000000000000", digest = "sha256:1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a" }
+  }
+  expect_failures = [null_resource.released_image]
 }
 
 run "a_release_without_a_reviewed_digest_is_refused" {
@@ -134,7 +157,7 @@ run "a_release_without_a_reviewed_digest_is_refused" {
   variables {
     litellm_version = "v1.106.5"
   }
-  expect_failures = [null_resource.push_image]
+  expect_failures = [null_resource.released_image]
 }
 
 run "draft_is_refused" {

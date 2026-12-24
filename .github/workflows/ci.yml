@@ -223,7 +223,8 @@ jobs:
         run: |
           pip install --quiet cfn-lint==1.64.0 python-hcl2==8.3.0
           cfn-lint aws-backend/core.json aws-backend/service.json \
-            frontend-preview/cloudformation.json github-oidc/release-role.yaml
+            frontend-preview/cloudformation.json github-oidc/release-role.yaml \
+            litellm-overlay/repository.yaml
       - name: Check that the backend templates match their generator
         run: |
           python aws-backend/generate.py --site-url https://frontend.example.com

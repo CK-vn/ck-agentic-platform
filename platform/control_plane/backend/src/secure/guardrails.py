@@ -521,7 +521,7 @@ def _execute_legacy(lease: "commands.ExecutionLease") -> Dict[str, Any]:
 # template parameters (`template_parameters`) and is repackaged and redeployed by
 # `deployments.redeploy_now`, the same path an approved redeploy uses. The client supplies no
 # YAML, ARN, image or parameter: the request body is empty. The rendered config, the
-# overlay image tag (from the template's runtime files, upstream digest pin included) and the startup/readiness checks come
+# released overlay image (by digest, from the template's reviewed release record) and the startup/readiness checks come
 # from the template. A pipeline start is NOT enforcement: readback (`effective_binding` with
 # `runtime_observation`) stays pending/unverified until the config, image and ECS rollout match.
 
@@ -541,6 +541,14 @@ def expected_image_tag(template_path: str, litellm_version: Optional[str] = None
     return litellm_pin.overlay_image_tag(runtime)
 
 
+def expected_image(template_path: str, litellm_version: Optional[str] = None) -> "litellm_pin.ReleasedOverlay":
+    """The released image (by digest) a gateway deployment must run. PinError when there is none."""
+    from pathlib import Path
+
+    expected_image_tag(template_path, litellm_version)
+    return litellm_pin.released_overlay(Path(template_path))
+
+
 def _deployments():
     from api.routes import deployments
 
@@ -552,7 +560,7 @@ deployments_provider: Callable[[], Any] = _deployments
 
 
 def _rollout_target(integration_id: str, expected_version: Optional[int] = None):
-    """(binding, desired, deployment, template, expected_tag). Raises GuardrailError; reads only."""
+    """(binding, desired, deployment, template, released image). Raises GuardrailError; reads only."""
     from fastapi import HTTPException
 
     from .registry import RegistryError
@@ -575,12 +583,12 @@ def _rollout_target(integration_id: str, expected_version: Optional[int] = None)
     if deployment.template_id != GATEWAY_TEMPLATE or (deployment.aws_region and deployment.aws_region != binding.region):
         raise GuardrailError(409, "deployment_mismatch", "the integration's deployment record is not an llm-gateway in its region")
     try:
-        tag = expected_image_tag(template.path, (deployment.parameters or {}).get("litellm_version"))
+        image = expected_image(template.path, (deployment.parameters or {}).get("litellm_version"))
     except litellm_pin.PinError as exc:
-        raise GuardrailError(409 if exc.code == "litellm_version_not_pinned" else 503, exc.code, str(exc)) from None
+        raise GuardrailError(503 if exc.code == "runtime_pin_invalid" else 409, exc.code, str(exc)) from None
     except OSError:
         raise GuardrailError(503, "runtime_overlay_missing", "the template's runtime overlay files cannot be read") from None
-    return binding, desired, deployment, template, tag
+    return binding, desired, deployment, template, image
 
 
 def _binding_for_scope(binding: IntegrationBinding) -> Optional[GuardrailBinding]:
@@ -588,18 +596,20 @@ def _binding_for_scope(binding: IntegrationBinding) -> Optional[GuardrailBinding
 
 
 def rollout_revision(integration_id: str, expected_version: Optional[int] = None) -> str:
-    binding, desired, deployment, _t, tag = _rollout_target(integration_id, expected_version)
+    binding, desired, deployment, _t, image = _rollout_target(integration_id, expected_version)
     dep_rev = deployments_provider()._deployment_revision({"op": "redeploy", "deployment_id": deployment.deployment_id})
     return commands.revision_of({"op": ROLLOUT, "integration_id": binding.id, "binding_version": binding.binding_version,
-                                 "binding": desired.model_dump(), "deployment_revision": dep_rev, "image_tag": tag})
+                                 "binding": desired.model_dump(), "deployment_revision": dep_rev, "image_tag": image.source_tag,
+                                 "image_digest": image.digest})
 
 
 def plan_guardrail_rollout(actor: Any, integration_id: str, *, idempotency_key: str, bedrock: Any
                            ) -> Tuple["commands.CommandIntent", Dict[str, Any]]:
-    binding, desired, deployment, _t, tag = _rollout_target(integration_id)
+    binding, desired, deployment, _t, image = _rollout_target(integration_id)
     published_ready(bedrock, desired.guardrail_id, desired.numeric_version)
     payload = {"op": ROLLOUT, "integration_id": binding.id, "expected_version": binding.binding_version,
-               "deployment_id": deployment.deployment_id, "binding": desired.model_dump(), "image_tag": tag}
+               "deployment_id": deployment.deployment_id, "binding": desired.model_dump(), "image_tag": image.source_tag,
+               "image_digest": image.digest}
     intent = commands.prepare_command(
         actor, ACT_DEPLOY, integration_id, rollout_revision(integration_id), idempotency_key, payload=payload,
         label=f"roll out {desired.guardrail_id} v{desired.numeric_version} r{desired.revision} to {binding.gateway_id}",
@@ -614,10 +624,11 @@ def _execute_rollout(lease: "commands.ExecutionLease") -> Dict[str, Any]:
 
     def work() -> Dict[str, Any]:
         try:
-            binding, desired, deployment, template, tag = _rollout_target(p["integration_id"], int(p["expected_version"]))
+            binding, desired, deployment, template, image = _rollout_target(p["integration_id"], int(p["expected_version"]))
         except GuardrailError as e:  # read-only preflight: nothing written
             raise commands.DefinitiveFailure(e.code, {"code": e.code, "written": ""}, e.status) from None
-        if desired.model_dump() != p["binding"] or tag != p["image_tag"]:
+        # `.get`: a row approved before the digest was bound names no image and does not run.
+        if desired.model_dump() != p["binding"] or image.source_tag != p["image_tag"] or image.digest != p.get("image_digest"):
             raise commands.DefinitiveFailure("requires_new_approval", {"code": "requires_new_approval", "written": ""}, 409)
         params = template_parameters(desired)
         deployment.parameters = {**(deployment.parameters or {}), **params}
@@ -627,7 +638,8 @@ def _execute_rollout(lease: "commands.ExecutionLease") -> Dict[str, Any]:
             out = deployments_provider().redeploy_now(deployment, template)  # any failure: unknown, reconcile
         return {"code": "rollout_started", "integration_id": binding.id, "deployment_id": deployment.deployment_id,
                 "execution_arn": out.get("execution_arn", ""), "guardrail_id": desired.guardrail_id,
-                "numeric_version": desired.numeric_version, "binding_revision": desired.revision, "image_tag": tag,
+                "numeric_version": desired.numeric_version, "binding_revision": desired.revision, "image_tag": image.source_tag,
+                "image_digest": image.digest,
                 "enforcement": "pending_readback"}
 
     return guardrail_gate.run(lease, is_test=False, details={"op": ROLLOUT, "integration_id": p["integration_id"],
@@ -635,31 +647,35 @@ def _execute_rollout(lease: "commands.ExecutionLease") -> Dict[str, Any]:
                                                              "binding_revision": p["binding"]["revision"]}, work=work)
 
 
-def runtime_observation(ecs: Any, binding: IntegrationBinding, expected_tag: Optional[str],
+def runtime_observation(ecs: Any, binding: IntegrationBinding, expected_digest: Optional[str],
                         config_modified: Optional[datetime]) -> Dict[str, Any]:
-    """Read-only ECS view of what actually runs: image tag and primary rollout. Any read
-    failure is `unknown`, never a match."""
+    """Read-only ECS view of what actually runs: image digest and primary rollout. Any read
+    failure is `unknown`, never a match, and a task definition that names only a tag is a
+    `mismatch` whatever the tag says: a tag does not identify the bytes."""
     try:
         svc = ecs.describe_services(cluster=binding.cluster_arn, services=[binding.service_arn])["services"][0]
         primary = next(d for d in svc.get("deployments", []) if d.get("status") == "PRIMARY")
         td = ecs.describe_task_definition(taskDefinition=primary["taskDefinition"])["taskDefinition"]
         images = [c.get("image", "") for c in td.get("containerDefinitions", []) if c.get("name") == "litellm"]
     except Exception:  # noqa: BLE001
-        return {"image": "unknown", "rollout": "unknown", "image_tag": None}
-    tag = images[0].rsplit(":", 1)[-1] if images and ":" in images[0] else None
+        return {"image": "unknown", "rollout": "unknown", "image_digest": None}
+    ref = images[0] if len(images) == 1 else ""
+    digest = litellm_pin.running_digest(ref)
     state = str(primary.get("rolloutState") or "").upper()
     after = config_modified is None or (primary.get("createdAt") is not None and primary["createdAt"] >= config_modified)
     rollout = ("failed" if state == "FAILED" else
                "completed" if state == "COMPLETED" and after and primary.get("runningCount") == primary.get("desiredCount") else
                "in_progress")
-    image = "unknown" if not expected_tag or tag is None else ("matches" if tag == expected_tag else "mismatch")
-    return {"image": image, "rollout": rollout, "image_tag": tag}
+    image = "unknown" if not expected_digest or not ref else ("matches" if digest == expected_digest else "mismatch")
+    return {"image": image, "rollout": rollout, "image_digest": digest or None}
 
 
-def with_observation(eff: Dict[str, Any], obs: Optional[Dict[str, Any]], expected_tag: Optional[str]) -> Dict[str, Any]:
+def with_observation(eff: Dict[str, Any], obs: Optional[Dict[str, Any]],
+                     expected: Optional["litellm_pin.ReleasedOverlay"]) -> Dict[str, Any]:
     """Fold the ECS observation into the effective state. `configured` needs config, image and
     rollout to match; anything less stays pending. Enforcement is still unverified (canary)."""
-    eff = {**eff, "runtime_image": obs, "expected_image_tag": expected_tag}
+    eff = {**eff, "runtime_image": obs, "expected_image_tag": expected.source_tag if expected else None,
+           "expected_image_digest": expected.digest if expected else None}
     if eff["state"] not in ("configured", "rollout_pending"):
         return eff
     if obs is None or obs["image"] != "matches" or obs["rollout"] != "completed":

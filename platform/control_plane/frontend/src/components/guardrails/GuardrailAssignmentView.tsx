@@ -126,8 +126,8 @@ export default function GuardrailAssignmentView() {
             <dt>Rollout</dt>
             <dd>{d.rollout_state} (config v{d.config_parameter_version ?? '?'}, observed {d.observed_revision ?? 'unknown'})</dd>
             <dt>Running image</dt>
-            <dd>{d.runtime_image ? `${d.runtime_image.image_tag ?? 'unknown'} (${d.runtime_image.image}, rollout ${d.runtime_image.rollout})` : 'not read'}
-              {d.expected_image_tag ? `; expected ${d.expected_image_tag}` : ''}</dd>
+            <dd className="break-all">{d.runtime_image ? `${d.runtime_image.image_digest ?? 'no digest'} (${d.runtime_image.image}, rollout ${d.runtime_image.rollout})` : 'not read'}
+              {d.expected_image_digest ? `; expected ${d.expected_image_digest} (${d.expected_image_tag})` : ''}</dd>
             <dt>Enforcement</dt>
             <dd>{d.enforcement === 'not_enforced' ? 'Observe mode: records would-block, does not enforce' : 'Unverified until a gateway canary proves it'}</dd>
             {d.supported_paths.length > 0 && (<><dt>Scanned routes</dt><dd>{d.supported_paths.join(', ')}; every other route is refused. Streams are buffered and scanned before release.</dd></>)}

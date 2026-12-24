@@ -72,7 +72,7 @@ The deployment provisions:
 - Aurora PostgreSQL Serverless v2 cluster (2 instances)
 - ElastiCache Valkey 7.2 replication group
 - ALB with HTTP→target group health check on `/health/liveliness`
-- ECR repository (immutable tags) + the overlay image, built from the exact upstream digest in `runtime/litellm-upstream.json`
+- No gateway image: ECS runs the released image by digest (see "Releasing the gateway image"). The per-gateway ECR repository only keeps images of earlier versions
 - Secrets Manager secret (master_key, db password, redis password, salt)
 - SSM Parameter `/llm-gateway/<env>/litellm/config.yaml` — the live config
 - CloudWatch log group `/aws/ecs/<name>/litellm` (30-day retention)
@@ -82,9 +82,40 @@ The deployment provisions:
 
 `runtime/litellm-upstream.json` is the only place the upstream image is named: release, image digest, and the
 SHA-256 of the SDK files the mandatory guardrail depends on. The image tag hashes it, so a new digest is a new tag
-and a new rollout. To move it, change the pin, the `litellm_version` defaults and `PINNED_LITELLM` together, rerun
+and needs a new release. To move it, change the pin, the `litellm_version` defaults and `PINNED_LITELLM` together, rerun
 `runtime/test_secure_guardrail_enforcement.py`, commit, then run
-`backend/scripts/verify-litellm-overlay-image.sh` (needs Docker) on that commit.
+`backend/scripts/verify-litellm-overlay-image.sh` (needs Docker) on that commit, and release the image.
+
+## Releasing the gateway image
+
+A gateway runs exactly one image: the digest in `litellm-overlay-release.json`. **While that digest is empty, or the
+runtime files have changed since the release, every gateway deploy, redeploy and guardrail rollout is refused** (409 in
+the API, a failed plan in Terraform). Running gateways keep running, and destroy still works. There is no fallback to a
+tag or to a build inside the deploy job.
+
+An administrator does this, not the platform:
+
+1. Once per account and region that runs a gateway, deploy `infrastructure/litellm-overlay/repository.yaml` with the
+   roles that may push (`ReleasePrincipalArns`) and the shared build roles (`SharedBuildRoleArns`).
+2. From a trusted machine with Docker and the credentials of a release principal, run
+   `REF=<commit> backend/scripts/release-litellm-overlay.sh <region> [<region> ...]`. It builds the image from the
+   commit, runs every check inside it, pushes that same image and writes its digest to `litellm-overlay-release.json`.
+3. Review and merge that file, then release the control plane, which carries the template. Approvals made before the
+   change no longer apply.
+
+The script covers several regions of one account. The record holds one digest, and a second build can come out with
+another one, so a gateway in another account needs the released image copied into that account's repository by digest
+(for example with `crane copy`), not a second release.
+
+What this rests on:
+
+- Whoever runs step 2, their machine, and the people who review the record are trusted. Nothing in AWS vouches for the
+  digest: not the tag, not a label on the image, not a parameter or table, because the shared build role can write those.
+- A template build that can push to ECR cannot change what a gateway runs: a digest names the bytes.
+- The shared build role can still do harm another way. It has wide ECS, IAM and S3 rights and can, for example, register
+  its own task definition. Readback then shows a digest mismatch, but only narrowing that role prevents it.
+- The repository policy keeps the shared build role from pushing to or deleting from the release repository. It protects
+  availability; the digest is what protects integrity.
 
 ## Outputs
 

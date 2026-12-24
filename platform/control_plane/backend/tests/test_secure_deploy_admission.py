@@ -25,6 +25,8 @@ from core import aws_clients, rbac
 from core.rbac import Role
 from secure import commands, deploy_admission
 
+pytestmark = pytest.mark.usefixtures("released_gateway_image")
+
 REQUESTER = "alice@example.com"
 APPROVER = "bob@example.com"
 RAW_MASTER = "sk-raw-master-F1-Zq7Granite"

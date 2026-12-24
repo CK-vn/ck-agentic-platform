@@ -51,6 +51,12 @@ variable "litellm_version" {
   type        = string
 }
 
+variable "overlay_release" {
+  description = "Only for this module's own tests. The root module does not set it, so a deployment always uses the reviewed litellm-overlay-release.json"
+  type        = object({ repository = string, source_tag = string, digest = string })
+  default     = null
+}
+
 variable "attach_guardrail_id" {
   description = "Bedrock Guardrail id (optional)"
   type        = string

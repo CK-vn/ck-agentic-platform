@@ -10,6 +10,7 @@ enforcement evidence: evaluate is a standalone ApplyGuardrail call and says so.
 from __future__ import annotations
 
 import json
+import re
 
 import pytest
 import yaml
@@ -25,6 +26,7 @@ from secure.contracts import GuardrailBinding
 from secure.registry import IntegrationRegistry, StoreError
 
 GID = "gr1abc"
+RELEASED = "sha256:" + "1a" * 32
 
 
 class Runtime:
@@ -444,8 +446,25 @@ class DeploySvc:
         return {"pk": d.deployment_id, "parameters": dict(d.parameters), "status": str(d.status)}
 
 
+def released_template(root, released=RELEASED, **pin):
+    """The gateway template with a released image, whatever the committed record says today."""
+    import shutil
+
+    shutil.copytree(TEMPLATE_DIR / "runtime", root / "runtime")
+    if pin:
+        path = root / "runtime" / "litellm-upstream.json"
+        path.write_text(json.dumps({**json.loads(path.read_text()), **pin}))
+    try:
+        tag = sg.expected_image_tag(str(root))
+    except ValueError:
+        tag = "none"
+    (root / "litellm-overlay-release.json").write_text(json.dumps(
+        {"repository": "ck-secure-litellm-overlay", "source_tag": tag, "digest": released}))
+    return root
+
+
 @pytest.fixture
-def rollout(world, monkeypatch):
+def rollout(world, monkeypatch, tmp_path_factory):
     from api.routes import deployments
 
     w = world
@@ -463,7 +482,7 @@ def rollout(world, monkeypatch):
     w.sfn.start_pipeline.return_value = "arn:aws:states:us-east-1:111111111111:execution:x:1"
     template = SimpleNamespace(metadata=SimpleNamespace(id="llm-gateway", version="1", type="infrastructure", parameters=[],
                                                         dependencies=None),
-                               path=str(TEMPLATE_DIR), get_deployment_pattern=lambda iac: SimpleNamespace(path="iac/terraform"))
+                               path=str(released_template(tmp_path_factory.mktemp("released"))), get_deployment_pattern=lambda iac: SimpleNamespace(path="iac/terraform"))
     monkeypatch.setattr(deployments, "get_deploy_svc", lambda: w.deploy_svc)
     monkeypatch.setattr(deployments, "get_s3_svc", lambda: w.s3)
     monkeypatch.setattr(deployments, "get_pipeline_svc", lambda: w.sfn)
@@ -504,7 +523,7 @@ def test_approved_rollout_redeploys_once_with_server_derived_parameters_only(rol
     assert params["require_mandatory_guardrail"] is True
     assert "image" not in params and "config_yaml" not in params and "service_arn" not in params
     assert w.sfn.start_pipeline.call_count == 1
-    assert res["image_tag"] == sg.expected_image_tag(str(TEMPLATE_DIR), "v1.106.6")
+    assert res["image_tag"] == sg.expected_image_tag(str(TEMPLATE_DIR), "v1.106.6") and res["image_digest"] == RELEASED
     assert w.store.put_calls == []  # the registry is not rewritten by a rollout
 
 
@@ -518,18 +537,12 @@ def test_rollout_without_a_desired_binding_is_refused(rollout):
     no_rollout_side_effects(w)
 
 
-def _repin(w, tmp_path, **changes):
-    """Point the catalog template at a copy whose upstream pin differs."""
-    import json as _json
-    import shutil
-
-    shutil.copytree(TEMPLATE_DIR / "runtime", tmp_path / "t" / "runtime")
-    path = tmp_path / "t" / "runtime" / "litellm-upstream.json"
-    path.write_text(_json.dumps({**_json.loads(path.read_text()), **changes}))
-    w.template.path = str(tmp_path / "t")
+def _repin(w, tmp_path, digest_of_image=RELEASED, **changes):
+    """Point the catalog template at a copy whose upstream pin (or released image) differs."""
+    w.template.path = str(released_template(tmp_path / "t", digest_of_image, **changes))
 
 
-@pytest.mark.parametrize("change", ["binding", "deployment", "template_mismatch", "version_deleted", "upstream_digest"])
+@pytest.mark.parametrize("change", ["binding", "deployment", "template_mismatch", "version_deleted", "upstream_digest", "released_image"])
 def test_rollout_target_changed_after_approval_writes_nothing(rollout, tmp_path, change):
     w = rollout
     approve(roll(w).json()["approval_request_id"])
@@ -544,6 +557,10 @@ def test_rollout_target_changed_after_approval_writes_nothing(rollout, tmp_path,
         before = sg.rollout_revision(w.binding.id)
         _repin(w, tmp_path, digest="sha256:" + "ab" * 32)
         assert sg.rollout_revision(w.binding.id) != before
+    elif change == "released_image":  # same sources, another released image
+        before = sg.rollout_revision(w.binding.id)
+        _repin(w, tmp_path, "sha256:" + "2b" * 32)
+        assert sg.rollout_revision(w.binding.id) != before
     else:
         del w.bedrock.guardrails[GID]["3"]
     r = roll(w)
@@ -554,7 +571,8 @@ def test_rollout_target_changed_after_approval_writes_nothing(rollout, tmp_path,
 @pytest.mark.parametrize("pin,version,code", [
     ({"digest": "v1.106.6"}, "v1.106.6", "runtime_pin_invalid"),
     ({}, "v1.106.5", "litellm_version_not_pinned"),
-], ids=["mutable-pin", "deployment-of-another-release"])
+    ({"digest_of_image": ""}, "v1.106.6", "overlay_not_released"),
+], ids=["mutable-pin", "deployment-of-another-release", "no-released-image"])
 def test_a_rollout_without_a_reviewed_upstream_digest_is_refused(rollout, tmp_path, pin, version, code):
     w = rollout
     _repin(w, tmp_path, **pin)
@@ -562,6 +580,21 @@ def test_a_rollout_without_a_reviewed_upstream_digest_is_refused(rollout, tmp_pa
     r = roll(w)
     assert r.status_code in (409, 503) and r.json()["detail"]["code"] == code
     assert w.gate.table.rows == {}
+    no_rollout_side_effects(w)
+
+
+def test_an_approval_from_before_the_digest_was_bound_does_not_run(rollout):
+    w = rollout
+    lease = SimpleNamespace(payload={"op": "rollout", "integration_id": w.binding.id, "expected_version": w.binding.binding_version,
+                                     "deployment_id": w.binding.gateway_id, "binding": _gb(numeric_version=3, revision=2).model_dump(),
+                                     "image_tag": sg.expected_image_tag(str(TEMPLATE_DIR))})
+    from secure import guardrail_gate
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(guardrail_gate, "run", lambda _lease, *, is_test, details, work: work())
+        with pytest.raises(commands.DefinitiveFailure) as e:
+            sg._execute_rollout(lease)
+    assert "requires_new_approval" in str(e.value)
     no_rollout_side_effects(w)
 
 
@@ -595,15 +628,15 @@ def test_image_tag_matches_the_terraform_formula_over_the_runtime_files():
     assert sg.expected_image_tag(str(TEMPLATE_DIR), "v1.106.6") == f"v1.106.6-ck-{hashlib.sha256(inner.encode()).hexdigest()[:12]}"
     ecr = (TEMPLATE_DIR / "iac/terraform/modules/litellm/ecr.tf").read_text()
     assert all('filesha256("${local.runtime_dir}/%s")' % f in ecr for f in files)
-    assert 'image_tag = "${local.upstream.version}-ck-${local.runtime_sha}"' in ecr
+    assert re.search(r'image_tag\s*= "\$\{local\.upstream\.version\}-ck-\$\{local\.runtime_sha\}"', ecr)
 
 
 # ----------------------------------------------------------------------------- readback
 
 
 class Ecs:
-    def __init__(self, image_tag, state="COMPLETED", running=2, fail=False, created=NOW):
-        self.image_tag, self.state, self.running, self.fail, self.created = image_tag, state, running, fail, created
+    def __init__(self, ref, state="COMPLETED", running=2, fail=False, created=NOW):
+        self.ref, self.state, self.running, self.fail, self.created = ref, state, running, fail, created
 
     def describe_services(self, **kw):
         if self.fail:
@@ -612,7 +645,7 @@ class Ecs:
                                                "runningCount": self.running, "desiredCount": 2, "createdAt": self.created}]}]}
 
     def describe_task_definition(self, **kw):
-        return {"taskDefinition": {"containerDefinitions": [{"name": "litellm", "image": f"repo:{self.image_tag}"}]}}
+        return {"taskDefinition": {"containerDefinitions": [{"name": "litellm", "image": f"repo{self.ref}"}]}}
 
 
 def readback(w, monkeypatch, ecs, config=None):
@@ -633,19 +666,20 @@ def readback(w, monkeypatch, ecs, config=None):
 
 
 def test_readback_is_configured_only_when_config_image_and_rollout_all_match(rollout, monkeypatch):
-    tag = sg.expected_image_tag(str(TEMPLATE_DIR), "v1.106.6")
-    d = readback(rollout, monkeypatch, Ecs(tag))
+    d = readback(rollout, monkeypatch, Ecs("@" + RELEASED))
     assert d["state"] == "configured" and d["enforcement"] == "unverified"
-    assert d["runtime_image"]["image"] == "matches"
+    assert d["runtime_image"]["image"] == "matches" and d["runtime_image"]["image_digest"] == d["expected_image_digest"] == RELEASED
 
 
 @pytest.mark.parametrize("ecs,state", [
-    (lambda tag: Ecs(tag, state="IN_PROGRESS"), "rollout_pending"),
-    (lambda tag: Ecs(tag, running=1), "rollout_pending"),
-    (lambda tag: Ecs(tag, state="FAILED"), "rollout_failed"),
-    (lambda tag: Ecs("v1.106.6"), "rollout_failed"),  # the stock image: no mandatory guardrail module
-    (lambda tag: Ecs(tag, fail=True), "rollout_pending"),  # unreadable is never a match
-], ids=["in-progress", "not-all-running", "failed", "stock-image", "ecs-unreadable"])
+    (lambda tag: Ecs("@" + RELEASED, state="IN_PROGRESS"), "rollout_pending"),
+    (lambda tag: Ecs("@" + RELEASED, running=1), "rollout_pending"),
+    (lambda tag: Ecs("@" + RELEASED, state="FAILED"), "rollout_failed"),
+    (lambda tag: Ecs(":v1.106.6"), "rollout_failed"),  # the stock image: no mandatory guardrail module
+    (lambda tag: Ecs(":" + tag), "rollout_failed"),  # the predictable tag proves nothing (review F6)
+    (lambda tag: Ecs(":" + tag + "@sha256:" + "ee" * 32), "rollout_failed"),  # another image under that tag
+    (lambda tag: Ecs("@" + RELEASED, fail=True), "rollout_pending"),  # unreadable is never a match
+], ids=["in-progress", "not-all-running", "failed", "stock-image", "expected-tag-only", "planted-digest", "ecs-unreadable"])
 def test_readback_stays_pending_or_failed_until_confirmed(rollout, monkeypatch, ecs, state):
     tag = sg.expected_image_tag(str(TEMPLATE_DIR), "v1.106.6")
     d = readback(rollout, monkeypatch, ecs(tag))
@@ -653,8 +687,7 @@ def test_readback_stays_pending_or_failed_until_confirmed(rollout, monkeypatch, 
 
 
 def test_readback_before_the_config_changed_is_pending(rollout, monkeypatch):
-    tag = sg.expected_image_tag(str(TEMPLATE_DIR), "v1.106.6")
-    d = readback(rollout, monkeypatch, Ecs(tag), config=_config(version="2", revision=1))
+    d = readback(rollout, monkeypatch, Ecs("@" + RELEASED), config=_config(version="2", revision=1))
     assert d["state"] == "pending" and d["template_parameters"]["attach_guardrail_version"] == "3"
 
 
@@ -697,6 +730,9 @@ def test_redeploy_archive_carries_the_runtime_overlay_where_terraform_reads_it_a
         # Byte-identical to the repo, so the image tag Terraform hashes is the one readback expects.
         assert z.read(f"{runtime_dir}/{f}") == (TEMPLATE_DIR / "runtime" / f).read_bytes(), f"{f} rewritten by packaging"
     assert "iac/terraform/modules/litellm/ecr.tf" in names and "iac/terraform/modules/litellm/config.tf" in names
+
+    # The released digest travels with the template too: it is what the deploy job runs.
+    assert z.read("litellm-overlay-release.json") == (TEMPLATE_DIR / "litellm-overlay-release.json").read_bytes()
 
     z.extractall(tmp_path)
     assert sg.expected_image_tag(str(tmp_path), "v1.106.6") == sg.expected_image_tag(str(TEMPLATE_DIR), "v1.106.6")
