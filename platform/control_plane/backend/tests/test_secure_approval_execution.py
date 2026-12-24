@@ -24,7 +24,7 @@ from api.routes import approval_requests, approval_policies, deployments
 from core.rbac import Role
 from models.deployment import Deployment, DeploymentCreate, DeploymentStatus, StatusHistoryEntry
 
-pytestmark = pytest.mark.usefixtures("released_gateway_image")
+pytestmark = pytest.mark.usefixtures("released_gateway_image", "every_template_builds")
 
 REQUESTER = "alice@example.com"
 APPROVER_1 = "bob@example.com"

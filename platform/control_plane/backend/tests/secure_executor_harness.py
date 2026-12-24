@@ -145,8 +145,17 @@ class Job:
     def env(self, **env):
         return {"PATH": f"{TOOLS}/bin:{os.environ['PATH']}", "HOME": str(self.root), "CALLS": str(self.log),
                 "ARCHIVE": str(self.root / "archive.zip"), "STATE_BUCKET": "state", "LOCK_TABLE": "lock",
-                "DEPLOYMENTS_TABLE": "deployments", "CONTROL_PLANE_REGION": "us-east-1", "CODEBUILD_BUILD_ID": "b:1",
+                "CONTROL_PLANE_REGION": "us-east-1", "CODEBUILD_BUILD_ID": "b:1",
                 "LANG": os.environ.get("LANG", "C.UTF-8"), **env}
+
+    @staticmethod
+    def project(template_id: str) -> dict:
+        """What the build project the state machine picks for this template says about itself
+        (tests/build_authority checks both against the real plan)."""
+        authority = {"llm-gateway": "gateway", "foundation-stack": "foundation"}.get(template_id, "shared")
+        return {"BUILD_AUTHORITY": authority, "BUILD_TEMPLATE_ID": "" if authority == "shared" else template_id,
+                "BUILD_IAM_PATH": f"/ck-build/{authority}/",
+                "BUILD_PERMISSIONS_BOUNDARY": f"arn:aws:iam::123456789012:policy/cp-build-{authority}-boundary"}
 
     def run(self, archive: bytes, execution_input: dict, **override):
         """`override` replaces environment variables after the state machine's mapping."""
@@ -159,7 +168,7 @@ class Job:
                 z.writestr(name, data)
         # The defaults `NormalizeBuildInput` adds in the state machine.
         source = {"codecommit_repo": "", "codecommit_branch": "", "codecommit_commit": "",
-                  "s3_sha256": "", "s3_version_id": "", **execution_input}
+                  "s3_sha256": "", "s3_version_id": "", "state_expected": "", **execution_input}
         # The /tmp rewrite above changed the archive's bytes. Carry a digest that matched the
         # ORIGINAL bytes over to the rewritten ones; one that did not match stays wrong.
         if source["s3_sha256"] == hashlib.sha256(archive).hexdigest():
@@ -173,7 +182,7 @@ class Job:
         script = "".join(f"{c}\n__rc=$?; [ $__rc -eq 0 ] || exit $__rc\n"
                          for phase in ("pre_build", "build") for c in SPEC["phases"][phase]["commands"])
         self.proc = subprocess.run([shell(), "-c", self.private(script)], cwd=self.root, capture_output=True, text=True,
-                                   timeout=120, env=self.env(**{**env, **override}))
+                                   timeout=120, env=self.env(**{**self.project(env["TEMPLATE_ID"]), **env, **override}))
         self.assert_nothing_executed()
         return self.proc
 

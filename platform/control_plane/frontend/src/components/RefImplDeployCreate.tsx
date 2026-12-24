@@ -1,7 +1,9 @@
-import { useState, useRef } from 'react';
+import { useEffect, useState, useRef } from 'react';
 import { useParams, useNavigate, useLocation, Link } from 'react-router-dom';
-import { deploymentsApi, deployErrorMessage, submissionKey, type SubmissionKey, type DeployApprovalPending } from '../api/client';
+import { deploymentsApi, deployErrorMessage, getTemplate, submissionKey, type SubmissionKey, type DeployApprovalPending } from '../api/client';
 import ApprovalPendingNotice from './deployments/ApprovalPendingNotice';
+import DeployRefusalNotice from './deployments/DeployRefusalNotice';
+import type { Template } from '../types';
 import type { RefImplConfig } from './ReferenceImplementations';
 import LoadingSpinner from './LoadingSpinner';
 import { projectNameFor } from '../lib/projectName';
@@ -32,6 +34,15 @@ export default function RefImplDeployCreate() {
   const [pending, setPending] = useState<DeployApprovalPending | null>(null);
   // Same key for a retry of the same command, new key for a changed one (`submissionKey`).
   const lastSubmission = useRef<SubmissionKey | null>(null);
+  // This page's catalog is a fixed list; whether the platform builds the template is the server's
+  // answer. If it cannot be read the form stays usable and the server still refuses on submit.
+  const [refusal, setRefusal] = useState<Template['deploy_refusal']>(null);
+  const templateId = impl?.id;
+  useEffect(() => {
+    let current = true;
+    if (templateId) getTemplate(templateId).then((t) => { if (current) setRefusal(t.deploy_refusal); }).catch(() => {});
+    return () => { current = false; };
+  }, [templateId]);
 
   if (!impl) {
     // If navigated directly without state, redirect back
@@ -142,6 +153,8 @@ export default function RefImplDeployCreate() {
         </div>
       )}
 
+      {refusal && <div className="mb-6"><DeployRefusalNotice refusal={refusal} /></div>}
+
       {pending && (
         <div className="mb-6"><ApprovalPendingNotice pending={pending} /></div>
       )}
@@ -222,7 +235,7 @@ export default function RefImplDeployCreate() {
           </div>
         ))}
 
-        <button onClick={handleDeploy} disabled={deploying || !deployName}
+        <button onClick={handleDeploy} disabled={deploying || !deployName || !!refusal}
           className="w-full btn-primary py-3.5 text-base disabled:opacity-50 flex items-center justify-center gap-2">
           {deploying ? <><LoadingSpinner size="sm" /> Starting pipeline...</> : (
             <>

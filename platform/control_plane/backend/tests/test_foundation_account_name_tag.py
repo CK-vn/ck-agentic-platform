@@ -562,6 +562,7 @@ class TestNothingRecomputes:
             s3_bucket="fsi-foundation-stack-0101010101",
             s3_key="bundles/foundation-stack.zip",
             parameters={"project_name": f"fdn-{self.OLD_TAG}"},
+            state_root="foundation" if template_id == "foundation-stack" else None,
             status=DeploymentStatus.DEPLOYED,
             status_history=[
                 StatusHistoryEntry(status="deployed", timestamp="2026-10-24T00:00:00"),

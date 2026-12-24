@@ -349,3 +349,25 @@ variable "service_approval_agent_runtime_arn" {
 
 # AWS Agent Registry values are sourced from `module.agent_registry`
 # (see infrastructure/modules/agent_registry/). No top-level variables here.
+
+# ============================================================================
+# Template build boundary (docs/secure-build-boundary.md)
+# ============================================================================
+
+variable "build_extra_protected_name_prefixes" {
+  description = "Name prefixes, beside this stack's own, that no template build may touch: another control plane or a privileged workload in this account. At most two."
+  type        = list(string)
+  default     = ["ck-agentic-platform"]
+}
+
+variable "build_gateway_distribution_arns" {
+  description = "CloudFront distributions of deployed LLM gateways. Add each one after its deployment: their ARNs carry no name."
+  type        = list(string)
+  default     = []
+}
+
+variable "build_legacy_iam_arns" {
+  description = "Exact roles, policies and instance profiles of deployments made before builds had a boundary. Builds may only delete them. Empty this list when they are gone."
+  type        = list(string)
+  default     = []
+}

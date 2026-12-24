@@ -131,8 +131,9 @@ class DeploymentService:
         # paths writing NULL, and the next one added would default to wrong.
         if not item.get("scope_use_case_id"):
             item.pop("scope_use_case_id", None)
-        # The revocation claim is a conditional write on these being ABSENT; a NULL is not.
-        for marker in ("gateway_key_claimed_at", "gateway_key_outcome"):
+        # The revocation claim, and the state migration, are conditional writes on these being
+        # ABSENT; a NULL is not.
+        for marker in ("gateway_key_claimed_at", "gateway_key_outcome", "state_root"):
             if not item.get(marker):
                 item.pop(marker, None)
         return item
@@ -149,7 +150,7 @@ class DeploymentService:
         # ADMISSION FIRST (F1): Secrets Manager, the bucket and the deployment row are all
         # protected effects. Only an executor running under a claimed approval lease
         # (secure.deploy_admission) may pass; a caller "having checked" is not enough.
-        from secure import app_factory_gate, deploy_admission
+        from secure import app_factory_gate, build_boundary, deploy_admission
 
         deploy_admission.require((deploy_admission.ACTION_DEPLOY,))
         app_factory_gate.refuse_template(req.template_id)
@@ -196,6 +197,7 @@ class DeploymentService:
             aws_account=account_id,
             aws_region=req.aws_region,
             s3_bucket=bucket_name,
+            state_root=build_boundary.state_root(req.template_id),
             parameters=req.parameters,
             # Carried through verbatim. None stays None: this service does not resolve a
             # Foundry slug to a use case, so it has nothing to fall back to.

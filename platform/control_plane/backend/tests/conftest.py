@@ -205,6 +205,15 @@ def _reset_aws_client_cache():
 
 
 @pytest.fixture
+def every_template_builds(monkeypatch):
+    """For tests about something else that use a made-up template, or one the platform no longer builds
+    but still ships for deployment by hand (test_secure_build_boundary.py has the refusals)."""
+    from secure import build_boundary
+
+    monkeypatch.setattr(build_boundary, "template_refusal", lambda *a, **k: None)
+
+
+@pytest.fixture
 def released_gateway_image(monkeypatch):
     """For tests about something else that deploy the gateway: act as if an administrator had released its image.
     The committed record names none, so a real gateway deploy is refused (test_secure_overlay_release.py)."""

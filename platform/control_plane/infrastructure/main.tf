@@ -339,8 +339,7 @@ module "step_functions" {
 
   # CI/CD Pipeline integration
   enable_pipeline           = true
-  codebuild_project_arn     = module.codebuild.project_arn
-  codebuild_project_name    = module.codebuild.project_name
+  build_projects            = module.codebuild.projects
   eventbridge_bus_arn       = module.eventbridge.event_bus_arn
   eventbridge_bus_name      = module.eventbridge.event_bus_name
   state_backend_bucket_arn  = module.state_backend.bucket_arn
@@ -354,6 +353,20 @@ module "step_functions" {
 # ============================================================================
 # CodeBuild Module (CI/CD Pipeline)
 # ============================================================================
+
+locals {
+  # Control-plane resources whose ARN holds only an identifier. Everything else is protected by
+  # its name, which starts with name_prefix.
+  build_protected = {
+    cognito_user_pool_arns       = [module.cognito.user_pool_arn]
+    cloudfront_distribution_arns = [module.cloudfront.distribution_arn]
+    api_gateway_ids              = [module.api_gateway.api_id]
+    vpc_link_ids                 = [module.api_gateway.vpc_link_id]
+    agentcore_arns               = compact([module.agentcore_policy.gateway_arn, module.agent_registry.registry_arn])
+    dns_names                    = var.domain_name != "" ? [var.domain_name, "${var.api_prefix}.${var.domain_name}"] : []
+    vpc_ids                      = [local.vpc_id]
+  }
+}
 
 module "codebuild" {
   source = "./modules/codebuild"
@@ -369,9 +382,14 @@ module "codebuild" {
   state_backend_bucket_arn    = module.state_backend.bucket_arn
 
   # DynamoDB tables
-  deployment_metadata_table_arn = module.dynamodb.deployment_metadata_table_arn
-  deployments_table_arn         = module.dynamodb.deployments_table_arn
-  lock_table_arn                = module.state_backend.lock_table_arn
+  lock_table_arn = module.state_backend.lock_table_arn
+
+  # What no template build may touch (docs/secure-build-boundary.md)
+  account_id                    = data.aws_caller_identity.current.account_id
+  control                       = local.build_protected
+  extra_protected_name_prefixes = var.build_extra_protected_name_prefixes
+  gateway_distribution_arns     = var.build_gateway_distribution_arns
+  legacy_iam_arns               = var.build_legacy_iam_arns
 
   # Agent registry (publish targets for generated agents)
   agent_registry_arn = module.agent_registry.registry_arn
@@ -448,6 +466,11 @@ module "frontier_agents_pipeline" {
   deployments_table_arn       = module.dynamodb.deployments_table_arn
   deployments_table_name      = module.dynamodb.deployments_table_name
   lock_table_arn              = module.state_backend.lock_table_arn
+
+  control                       = local.build_protected
+  extra_protected_name_prefixes = var.build_extra_protected_name_prefixes
+  gateway_distribution_arns     = var.build_gateway_distribution_arns
+  legacy_iam_arns               = var.build_legacy_iam_arns
 
   tags = var.tags
 }

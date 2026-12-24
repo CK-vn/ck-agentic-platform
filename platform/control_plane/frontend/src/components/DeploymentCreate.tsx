@@ -13,6 +13,7 @@ import type { Template, DeploymentCreate as DeploymentCreateType } from '../type
 import LoadingSpinner from './LoadingSpinner';
 import { projectNameFor } from '../lib/projectName';
 import ApprovalPendingNotice, { writeOnlyLabel } from './deployments/ApprovalPendingNotice';
+import DeployRefusalNotice from './deployments/DeployRefusalNotice';
 
 /**
  * `form` with the write-only (secret) inputs REMOVED. Called on every 202: secret values
@@ -504,6 +505,7 @@ export default function DeploymentCreate() {
                         <div className="flex items-start justify-between">
                           <div className="flex-1">
                             <h3 className="text-base font-semibold mb-1 text-slate-900 group-hover:text-blue-700 transition-colors">{t.name}</h3>
+                            {t.deploy_refusal && <p className="text-xs font-medium text-amber-700 mb-1">Cannot be deployed from here</p>}
                             <p className="text-sm text-slate-500">{t.description?.slice(0, 120)}...</p>
                             <div className="mt-2.5 flex gap-1.5">
                               {t.tags?.slice(0, 4).map((tag) => (
@@ -713,9 +715,13 @@ export default function DeploymentCreate() {
                     ))}
                   </div>
 
+                  {selectedTemplate.deploy_refusal && (
+                    <div className="mt-6"><DeployRefusalNotice refusal={selectedTemplate.deploy_refusal} /></div>
+                  )}
+
                   <div className="flex justify-between mt-8 pt-6 border-t border-slate-100">
                     <button onClick={() => setStep(1)} className="btn-secondary">← Back</button>
-                    <button onClick={submit} className="btn-primary" disabled={!form.deployment_name || !form.aws_region || submitting}>
+                    <button onClick={submit} className="btn-primary" disabled={!form.deployment_name || !form.aws_region || submitting || !!selectedTemplate.deploy_refusal}>
                       Deploy
                       <svg className="w-4 h-4 ml-1.5" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.5} d="M13 7l5 5m0 0l-5 5m5-5H6" /></svg>
                     </button>

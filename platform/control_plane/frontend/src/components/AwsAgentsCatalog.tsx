@@ -31,7 +31,7 @@ const AWS_AGENTS: AgentCard[] = [
     logo: '/logos/aws-devops-agent.svg',
     capabilities: ['Autonomous incident investigation', 'Application topology mapping', 'Natural-language chat', 'On-demand SRE tasks', 'Multi-account coverage'],
     integrations: ['CloudWatch', 'Datadog', 'Dynatrace', 'Grafana', 'New Relic', 'Splunk', 'PagerDuty', 'ServiceNow', 'Slack', 'GitHub Actions', 'GitLab CI/CD', 'EventBridge'],
-    deploymentPaths: ['CDK', 'CloudFormation', 'Terraform'],
+    deploymentPaths: ['Terraform'],
   },
   {
     id: 'aws-security',
@@ -44,7 +44,7 @@ const AWS_AGENTS: AgentCard[] = [
     logo: '/logos/aws-security-agent.svg',
     capabilities: ['Design security review', 'Code security review (PRs)', 'On-demand penetration testing', 'OWASP Top Ten + 13 risk categories', 'Ready-to-apply remediation PRs'],
     integrations: ['GitHub', 'IAM Identity Center', 'CloudTrail'],
-    deploymentPaths: ['CDK', 'CloudFormation', 'Terraform'],
+    deploymentPaths: ['Terraform'],
   },
   {
     id: 'kiro',
@@ -116,7 +116,7 @@ export default function AwsAgentsCatalog() {
             <div>
               <p className="text-sm text-orange-900 font-semibold">How AWS Agent deployment works</p>
               <p className="text-sm text-orange-700/80 mt-1">
-                Click <strong>View Deployment</strong> on any agent → pick a deployment path (<strong>CDK</strong>, <strong>CloudFormation</strong>, or <strong>Terraform</strong>) → copy the IaC snippets into your toolchain. Each agent ships with service-scoped IAM roles, an operator web app, and optional cross-account associations.
+                Click <strong>View Deployment</strong> on any agent → deploy it with <strong>Terraform</strong> from here, or copy the IaC snippets into your own toolchain. Each agent ships with service-scoped IAM roles, an operator web app, and optional cross-account associations.
               </p>
             </div>
           </div>

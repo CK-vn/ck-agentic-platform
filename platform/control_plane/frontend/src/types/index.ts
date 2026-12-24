@@ -133,6 +133,8 @@ export interface Template {
   deployment_patterns?: DeploymentPattern[];
   type?: string;
   dependencies?: string[];
+  /** Set by the server when the build pipeline will not build this template: why, and what to do. */
+  deploy_refusal?: { code: string; message: string } | null;
 }
 
 export interface TemplateStats {

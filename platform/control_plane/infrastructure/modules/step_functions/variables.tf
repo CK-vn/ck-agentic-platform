@@ -117,3 +117,14 @@ variable "tags" {
   type        = map(string)
   default     = {}
 }
+
+variable "build_projects" {
+  description = "Deployment projects by authority (modules/codebuild output `projects`): shared, gateway, foundation."
+  type        = map(object({ name = string, arn = string }))
+  default     = null
+
+  validation {
+    condition     = var.build_projects == null || try(length(setsubtract(keys(var.build_projects), ["shared", "gateway", "foundation"])) == 0 && contains(keys(var.build_projects), "shared"), false)
+    error_message = "build_projects takes the keys shared, gateway and foundation, and needs shared."
+  }
+}

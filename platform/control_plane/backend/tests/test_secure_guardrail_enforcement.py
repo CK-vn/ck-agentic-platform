@@ -472,7 +472,7 @@ def rollout(world, monkeypatch, tmp_path_factory):
     w.store.items[b.id] = {"id": b.id, "binding_json": b.model_dump_json()}
     w.binding = b
     w.dep = Deployment(deployment_id=b.gateway_id, deployment_name="gw", template_id="llm-gateway", iac_type="terraform",
-                       aws_region=b.region, status=DeploymentStatus.DEPLOYED, s3_bucket="bucket",
+                       aws_region=b.region, status=DeploymentStatus.DEPLOYED, s3_bucket="bucket", state_root="gateway",
                        parameters={"project_name": "gw", "litellm_version": "v1.106.6", "attach_guardrail_id": GID,
                                    "attach_guardrail_version": "DRAFT", "master_key_secret_arn": b.master_secret_arn},
                        status_history=[StatusHistoryEntry(status="deployed", timestamp="t")])

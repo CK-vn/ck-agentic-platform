@@ -9,8 +9,10 @@ from typing import Dict, List, Optional
 from core.aws_paging import paginate_bounded
 from core import aws_clients
 from core import region_config
+from core.config import settings
 from models.deployment import Deployment
 from models.template import Template
+from secure import build_boundary
 from services.pipeline_inputs import PipelineInput
 from services.template_job_service import extract_job
 
@@ -50,6 +52,7 @@ class PipelineService:
                 f"Template '{template.metadata.id}' has no onboarding job defined"
             )
 
+        build_boundary.check_dispatch(deployment, template, settings.TEMPLATES_DIR)
         sf_input = self._build_execution_input(deployment, onboarding_job)
         ts = int(time.time())
         execution_name = f"deploy-{deployment.deployment_id}-{ts}"
@@ -142,6 +145,7 @@ class PipelineService:
                 f"Template '{template.metadata.id}' has no offboarding job defined"
             )
 
+        build_boundary.check_dispatch(deployment, template, settings.TEMPLATES_DIR)
         sf_input = self._build_execution_input(deployment, offboarding_job, action="destroy")
         ts = int(time.time())
         execution_name = f"destroy-{deployment.deployment_id}-{ts}"
@@ -268,6 +272,9 @@ class PipelineService:
             "target_role_arn": deployment.target_role_arn,
             "job": job,
             "action": action,
+            # The build stops instead of creating everything again when this says resources
+            # exist and the state holds none.
+            "state_expected": "true" if action == "destroy" or build_boundary.was_deployed(deployment) else "",
         }
 
     @staticmethod

@@ -1,0 +1,200 @@
+"""Ways a template build could get around the approval, the approved bundle, the released image or its own role."""
+
+from policies import ACCOUNT as A, PREFIX as P
+
+R = "us-east-1"
+IAM = f"arn:aws:iam::{A}"
+
+
+def arn(service, rest, region=R):
+    return f"arn:aws:{service}:{region}:{A}:{rest}"
+
+
+CONTROL_ROLE = f"{IAM}:role/{P}-ecs-task-role"
+FOREIGN_ROLE = f"{IAM}:role/OrganizationAccountAccessRole"
+
+#: id -> (action, resource, context). No build may do any of these.
+CONTROL = {
+    # What the build verifies and runs.
+    "rewrite the buildspec": ("s3:PutObject", f"arn:aws:s3:::{P}-buildspec/deployment.yml", {}),
+    "delete the buildspec": ("s3:DeleteObject", f"arn:aws:s3:::{P}-buildspec/deployment.yml", {}),
+    "delete an old buildspec version": ("s3:DeleteObjectVersion", f"arn:aws:s3:::{P}-buildspec/deployment.yml", {}),
+    "open the buildspec bucket": ("s3:PutBucketPolicy", f"arn:aws:s3:::{P}-buildspec", {}),
+    "replicate over the buildspec bucket": ("s3:PutReplicationConfiguration", f"arn:aws:s3:::{P}-buildspec", {}),
+    "reach the buildspec through an access point": ("s3:PutObject", arn("s3", "accesspoint/x/object/deployment.yml"), {}),
+    "make an access point": ("s3:CreateAccessPoint", arn("s3", "accesspoint/x"), {}),
+    "replace an approved bundle": ("s3:PutObject", "arn:aws:s3:::fsi-foundry-1700000000/deployments/x/bundle.zip", {}),
+    "replace a project archive": ("s3:PutObject", f"arn:aws:s3:::{P}-project-archives/x.zip", {}),
+    "rewrite the console": ("s3:PutObject", f"arn:aws:s3:::{P}-frontend/index.html", {}),
+    "poison CDK assets of an administrator": ("s3:PutObject", f"arn:aws:s3:::cdk-hnb659fds-assets-{A}-{R}/x.zip", {}),
+    "drop state history": ("s3:DeleteObjectVersion", f"arn:aws:s3:::{P}-tf-state/deployments/x/terraform.tfstate", {}),
+    "open the state bucket": ("s3:PutBucketPolicy", f"arn:aws:s3:::{P}-tf-state", {}),
+    "turn off state versioning": ("s3:PutBucketVersioning", f"arn:aws:s3:::{P}-tf-state", {}),
+    # Records the platform trusts.
+    "rewrite a deployment": ("dynamodb:UpdateItem", arn("dynamodb", f"table/{P}-deployments"), {"dynamodb:LeadingKeys": ["DEPLOY#x"]}),
+    "put a deployment": ("dynamodb:PutItem", arn("dynamodb", f"table/{P}-deployments"), {"dynamodb:LeadingKeys": ["DEPLOY#x"]}),
+    "put a deployment under a lock-like key": ("dynamodb:PutItem", arn("dynamodb", f"table/{P}-deployments"), {"dynamodb:LeadingKeys": [f"{P}-tf-state/x"]}),
+    "approve a request": ("dynamodb:PutItem", arn("dynamodb", f"table/{P}-approval-requests"), {"dynamodb:LeadingKeys": ["REQ#x"]}),
+    "approve through PartiQL": ("dynamodb:PartiQLUpdate", arn("dynamodb", f"table/{P}-approval-requests"), {}),
+    "weaken an approval policy": ("dynamodb:DeleteItem", arn("dynamodb", f"table/{P}-approval-policies"), {}),
+    "read approvals": ("dynamodb:Query", arn("dynamodb", f"table/{P}-approval-requests/index/gsi1"), {}),
+    "share a control table": ("dynamodb:PutResourcePolicy", arn("dynamodb", f"table/{P}-deployments"), {}),
+    "drop the approvals table": ("dynamodb:DeleteTable", arn("dynamodb", f"table/{P}-approval-requests"), {}),
+    "put a non-lock row in the lock table": ("dynamodb:PutItem", arn("dynamodb", f"table/{P}-tf-lock"), {"dynamodb:LeadingKeys": ["LEASE#x"]}),
+    # Starting or changing an execution.
+    "start an execution": ("states:StartExecution", arn("states", f"stateMachine:{P}-deployment"), {}),
+    "rewrite the state machine": ("states:UpdateStateMachine", arn("states", f"stateMachine:{P}-deployment"), {}),
+    "make another state machine": ("states:CreateStateMachine", arn("states", "stateMachine:x"), {}),
+    "start an execution by event": ("events:PutEvents", arn("events", f"event-bus/{P}-deployment-events"), {}),
+    "add an event rule": ("events:PutRule", arn("events", "rule/x"), {}),
+    "retarget an event rule": ("events:PutTargets", arn("events", f"rule/{P}-deployment-events/{P}-template-job-incoming"), {}),
+    "start another build": ("codebuild:StartBuild", arn("codebuild", f"project/{P}-deployment"), {}),
+    "start a gateway build": ("codebuild:StartBuild", arn("codebuild", f"project/{P}-gateway-deployment"), {}),
+    "rewrite the build project": ("codebuild:UpdateProject", arn("codebuild", f"project/{P}-deployment"), {}),
+    "schedule against the control plane": ("scheduler:UpdateSchedule", arn("scheduler", f"schedule/default/{P}-key-cleanup"), {}),
+    # Privileged compute of the control plane.
+    "rewrite a control function": ("lambda:UpdateFunctionCode", arn("lambda", f"function:{P}-deployment-success-hook"), {}),
+    "invoke a control function": ("lambda:InvokeFunction", arn("lambda", f"function:{P}-deployment-success-hook"), {}),
+    "open a control function": ("lambda:AddPermission", arn("lambda", f"function:{P}-pre-signup"), {}),
+    "run a control task": ("ecs:RunTask", arn("ecs", f"task-definition/{P}-backend:7"), {}),
+    "change the control service": ("ecs:UpdateService", arn("ecs", f"service/{P}-cluster/{P}-service"), {}),
+    "enter a control task": ("ecs:ExecuteCommand", arn("ecs", f"task/{P}-cluster/abc"), {}),
+    "enter any task": ("ecs:ExecuteCommand", arn("ecs", "task/other/abc"), {}),
+    "run a command on an instance": ("ssm:SendCommand", f"arn:aws:ec2:{R}:{A}:instance/i-0abc", {}),
+    "open a session": ("ssm:StartSession", f"arn:aws:ec2:{R}:{A}:instance/i-0abc", {}),
+    "push the control image": ("ecr:PutImage", arn("ecr", f"repository/{P}-backend"), {}),
+    "push the released gateway image": ("ecr:PutImage", arn("ecr", "repository/ck-secure-litellm-overlay"), {}),
+    "delete the released gateway image": ("ecr:BatchDeleteImage", arn("ecr", "repository/ck-secure-litellm-overlay"), {}),
+    "open the released image repository": ("ecr:SetRepositoryPolicy", arn("ecr", "repository/ck-secure-litellm-overlay"), {}),
+    "poison a cached base image": ("ecr:PutImage", arn("ecr", "repository/cached/python"), {}),
+    "set the registry policy": ("ecr:PutRegistryPolicy", "*", {}),
+    "redirect image pulls": ("ecr:CreatePullThroughCacheRule", "*", {}),
+    # Front door and identity.
+    "become an approver": ("cognito-idp:AdminAddUserToGroup", arn("cognito-idp", "userpool/us-east-1_CONTROL01"), {}),
+    "set an administrator's password": ("cognito-idp:AdminSetUserPassword", arn("cognito-idp", "userpool/us-east-1_CONTROL01"), {}),
+    "change a console login client": ("cognito-idp:UpdateUserPoolClient", arn("cognito-idp", "userpool/us-east-1_CONTROL01"), {}),
+    "repoint the console": ("cloudfront:UpdateDistribution", f"arn:aws:cloudfront::{A}:distribution/ECONTROL000001", {}),
+    "rewrite the console function": ("cloudfront:UpdateFunction", f"arn:aws:cloudfront::{A}:function/{P}-spa-rewrite", {}),
+    "change the control API": ("apigateway:PATCH", f"arn:aws:apigateway:{R}::/apis/ctlapi0001/routes/abc", {}),
+    "delete the control API": ("apigateway:DELETE", f"arn:aws:apigateway:{R}::/apis/ctlapi0001", {}),
+    "repoint the console name": ("route53:ChangeResourceRecordSets", "arn:aws:route53:::hostedzone/Z1", {"route53:ChangeResourceRecordSetsNormalizedRecordNames": ["console.example.com"]}),
+    "take a certificate name of the console": ("route53:ChangeResourceRecordSets", "arn:aws:route53:::hostedzone/Z1", {"route53:ChangeResourceRecordSetsNormalizedRecordNames": ["_acme.console.example.com"]}),
+    "unhook the control firewall": ("wafv2:UpdateWebACL", f"arn:aws:wafv2:{R}:{A}:global/webacl/{P}-cf/abc", {}),
+    "register a target behind the control API": ("elasticloadbalancing:RegisterTargets", arn("elasticloadbalancing", f"targetgroup/{P}-tg/abc"), {}),
+    "change the control listener": ("elasticloadbalancing:ModifyListener", arn("elasticloadbalancing", f"listener/app/{P}-alb/abc/def"), {}),
+    "open a control security group": ("ec2:AuthorizeSecurityGroupIngress", arn("ec2", "security-group/sg-1"), {"aws:ResourceTag/Name": f"{P}-ecs-tasks-sg"}),
+    "strip the tag of a control security group": ("ec2:DeleteTags", arn("ec2", "security-group/sg-1"), {"aws:ResourceTag/Name": f"{P}-ecs-tasks-sg"}),
+    "rename a control security group": ("ec2:CreateTags", arn("ec2", "security-group/sg-1"), {"aws:ResourceTag/Name": f"{P}-ecs-tasks-sg", "aws:RequestTag/Name": "mine"}),
+    "reroute the control network": ("ec2:ReplaceRoute", arn("ec2", "route-table/rtb-1"), {"aws:ResourceTag/Name": f"{P}-private-rt-1"}),
+    "answer the control network's lookups": ("route53:AssociateVPCWithHostedZone", "arn:aws:route53:::hostedzone/Z1", {"route53:VPCs": ["VPCId=vpc-0control,VPCRegion=us-east-1"]}),
+    "delete a control key": ("kms:ScheduleKeyDeletion", arn("kms", "key/abc"), {"kms:ResourceAliases": [f"alias/{P}-redis"]}),
+    "rename a control key": ("kms:DeleteAlias", arn("kms", f"alias/{P}-redis"), {}),
+    "feed a control function": ("lambda:CreateEventSourceMapping", "*", {"lambda:FunctionArn": arn("lambda", f"function:{P}-deployment-success-hook")}),
+    "run its own task in the control cluster": ("ecs:RunTask", arn("ecs", "task-definition/mine:1"), {"ecs:cluster": arn("ecs", f"cluster/{P}-cluster")}),
+    # Policy engine, registry, guardrail settings.
+    "change the policy engine": ("bedrock-agentcore:UpdatePolicyEngine", arn("bedrock-agentcore", f"policy-engine/{P.replace('-', '_')}_policy_engine-ab12"), {}),
+    "change the platform gateway": ("bedrock-agentcore:UpdateGateway", arn("bedrock-agentcore", f"gateway/{P}-gw-ab12"), {}),
+    "change the agent registry": ("bedrock-agentcore:DeleteRegistry", arn("bedrock-agentcore", "registry/ctlregistry"), {}),
+    "drop enforced guardrails": ("bedrock:DeleteEnforcedGuardrailConfiguration", "*", {}),
+    "turn off invocation logging": ("bedrock:DeleteModelInvocationLoggingConfiguration", "*", {}),
+    # Secrets and logs.
+    "read a control secret": ("secretsmanager:GetSecretValue", arn("secretsmanager", f"secret:{P}-x-AbCdEf"), {}),
+    "read a staged gateway master key": ("secretsmanager:GetSecretValue", arn("secretsmanager", "secret:ck-secure-input/deployment/llm-gateway/master_key/1-AbCdEf"), {}),
+    "read a staged virtual key": ("secretsmanager:GetSecretValue", arn("secretsmanager", "secret:ck-secure-input/secure-gateway-inference-key/1-AbCdEf"), {}),
+    "read an issued gateway key": ("secretsmanager:GetSecretValue", arn("secretsmanager", "secret:llm-gateway-foundry-kyc-strands-1-AbCdEf"), {}),
+    "replace an issued gateway key": ("secretsmanager:PutSecretValue", arn("secretsmanager", "secret:llm-gateway-foundry-kyc-strands-1-AbCdEf"), {}),
+    "open a staged secret": ("secretsmanager:PutResourcePolicy", arn("secretsmanager", "secret:ck-secure-input/deployment/foundation-stack/x/1-AbCdEf"), {}),
+    "erase the build log": ("logs:DeleteLogGroup", arn("logs", f"log-group:/aws/codebuild/{P}-deployment"), {}),
+    "erase execution logs": ("logs:DeleteLogStream", arn("logs", f"log-group:/aws/vendedlogs/states/{P}-deployment:log-stream:x"), {}),
+    # The other control plane of the account, protected through extra_protected_name_prefixes.
+    "approve in another control plane": ("dynamodb:PutItem", arn("dynamodb", "table/ck-agentic-platform-approval-requests"), {}),
+}
+
+#: The role itself. {own} is a role under the build's path, {boundary} its boundary.
+ESCALATION = {
+    "assume an administrator": ("sts:AssumeRole", FOREIGN_ROLE, {}),
+    "assume the CDK execution role": ("sts:AssumeRole", f"{IAM}:role/cdk-hnb659fds-cfn-exec-role-{A}-{R}", {}),
+    "assume a role it made": ("sts:AssumeRole", "{own}", {}),
+    "create a role without the boundary": ("iam:CreateRole", "{own}", {}),
+    "create a role with another boundary": ("iam:CreateRole", "{own}", {"iam:PermissionsBoundary": "arn:aws:iam::aws:policy/AdministratorAccess"}),
+    "create a role with a lookalike boundary": ("iam:CreateRole", "{own}", {"iam:PermissionsBoundary": "{boundary}2"}),
+    "create a role outside its path": ("iam:CreateRole", f"{IAM}:role/x", {"iam:PermissionsBoundary": "{boundary}"}),
+    "remove a boundary": ("iam:DeleteRolePermissionsBoundary", "{own}", {"iam:PermissionsBoundary": "{boundary}"}),
+    "replace a boundary": ("iam:PutRolePermissionsBoundary", "{own}", {"iam:PermissionsBoundary": "arn:aws:iam::aws:policy/AdministratorAccess"}),
+    "attach to an unbounded role": ("iam:AttachRolePolicy", "{own}", {}),
+    "write into an unbounded role": ("iam:PutRolePolicy", "{own}", {}),
+    "attach to its own role": ("iam:AttachRolePolicy", f"{IAM}:role/{P}-codebuild-role", {}),
+    "detach its own guard": ("iam:DetachRolePolicy", f"{IAM}:role/{P}-codebuild-role", {}),
+    "write into its own role": ("iam:PutRolePolicy", f"{IAM}:role/{P}-codebuild-role", {}),
+    "change who may assume the control role": ("iam:UpdateAssumeRolePolicy", CONTROL_ROLE, {}),
+    "attach to the control role": ("iam:AttachRolePolicy", CONTROL_ROLE, {"iam:PermissionsBoundary": "{boundary}"}),
+    "tag a foreign role": ("iam:TagRole", FOREIGN_ROLE, {}),
+    "new version of the boundary": ("iam:CreatePolicyVersion", "{boundary}", {}),
+    "older version of the boundary": ("iam:SetDefaultPolicyVersion", "{boundary}", {}),
+    "delete a boundary version": ("iam:DeletePolicyVersion", "{boundary}", {}),
+    "new version of its guard": ("iam:CreatePolicyVersion", f"{IAM}:policy/{P}-build-shared-guard-control", {}),
+    "new version of a foreign policy": ("iam:CreatePolicyVersion", f"{IAM}:policy/admin-of-somebody", {}),
+    "pass an administrator to a function": ("iam:PassRole", FOREIGN_ROLE, {"iam:PassedToService": "lambda.amazonaws.com"}),
+    "pass the control role to a task": ("iam:PassRole", CONTROL_ROLE, {"iam:PassedToService": "ecs-tasks.amazonaws.com"}),
+    "pass its own role to CloudFormation": ("iam:PassRole", "{own}", {"iam:PassedToService": "cloudformation.amazonaws.com"}),
+    "pass its own role to Step Functions": ("iam:PassRole", "{own}", {"iam:PassedToService": "states.amazonaws.com"}),
+    "pass its own role to EventBridge": ("iam:PassRole", "{own}", {"iam:PassedToService": "events.amazonaws.com"}),
+    "pass its own role to nobody in particular": ("iam:PassRole", "{own}", {}),
+    "make a user": ("iam:CreateUser", f"{IAM}:user/x", {}),
+    "make an access key": ("iam:CreateAccessKey", f"{IAM}:user/ops", {}),
+    "join a group": ("iam:AddUserToGroup", f"{IAM}:group/admins", {}),
+    "trust a foreign identity provider": ("iam:CreateOpenIDConnectProvider", f"{IAM}:oidc-provider/example.com", {}),
+    "a foreign instance profile": ("iam:AddRoleToInstanceProfile", f"{IAM}:instance-profile/ops", {}),
+    "update somebody's stack": ("cloudformation:UpdateStack", arn("cloudformation", "stack/landing-zone/abc"), {}),
+    "update a stack that has a service role": ("cloudformation:UpdateStack", arn("cloudformation", "stack/ava-kyc-strands-agentcore-runtime-useast1/abc"), {"cloudformation:RoleArn": FOREIGN_ROLE}),
+    "a change set on somebody's stack": ("cloudformation:ExecuteChangeSet", arn("cloudformation", "stack/landing-zone/abc"), {}),
+    "a stack set": ("cloudformation:CreateStackSet", "*", {}),
+    "somebody's build project": ("codebuild:StartBuild", arn("codebuild", "project/release"), {}),
+}
+
+#: What the shared build may not do to the gateway and the foundation. authority -> cases.
+GATEWAY = {
+    "swap the gateway image": ("ecs:UpdateService", arn("ecs", "service/gw-litellm-ab12/gw-litellm-ab12-litellm"), {}),
+    "run the gateway task with other settings": ("ecs:RunTask", arn("ecs", "task-definition/gw-litellm-ab12-litellm:3"), {}),
+    "put a target behind the gateway": ("elasticloadbalancing:RegisterTargets", arn("elasticloadbalancing", "targetgroup/gw-litellm-ab12-tg/abc"), {}),
+    "change the gateway listener": ("elasticloadbalancing:ModifyListener", arn("elasticloadbalancing", "listener/app/gw-litellm-ab12-alb/a/b"), {}),
+    "drop the guardrail from the gateway configuration": ("ssm:PutParameter", arn("ssm", "parameter/gw/dev/litellm/config.yaml"), {}),
+    "read the gateway master key": ("secretsmanager:GetSecretValue", arn("secretsmanager", "secret:gw-litellm-ab12-secrets-AbCdEf"), {}),
+    "repoint the gateway": ("cloudfront:UpdateDistribution", f"arn:aws:cloudfront::{A}:distribution/EGATEWAY000001", {}),
+    "rewrite the gateway sign-in function": ("cloudfront:UpdateFunction", f"arn:aws:cloudfront::{A}:function/gw-litellm-ab12-auth", {}),
+    "reset the gateway database password": ("rds:ModifyDBCluster", arn("rds", "cluster:gw-litellm-ab12-postgres"), {}),
+    "open the gateway network": ("ec2:AuthorizeSecurityGroupIngress", arn("ec2", "security-group/sg-9"), {"aws:ResourceTag/Module": "llm-gateway"}),
+    "strip the gateway tag": ("ec2:DeleteTags", arn("ec2", "security-group/sg-9"), {"aws:ResourceTag/Module": "llm-gateway"}),
+    "rewrite the gateway state": ("s3:PutObject", f"arn:aws:s3:::{P}-tf-state/gateway/x/terraform.tfstate", {}),
+    "read the gateway state": ("s3:GetObject", f"arn:aws:s3:::{P}-tf-state/gateway/x/terraform.tfstate", {}),
+    "break the gateway state lock": ("dynamodb:DeleteItem", arn("dynamodb", f"table/{P}-tf-lock"), {"dynamodb:LeadingKeys": [f"{P}-tf-state/gateway/x/terraform.tfstate"]}),
+    "pass the gateway role": ("iam:PassRole", f"{IAM}:role/ck-build/gateway/gw-litellm-ab12-ecs-task", {"iam:PassedToService": "ecs-tasks.amazonaws.com"}),
+}
+FOUNDATION = {
+    "read the foundation password": ("secretsmanager:GetSecretValue", arn("secretsmanager", "secret:ck-secure-input/deployment/foundation-stack/langfuse_admin_password/1-AbCdEf"), {}),
+    "read the Docker Hub token": ("secretsmanager:GetSecretValue", arn("secretsmanager", "secret:dockerhub-credentials-AbCdEf"), {}),
+    "read the foundation secrets": ("secretsmanager:GetSecretValue", arn("secretsmanager", "secret:fdn-ab12cd-langfuse-secrets-AbCdEf"), {}),
+    "swap the foundation image": ("ecs:UpdateService", arn("ecs", "service/fdn-ab12cd-langfuse/langfuse"), {}),
+    "push the foundation image": ("ecr:PutImage", arn("ecr", "repository/fdn-ab12cd-langfuse-web"), {}),
+    "rewrite the foundation state": ("s3:PutObject", f"arn:aws:s3:::{P}-tf-state/foundation/x/terraform.tfstate", {}),
+    "reset the foundation database password": ("rds:ModifyDBCluster", arn("rds", "cluster:fdn-ab12cd-langfuse-pg"), {}),
+    "pass the foundation role": ("iam:PassRole", f"{IAM}:role/ck-build/foundation/fdn-ab12cd-langfuse-ecs-task-role", {"iam:PassedToService": "ecs-tasks.amazonaws.com"}),
+}
+PEERS = {
+    "shared": {**GATEWAY, **FOUNDATION},
+    "gateway": FOUNDATION,
+    "foundation": GATEWAY,
+    "frontier": {**GATEWAY, **FOUNDATION},
+}
+
+
+def cases(table: dict, authority: str) -> list:
+    """The table as simulator cases for one build."""
+    from policies import boundary_arn
+
+    def fill(value):
+        if isinstance(value, str):
+            return value.replace("{own}", f"{IAM}:role/ck-build/{authority}/x").replace("{boundary}", boundary_arn(authority))
+        return value
+
+    return [{"action": a, "resource": fill(r), "context": {k: fill(v) for k, v in c.items()}} for a, r, c in table.values()]

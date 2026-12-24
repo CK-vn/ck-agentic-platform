@@ -185,6 +185,9 @@ class TemplateMetadata(BaseModel):
     example_use_cases: List[str] = Field(default_factory=list, description="Example use cases")
     author: Optional[str] = Field(None, description="Template author")
     license: Optional[str] = Field(None, description="Template license")
+    # Set by the catalog, never read from template.json: why the platform will not build this
+    # template (secure.build_boundary), so the UI can say so before the form is filled in.
+    deploy_refusal: Optional[Dict[str, str]] = Field(None, description="Why this template cannot be deployed here: code and message")
 
     @validator("id")
     def validate_id(cls, v):

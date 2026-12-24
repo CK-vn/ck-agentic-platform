@@ -235,7 +235,7 @@ def test_secret_store_failure_is_unknown_and_never_retried(world):
 
 def _legacy_record(world) -> Deployment:
     d = Deployment(deployment_name="old-gw", template_id="llm-gateway", status=DeploymentStatus.DEPLOYED,
-                   s3_bucket="b", s3_key="bundles/old.zip", aws_region=REGION,
+                   s3_bucket="b", s3_key="bundles/old.zip", aws_region=REGION, state_root="gateway",
                    parameters={"master_key": RAW, "rpm": 10},
                    status_history=[StatusHistoryEntry(status="deployed", timestamp="t")])
     world.svc.table.put_item(Item=world.svc._to_item(d))
