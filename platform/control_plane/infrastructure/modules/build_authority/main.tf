@@ -13,7 +13,8 @@
 #             build cannot create a role that does what the build itself may not.
 #
 # Scope is by NAME and ARN, never by a tag alone: a tag can be written by whoever may tag. The
-# one tag condition (EC2, whose ARNs hold no name) also denies changing the tag it relies on.
+# tag conditions (EC2 and CloudFront, whose ARNs hold no name) also deny changing the tag they rely
+# on, and the networks are listed by id as well (guard-network).
 #
 # Every new control-plane resource must be named with `name_prefix`; that is what protects it.
 
@@ -47,8 +48,8 @@ locals {
     var.authority == "gateway" ? [] : ["*-litellm-*"],
     var.authority == "foundation" ? [] : ["fdn-*", "foundation-langfuse*"],
   )
-  # EC2 ARNs hold no name, so the peers' networks are known by tag. Both templates tag everything
-  # with Module. The names are those of foundations deployed before theirs did.
+  # Both templates tag everything with Module, which also covers what has no name in its ARN. The
+  # names are those of foundations deployed before theirs did.
   peer_modules       = concat(var.authority == "gateway" ? [] : ["llm-gateway"], var.authority == "foundation" ? [] : ["foundation-stack"])
   peer_network_names = var.authority == "foundation" ? [] : ["fdn-*", "foundation-*", "redis-client-sg", "redis-server-sg"]
 
@@ -231,13 +232,40 @@ locals {
 
   uses_data_stores = contains(["shared", "foundation"], var.authority)
 
-  ec2_changes = [
+  # The foundation is placed in the control plane's network by default (backend, deployments.py).
+  # So its build may read that network, make its own security groups there and put interfaces in
+  # its subnets, and nothing else. Every other build has a network of its own and does nothing there.
+  in_control_network = var.authority == "foundation"
+  control_ec2 = !local.in_control_network ? ["ec2:*"] : [
     "ec2:Modify*", "ec2:Delete*", "ec2:Replace*", "ec2:Authorize*", "ec2:Revoke*", "ec2:Update*", "ec2:Detach*",
-    "ec2:Associate*", "ec2:Attach*", "ec2:Disassociate*", "ec2:CreateRoute", "ec2:CreateTags", "ec2:CreateVpcEndpoint", "ec2:CreateVpcPeeringConnection", "ec2:Terminate*", "ec2:Stop*", "ec2:Reboot*", "ec2:CreateSubnet", "ec2:CreateFlowLogs",
+    "ec2:Associate*", "ec2:Attach*", "ec2:Disassociate*", "ec2:CreateRoute*", "ec2:CreateTags", "ec2:CreateVpcEndpoint",
+    "ec2:Terminate*", "ec2:Stop*", "ec2:Reboot*", "ec2:CreateSubnet*", "ec2:CreateFlowLogs", "ec2:RunInstances",
+    "ec2:CreateInstanceConnectEndpoint", "ec2:CreateNatGateway", "ec2:CreateNetworkAcl*",
   ]
-  # Being a member of a security group is what its peers trust.
-  ec2_joins       = ["ec2:RunInstances", "ec2:CreateNetworkInterface"]
-  security_groups = "arn:aws:ec2:*:*:security-group/*"
+
+  # --------------------------------------------------------------------------
+  # Networks this build may put nothing into (guard-network)
+  # --------------------------------------------------------------------------
+  peer_networks  = [for n in values(var.peer_networks) : n if n.authority != var.authority]
+  closed_vpcs    = distinct(concat(local.peer_networks[*].vpc_id, local.in_control_network ? [] : var.control.vpc_ids))
+  closed_subnets = distinct(concat(flatten(local.peer_networks[*].subnet_ids), local.in_control_network ? [] : var.control.subnet_ids))
+  closed_groups  = distinct(concat(flatten(local.peer_networks[*].security_group_ids), var.control.security_group_ids))
+  closed_vpc_arn = [for id in local.closed_vpcs : "arn:aws:ec2:*:*:vpc/${id}"]
+
+  # Runs untrusted code. Until the peers' networks are listed, it places nothing in any network.
+  untrusted        = var.authority == "shared"
+  peers_are_listed = length(var.peer_networks) > 0
+  # {service: the condition key that says where something is placed}
+  subnet_keys = {
+    ecs                  = "ecs:subnet"
+    elasticloadbalancing = "elasticloadbalancing:Subnet"
+    autoscaling          = "autoscaling:VPCZoneIdentifiers"
+    bedrock-agentcore    = "bedrock-agentcore:subnets"
+  }
+  group_keys = {
+    elasticloadbalancing = "elasticloadbalancing:SecurityGroup"
+    bedrock-agentcore    = "bedrock-agentcore:securityGroups"
+  }
 
   # Rights no supported template needs that reach past the names above: calls that act as another
   # principal or with somebody else's role, and settings of the whole account or registry.
@@ -254,7 +282,15 @@ locals {
     # Every way to turn somebody's snapshot or backup into data of one's own. A retained backup has
     # only an identifier in its ARN, so names alone do not cover it.
     "rds:Restore*", "rds:CopyDB*Snapshot", "rds:ModifyDB*SnapshotAttribute", "rds:StartExportTask",
-    "ec2:CreateTrafficMirror*",
+    "ec2:CreateTrafficMirror*", "ec2:CreateSnapshot*", "rds:DeleteDB*AutomatedBackup", "rds:CreateBlueGreenDeployment", "rds:CreateGlobalCluster",
+    # Ways into a network that IAM cannot limit to a subnet, or that no supported template uses. A
+    # service that sends its network settings where no condition key sees them is only safe refused.
+    "ecs:RunTask", "ecs:StartTask", "ecs:*TaskSet", "ecs:*ExpressGatewayService", "ecs:*CapacityProvider", "ecs:*Daemon", "ecs:*Gateway",
+    "ec2:RequestSpot*", "ec2:RunScheduledInstances", "ec2:CreateFleet", "ec2:*NetworkInterfacePermission", "ec2:*VpcPeeringConnection",
+    "ec2:CreateTransitGateway*", "ec2:CreateClientVpn*", "ec2:CreateVpn*", "ec2:CreateVerifiedAccess*", "ec2:CreateRouteServer*",
+    "autoscaling:CreateLaunchConfiguration", "elasticloadbalancing:*Proxy*", "rds:*DBProxy*", "aoss:*VpcEndpoint",
+    "lambda:*CapacityProvider", "lambda:*NetworkConnector", "lambda:*Microvm*", "lambda:*WebFunction*",
+    "bedrock-agentcore:*CapacityProvider", "bedrock-agentcore:*Harness*", "bedrock-agentcore:CreateBrowser",
     # Account-wide, and IAM offers no resource to limit them to.
     "logs:*AccountPolicy", "logs:DeleteResourcePolicy",
     ],
@@ -262,6 +298,8 @@ locals {
     var.authority == "shared" ? [] : ["logs:PutResourcePolicy"],
     # The gateway and foundation templates retire their own task definitions; IAM cannot tell whose.
     contains(["gateway", "foundation"], var.authority) ? [] : ["ecs:DeregisterTaskDefinition"],
+    # Only templates of the shared build have instances.
+    var.authority == "shared" ? [] : ["ec2:RunInstances"],
     # Private DNS and file systems belong to the foundation alone.
     var.authority == "foundation" ? [] : ["elasticfilesystem:*", "route53:CreateHostedZone", "route53:AssociateVPCWithHostedZone"],
   )
@@ -286,7 +324,7 @@ locals {
   workload = {
     shared = concat(local.workload_common, local.workload_models, local.workload_vpc, local.workload_instance, [
       "aoss:APIAccessAll", "aoss:BatchGetCollection",
-      "bedrock-agentcore:*CodeInterpreter*", "bedrock-agentcore:Get*", "bedrock-agentcore:Invoke*", "bedrock-agentcore:List*",
+      "bedrock-agentcore:St*CodeInterpreterSession", "bedrock-agentcore:Get*", "bedrock-agentcore:Invoke*", "bedrock-agentcore:List*",
       "bedrock-agentcore:CreateEvent", "bedrock-agentcore:PutMemoryEvent", "bedrock-agentcore:QueryMemory", "bedrock-agentcore:RetrieveMemoryRecords",
       "cloudwatch:GetMetric*", "cloudwatch:ListMetrics",
       "dynamodb:BatchGetItem", "dynamodb:BatchWriteItem", "dynamodb:DeleteItem", "dynamodb:DescribeTable",
@@ -297,7 +335,7 @@ locals {
       "ssm:GetParameter*",
       "xray:Get*", "xray:Put*", "xray:UpdateTraceSegmentDestination",
     ])
-    foundation = concat(local.workload_common, local.workload_vpc, local.workload_instance, [
+    foundation = concat(local.workload_common, local.workload_instance, [
       "elasticfilesystem:Client*", "kms:Decrypt", "kms:GenerateDataKey",
       "s3:DeleteObject", "s3:GetObject", "s3:ListBucket", "s3:PutObject",
     ])
@@ -672,15 +710,8 @@ locals {
           # be removed first; adding it to a build's own resource only locks the build out.
           Sid       = "ControlNetwork"
           Effect    = "Deny"
-          Action    = local.ec2_changes
+          Action    = local.control_ec2
           Resource  = "*"
-          Condition = { StringLike = { "aws:ResourceTag/Name" = local.control_names } }
-        },
-        {
-          Sid       = "ControlGroups"
-          Effect    = "Deny"
-          Action    = local.ec2_joins
-          Resource  = local.security_groups
           Condition = { StringLike = { "aws:ResourceTag/Name" = local.control_names } }
         },
         merge(
@@ -694,6 +725,16 @@ locals {
           { for k, v in { NotResource = local.own_guardrails, Resource = length(local.own_guardrails) == 0 ? ["*"] : [] } : k => v if length(v) > 0 },
         ),
       ],
+      [for s in [
+        {
+          # Being a member of a security group is what its peers trust.
+          Sid       = "ControlGroups"
+          Effect    = "Deny"
+          Action    = "ec2:CreateNetworkInterface"
+          Resource  = "arn:aws:ec2:*:*:security-group/*"
+          Condition = { StringLike = { "aws:ResourceTag/Name" = local.control_names } }
+        },
+      ] : s if local.in_control_network],
       [for s in [
         {
           Sid       = "OwnStagedReadOnly"
@@ -717,14 +758,15 @@ locals {
       ] : s if length(var.control.dns_names) > 0],
       [for s in [
         {
-          # A private zone tied to the control network would answer its name lookups.
+          # A private zone tied to the control network would answer its name lookups. A foundation
+          # placed there has one, for its own names, so its build is trusted with that.
           Sid       = "ControlResolver"
           Effect    = "Deny"
           Action    = ["route53:AssociateVPCWithHostedZone", "route53:CreateHostedZone"]
           Resource  = "*"
           Condition = { "ForAnyValue:StringLike" = { "route53:VPCs" = [for id in var.control.vpc_ids : "VPCId=${id},*"] } }
         },
-      ] : s if length(var.control.vpc_ids) > 0],
+      ] : s if length(var.control.vpc_ids) > 0 && !local.in_control_network],
     )
   }
 
@@ -755,13 +797,13 @@ locals {
           }
         },
       ],
-      flatten([for by in [
-        { sid = "Tagged", condition = { StringEquals = { "aws:ResourceTag/Module" = local.peer_modules } }, values = local.peer_modules },
-        { sid = "Named", condition = { StringLike = { "aws:ResourceTag/Name" = local.peer_network_names } }, values = local.peer_network_names },
-        ] : [
-        { Sid = "OtherNetworks${by.sid}", Effect = "Deny", Action = local.ec2_changes, Resource = "*", Condition = by.condition },
-        { Sid = "OtherGroups${by.sid}", Effect = "Deny", Action = local.ec2_joins, Resource = local.security_groups, Condition = by.condition },
-      ] if length(by.values) > 0]),
+      [
+        # Of every service: a distribution or a subnet of a peer is then closed before anybody lists it.
+        { Sid = "OtherBuildsTagged", Effect = "Deny", Action = "*", Resource = "*", Condition = { StringEquals = { "aws:ResourceTag/Module" = local.peer_modules } } },
+      ],
+      [for names in [local.peer_network_names] :
+        { Sid = "OtherNetworksNamed", Effect = "Deny", Action = "ec2:*", Resource = "*", Condition = { StringLike = { "aws:ResourceTag/Name" = names } } }
+      if length(names) > 0],
       [for s in [
         {
           Sid       = "FoundationDns"
@@ -771,6 +813,50 @@ locals {
           Condition = { "ForAnyValue:StringLike" = { "route53:ChangeResourceRecordSetsNormalizedRecordNames" = ["*fdn-*.local", "*foundation-*.local"] } }
         },
       ] : s if var.authority != "foundation"],
+    )
+  }
+
+  # Where a build may not put anything, by identifier. The rules by tag (guard-peers,
+  # guard-identified) need no list, but only EC2 sends the tags of a subnet: the other services send
+  # its id. EC2 is repeated here for what has no tag: a default group, or an older gateway's network.
+  guard_network = {
+    Version = "2012-10-17"
+    Statement = concat(
+      [for arns in [local.closed_vpc_arn] : { Sid = "ClosedVpcs", Effect = "Deny", Action = "ec2:*", Resource = arns } if length(arns) > 0],
+      [for arns in [local.closed_vpc_arn] : { Sid = "InClosedVpcs", Effect = "Deny", Action = "ec2:*", Resource = "*", Condition = { ArnLike = { "ec2:Vpc" = arns } } } if length(arns) > 0],
+      [for service, key in local.subnet_keys :
+        { Effect = "Deny", Action = "${service}:*", Resource = "*", Condition = { "ForAnyValue:StringEquals" = { (key) = local.closed_subnets } } }
+      if length(local.closed_subnets) > 0],
+      [for service, key in local.group_keys :
+        { Effect = "Deny", Action = "${service}:*", Resource = "*", Condition = { "ForAnyValue:StringEquals" = { (key) = local.closed_groups } } }
+      if length(local.closed_groups) > 0],
+      # Only templates of the shared build have functions inside a network.
+      [for by in [
+        { listed = true, condition = { StringEquals = { "lambda:VpcIds" = local.closed_vpcs } } },
+        { listed = false, condition = { Null = { "lambda:VpcIds" = "false" } } },
+        ] : { Effect = "Deny", Action = "lambda:*", Resource = "*", Condition = by.condition }
+      if by.listed == (local.untrusted && local.peers_are_listed)],
+      [
+        # An API Gateway VPC link: no condition key, and no supported template has one.
+        { Effect = "Deny", Action = "apigateway:*", Resource = ["arn:aws:apigateway:*::/vpclinks", "arn:aws:apigateway:*::/vpclinks/*"] },
+      ],
+      # A request that does not say where it goes, for example a load balancer given by subnet mappings.
+      [for action, key in { "ecs:CreateService" = "ecs:subnet", "elasticloadbalancing:CreateLoadBalancer" = "elasticloadbalancing:Subnet", "autoscaling:CreateAutoScalingGroup" = "autoscaling:VPCZoneIdentifiers" } :
+        { Effect = "Deny", Action = action, Resource = "*", Condition = { Null = { (key) = "true" } } }
+      if local.untrusted],
+      # An empty list must not read as "there is no peer". Taking something down stays possible.
+      [for s in [
+        {
+          Sid      = "PeersNotListed"
+          Effect   = "Deny"
+          Action   = ["ecs:CreateService", "elasticloadbalancing:CreateLoadBalancer", "autoscaling:CreateAutoScalingGroup", "ec2:RunInstances", "ec2:Create*", "ec2:Authorize*", "ec2:Modify*", "elasticloadbalancing:Set*"]
+          Resource = "*"
+        },
+        { Effect = "Deny", Action = "ecs:*", Resource = "*", Condition = { Null = { "ecs:subnet" = "false" } } },
+        { Effect = "Deny", Action = "elasticloadbalancing:*", Resource = "*", Condition = { Null = { "elasticloadbalancing:Subnet" = "false" } } },
+        { Effect = "Deny", Action = "autoscaling:*", Resource = "*", Condition = { Null = { "autoscaling:VPCZoneIdentifiers" = "false" } } },
+        { Effect = "Deny", Action = "bedrock-agentcore:*", Resource = "*", Condition = { Null = { "bedrock-agentcore:subnets" = "false" } } },
+      ] : s if local.untrusted && !local.peers_are_listed],
     )
   }
 
@@ -855,9 +941,13 @@ locals {
       ],
       [for s in [
         # Lambda makes a function's network interfaces with the function's own role.
-        { Effect = "Deny", Action = "ec2:CreateNetworkInterface", Resource = local.security_groups, Condition = { StringLike = { "aws:ResourceTag/Name" = concat(local.control_names, local.peer_network_names) } } },
-        { Effect = "Deny", Action = "ec2:CreateNetworkInterface", Resource = local.security_groups, Condition = { StringEquals = { "aws:ResourceTag/Module" = local.peer_modules } } },
+        { Effect = "Deny", Action = "ec2:*", Resource = "*", Condition = { StringLike = { "aws:ResourceTag/Name" = concat(local.control_names, local.peer_network_names) } } },
+        { Effect = "Deny", Action = "ec2:*", Resource = "*", Condition = { StringEquals = { "aws:ResourceTag/Module" = local.peer_modules } } },
+        { Effect = "Deny", Action = "ec2:*", Resource = "*", Condition = { ArnLike = { "ec2:Vpc" = local.closed_vpc_arn } } },
       ] : s if contains(local.workload, "ec2:CreateNetworkInterface")],
+      [for s in [
+        { Effect = "Deny", Action = "ec2:CreateNetworkInterface", Resource = "*" },
+      ] : s if local.untrusted && !local.peers_are_listed],
       [
         {
           Sid      = "StagedInputs"
@@ -882,6 +972,7 @@ locals {
     guard-peers        = jsonencode(local.guard_peers)
     guard-control      = jsonencode(local.guard_control)
     guard-identified   = jsonencode(local.guard_identified)
+    guard-network      = jsonencode(local.guard_network)
     guard-escalation   = jsonencode(local.guard_escalation)
     }, length(var.isolated_deployment_ids) == 0 ? {} : {
     guard-old-state = jsonencode(local.guard_old_state)
@@ -913,7 +1004,11 @@ resource "aws_iam_policy" "identity" {
   lifecycle {
     precondition {
       condition     = length(each.value) <= 6144
-      error_message = "${each.key} of the ${var.authority} build is over IAM's size limit. Use fewer or shorter extra_protected_name_prefixes, or list fewer legacy_iam_arns."
+      error_message = "${each.key} of the ${var.authority} build is over IAM's size limit. Use fewer or shorter extra_protected_name_prefixes, or list fewer legacy_iam_arns or peer_networks."
+    }
+    precondition {
+      condition     = alltrue([for ids in [var.control.vpc_ids, var.control.subnet_ids, var.control.security_group_ids] : length(ids) > 0])
+      error_message = "List the control plane's network in control.vpc_ids, control.subnet_ids and control.security_group_ids: without them a build could put its own workloads into it."
     }
   }
 }

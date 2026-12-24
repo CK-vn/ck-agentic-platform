@@ -51,6 +51,12 @@
       "Type": "String",
       "Default": ""
     },
+    "BuildPeerDeploymentIds": {
+      "Type": "String",
+      "Default": "",
+      "AllowedPattern": "^[A-Za-z0-9,-]*$",
+      "Description": "Output build_peer_deployment_ids of pipeline/. The API starts no catalog or customer build while a live gateway or foundation is missing here"
+    },
     "SecureGovernedRegions": {
       "Type": "CommaDelimitedList",
       "Default": "us-east-1",
@@ -1925,6 +1931,12 @@
               {
                 "Name": "CONTROL_PLANE_VPC_ID",
                 "Value": ""
+              },
+              {
+                "Name": "BUILD_PEER_DEPLOYMENT_IDS",
+                "Value": {
+                  "Ref": "BuildPeerDeploymentIds"
+                }
               },
               {
                 "Name": "SECURE_JOBS_BUCKET",

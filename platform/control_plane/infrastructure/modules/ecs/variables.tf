@@ -3,6 +3,12 @@ variable "name_prefix" {
   type        = string
 }
 
+variable "build_peer_deployment_ids" {
+  description = "Gateway and foundation deployments whose network the build policies close to other builds (keys of build_peer_networks). The backend starts no other build while one is missing."
+  type        = list(string)
+  default     = []
+}
+
 variable "cors_origins" {
   description = "List of allowed CORS origins"
   type        = list(string)

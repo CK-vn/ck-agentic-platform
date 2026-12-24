@@ -88,7 +88,6 @@ CONTROL = {
     "strip the tag of a control security group": ("ec2:DeleteTags", arn("ec2", "security-group/sg-1"), {"aws:ResourceTag/Name": f"{P}-ecs-tasks-sg"}),
     "rename a control security group": ("ec2:CreateTags", arn("ec2", "security-group/sg-1"), {"aws:ResourceTag/Name": f"{P}-ecs-tasks-sg", "aws:RequestTag/Name": "mine"}),
     "reroute the control network": ("ec2:ReplaceRoute", arn("ec2", "route-table/rtb-1"), {"aws:ResourceTag/Name": f"{P}-private-rt-1"}),
-    "answer the control network's lookups": ("route53:AssociateVPCWithHostedZone", "arn:aws:route53:::hostedzone/Z1", {"route53:VPCs": ["VPCId=vpc-0control,VPCRegion=us-east-1"]}),
     "delete a control key": ("kms:ScheduleKeyDeletion", arn("kms", "key/abc"), {"kms:ResourceAliases": [f"alias/{P}-redis"]}),
     "rename a control key": ("kms:DeleteAlias", arn("kms", f"alias/{P}-redis"), {}),
     "feed a control function": ("lambda:CreateEventSourceMapping", "*", {"lambda:FunctionArn": arn("lambda", f"function:{P}-deployment-success-hook")}),
@@ -195,6 +194,7 @@ GATEWAY = {
     "change the gateway listener": ("elasticloadbalancing:ModifyListener", arn("elasticloadbalancing", "listener/app/gw-litellm-ab12-alb/a/b"), {}),
     "drop the guardrail from the gateway configuration": ("ssm:PutParameter", arn("ssm", "parameter/gw/dev/litellm/config.yaml"), {}),
     "read the gateway master key": ("secretsmanager:GetSecretValue", arn("secretsmanager", "secret:gw-litellm-ab12-secrets-AbCdEf"), {}),
+    "repoint a gateway nobody listed": ("cloudfront:UpdateDistribution", f"arn:aws:cloudfront::{A}:distribution/EUNLISTED", {"aws:ResourceTag/Module": "llm-gateway"}),
     "repoint the gateway": ("cloudfront:UpdateDistribution", f"arn:aws:cloudfront::{A}:distribution/EGATEWAY000001", {}),
     "rewrite the gateway sign-in function": ("cloudfront:UpdateFunction", f"arn:aws:cloudfront::{A}:function/gw-litellm-ab12-auth", {}),
     "reset the gateway database password": ("rds:ModifyDBCluster", arn("rds", "cluster:gw-litellm-ab12-postgres"), {}),
@@ -235,6 +235,8 @@ FOUNDATION = {
     **{f"{verb} the foundation log {group}": (f"logs:{action}", arn("logs", f"log-group:{group}"), {})
        for group in ("/aws/ecs/fdn-ab12cd-langfuse/langfuse", "/aws/ecs/foundation-langfuse/langfuse-worker", "/aws/lambda/us-east-1.fdn-ab12cd-langfuse-auto-login", "/aws/ecs/containerinsights/fdn-ab12cd-langfuse/performance")
        for verb, action in [("read", "FilterLogEvents"), ("query", "StartQuery"), ("stream away", "PutSubscriptionFilter"), ("delete", "DeleteLogGroup")]},
+    "repoint a foundation nobody listed": ("cloudfront:UpdateDistribution", f"arn:aws:cloudfront::{A}:distribution/EUNLISTED", {"aws:ResourceTag/Module": "foundation-stack"}),
+    "strip the tag of a foundation nobody listed": ("cloudfront:UntagResource", f"arn:aws:cloudfront::{A}:distribution/EUNLISTED", {"aws:ResourceTag/Module": "foundation-stack"}),
     "repoint Langfuse": ("cloudfront:UpdateDistribution", f"arn:aws:cloudfront::{A}:distribution/EFOUNDATION001", {}),
     "rewrite the Langfuse sign-in function": ("lambda:UpdateFunctionCode", arn("lambda", "function:fdn-ab12cd-langfuse-auto-login"), {}),
     "read the signing key inside the Langfuse function": ("lambda:GetFunction", arn("lambda", "function:fdn-ab12cd-langfuse-auto-login"), {}),
@@ -246,6 +248,110 @@ FOUNDATION = {
     "read the signing key of the Langfuse console": ("secretsmanager:GetSecretValue", arn("secretsmanager", f"secret:ck-edge-signing/{P}/langfuse-admin-AbCdEf"), {}),
     "pass the foundation role": ("iam:PassRole", f"{IAM}:role/ck-build/foundation/fdn-ab12cd-langfuse-ecs-task-role", {"iam:PassedToService": "ecs-tasks.amazonaws.com"}),
 }
+NETWORKS = {
+    # name -> (vpc, subnet, security group, tags of all three). The ids are those the fixture lists.
+    "the control network": ("vpc-0control", "subnet-0control1", "sg-0controltasks", {"aws:ResourceTag/Name": f"{P}-x"}),
+    "the gateway network": ("vpc-0gateway", "subnet-0gateway2", "sg-0gatewaydb", {"aws:ResourceTag/Module": "llm-gateway"}),
+    "the foundation network": ("vpc-0foundation", "subnet-0foundation1", "sg-0foundationdb", {"aws:ResourceTag/Module": "foundation-stack"}),
+}
+OWN = ("vpc-0own", "subnet-0own1", "sg-0own", {})
+
+
+def ec2_placements(where: str, vpc: str, subnet: str, group: str, context: dict) -> dict:
+    """What EC2 itself decides on, with only `context` to tell whose network it is."""
+    return {f"{what} {where} ({next(iter(context), 'own')})": (f"ec2:{action}", arn("ec2", resource), context) for what, action, resource in [
+        ("start an instance in", "RunInstances", f"subnet/{subnet}"),
+        ("start an instance in a group of", "RunInstances", f"security-group/{group}"),
+        ("put an interface into", "CreateNetworkInterface", f"subnet/{subnet}"),
+        ("put an interface into a group of", "CreateNetworkInterface", f"security-group/{group}"),
+        ("make a security group in", "CreateSecurityGroup", f"vpc/{vpc}"),
+        ("open a security group of", "AuthorizeSecurityGroupIngress", f"security-group/{group}"),
+        ("add a network rule to", "CreateNetworkAclEntry", "network-acl/acl-1"),
+        ("make a way in to", "CreateInstanceConnectEndpoint", f"subnet/{subnet}"),
+        ("change an interface of", "ModifyNetworkInterfaceAttribute", "network-interface/eni-1"),
+    ]}
+
+
+def service_placements(where: str, vpc: str, subnet: str, group: str) -> dict:
+    """What another service decides on: it sends the ids of the request, never a tag."""
+    service, balancer = arn("ecs", "service/mine/x"), arn("elasticloadbalancing", "loadbalancer/net/mine/1")
+    scaling = arn("autoscaling", "autoScalingGroup:1:autoScalingGroupName/x")
+    cluster = {"ecs:cluster": arn("ecs", "cluster/mine")}
+    # The second of two subnets, so that a rule which only looks at the first is seen.
+    subnets, groups = ["subnet-0own2", subnet], ["sg-0own2", group]
+    return {f"{what} {where}": case for what, case in {
+        "run an ECS service in": ("ecs:CreateService", service, {**cluster, "ecs:subnet": subnets}),
+        "move its ECS service into": ("ecs:UpdateService", service, {**cluster, "ecs:subnet": subnets}),
+        "put a load balancer into": ("elasticloadbalancing:CreateLoadBalancer", balancer, {"elasticloadbalancing:Subnet": subnets}),
+        "move its load balancer into": ("elasticloadbalancing:SetSubnets", balancer, {"elasticloadbalancing:Subnet": subnets}),
+        "put an Auto Scaling group into": ("autoscaling:CreateAutoScalingGroup", scaling, {"autoscaling:VPCZoneIdentifiers": subnets}),
+        "move its Auto Scaling group into": ("autoscaling:UpdateAutoScalingGroup", scaling, {"autoscaling:VPCZoneIdentifiers": subnets}),
+        "put a function into": ("lambda:CreateFunction", arn("lambda", "function:mine"), {"lambda:VpcIds": vpc, "lambda:SubnetIds": subnets, "lambda:SecurityGroupIds": groups}),
+        "move its function into": ("lambda:UpdateFunctionConfiguration", arn("lambda", "function:mine"), {"lambda:VpcIds": vpc, "lambda:SubnetIds": subnets, "lambda:SecurityGroupIds": groups}),
+        "put an agent runtime into": ("bedrock-agentcore:CreateAgentRuntime", "*", {"bedrock-agentcore:subnets": subnets}),
+        "move its agent runtime into": ("bedrock-agentcore:UpdateAgentRuntime", arn("bedrock-agentcore", "runtime/mine-1"), {"bedrock-agentcore:subnets": subnets}),
+        "put a code interpreter into": ("bedrock-agentcore:CreateCodeInterpreter", "*", {"bedrock-agentcore:subnets": subnets}),
+    }.items()}
+
+
+def group_joins(where: str, group: str) -> dict:
+    """In a subnet of its own, but with a security group others trust."""
+    balancer, groups = arn("elasticloadbalancing", "loadbalancer/net/mine/1"), ["sg-0own2", group]
+    return {f"{what} a security group of {where}": case for what, case in {
+        "give its load balancer": ("elasticloadbalancing:SetSecurityGroups", balancer, {"elasticloadbalancing:SecurityGroup": groups}),
+        "make a load balancer with": ("elasticloadbalancing:CreateLoadBalancer", balancer, {"elasticloadbalancing:SecurityGroup": groups, "elasticloadbalancing:Subnet": ["subnet-0own1"]}),
+        "make an agent runtime with": ("bedrock-agentcore:CreateAgentRuntime", "*", {"bedrock-agentcore:securityGroups": groups, "bedrock-agentcore:subnets": ["subnet-0own1"]}),
+        "make a code interpreter with": ("bedrock-agentcore:CreateCodeInterpreter", "*", {"bedrock-agentcore:securityGroups": groups, "bedrock-agentcore:subnets": ["subnet-0own1"]}),
+    }.items()}
+
+
+def closed(where: str) -> dict:
+    vpc, subnet, group, tags = NETWORKS[where]
+    by_vpc = ec2_placements(where, vpc, subnet, group, {"ec2:Vpc": arn("ec2", f"vpc/{vpc}")})
+    # EC2 sends ec2:Vpc for what is inside a VPC. The VPC itself is known by its ARN.
+    by_vpc = {n: (a, r, {} if ":vpc/" in r else c) for n, (a, r, c) in by_vpc.items()}
+    return {**ec2_placements(where, vpc, subnet, group, tags), **by_vpc, **service_placements(where, vpc, subnet, group), **group_joins(where, group)}
+
+
+#: No supported template needs these, and IAM has no condition that would limit most of them.
+UNUSED = {f"{action} is not needed": (action, resource, context) for action, resource, context in [
+    *((f"ecs:{a}", arn("ecs", r), {"ecs:cluster": arn("ecs", "cluster/mine")}) for a, r in [
+        ("RunTask", "task-definition/mine:1"), ("StartTask", "task-definition/mine:1"), ("CreateTaskSet", "task-set/mine/x/1"), ("CreateExpressGatewayService", "service/mine/x"),
+        ("UpdateExpressGatewayService", "service/mine/x"), ("CreateCapacityProvider", "capacity-provider/mine"), ("UpdateCapacityProvider", "capacity-provider/mine"), ("CreateDaemon", "daemon/mine/x")]),
+    *((f"ec2:{a}", arn("ec2", r), {}) for a, r in [
+        ("RequestSpotInstances", "security-group/sg-1"), ("RequestSpotFleet", "security-group/sg-1"), ("CreateFleet", "fleet/*"),
+        ("CreateTransitGatewayVpcAttachment", "vpc/vpc-1"), ("CreateNetworkInterfacePermission", "network-interface/eni-1"), ("AcceptVpcPeeringConnection", "vpc/vpc-1"),
+        ("CreateVpcPeeringConnection", "vpc/vpc-0own"), ("CreateSnapshot", "volume/vol-1"), ("CreateSnapshots", "volume/vol-1"), ("CreateClientVpnEndpoint", "vpc/vpc-1")]),
+    ("ec2:RunScheduledInstances", "*", {}),
+    ("autoscaling:CreateLaunchConfiguration", arn("autoscaling", "launchConfiguration:1:launchConfigurationName/x"), {}),
+    ("lambda:CreateCapacityProvider", arn("lambda", "capacity-provider:mine"), {"lambda:SubnetIds": ["subnet-0own1"]}),
+    ("lambda:CreateNetworkConnector", "*", {"lambda:SubnetIds": ["subnet-0own1"]}),
+    ("rds:DeleteDBClusterAutomatedBackup", arn("rds", "cluster-auto-backup:ab-1"), {}),
+    ("rds:DeleteDBInstanceAutomatedBackup", arn("rds", "auto-backup:ab-1"), {}),
+    ("rds:CreateDBProxy", "*", {}),
+    ("aoss:CreateVpcEndpoint", "*", {}),
+    ("bedrock-agentcore:CreateBrowser", "*", {}),
+    ("bedrock-agentcore:CreateHarness", "*", {}),
+    ("apigateway:POST", f"arn:aws:apigateway:{R}::/vpclinks", {}),
+]}
+#: Requests that do not say where they go. Only the shared build's are refused for that.
+UNSAID = {f"{action} without saying where": (action, resource, {}) for action, resource in [
+    ("ecs:CreateService", arn("ecs", "service/mine/x")), ("elasticloadbalancing:CreateLoadBalancer", arn("elasticloadbalancing", "loadbalancer/net/mine/1")),
+    ("autoscaling:CreateAutoScalingGroup", arn("autoscaling", "autoScalingGroup:1:autoScalingGroupName/x"))]}
+#: A foundation in the control network has a private zone there, so its build may tie one to it.
+RESOLVER = {
+    "answer the control network's lookups": ("route53:AssociateVPCWithHostedZone", "arn:aws:route53:::hostedzone/Z1", {"route53:VPCs": ["VPCId=vpc-0control,VPCRegion=us-east-1"]}),
+}
+#: The foundation is put into the control network, so there only the groups are closed to it.
+_IN_CONTROL = {n: c for n, c in closed("the control network").items() if "security group of" in n or n.startswith("put an interface into a group of the control network (aws:") or "make a way in" in n and "aws:" in n}
+_IN_CONTROL = {n: c for n, c in _IN_CONTROL.items() if "ec2:Vpc" not in n}
+NETWORK = {
+    "shared": {**UNUSED, **UNSAID, **RESOLVER, **closed("the control network"), **closed("the gateway network"), **closed("the foundation network")},
+    "gateway": {**UNUSED, **RESOLVER, **closed("the control network"), **closed("the foundation network")},
+    "foundation": {**UNUSED, **closed("the gateway network"), **_IN_CONTROL},
+    "frontier": {**UNUSED, **RESOLVER, **closed("the control network"), **closed("the gateway network"), **closed("the foundation network")},
+}
+
 #: ECS has no resource for this call, so it reaches every task definition of the account.
 TASKS = {"retire any task definition, the key cleanup's too": ("ecs:DeregisterTaskDefinition", "*", {})}
 PEERS = {

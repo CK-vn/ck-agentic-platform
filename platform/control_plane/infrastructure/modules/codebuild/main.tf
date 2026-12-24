@@ -70,6 +70,22 @@ resource "aws_iam_role" "codebuild" {
   tags = var.tags
 }
 
+# An empty list protects nothing, so say it at every plan.
+check "peer_lists" {
+  assert {
+    condition     = length(var.peer_networks) > 0
+    error_message = "peer_networks is empty: the shared build places nothing in any network, and the backend starts none of its builds. List every deployed gateway and foundation."
+  }
+  assert {
+    condition     = length(var.gateway_distribution_arns) >= length([for n in values(var.peer_networks) : n if n.authority == "gateway"])
+    error_message = "Fewer gateway_distribution_arns than gateways in peer_networks: a missing distribution is closed to the shared build only if it carries the Module tag."
+  }
+  assert {
+    condition     = length(var.foundation_distribution_arns) >= length([for n in values(var.peer_networks) : n if n.authority == "foundation"])
+    error_message = "Fewer foundation_distribution_arns than foundations in peer_networks: a missing distribution is closed to other builds only if it carries the Module tag."
+  }
+}
+
 module "authority" {
   source   = "../build_authority"
   for_each = local.builds
@@ -85,6 +101,7 @@ module "authority" {
   lock_table_arn                = var.lock_table_arn
   control                       = var.control
   extra_protected_name_prefixes = var.extra_protected_name_prefixes
+  peer_networks                 = var.peer_networks
   gateway_distribution_arns     = var.gateway_distribution_arns
   foundation_distribution_arns  = var.foundation_distribution_arns
   isolated_deployment_ids       = var.isolated_deployment_ids

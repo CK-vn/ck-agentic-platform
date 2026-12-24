@@ -994,6 +994,10 @@ resource "aws_ecs_task_definition" "main" {
           value = var.vpc_id
         },
         {
+          name  = "BUILD_PEER_DEPLOYMENT_IDS"
+          value = join(",", var.build_peer_deployment_ids)
+        },
+        {
           name  = "APP_FACTORY_TABLE_NAME"
           value = var.app_factory_table_name
         },

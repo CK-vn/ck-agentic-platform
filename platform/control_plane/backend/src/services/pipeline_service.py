@@ -14,7 +14,7 @@ from core.config import settings
 from models.deployment import Deployment
 from models.template import Template
 from secure import build_boundary
-from services import state_lock
+from services import state_lock, teardown
 from services.deployment_service import DeploymentService
 from services.pipeline_inputs import PipelineInput
 from services.template_job_service import extract_job
@@ -48,6 +48,16 @@ class PipelineService:
             self.sfn_client, svc, deployment, action=action, state_machine_arn=self.state_machine_arn,
             name=name, sf_input=sf_input, lease=lease)["executionArn"]
 
+    def _check_dispatch(self, deployment: Deployment, template: Template, *, destroying: bool = False) -> None:
+        build_boundary.check_dispatch(deployment, template, settings.TEMPLATES_DIR)
+        if build_boundary.state_root(deployment.template_id):
+            return
+        svc = DeploymentService(table_name=settings.DEPLOYMENTS_TABLE_NAME, region=settings.AWS_REGION)
+        refused = build_boundary.peer_network_refusal(
+            deployment.template_id, teardown.all_records(svc), settings.BUILD_PEER_DEPLOYMENT_IDS, destroying=destroying)
+        if refused:
+            raise ValueError(refused["message"])
+
     def start_pipeline(self, deployment: Deployment, template: Template,
                        lease: Optional[state_lock.Lease] = None) -> str:
         """Start a Step Functions execution for a deployment.
@@ -64,7 +74,7 @@ class PipelineService:
                     f"Template '{template.metadata.id}' has no onboarding job defined"
                 )
 
-            build_boundary.check_dispatch(deployment, template, settings.TEMPLATES_DIR)
+            self._check_dispatch(deployment, template)
             sf_input = self._build_execution_input(deployment, onboarding_job)
             ts = int(time.time())
             execution_name = f"deploy-{deployment.deployment_id}-{ts}"
@@ -153,7 +163,7 @@ class PipelineService:
                     f"Template '{template.metadata.id}' has no offboarding job defined"
                 )
 
-            build_boundary.check_dispatch(deployment, template, settings.TEMPLATES_DIR)
+            self._check_dispatch(deployment, template, destroying=True)
             sf_input = self._build_execution_input(deployment, offboarding_job, action="destroy")
             ts = int(time.time())
             execution_name = f"destroy-{deployment.deployment_id}-{ts}"

@@ -589,6 +589,10 @@ class Settings(BaseSettings):
 
     # Infrastructure
     CONTROL_PLANE_VPC_ID: str = Field(default="", description="Control plane VPC ID for foundation stack reuse")
+    BUILD_PEER_DEPLOYMENT_IDS: str = Field(
+        default="",
+        description="Comma-separated gateway and foundation deployments whose network the build policies close to "
+        "other builds: the keys of Terraform's build_peer_networks. No other build starts while one is missing.")
 
     # Templates
     #

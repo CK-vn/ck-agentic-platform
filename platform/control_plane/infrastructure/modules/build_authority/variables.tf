@@ -69,6 +69,8 @@ variable "control" {
     agentcore_arns               = optional(list(string), [])
     dns_names                    = optional(list(string), [])
     vpc_ids                      = optional(list(string), [])
+    subnet_ids                   = optional(list(string), [])
+    security_group_ids           = optional(list(string), [])
     other_arns                   = optional(list(string), [])
     release_repository           = optional(string, "ck-secure-litellm-overlay")
   })
@@ -83,6 +85,26 @@ variable "extra_protected_name_prefixes" {
   validation {
     condition     = length(var.extra_protected_name_prefixes) <= 2 && alltrue([for p in var.extra_protected_name_prefixes : can(regex("^[A-Za-z0-9][A-Za-z0-9-]{4,40}$", p))])
     error_message = "At most two literal prefixes of 5 to 41 letters, digits and hyphens: more would not fit the IAM policy size limit."
+  }
+}
+
+variable "peer_networks" {
+  description = "Network of every deployed LLM gateway and foundation, by deployment id. Other builds put nothing into it. A foundation in the control plane's VPC is listed too, with that VPC and those subnets. While this is empty, the shared build puts nothing into any network."
+  type = map(object({
+    authority          = string
+    vpc_id             = string
+    subnet_ids         = list(string)
+    security_group_ids = list(string)
+  }))
+  default = {}
+
+  validation {
+    condition = alltrue([for n in values(var.peer_networks) :
+      contains(["gateway", "foundation"], n.authority) && can(regex("^vpc-[0-9a-z]+$", n.vpc_id)) &&
+      length(n.subnet_ids) > 0 && alltrue([for id in n.subnet_ids : can(regex("^subnet-[0-9a-z]+$", id))]) &&
+      length(n.security_group_ids) > 0 && alltrue([for id in n.security_group_ids : can(regex("^sg-[0-9a-z]+$", id))])
+    ])
+    error_message = "Every peer network needs the authority gateway or foundation, its VPC id, and all its subnet and security group ids. An empty list would protect nothing."
   }
 }
 

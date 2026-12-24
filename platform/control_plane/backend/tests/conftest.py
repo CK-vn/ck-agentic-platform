@@ -5,8 +5,15 @@ tests, and parametrize ids that start with "/" are prefixed so the run can print
 own summary line. See each section below.
 """
 
+import os
+
 import pytest
 from hypothesis import HealthCheck, settings
+
+# With no listed gateway or foundation network the platform starts no template build at all
+# (secure.build_boundary). These are the ids the shared fixtures seed. Set before core.config reads
+# it; the tests of that rule set their own.
+os.environ.setdefault("BUILD_PEER_DEPLOYMENT_IDS", "fdn-1,gw-1,gw-2")
 
 
 # ---------------------------------------------------------------------------

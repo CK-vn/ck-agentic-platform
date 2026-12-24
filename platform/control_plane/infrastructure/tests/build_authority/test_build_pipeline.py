@@ -219,7 +219,7 @@ def test_every_build_role_has_the_guard_and_no_policy_from_anywhere_else():
     assert inline == [] and foreign == []
     for role in roles:
         attached = [a for a, v in planned().items() if ".aws_iam_role_policy_attachment." in a and v["role"] == role]
-        assert sum(".guard[" in a for a in attached) == 6 and sum(".allow[" in a for a in attached) == 2, role
+        assert sum(".guard[" in a for a in attached) == 7 and sum(".allow[" in a for a in attached) == 2, role
 
 
 def test_only_its_own_project_can_use_a_build_role():

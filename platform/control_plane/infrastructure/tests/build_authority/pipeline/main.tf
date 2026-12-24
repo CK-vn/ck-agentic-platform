@@ -45,6 +45,12 @@ module "codebuild" {
   state_backend_bucket_arn    = "arn:aws:s3:::${local.prefix}-tf-state"
   lock_table_arn              = "${local.table}-tf-lock"
   isolated_deployment_ids     = ["gateway-made-before-the-split"]
+  control = {
+    vpc_ids            = ["vpc-0c0"]
+    subnet_ids         = ["subnet-0c1", "subnet-0c2"]
+    security_group_ids = ["sg-0c1"]
+  }
+  peer_networks = { gateway-1 = { authority = "gateway", vpc_id = "vpc-0a0", subnet_ids = ["subnet-0a1"], security_group_ids = ["sg-0a1"] } }
   signing_secrets = {
     shared     = "ck-edge-signing/${local.prefix}/fsi-app"
     gateway    = "ck-edge-signing/${local.prefix}/litellm-admin"
@@ -92,4 +98,10 @@ module "frontier" {
   deployments_table_name      = "${local.prefix}-deployments"
   lock_table_arn              = "${local.table}-tf-lock"
   isolated_deployment_ids     = ["gateway-made-before-the-split"]
+  control = {
+    vpc_ids            = ["vpc-0c0"]
+    subnet_ids         = ["subnet-0c1", "subnet-0c2"]
+    security_group_ids = ["sg-0c1"]
+  }
+  peer_networks = { gateway-1 = { authority = "gateway", vpc_id = "vpc-0a0", subnet_ids = ["subnet-0a1"], security_group_ids = ["sg-0a1"] } }
 }

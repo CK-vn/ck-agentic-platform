@@ -255,6 +255,8 @@ module "ecs" {
   cognito_user_pool_id        = module.cognito.user_pool_id
   cognito_user_pool_client_id = module.cognito.user_pool_client_id
 
+  build_peer_deployment_ids = keys(var.build_peer_networks)
+
   # The backend signs handoff tokens after RS256-verifying Cognito id_tokens. See edge_signing.tf.
   signing_secret_arns = {
     fsi_app  = aws_secretsmanager_secret_version.edge_signing["fsi-app"].secret_id
@@ -357,6 +359,16 @@ module "step_functions" {
 # CodeBuild Module (CI/CD Pipeline)
 # ============================================================================
 
+# Every subnet of a VPC the operator brought, also those not used here.
+data "aws_subnets" "control" {
+  count = local.use_existing_vpc ? 1 : 0
+
+  filter {
+    name   = "vpc-id"
+    values = [local.vpc_id]
+  }
+}
+
 locals {
   # Control-plane resources whose ARN holds only an identifier. Everything else is protected by
   # its name, which starts with name_prefix.
@@ -368,6 +380,8 @@ locals {
     agentcore_arns               = compact([module.agentcore_policy.gateway_arn, module.agent_registry.registry_arn])
     dns_names                    = var.domain_name != "" ? [var.domain_name, "${var.api_prefix}.${var.domain_name}"] : []
     vpc_ids                      = [local.vpc_id]
+    subnet_ids                   = local.use_existing_vpc ? data.aws_subnets.control[0].ids : concat(local.public_subnet_ids, local.private_subnet_ids)
+    security_group_ids           = concat(module.ecs.security_group_ids, module.networking[*].vpc_endpoints_security_group_id)
     other_arns                   = [module.cloudfront.origin_access_control_arn]
   }
 }
@@ -392,6 +406,7 @@ module "codebuild" {
   account_id                    = data.aws_caller_identity.current.account_id
   control                       = local.build_protected
   extra_protected_name_prefixes = var.build_extra_protected_name_prefixes
+  peer_networks                 = var.build_peer_networks
   gateway_distribution_arns     = var.build_gateway_distribution_arns
   foundation_distribution_arns  = var.build_foundation_distribution_arns
   isolated_deployment_ids       = var.build_isolated_deployment_ids
@@ -463,6 +478,7 @@ module "frontier_agents_pipeline" {
 
   control                       = local.build_protected
   extra_protected_name_prefixes = var.build_extra_protected_name_prefixes
+  peer_networks                 = var.build_peer_networks
   gateway_distribution_arns     = var.build_gateway_distribution_arns
   foundation_distribution_arns  = var.build_foundation_distribution_arns
   isolated_deployment_ids       = var.build_isolated_deployment_ids

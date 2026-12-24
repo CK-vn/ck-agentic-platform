@@ -360,6 +360,17 @@ variable "build_extra_protected_name_prefixes" {
   default     = ["ck-agentic-platform"]
 }
 
+variable "build_peer_networks" {
+  description = "Network of every deployed LLM gateway and foundation, by deployment id. No other build puts anything into it. Add each one after its deployment: until then the platform starts no build of a catalog or customer template. Commands: docs/secure-build-boundary.md, section 6."
+  type = map(object({
+    authority          = string
+    vpc_id             = string
+    subnet_ids         = list(string)
+    security_group_ids = list(string)
+  }))
+  default = {}
+}
+
 variable "build_gateway_distribution_arns" {
   description = "CloudFront distributions of deployed LLM gateways. Add each one after its deployment: their ARNs carry no name."
   type        = list(string)

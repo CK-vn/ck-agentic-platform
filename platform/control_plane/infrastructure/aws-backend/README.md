@@ -234,7 +234,9 @@ managed by CloudFormation. Use the default profile and region `us-east-1`.
 
 Pass the actual frontend origin as `-var="frontend_url=https://your-site.example.com"`
 when planning/applying `pipeline/`. Pass its `state_machine_arn` output as the service stack's
-`DeploymentStateMachineArn` parameter. The API task has archive access limited to
+`DeploymentStateMachineArn` parameter, and its `build_peer_deployment_ids` output as
+`BuildPeerDeploymentIds`: until every deployed gateway and foundation is listed there, the API
+starts no build of a catalog or customer template (docs/secure-build-boundary.md, section 6). The API task has archive access limited to
 `fsi-*` deployment buckets and invocation access to this pipeline. The CodeBuild role
 owns IaC provisioning permissions separately. Runtime signing material is injected
 from Secrets Manager rather than copied into a plaintext build environment variable.
