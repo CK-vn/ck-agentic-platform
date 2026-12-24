@@ -325,12 +325,15 @@ resource "null_resource" "agentcore_traces_delivery" {
   }
 
   provisioner "local-exec" {
+    # Values go in the environment. The command is constant text, so no variable can change it.
+    environment = {
+      REGION      = var.aws_region
+      RUNTIME_ARN = aws_cloudformation_stack.agentcore_runtime.outputs["AgentRuntimeArn"]
+      SOURCE_NAME = local.traces_source_name
+      DEST_NAME   = local.traces_dest_name
+    }
     command = <<-EOT
       set -e
-      REGION="${var.aws_region}"
-      RUNTIME_ARN="${aws_cloudformation_stack.agentcore_runtime.outputs["AgentRuntimeArn"]}"
-      SOURCE_NAME="${local.traces_source_name}"
-      DEST_NAME="${local.traces_dest_name}"
 
       put_source() {
         aws logs put-delivery-source \
@@ -345,7 +348,8 @@ resource "null_resource" "agentcore_traces_delivery" {
           echo "delivery source $SOURCE_NAME exists for a previous runtime — recreating it"
           # A delivery source cannot be deleted while a delivery references it.
           for DID in $(aws logs describe-deliveries --region "$REGION" \
-              --query "deliveries[?deliverySourceName=='$SOURCE_NAME'].id" --output text 2>/dev/null); do
+              --query 'deliveries[].[deliverySourceName,id]' --output text 2>/dev/null \
+              | awk -F'\t' '$1 == ENVIRON["SOURCE_NAME"] { print $2 }'); do
             [ -n "$DID" ] && [ "$DID" != "None" ] || continue
             aws logs delete-delivery --id "$DID" --region "$REGION" >/dev/null 2>&1 || true
           done

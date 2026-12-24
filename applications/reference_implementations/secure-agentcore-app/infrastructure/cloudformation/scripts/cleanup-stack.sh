@@ -195,12 +195,13 @@ empty_s3_bucket() {
         --output json \
         --no-cli-pager \
         ${AWS_PROFILE_FLAG} ${AWS_REGION_FLAG} 2>/dev/null | \
-    jq -r '.Versions[]? | "--key \"\(.Key)\" --version-id \"\(.VersionId)\""' | \
-    while read -r args; do
-        if [ -n "$args" ]; then
-            eval aws s3api delete-object \
+    jq -c '.Versions[]? | {Key, VersionId}' | \
+    while read -r object; do
+        if [ -n "$object" ]; then
+            # An object key is arbitrary text: one JSON argument, never a command line.
+            aws s3api delete-objects \
                 --bucket "$bucket_name" \
-                $args \
+                --delete "{\"Objects\":[$object],\"Quiet\":true}" \
                 --no-cli-pager ${AWS_PROFILE_FLAG} ${AWS_REGION_FLAG} > /dev/null 2>&1 || true
         fi
     done
@@ -212,12 +213,13 @@ empty_s3_bucket() {
         --output json \
         --no-cli-pager \
         ${AWS_PROFILE_FLAG} ${AWS_REGION_FLAG} 2>/dev/null | \
-    jq -r '.DeleteMarkers[]? | "--key \"\(.Key)\" --version-id \"\(.VersionId)\""' | \
-    while read -r args; do
-        if [ -n "$args" ]; then
-            eval aws s3api delete-object \
+    jq -c '.DeleteMarkers[]? | {Key, VersionId}' | \
+    while read -r object; do
+        if [ -n "$object" ]; then
+            # An object key is arbitrary text: one JSON argument, never a command line.
+            aws s3api delete-objects \
                 --bucket "$bucket_name" \
-                $args \
+                --delete "{\"Objects\":[$object],\"Quiet\":true}" \
                 --no-cli-pager ${AWS_PROFILE_FLAG} ${AWS_REGION_FLAG} > /dev/null 2>&1 || true
         fi
     done

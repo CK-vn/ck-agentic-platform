@@ -66,7 +66,8 @@ class PipelineInput:
             "LLM_GATEWAY_BASE_URL":           d["llm_gateway_base_url"],
             "LLM_GATEWAY_API_KEY_SECRET_ARN": d["llm_gateway_api_key_secret_arn"],
         }
-        return {k: ("" if v is None else str(v)) for k, v in out.items()}
+        # A JSON boolean must reach the build as `true`, the only spelling its contract accepts.
+        return {k: "" if v is None else str(v).lower() if isinstance(v, bool) else str(v) for k, v in out.items()}
 
     @classmethod
     def from_dict(cls, params: Dict[str, str], **overrides) -> "PipelineInput":

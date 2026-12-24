@@ -408,6 +408,8 @@ def deploy(
 
     if req.attach_guardrail_id and not re.fullmatch(r"[1-9][0-9]{0,7}", req.attach_guardrail_version or ""):
         raise HTTPException(status_code=400, detail="attach_guardrail_version must be a published numeric version; DRAFT is never bound to gateway traffic")
+    if req.master_key_secret_arn:
+        _check_master_key_reference(req, request, role)
     outcome = gate.gated_deploy(
         request, role, idempotency_key, op="llm_gateway", target="llm-gateway",
         request_body=req.model_dump(mode="json"), label=req.project_name,
@@ -416,6 +418,24 @@ def deploy(
     if not isinstance(outcome, Deployment):
         return outcome
     return {"deployment_id": outcome.deployment_id, "status": outcome.status, "project_name": req.project_name}
+
+
+def _check_master_key_reference(req: "DeployRequest", request: Request, role: Any) -> None:
+    """The reference is approved by value, so prove its owner and purpose before the request
+    is stored. `externalize_secret_parameters` proves it again at execution."""
+    from secure import commands as _commands
+    from secure import deploy_inputs
+    from services import deployment_service
+
+    try:
+        deploy_inputs.staged_references(
+            "llm-gateway", {"master_key": req.master_key, "master_key_secret_arn": req.master_key_secret_arn},
+            owner=_commands.actor_from_request(request, role).principal, region=req.aws_region,
+            account=deployment_service._get_current_account)
+    except _commands.CommandError as e:
+        raise HTTPException(status_code=e.status_code, detail=e.to_detail())
+    except SecretInputError as e:
+        raise HTTPException(status_code=400, detail=str(e))
 
 
 def _deploy_gateway_now(req: "DeployRequest", created_by: str):

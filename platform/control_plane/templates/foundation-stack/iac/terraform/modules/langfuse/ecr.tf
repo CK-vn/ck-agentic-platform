@@ -80,24 +80,34 @@ resource "null_resource" "push_images" {
   }
 
   provisioner "local-exec" {
+    # Values go in the environment. The command is constant text, so no variable can change it.
+    environment = {
+      REGION         = data.aws_region.current.region
+      ECR_BASE       = local.ecr_base
+      TARGET_REPO    = aws_ecr_repository.images[each.key].repository_url
+      SOURCE_IMAGE   = "${each.value.source}:${each.value.tag}"
+      IMAGE_TAG      = each.value.tag
+      REPO_NAME      = "${var.name}-${each.key}"
+      HOLD_PACKAGES  = lookup(each.value, "hold_packages", "")
+      FORCE_REBUILD  = tostring(var.force_image_rebuild)
+      PATCH_PACKAGES = tostring(var.patch_os_packages)
+    }
     command = <<-EOT
       set -e
-      aws ecr get-login-password --region ${data.aws_region.current.region} | \
-        docker login --username AWS --password-stdin ${local.ecr_base}
+      aws ecr get-login-password --region "$REGION" | \
+        docker login --username AWS --password-stdin "$ECR_BASE"
 
-      TARGET_REPO="${aws_ecr_repository.images[each.key].repository_url}"
-      SOURCE_IMAGE="${each.value.source}:${each.value.tag}"
-      if [ "${var.force_image_rebuild}" = "true" ]; then
-        echo "force_image_rebuild is set — rebuilding $TARGET_REPO:${each.value.tag}"
-      elif aws ecr describe-images --repository-name "${var.name}-${each.key}" --image-ids imageTag="${each.value.tag}" --region ${data.aws_region.current.region} >/dev/null 2>&1; then
-        echo "Image already exists in ECR: $TARGET_REPO:${each.value.tag} — skipping pull"
+      if [ "$FORCE_REBUILD" = "true" ]; then
+        echo "force_image_rebuild is set — rebuilding $TARGET_REPO:$IMAGE_TAG"
+      elif aws ecr describe-images --repository-name "$REPO_NAME" --image-ids imageTag="$IMAGE_TAG" --region "$REGION" >/dev/null 2>&1; then
+        echo "Image already exists in ECR: $TARGET_REPO:$IMAGE_TAG — skipping pull"
         exit 0
       fi
 
       # Optional Docker Hub auth (doubles rate limit from 100 to 200 pulls/6hrs)
       # Reads from Secrets Manager secret "dockerhub-credentials" if it exists
       # Secret format: {"username":"...","token":"..."}
-      DOCKERHUB_SECRET=$(aws secretsmanager get-secret-value --secret-id dockerhub-credentials --region ${data.aws_region.current.region} --query SecretString --output text 2>/dev/null || true)
+      DOCKERHUB_SECRET=$(aws secretsmanager get-secret-value --secret-id dockerhub-credentials --region "$REGION" --query SecretString --output text 2>/dev/null || true)
       if [ -n "$DOCKERHUB_SECRET" ]; then
         DH_USER=$(echo "$DOCKERHUB_SECRET" | python3 -c "import sys,json; print(json.load(sys.stdin).get('username',''))" 2>/dev/null)
         DH_TOKEN=$(echo "$DOCKERHUB_SECRET" | python3 -c "import sys,json; print(json.load(sys.stdin).get('token',''))" 2>/dev/null)
@@ -108,7 +118,7 @@ resource "null_resource" "push_images" {
 
       PULLED=false
       for i in 1 2 3 4 5; do
-        if docker pull --platform linux/amd64 $SOURCE_IMAGE; then
+        if docker pull --platform linux/amd64 "$SOURCE_IMAGE"; then
           PULLED=true
           break
         fi
@@ -120,9 +130,9 @@ resource "null_resource" "push_images" {
         exit 1
       fi
 
-      if [ "${var.patch_os_packages}" != "true" ]; then
-        docker tag $SOURCE_IMAGE $TARGET_REPO:${each.value.tag}
-        docker push $TARGET_REPO:${each.value.tag}
+      if [ "$PATCH_PACKAGES" != "true" ]; then
+        docker tag "$SOURCE_IMAGE" "$TARGET_REPO:$IMAGE_TAG"
+        docker push "$TARGET_REPO:$IMAGE_TAG"
         exit 0
       fi
 
@@ -131,7 +141,7 @@ resource "null_resource" "push_images" {
       # drop to an unprivileged account (nextjs / expressjs) that the package
       # manager cannot write as, so the patch has to step up to root and back.
       # Read it rather than hardcode it — upstream has changed it before.
-      ORIG_USER=$(docker inspect --format '{{.Config.User}}' $SOURCE_IMAGE)
+      ORIG_USER=$(docker inspect --format '{{.Config.User}}' "$SOURCE_IMAGE")
       [ -n "$ORIG_USER" ] || ORIG_USER=root
       echo "Patching OS packages in $SOURCE_IMAGE (restoring USER $ORIG_USER)"
 
@@ -167,8 +177,8 @@ resource "null_resource" "push_images" {
         $PROVENANCE \
         --build-arg BASE="$SOURCE_IMAGE" \
         --build-arg ORIG_USER="$ORIG_USER" \
-        --build-arg HOLD="${lookup(each.value, "hold_packages", "")}" \
-        -t $TARGET_REPO:${each.value.tag} \
+        --build-arg HOLD="$HOLD_PACKAGES" \
+        -t "$TARGET_REPO:$IMAGE_TAG" \
         -f - "$BUILD_CTX" <<'DOCKERFILE'
       ARG BASE
       FROM $${BASE}
@@ -191,7 +201,7 @@ resource "null_resource" "push_images" {
       LABEL dev.ava.os-patched="true"
       DOCKERFILE
 
-      docker push $TARGET_REPO:${each.value.tag}
+      docker push "$TARGET_REPO:$IMAGE_TAG"
     EOT
   }
 

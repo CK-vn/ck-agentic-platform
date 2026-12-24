@@ -122,10 +122,10 @@ resource "aws_iam_role_policy" "ecs_task_dynamodb" {
 
 # Policy for Security Agent existence detection.
 # The aws-security frontier agent's deploy route auto-detects whether an
-# AWS::SecurityAgent::Application already exists in the account before
-# zipping the IaC. Without these permissions the singleton-aware logic
-# falls back to user-supplied parameters and re-creates the singleton
-# resource, which then fails CFN/Terraform with "Application already exists".
+# AWS::SecurityAgent::Application already exists in the account, and binds
+# that fact to the approval. Without these permissions every aws-security
+# deploy is refused with `requires_new_approval`; there is no fallback to
+# user-supplied parameters.
 resource "aws_iam_role_policy" "ecs_task_security_agent_detect" {
   name = "security-agent-detect"
   role = aws_iam_role.ecs_task.id
@@ -1326,6 +1326,8 @@ resource "aws_iam_role_policy" "ecs_task_secrets_manager" {
         Effect = "Allow"
         Action = [
           "secretsmanager:GetSecretValue",
+          # Metadata only: secret references are accepted on their name, ARN and tags.
+          "secretsmanager:DescribeSecret",
           "secretsmanager:CreateSecret",
           "secretsmanager:PutSecretValue",
           "secretsmanager:DeleteSecret",

@@ -1,6 +1,21 @@
 #!/bin/bash
 set -e
 
+# USE_CASE_ID becomes a directory, a Python package, a state key and an image build argument;
+# FRAMEWORK a state key and an image tag. Neither can be quoted into safety, so both must be
+# identifiers. Everything else below is passed as an argument, in the environment or as JSON.
+for id in "$USE_CASE_ID" "${FRAMEWORK:-strands}"; do
+  case "$id" in
+    ""|*[!a-z0-9_]*) echo "ERROR: USE_CASE_ID and FRAMEWORK must be lower-case identifiers" >&2; exit 1 ;;
+  esac
+done
+
+# write_tfvars name=value... : variables for Terraform as JSON, which has no expressions.
+write_tfvars() {
+  python3 -c 'import json, sys
+json.dump(dict(a.split("=", 1) for a in sys.argv[1:]), open("deploy.auto.tfvars.json", "w"), indent=2)' "$@"
+}
+
 # App Factory Deploy Script
 # Phase 1: Generate use case code with builder.py (Claude Agent SDK)
 # Phase 2: Deploy the generated use case via Terraform (same as other foundry deployments)
@@ -121,8 +136,8 @@ if [ -n "$ARCHIVE_BUCKET" ] && [ -n "$DEPLOYMENT_ID" ]; then
     && echo "Packaged generated source to s3://$ARCHIVE_BUCKET/$SOURCE_KEY" \
     || echo "WARNING: Failed to package generated source (continuing)"
 
-  echo '{"source_zip_key":"'$SOURCE_KEY'","source_zip_bucket":"'$ARCHIVE_BUCKET'"}' \
-    > /tmp/source_outputs.json
+  jq -n --arg key "$SOURCE_KEY" --arg bucket "$ARCHIVE_BUCKET" \
+    '{source_zip_key: $key, source_zip_bucket: $bucket}' > /tmp/source_outputs.json
 else
   echo '{}' > /tmp/source_outputs.json
 fi
@@ -136,9 +151,9 @@ echo ""
 # card. Failure here is non-fatal — the UI handles a missing field.
 DOCS_MD="$WORK_DIR/applications/fsi_foundry/use_cases/$USE_CASE_ID/docs/use-case.md"
 if [ -f "$DOCS_MD" ]; then
-  python3 - <<PYEOF > /tmp/docs_outputs.json
-import json, pathlib
-content = pathlib.Path("$DOCS_MD").read_text()
+  python3 - "$DOCS_MD" <<'PYEOF' > /tmp/docs_outputs.json
+import json, pathlib, sys
+content = pathlib.Path(sys.argv[1]).read_text()
 print(json.dumps({"about_markdown": {"value": content}}))
 PYEOF
   echo "Captured About doc ($(wc -c < "$DOCS_MD") bytes)"
@@ -180,13 +195,12 @@ if [ -d "$FSI_ROOT/data/samples" ]; then
   done
 fi
 
-cat > deploy.auto.tfvars << TFVARS
-aws_region    = "$AWS_TARGET_REGION"
-use_case_id   = "$USE_CASE_ID"
-use_case_name = "$USE_CASE_ID"
-framework     = "${FRAMEWORK:-strands}"
-data_path     = "$FSI_ROOT/data/samples"
-TFVARS
+write_tfvars \
+  "aws_region=$AWS_TARGET_REGION" \
+  "use_case_id=$USE_CASE_ID" \
+  "use_case_name=$USE_CASE_ID" \
+  "framework=${FRAMEWORK:-strands}" \
+  "data_path=$FSI_ROOT/data/samples"
 
 terraform init -input=false \
   -backend-config="bucket=$STATE_BUCKET" \
@@ -207,7 +221,7 @@ ECR_REPO=$(terraform output -raw agentcore_ecr_repository 2>/dev/null | grep -E 
 if [ -n "$ECR_REPO" ] && [ -f /tmp/workspace/docker/Dockerfile.agentcore ]; then
   echo "=== Stage 2b: Docker Build + Push ==="
   ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
-  aws ecr get-login-password --region $AWS_TARGET_REGION | docker login --username AWS --password-stdin ${ACCOUNT_ID}.dkr.ecr.${AWS_TARGET_REGION}.amazonaws.com
+  aws ecr get-login-password --region "$AWS_TARGET_REGION" | docker login --username AWS --password-stdin "${ACCOUNT_ID}.dkr.ecr.${AWS_TARGET_REGION}.amazonaws.com"
 
   # Copy generated use case back to the original zip structure for Docker context
   # Dockerfile.agentcore expects app_src/ and use_cases/ at context root
@@ -232,14 +246,13 @@ if ! grep -rq 'backend "s3"' *.tf 2>/dev/null; then
   printf 'terraform {\n  backend "s3" {}\n}\n' > backend_override.tf
 fi
 
-cat > deploy.auto.tfvars << TFVARS
-aws_region         = "$AWS_TARGET_REGION"
-use_case_id        = "$USE_CASE_ID"
-use_case_name      = "$USE_CASE_ID"
-framework          = "${FRAMEWORK:-strands}"
-image_tag          = "${FRAMEWORK:-strands}-latest"
-bedrock_model_id   = "${ANTHROPIC_MODEL}"
-TFVARS
+write_tfvars \
+  "aws_region=$AWS_TARGET_REGION" \
+  "use_case_id=$USE_CASE_ID" \
+  "use_case_name=$USE_CASE_ID" \
+  "framework=${FRAMEWORK:-strands}" \
+  "image_tag=${FRAMEWORK:-strands}-latest" \
+  "bedrock_model_id=${ANTHROPIC_MODEL}"
 
 terraform init -input=false \
   -backend-config="bucket=$STATE_BUCKET" \
@@ -286,13 +299,12 @@ if [ -d "$UI_DIR" ] && [ -d "$UI_IAC" ]; then
     if ! grep -rq 'backend "s3"' *.tf 2>/dev/null; then
       printf 'terraform {\n  backend "s3" {}\n}\n' > backend_override.tf
     fi
-    cat > deploy.auto.tfvars << TFVARS
-aws_region           = "$AWS_TARGET_REGION"
-use_case_id          = "$USE_CASE_ID"
-use_case_name        = "$USE_CASE_ID"
-framework            = "${FRAMEWORK:-strands}"
-agentcore_runtime_arn = "$RUNTIME_ARN"
-TFVARS
+    write_tfvars \
+      "aws_region=$AWS_TARGET_REGION" \
+      "use_case_id=$USE_CASE_ID" \
+      "use_case_name=$USE_CASE_ID" \
+      "framework=${FRAMEWORK:-strands}" \
+      "agentcore_runtime_arn=$RUNTIME_ARN"
     terraform init -input=false \
       -backend-config="bucket=$STATE_BUCKET" \
       -backend-config="key=foundry/${USE_CASE_ID}/${FRAMEWORK}/ui/terraform.tfstate" \
@@ -318,9 +330,9 @@ TFVARS
         cat public/runtime-config.json | jq --arg api "$API_ENDPOINT" '.api_endpoint = $api' > /tmp/rc.json && mv /tmp/rc.json public/runtime-config.json
       fi
       npm run build || { echo "ERROR: UI build failed"; exit 1; }
-      aws s3 sync dist/ s3://$UI_BUCKET/ --delete --region $AWS_TARGET_REGION
+      aws s3 sync dist/ "s3://$UI_BUCKET/" --delete --region "$AWS_TARGET_REGION"
       if [ -n "$CF_DIST_ID" ]; then
-        aws cloudfront create-invalidation --distribution-id $CF_DIST_ID --paths "/*" --region $AWS_TARGET_REGION || true
+        aws cloudfront create-invalidation --distribution-id "$CF_DIST_ID" --paths "/*" --region "$AWS_TARGET_REGION" || true
       fi
       echo "UI deployed to s3://$UI_BUCKET"
     fi

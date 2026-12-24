@@ -11,12 +11,12 @@
 //   sig     = HMAC-SHA256(header + '.' + payload, SIGNING_SECRET)
 //
 // Template placeholders substituted at terraform plan time:
-//   ${signing_secret}, ${login_url}
+//   signing_secret, login_url (as JSON strings: a value cannot leave its literal)
 
 import crypto from 'crypto';
 
-var SIGNING_SECRET = "${signing_secret}";
-var LOGIN_URL = "${login_url}";
+var SIGNING_SECRET = ${jsonencode(signing_secret)};
+var LOGIN_URL = ${jsonencode(login_url)};
 
 // Response helper — 302s to AVA UI login with a debug header explaining why.
 function unauthorized(reason) {

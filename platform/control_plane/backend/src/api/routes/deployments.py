@@ -2,7 +2,7 @@
 
 from fastapi import APIRouter, HTTPException, Query, Request, Response, UploadFile, File as FastAPIFile, Header
 from pydantic import BaseModel
-from typing import Optional, List, Dict, Any
+from typing import Callable, Optional, List, Dict, Any
 import asyncio
 import hashlib
 import re
@@ -30,7 +30,7 @@ from models.deployment import (
     StatusHistoryEntry,
     classify_provisioning_evidence,
 )
-from services.deployment_service import DeploymentService
+from services.deployment_service import DeploymentService, _get_current_account
 from services.s3_delivery_service import S3DeliveryService
 from services.template_catalog import TemplateCatalog
 from services.pipeline_service import PipelineService
@@ -43,7 +43,7 @@ from core import aws_clients
 from core.security_utils import mask_aws_error
 from core.deployment_outputs import mask_outputs
 from secure import commands
-from secure import deploy_admission
+from secure import deploy_admission, deploy_inputs
 from secure import secrets as secure_secrets
 
 logger = logging.getLogger(__name__)
@@ -331,33 +331,37 @@ def create_deployment(
         if param.required and param.name not in req.parameters:
             raise HTTPException(status_code=400, detail=f"Required parameter missing: {param.name}")
 
-    # WRITE-ONLY INPUTS NEVER ENTER THE INTENT. Secret values (master_key,
-    # admin_password, client_secret, password-typed template parameters, ...) are split
-    # out here and held in memory for this request only; the durable intent stores the
-    # field NAMES. The revision covers the non-secret request plus which secret fields are
-    # present. Auto-approved: executed now with the in-memory values. Pending: after
-    # approval the requester resubmits the same request with the same Idempotency-Key.
-    request_body, secrets = _split_write_only(req.model_dump(mode="json"), template)
-    payload = {"op": "create", "request": request_body, "write_only_fields": sorted(secrets)}
-    key = _idempotency_key(idempotency_key)
+    # WHAT MAY CARRY A SECRET IS THE TEMPLATE'S CONTRACT (`deploy_inputs.template_inputs`),
+    # not a guess from this request. An input that is sensitive (declared so by the template,
+    # or by name or value) and has no Secrets Manager contract is refused HERE: it would end up
+    # in the approval row, the deployment row and the archive. A supported raw input
+    # (master_key, langfuse_admin_password) is split out and held in memory for this request
+    # only; the durable intent stores the field NAMES. Auto-approved: executed now with the
+    # in-memory values. Pending: after approval the requester resubmits the same request with
+    # the same Idempotency-Key.
+    schema = _template_contract(template)
+    body = req.model_dump(mode="json")
     try:
+        deploy_inputs.check_request(schema, body)
+        request_body, secrets = deploy_inputs.split_raw(schema, body, _WRITE_ONLY)
+        deploy_inputs.staged_references(
+            req.template_id, req.parameters, owner=commands.actor_from_request(request, _).principal,
+            region=req.aws_region, account=_get_current_account)
+        payload = {"op": "create", "request": request_body, "write_only_fields": sorted(secrets)}
+        facts = _create_facts(template, schema, request_body)
+        if facts:
+            payload["server"] = facts
         revision = _create_revision(payload)
-    except ValueError as e:  # a foundation dependency is not delivered: same 400 as before
-        raise HTTPException(status_code=400, detail=str(e))
-    try:
-        intent = commands.prepare_command(
-            commands.actor_from_request(request, _),
-            _DEPLOY_ACTION,
-            req.template_id,
-            revision,
-            key,
-            payload=payload,
-            label=req.deployment_name,
-            justification=f"Deploy '{req.template_id}' as '{req.deployment_name}'",
-            scope_use_case_id=req.scope_use_case_id,
-        )
     except commands.CommandError as e:
         raise _gate_http(e)
+    except secure_secrets.SecretInputError as e:
+        raise _input_refused(e)
+    except ValueError as e:  # a foundation dependency is not delivered: same 400 as before
+        raise HTTPException(status_code=400, detail=str(e))
+    intent = _submit(
+        request, _, idempotency_key, target=req.template_id, revision=revision, payload=payload,
+        label=req.deployment_name, justification=f"Deploy '{req.template_id}' as '{req.deployment_name}'",
+        scope_use_case_id=req.scope_use_case_id)
     outcome = _run_intent(intent, transient=secrets)
     if not isinstance(outcome, Deployment):
         return outcome  # 202 pending: no deployment exists yet
@@ -394,10 +398,34 @@ def _is_secret_reference(template_id: str, name: str, value: Any) -> bool:
         return False
 
 
-def _legacy_raw_secrets(deployment) -> List[str]:
-    """Declared write-only inputs a pre-externalization record still holds RAW (names)."""
-    declared = secure_secrets.TEMPLATE_SECRET_INPUTS.get(deployment.template_id or "", {})
-    return [n for n in secure_secrets.find_raw_secret_parameters(deployment.parameters or {}) if n in declared]
+def _legacy_raw_secrets(deployment, template) -> List[str]:
+    """Secret inputs a record from before the input contract still holds RAW (names)."""
+    return deploy_inputs.stored_secrets(template, deployment.parameters or {})
+
+
+def _template_contract(template) -> "deploy_inputs.OpInputs":
+    """What the template accepts, read from its files now. Unreadable means no deploy."""
+    try:
+        return deploy_inputs.template_inputs(template)
+    except Exception as e:  # noqa: BLE001 - unparsable IaC may be hiding a sensitive input
+        logger.error("Template %s: inputs could not be read: %s", template.metadata.id, type(e).__name__)
+        raise HTTPException(status_code=503, detail="The template's inputs could not be read; nothing was written") from None
+
+
+def _create_facts(template, schema: "deploy_inputs.OpInputs", request: Dict[str, Any]) -> Dict[str, Any]:
+    """Server facts a create uses, read-only: foundation outputs and the secret behind each
+    Langfuse reference. They are approved with the request and the executor uses THIS copy.
+    Raises ValueError when a dependency is not delivered."""
+    facts: Dict[str, Any] = {}
+    if template.metadata.dependencies:
+        facts["dependency_outputs"] = deploy_inputs.safe_outputs(
+            get_deploy_svc().resolve_dependencies(template.metadata.dependencies), schema)
+    if template.metadata.id == "llm-gateway":
+        references = deploy_inputs.gateway_langfuse_references(
+            request.get("parameters") or {}, region=request["aws_region"], account=_get_current_account)
+        if references:
+            facts["references"] = references
+    return deploy_inputs.snapshot(facts)
 
 
 def _names_secret(value: Any) -> bool:
@@ -493,22 +521,28 @@ def _create_revision(payload: Dict[str, Any]) -> str:
     """Revision of a create: non-secret request + template content + execution config.
 
     Execution config = the server settings the executor injects (control-plane VPC,
-    state machine) and the resolved foundation dependency outputs, read-only here.
+    state machine). The input contract and the server facts are checked again against the
+    CURRENT template and platform: a row approved under an older contract, or for another
+    foundation, does not run.
     """
     template = get_catalog().get_template(payload["request"]["template_id"])
     if not template:
         raise commands.RevisionMismatch("template no longer exists in the catalog")
-    deps = template.metadata.dependencies or []
-    dep_outputs = get_deploy_svc().resolve_dependencies(deps) if deps else {}
-    # Redacted like a request: a secret-valued output must not become a persisted,
-    # enumerable digest inside the revision.
-    dep_outputs = _split_write_only({"parameters": dep_outputs}, None)[0]["parameters"]
+    schema, request = _template_contract(template), payload["request"]
+    deploy_inputs.check_request(schema, request)
+    if not set(payload.get("write_only_fields") or ()) <= schema.raw:
+        raise secure_secrets.SecretInputError("this approval predates the input contract; request a new approval")
+    facts = _create_facts(template, schema, request)
+    if facts != (payload.get("server") or {}):
+        raise commands.RequiresNewApproval(
+            "the foundation or a referenced secret changed after this request; nothing was written, "
+            "a new approval is required")
     return commands.revision_of({
         "payload": payload,
         "template": [template.metadata.id, getattr(template.metadata, "version", ""),
                      _template_content_digest(getattr(template, "path", ""))],
         "config": {"vpc": settings.CONTROL_PLANE_VPC_ID, "sfn": settings.STATE_MACHINE_ARN,
-                   "dependency_outputs": dep_outputs},
+                   "dependency_outputs": facts.get("dependency_outputs", {})},
     })
 
 
@@ -533,6 +567,8 @@ def _deployment_revision(payload: Dict[str, Any]) -> str:
     # fields exist, never a digest of a secret value. A secret rotated in place on the
     # record therefore does not invalidate an approval; anything else does.
     stored = _split_write_only({"parameters": deployment.parameters or {}}, template)[0]["parameters"]
+    if template is not None:
+        stored.update({n: _WRITE_ONLY for n in _legacy_raw_secrets(deployment, template)})
     return commands.revision_of({
         "op": payload["op"],
         "deployment_id": deployment.deployment_id,
@@ -745,14 +781,14 @@ def _execute_create(lease: "commands.ExecutionLease") -> Dict[str, Any]:
                 mask_aws_error(str(e)),
             )
 
-    # Resolve foundation dependencies
+    # Foundation outputs: the APPROVED copy. Reading them again here could pick up another
+    # foundation than the one approved; `_create_revision` compared them after the claim.
     if template.metadata.dependencies:
-        svc_check = get_deploy_svc()
-        try:
-            dep_outputs = svc_check.resolve_dependencies(template.metadata.dependencies)
-            req.parameters.update(dep_outputs)
-        except ValueError as e:
-            raise commands.DefinitiveFailure(str(e), status_code=400)
+        dep_outputs = (lease.payload.get("server") or {}).get("dependency_outputs")
+        if dep_outputs is None:
+            raise commands.DefinitiveFailure(
+                "requires_new_approval: this approval has no foundation snapshot", status_code=409)
+        req.parameters.update(dep_outputs)
 
         # Provision per-use-case Langfuse project if foundation stack provides it
         langfuse_host = dep_outputs.get("langfuse_host")
@@ -863,43 +899,80 @@ def gated_deploy(
     label: str,
     justification: str,
     scope_use_case_id: Optional[str] = None,
-    secret_template: Any = None,
-    server_fields: Optional[Dict[str, Any]] = None,
+    server_fields: Optional[Callable[[], Dict[str, Any]]] = None,
 ):
     """The one admission path for every deploy route (F1).
 
-    Splits write-only inputs out of `request_body` (names stored, values in memory only),
-    persists the `application:deploy` intent with `payload["op"] == op` BEFORE any side
-    effect, and runs it only through `commands.dispatch` -> the admitted executor
+    `secure.deploy_inputs` declares which secret inputs `op` has. Declared raw values are
+    write-only (names stored, values in memory only); declared references stay in the
+    approved request; any other secret-looking field refuses the request with nothing
+    written. Then this persists the `application:deploy` intent with `payload["op"] == op`
+    BEFORE any side effect, and runs it only through `commands.dispatch` -> the admitted executor
     registered for `op` in `secure.deploy_admission`. Returns the pending 202 response or
-    the executed/replayed `Deployment`."""
-    body, secrets = _split_write_only(request_body, secret_template)
-    payload = {"op": op, "request": body, "write_only_fields": sorted(secrets)}
-    if server_fields:
-        # Server-derived, never client-supplied (e.g. the resolved commit a git deploy is
-        # pinned to). Part of the approved payload and of its revision.
-        payload["server"] = dict(server_fields)
+    the executed/replayed `Deployment`.
+
+    `server_fields` reads the server-derived facts the deploy will use (the pinned commit, the
+    foundation and gateway, the Security Agent Application), never client-supplied ones. They
+    become `payload["server"]`: approved, revision-bound, and the only copy the executor uses."""
     try:
+        deploy_inputs.check(op, request_body)
+    except secure_secrets.SecretInputError as e:
+        raise _input_refused(e)
+    secrets = {n: request_body[n] for n in deploy_inputs.SCHEMAS[op].raw if request_body.get(n) not in (None, "")}
+    body = {**request_body, **{n: _WRITE_ONLY for n in secrets}}
+    payload = {"op": op, "request": body, "write_only_fields": sorted(secrets)}
+    try:
+        if server_fields:
+            payload["server"] = deploy_inputs.snapshot(server_fields())
         revision = deploy_admission.op_revision(payload)
     except HTTPException:
         raise
-    except Exception:  # noqa: BLE001 - the target could not be described: refuse, write nothing
-        raise HTTPException(status_code=503, detail="Deployment target could not be read; nothing was written")
-    try:
-        intent = commands.prepare_command(
-            commands.actor_from_request(request, role),
-            _DEPLOY_ACTION,
-            target,
-            revision,
-            _idempotency_key(idempotency_key),
-            payload=payload,
-            label=label,
-            justification=justification,
-            scope_use_case_id=scope_use_case_id,
-        )
     except commands.CommandError as e:
         raise _gate_http(e)
+    except secure_secrets.SecretInputError as e:
+        raise _input_refused(e)
+    except Exception:  # noqa: BLE001 - the target could not be described: refuse, write nothing
+        raise HTTPException(status_code=503, detail="Deployment target could not be read; nothing was written")
+    intent = _submit(request, role, idempotency_key, target=target, revision=revision, payload=payload,
+                     label=label, justification=justification, scope_use_case_id=scope_use_case_id)
     return _run_intent(intent, transient=secrets)
+
+
+def _submit(request, role, idempotency_key, *, target, revision, payload, label, justification,
+            scope_use_case_id) -> "commands.CommandIntent":
+    """Persist (or find again) the `application:deploy` intent of a checked request."""
+    try:
+        try:
+            return commands.prepare_command(
+                commands.actor_from_request(request, role), _DEPLOY_ACTION, target, revision,
+                _idempotency_key(idempotency_key), payload=payload, label=label, justification=justification,
+                scope_use_case_id=scope_use_case_id)
+        except commands.IdempotencyConflict as e:
+            return _resubmitted_intent(e, payload)
+    except commands.CommandError as e:
+        raise _gate_http(e)
+
+
+def _input_refused(e: "secure_secrets.SecretInputError") -> HTTPException:
+    """400 naming the refused fields (messages of `secure.deploy_inputs` carry no value)."""
+    return HTTPException(status_code=400, detail={"code": "unsupported_secret_input", "message": str(e)})
+
+
+def _resubmitted_intent(conflict: "commands.IdempotencyConflict", payload: Dict[str, Any]) -> "commands.CommandIntent":
+    """The caller's own intent when only SERVER facts changed since; else the conflict.
+
+    The key is scoped to this principal, action and target. The same request that already
+    ran is a retry: report that run (a deploy often changes the facts it was bound to).
+    The same request that has not run is no longer what was approved."""
+    stored = commands.get_intent(conflict.context["intent_id"])
+    was, now = commands.payload_of(stored.row), json.loads(json.dumps(payload, default=str))
+    if any(was.get(k) != now[k] for k in ("op", "request", "write_only_fields")):
+        raise conflict
+    if stored.execution_state == commands.EXEC_NONE:
+        raise commands.RequiresNewApproval(
+            "the deployment target changed since this request was submitted; "
+            "submit it again with a new Idempotency-Key for a new approval", intent_id=stored.intent_id)
+    return stored
 
 
 def execution_config() -> Dict[str, Any]:
@@ -919,11 +992,6 @@ def bound_revision(payload: Dict[str, Any], *, paths: Any = (), extra: Optional[
         "content": {str(p): _template_content_digest(p) for p in paths},
         **(extra or {}),
     })
-
-
-def redacted_outputs(outputs: Dict[str, Any]) -> Dict[str, Any]:
-    """Dependency outputs with secret values removed, safe to hash into a stored revision."""
-    return _split_write_only({"parameters": dict(outputs or {})}, None)[0]["parameters"]
 
 
 deploy_admission.register_op("create", _execute_create, _create_revision)
@@ -1316,11 +1384,11 @@ def _destroy_now(deployment_id: str) -> Deployment:
         # record that still holds raw secret inputs: re-packaging would write a NEW
         # plaintext archive. Its teardown runs from the bundle already delivered at
         # `deployment.s3_key` (same fallback as a failed repackage below).
-        legacy = _legacy_raw_secrets(deployment)
+        legacy = _legacy_raw_secrets(deployment, template)
         if legacy:
             logger.warning(
                 "Destroy of %s reuses its existing bundle: legacy raw secret inputs %s are not re-archived",
-                deployment.deployment_id, legacy,
+                deployment.deployment_id, [deploy_inputs.label(n) for n in legacy],
             )
         else:
             try:
@@ -1410,7 +1478,7 @@ def _redeploy_preflight(deployment_id: str):
     template = get_catalog().get_template(deployment.template_id)
     if not template:
         raise HTTPException(status_code=404, detail=f"Template not found: {deployment.template_id}")
-    legacy = _legacy_raw_secrets(deployment)
+    legacy = _legacy_raw_secrets(deployment, template)
     if legacy:
         # Redeploy re-packages the stored parameters: it would write a NEW plaintext
         # archive of a raw secret. Refused until the record is migrated to references
@@ -1418,7 +1486,7 @@ def _redeploy_preflight(deployment_id: str):
         raise HTTPException(status_code=409, detail={
             "code": "legacy_raw_secret_migration_required",
             "message": "This deployment stores raw secret inputs from before secret references; migrate it before redeploying.",
-            "fields": legacy,
+            "fields": [deploy_inputs.label(n) for n in legacy],
         })
     return deployment, template
 
@@ -1444,6 +1512,9 @@ def redeploy_now(deployment, template) -> Dict[str, Any]:
     `deploy_admission.rollout` for exactly this deployment id."""
     deployment_id = deployment.deployment_id
     deploy_admission.require(deploy_admission.REDEPLOY_ACTIONS, deployment_id=deployment_id)
+    if _legacy_raw_secrets(deployment, template):
+        # The guardrail rollout does not pass through `_redeploy_preflight`.
+        raise commands.DefinitiveFailure("legacy_raw_secret_migration_required", status_code=409)
     svc = get_deploy_svc()
 
     # Re-package template to S3

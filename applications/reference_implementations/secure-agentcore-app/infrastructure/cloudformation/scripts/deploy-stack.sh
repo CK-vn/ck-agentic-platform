@@ -483,15 +483,15 @@ EXISTING_API_GW_ID=$(aws cloudformation describe-stacks \
 if [ -n "${EXISTING_API_GW_ID}" ] && [ "${EXISTING_API_GW_ID}" != "None" ]; then
     log_info "Substituting API Gateway ID in OpenAPI schema: ${EXISTING_API_GW_ID}"
     OPENAPI_SCHEMA_TMP=$(mktemp /tmp/openapi-schema-XXXXXX.yaml)
-    python3 -c "
+    python3 -c '
 import re, sys
-with open('${OPENAPI_SCHEMA}') as f:
+out, src, api_gw_id = sys.argv[1:]
+with open(src) as f:
     content = f.read()
-api_gw_id = '${EXISTING_API_GW_ID}'
-fixed = re.sub(r'(apiId:\s*\n\s*default: )[a-z0-9]+', lambda m: m.group(1) + api_gw_id, content)
-with open(sys.argv[1], 'w') as f:
+fixed = re.sub(r"(apiId:\s*\n\s*default: )[a-z0-9]+", lambda m: m.group(1) + api_gw_id, content)
+with open(out, "w") as f:
     f.write(fixed)
-" "${OPENAPI_SCHEMA_TMP}"
+' "${OPENAPI_SCHEMA_TMP}" "${OPENAPI_SCHEMA}" "${EXISTING_API_GW_ID}"
     UPLOAD_SCHEMA="${OPENAPI_SCHEMA_TMP}"
 else
     log_warning "Stack not yet deployed — uploading schema with placeholder API ID (will be corrected post-deploy)"
@@ -629,15 +629,15 @@ if [ "$DRY_RUN" = false ]; then
     if [ -n "${ACTUAL_API_GW_ID}" ] && [ "${ACTUAL_API_GW_ID}" != "None" ]; then
         OPENAPI_SCHEMA_POST=$(mktemp /tmp/openapi-schema-post-XXXXXX.yaml)
         # Use Python for precise replacement of only the apiId default value
-        python3 -c "
+        python3 -c '
 import re, sys
-with open('${PROJECT_ROOT}/docs/orders-api-openapi-3.0.yaml') as f:
+out, src, api_gw_id = sys.argv[1:]
+with open(src) as f:
     content = f.read()
-api_gw_id = '${ACTUAL_API_GW_ID}'
-fixed = re.sub(r'(apiId:\s*\n\s*default: )[a-z0-9]+', lambda m: m.group(1) + api_gw_id, content)
-with open(sys.argv[1], 'w') as f:
+fixed = re.sub(r"(apiId:\s*\n\s*default: )[a-z0-9]+", lambda m: m.group(1) + api_gw_id, content)
+with open(out, "w") as f:
     f.write(fixed)
-" "${OPENAPI_SCHEMA_POST}"
+' "${OPENAPI_SCHEMA_POST}" "${PROJECT_ROOT}/docs/orders-api-openapi-3.0.yaml" "${ACTUAL_API_GW_ID}"
         if aws s3 cp "${OPENAPI_SCHEMA_POST}" "s3://${LAMBDA_BUCKET}/openapi-schema.yaml" \
             --no-cli-pager ${AWS_PROFILE_FLAG} ${AWS_REGION_FLAG}; then
             log_success "OpenAPI schema updated with API Gateway ID: ${ACTUAL_API_GW_ID}"
@@ -758,20 +758,15 @@ if [ "$DRY_RUN" = false ]; then
 
     if [ -z "${SECRET_EXISTS}" ]; then
         log_info "Creating gateway secret: ${GATEWAY_SECRET_NAME}..."
-        SECRET_VALUE=$(python3 -c "
-import json
-secret = {
-    'client_id': '${COGNITO_M2M_CLIENT_ID}',
-    'client_secret': '''${COGNITO_M2M_CLIENT_SECRET}''',
-    'token_url': '${COGNITO_TOKEN_URL}',
-    'scope': '${COGNITO_GATEWAY_SCOPE}',
-    'cognito_domain': '${COGNITO_DOMAIN}',
-    'region': '${DEPLOY_REGION}',
-    'gateway_mcp_url': '${GATEWAY_URL}',
-    'orders_api_gateway_id': '${API_GW_ID}'
-}
-print(json.dumps(secret))
-" 2>/dev/null)
+        # In the environment, not in the program text or an argv: one of these is a secret.
+        SECRET_VALUE=$(CLIENT_ID="${COGNITO_M2M_CLIENT_ID}" CLIENT_SECRET="${COGNITO_M2M_CLIENT_SECRET}" \
+            TOKEN_URL="${COGNITO_TOKEN_URL}" SCOPE="${COGNITO_GATEWAY_SCOPE}" COGNITO_DOMAIN="${COGNITO_DOMAIN}" \
+            REGION="${DEPLOY_REGION}" GATEWAY_MCP_URL="${GATEWAY_URL}" ORDERS_API_GATEWAY_ID="${API_GW_ID}" \
+            python3 -c '
+import json, os
+names = ("client_id", "client_secret", "token_url", "scope", "cognito_domain", "region", "gateway_mcp_url", "orders_api_gateway_id")
+print(json.dumps({n: os.environ[n.upper()] for n in names}))
+' 2>/dev/null)
         aws secretsmanager create-secret \
             --name "${GATEWAY_SECRET_NAME}" \
             --description "AgentCore gateway (Cognito) credentials for ${ENVIRONMENT} environment" \

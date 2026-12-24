@@ -51,8 +51,8 @@ def _token(aud: str | None, exp_in: int = 600) -> str:
 def _render(path: Path, **vars_: str) -> str:
     text = path.read_text()
     for k, v in vars_.items():
-        text = text.replace("${" + k + "}", v)
-    left = re.findall(r"\$\{[a-z_]+\}", text)
+        text = text.replace("${" + k + "}", v).replace("${jsonencode(" + k + ")}", json.dumps(v))
+    left = re.findall(r"\$\{(?:jsonencode\()?[a-z_]+\)?\}", text)
     assert not left, f"unexpected template inputs {left} in {path.name}"
     return text
 
@@ -72,7 +72,7 @@ def test_cf_auth_takes_no_master_key_input():
     block = tf[tf.index("cf_auth.js.tftpl"):tf.index("})", tf.index("cf_auth.js.tftpl"))]
     assert "master_key" not in block
     js = (LITELLM / "cf_auth.js.tftpl").read_text()
-    assert "${litellm_master_key}" not in js and "user_role" not in js and "LITELLM_MASTER_KEY" not in js
+    assert "litellm_master_key" not in js and "user_role" not in js and "LITELLM_MASTER_KEY" not in js
 
 
 def test_langfuse_edge_takes_no_shared_admin_credentials():
@@ -80,7 +80,7 @@ def test_langfuse_edge_takes_no_shared_admin_credentials():
         tf = (LANGFUSE / tf_name).read_text()
         assert "langfuse_init_user_password" not in tf, tf_name
         js = (LANGFUSE / js_name).read_text()
-        assert "${langfuse_password}" not in js and "${langfuse_email}" not in js, js_name
+        assert not re.search(r"\$\{[^}]*langfuse_(password|email)", js), js_name
         assert "/api/auth/callback/credentials" not in js, f"{js_name} still signs in as the shared admin"
 
 

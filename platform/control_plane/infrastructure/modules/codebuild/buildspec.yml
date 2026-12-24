@@ -41,10 +41,39 @@ phases:
       - cdk --version 2>/dev/null || true
   pre_build:
     commands:
+      # Contract for the variables the state machine passes in. These become state keys, image
+      # tags, resource names and tool options, where no quoting makes a value like `../x`
+      # safe, so anything but an identifier stops the build before the first tool runs. The
+      # API refuses the same values (`secure/deploy_inputs.py`). Free text such as
+      # DEPLOYMENT_NAME or LANGFUSE_HOST is not restricted: below it is only ever a quoted
+      # argument, an environment variable or a JSON value, never part of a program.
+      - |
+        (
+          LC_ALL=C; export LC_ALL
+          bad() { echo "ERROR: $1 is not valid; refusing to build" >&2; exit 1; }
+          word() {
+            case "$2" in *[!A-Za-z0-9_-]*|-*) bad "$1" ;; esac
+            [ "${#2}" -le "$3" ] || bad "$1"
+          }
+          flag() { case "$2" in ""|true|false) ;; *) bad "$1" ;; esac; }
+          [ -n "$DEPLOYMENT_ID" ] || bad DEPLOYMENT_ID
+          word DEPLOYMENT_ID "$DEPLOYMENT_ID" 128
+          word USE_CASE_ID "$USE_CASE_ID" 64
+          word FRAMEWORK "$FRAMEWORK" 64
+          word DEPLOYMENT_PATTERN "$DEPLOYMENT_PATTERN" 64
+          word IAC_TYPE "$IAC_TYPE" 64
+          case "$ACTION" in ""|deploy|destroy) ;; *) bad ACTION ;; esac
+          case "$AWS_TARGET_REGION" in *[!a-z0-9-]*) bad AWS_TARGET_REGION ;; esac
+          printf '%s\n' "$AWS_TARGET_REGION" | grep -Eq '^[a-z]{2}(-[a-z]+){1,3}-[0-9]{1,2}$' || bad AWS_TARGET_REGION
+          flag ENABLE_TRACING "$ENABLE_TRACING"
+          flag ENABLE_AGENTCORE_OBSERVABILITY "$ENABLE_AGENTCORE_OBSERVABILITY"
+          flag ENABLE_XRAY_TRANSACTION_SEARCH "$ENABLE_XRAY_TRANSACTION_SEARCH"
+          flag CREATE_FLEET_DASHBOARD "$CREATE_FLEET_DASHBOARD"
+        ) || exit 1
       - |
         ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
         ECR_BASE="${ACCOUNT_ID}.dkr.ecr.${AWS_TARGET_REGION}.amazonaws.com"
-        aws ecr get-login-password --region ${AWS_TARGET_REGION} | docker login --username AWS --password-stdin ${ECR_BASE} 2>/dev/null
+        aws ecr get-login-password --region "$AWS_TARGET_REGION" | docker login --username AWS --password-stdin "$ECR_BASE" 2>/dev/null
         for img in python:3.11-slim; do
           docker pull "${ECR_BASE}/cached/${img}" 2>/dev/null && \
             docker tag "${ECR_BASE}/cached/${img}" "${img}" 2>/dev/null && \
@@ -74,7 +103,7 @@ phases:
           fi
           git config --global credential.helper '!aws codecommit credential-helper $@'
           git config --global credential.UseHttpPath true
-          REPO_URL=$(aws codecommit get-repository --repository-name "$CODECOMMIT_REPO" --region ${AWS_TARGET_REGION:-us-east-1} --query 'repositoryMetadata.cloneUrlHttp' --output text) \
+          REPO_URL=$(aws codecommit get-repository --repository-name "$CODECOMMIT_REPO" --region "$AWS_TARGET_REGION" --query 'repositoryMetadata.cloneUrlHttp' --output text) \
             || { echo "ERROR: CodeCommit repository could not be resolved" >&2; exit 1; }
           if [ -z "$REPO_URL" ] || [ "$REPO_URL" = "None" ]; then
             echo "ERROR: CodeCommit repository has no clone URL" >&2; exit 1
@@ -102,7 +131,7 @@ phases:
           echo "=== S3 Archive Source Detected ==="
           echo "Bucket: $ARCHIVE_BUCKET"
           echo "Key: $ARCHIVE_KEY"
-          aws s3 cp s3://$ARCHIVE_BUCKET/$ARCHIVE_KEY /tmp/template.zip
+          aws s3 cp "s3://$ARCHIVE_BUCKET/$ARCHIVE_KEY" /tmp/template.zip
           unzip -o /tmp/template.zip -d /tmp/workspace
           echo "Template extracted from S3"
           : > /tmp/source_verified
@@ -115,9 +144,9 @@ phases:
         if [ -n "$TARGET_ROLE_ARN" ]; then
           echo "Assuming cross-account role $TARGET_ROLE_ARN"
           CREDS=$(aws sts assume-role --role-arn "$TARGET_ROLE_ARN" --role-session-name "deploy-$DEPLOYMENT_ID" --output json)
-          export AWS_ACCESS_KEY_ID=$(echo $CREDS | jq -r '.Credentials.AccessKeyId')
-          export AWS_SECRET_ACCESS_KEY=$(echo $CREDS | jq -r '.Credentials.SecretAccessKey')
-          export AWS_SESSION_TOKEN=$(echo $CREDS | jq -r '.Credentials.SessionToken')
+          export AWS_ACCESS_KEY_ID=$(printf '%s' "$CREDS" | jq -r '.Credentials.AccessKeyId')
+          export AWS_SECRET_ACCESS_KEY=$(printf '%s' "$CREDS" | jq -r '.Credentials.SecretAccessKey')
+          export AWS_SESSION_TOKEN=$(printf '%s' "$CREDS" | jq -r '.Credentials.SessionToken')
         fi
       - |
         cat > /tmp/merge_outputs.py << 'PYEOF'
@@ -134,6 +163,20 @@ phases:
         merged['status'] = 'success'
         merged['iac_type'] = os.environ.get('IAC_TYPE', 'terraform')
         json.dump(merged, open('/tmp/outputs.json', 'w'))
+        PYEOF
+        # Terraform variables as JSON: a JSON string cannot end early, add an assignment or
+        # hold an expression. `name=value` is a string, `name:=true` a boolean, and
+        # `name@VARIABLE` reads the environment so that a secret never appears in an argv.
+        # The name sorts before `deploy.auto.tfvars.json`, so an archive's own values win,
+        # as they did when this was `deploy.auto.tfvars`.
+        cat > /tmp/write_tfvars.py << 'PYEOF'
+        import json, os, re, sys
+        values = {}
+        for arg in sys.argv[2:]:
+            name, kind, value = re.match(r"([a-z_]+)(:=|=|@)(.*)\Z", arg, re.S).groups()
+            values[name] = {"true": True, "false": False}[value] if kind == ":=" else os.environ.get(value, "") if kind == "@" else value
+        with open(os.path.join(sys.argv[1], "ck-executor.auto.tfvars.json"), "w") as f:
+            json.dump(values, f, indent=2)
         PYEOF
   build:
     commands:
@@ -152,11 +195,11 @@ phases:
             if [ -f /tmp/outputs.json ]; then
               echo "Outputs collected from destroy.sh"
             else
-              echo '{"deployment_id":"'$DEPLOYMENT_ID'","status":"destroyed"}' > /tmp/outputs.json
+              printf '{"deployment_id":"%s","status":"destroyed"}\n' "$DEPLOYMENT_ID" > /tmp/outputs.json
             fi
           else
             echo "ERROR: destroy.sh failed with exit code $? — NOT marking as destroyed"
-            echo '{"deployment_id":"'$DEPLOYMENT_ID'","status":"failed","error":"destroy.sh exited with non-zero status"}' > /tmp/outputs.json
+            printf '{"deployment_id":"%s","status":"failed","error":"destroy.sh exited with non-zero status"}\n' "$DEPLOYMENT_ID" > /tmp/outputs.json
             exit 1
           fi
         elif [ -f "/tmp/workspace/deploy.sh" ]; then
@@ -166,11 +209,11 @@ phases:
             if [ -f /tmp/outputs.json ]; then
               echo "Outputs collected from deploy.sh"
             else
-              echo '{"deployment_id":"'$DEPLOYMENT_ID'","status":"success"}' > /tmp/outputs.json
+              printf '{"deployment_id":"%s","status":"success"}\n' "$DEPLOYMENT_ID" > /tmp/outputs.json
             fi
           else
             echo "ERROR: deploy.sh failed with exit code $?"
-            echo '{"deployment_id":"'$DEPLOYMENT_ID'","status":"failed","error":"deploy.sh exited with non-zero status"}' > /tmp/outputs.json
+            printf '{"deployment_id":"%s","status":"failed","error":"deploy.sh exited with non-zero status"}\n' "$DEPLOYMENT_ID" > /tmp/outputs.json
             exit 1
           fi
         else
@@ -194,35 +237,33 @@ phases:
               if [ -d /tmp/workspace/shared ]; then
                 ln -sf /tmp/workspace/shared /tmp/shared 2>/dev/null || true
               fi
-              cat > /tmp/workspace/infra/deploy.auto.tfvars << TFVARS
-        aws_region="$AWS_TARGET_REGION"
-        use_case_id="${USE_CASE_ID:-unknown}"
-        use_case_name="${USE_CASE_ID:-unknown}"
-        framework="${FRAMEWORK:-strands}"
-        data_path="/tmp/workspace/data/samples"
-        TFVARS
+              python3 /tmp/write_tfvars.py /tmp/workspace/infra \
+                "aws_region=$AWS_TARGET_REGION" \
+                "use_case_id=${USE_CASE_ID:-unknown}" \
+                "use_case_name=${USE_CASE_ID:-unknown}" \
+                "framework=${FRAMEWORK:-strands}" \
+                "data_path=/tmp/workspace/data/samples"
               # Unique, immutable image tag per build. AgentCore pulls by plain
               # tag (it cannot pull "<tag>@sha256:<digest>"), so a fresh tag each
               # deploy is what busts the runtime's image cache. The build/push
               # (Stage 2) and this tfvar MUST use the same tag.
               IMAGE_TAG="${FRAMEWORK:-strands}-$(date -u +%Y%m%d%H%M%S)"
-              cat > /tmp/workspace/runtime/deploy.auto.tfvars << TFVARS
-        aws_region="$AWS_TARGET_REGION"
-        use_case_id="${USE_CASE_ID:-unknown}"
-        use_case_name="${USE_CASE_ID:-unknown}"
-        framework="${FRAMEWORK:-strands}"
-        image_tag="${IMAGE_TAG}"
-        enable_tracing="${ENABLE_TRACING:-false}"
-        langfuse_host="${LANGFUSE_HOST:-}"
-        langfuse_secret_name="${LANGFUSE_SECRET_NAME:-}"
-        guardrail_id="${GUARDRAIL_ID:-}"
-        guardrail_version="${GUARDRAIL_VERSION:-}"
-        enable_agentcore_observability=${ENABLE_AGENTCORE_OBSERVABILITY:-false}
-        enable_xray_transaction_search=${ENABLE_XRAY_TRANSACTION_SEARCH:-false}
-        create_fleet_dashboard=${CREATE_FLEET_DASHBOARD:-false}
-        llm_gateway_base_url="${LLM_GATEWAY_BASE_URL:-}"
-        llm_gateway_api_key_secret_arn="${LLM_GATEWAY_API_KEY_SECRET_ARN:-}"
-        TFVARS
+              python3 /tmp/write_tfvars.py /tmp/workspace/runtime \
+                "aws_region=$AWS_TARGET_REGION" \
+                "use_case_id=${USE_CASE_ID:-unknown}" \
+                "use_case_name=${USE_CASE_ID:-unknown}" \
+                "framework=${FRAMEWORK:-strands}" \
+                "image_tag=${IMAGE_TAG}" \
+                "enable_tracing=${ENABLE_TRACING:-false}" \
+                "langfuse_host=${LANGFUSE_HOST:-}" \
+                "langfuse_secret_name=${LANGFUSE_SECRET_NAME:-}" \
+                "guardrail_id=${GUARDRAIL_ID:-}" \
+                "guardrail_version=${GUARDRAIL_VERSION:-}" \
+                "enable_agentcore_observability:=${ENABLE_AGENTCORE_OBSERVABILITY:-false}" \
+                "enable_xray_transaction_search:=${ENABLE_XRAY_TRANSACTION_SEARCH:-false}" \
+                "create_fleet_dashboard:=${CREATE_FLEET_DASHBOARD:-false}" \
+                "llm_gateway_base_url=${LLM_GATEWAY_BASE_URL:-}" \
+                "llm_gateway_api_key_secret_arn=${LLM_GATEWAY_API_KEY_SECRET_ARN:-}"
               echo "=== Stage 1: Infrastructure ==="
               cd /tmp/workspace/infra
               terraform init -input=false \
@@ -261,7 +302,7 @@ phases:
               if [ -n "$ECR_REPO" ] && [ -f /tmp/workspace/docker/Dockerfile.agentcore ]; then
                 echo "=== Stage 2: Docker Build + Push ==="
                 ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
-                aws ecr get-login-password --region $AWS_TARGET_REGION | docker login --username AWS --password-stdin ${ACCOUNT_ID}.dkr.ecr.${AWS_TARGET_REGION}.amazonaws.com
+                aws ecr get-login-password --region "$AWS_TARGET_REGION" | docker login --username AWS --password-stdin "${ACCOUNT_ID}.dkr.ecr.${AWS_TARGET_REGION}.amazonaws.com"
                 # IMAGE_TAG was computed once above (unique per build); reuse it
                 # so the pushed tag matches the runtime image_tag tfvar exactly.
                 docker build \
@@ -277,12 +318,12 @@ phases:
               fi
               echo "=== Stage 3: Runtime ==="
               cd /tmp/workspace/runtime
-              RT_STACK="ava-${USE_CASE_CFN}-$(echo $FW_SHORT | tr '_' '-')-agentcore-runtime-${REGION_SUFFIX}"
-              RT_STATUS=$(aws cloudformation describe-stacks --stack-name "$RT_STACK" --query 'Stacks[0].StackStatus' --output text --region $AWS_TARGET_REGION 2>/dev/null || true)
+              RT_STACK="ava-${USE_CASE_CFN}-$(echo "$FW_SHORT" | tr '_' '-')-agentcore-runtime-${REGION_SUFFIX}"
+              RT_STATUS=$(aws cloudformation describe-stacks --stack-name "$RT_STACK" --query 'Stacks[0].StackStatus' --output text --region "$AWS_TARGET_REGION" 2>/dev/null || true)
               if [ "$RT_STATUS" = "ROLLBACK_COMPLETE" ]; then
                 echo "Deleting ROLLBACK_COMPLETE stack: $RT_STACK"
-                aws cloudformation delete-stack --stack-name "$RT_STACK" --region $AWS_TARGET_REGION
-                aws cloudformation wait stack-delete-complete --stack-name "$RT_STACK" --region $AWS_TARGET_REGION 2>/dev/null || true
+                aws cloudformation delete-stack --stack-name "$RT_STACK" --region "$AWS_TARGET_REGION"
+                aws cloudformation wait stack-delete-complete --stack-name "$RT_STACK" --region "$AWS_TARGET_REGION" 2>/dev/null || true
               fi
               terraform init -input=false \
                 -backend-config="bucket=$STATE_BUCKET" \
@@ -297,7 +338,7 @@ phases:
               terraform apply -input=false -auto-approve tfplan || { echo "ERROR: Runtime terraform apply failed"; exit 1; }
               terraform output -json > /tmp/runtime_outputs.json 2>/dev/null || echo '{}' > /tmp/runtime_outputs.json
               if [ -d "/tmp/workspace/ui_iac" ] && [ -d "/tmp/workspace/ui" ]; then
-                UI_USE_CASE=$(find /tmp/workspace/ui/ -maxdepth 2 -name "package.json" -printf '%h\n' 2>/dev/null | head -1 | xargs -r basename)
+                UI_USE_CASE=$(find /tmp/workspace/ui/ -maxdepth 2 -name "package.json" 2>/dev/null | head -1 | sed 's|/[^/]*$||; s|.*/||')
                 if [ -n "$UI_USE_CASE" ]; then
                   echo "=== Stage 4: UI Deployment for $UI_USE_CASE ==="
                   RUNTIME_ARN=$(cd /tmp/workspace/runtime && terraform output -raw agentcore_runtime_arn 2>/dev/null || true)
@@ -305,15 +346,14 @@ phases:
                     if ! grep -rq 'backend "s3"' /tmp/workspace/ui_iac/*.tf 2>/dev/null; then
                       printf 'terraform {\n  backend "s3" {}\n}\n' > /tmp/workspace/ui_iac/backend_override.tf
                     fi
-                    cat > /tmp/workspace/ui_iac/deploy.auto.tfvars << TFVARS
-        aws_region="$AWS_TARGET_REGION"
-        use_case_id="${USE_CASE_ID:-unknown}"
-        use_case_name="${USE_CASE_ID:-unknown}"
-        framework="${FRAMEWORK:-strands}"
-        agentcore_runtime_arn="$RUNTIME_ARN"
-        fsi_app_signing_secret="${AVA_FSI_APP_SIGNING_SECRET:-}"
-        ava_ui_login_url="${AVA_UI_LOGIN_URL:-}"
-        TFVARS
+                    python3 /tmp/write_tfvars.py /tmp/workspace/ui_iac \
+                      "aws_region=$AWS_TARGET_REGION" \
+                      "use_case_id=${USE_CASE_ID:-unknown}" \
+                      "use_case_name=${USE_CASE_ID:-unknown}" \
+                      "framework=${FRAMEWORK:-strands}" \
+                      "agentcore_runtime_arn=$RUNTIME_ARN" \
+                      "fsi_app_signing_secret@AVA_FSI_APP_SIGNING_SECRET" \
+                      "ava_ui_login_url=${AVA_UI_LOGIN_URL:-}"
                     cd /tmp/workspace/ui_iac
                     terraform init -input=false \
                       -backend-config="bucket=$STATE_BUCKET" \
@@ -345,16 +385,16 @@ phases:
                         curl -fsSL https://nodejs.org/dist/v22.15.0/node-v22.15.0-linux-arm64.tar.xz | tar -xJ -C /usr/local --strip-components=1
                         echo "Node.js: $(node --version)"
                       fi
-                      cd /tmp/workspace/ui/$UI_USE_CASE
+                      cd "/tmp/workspace/ui/$UI_USE_CASE"
                       npm install --legacy-peer-deps
                       if [ -n "$API_ENDPOINT" ]; then
                         cat public/runtime-config.json | jq --arg api "$API_ENDPOINT" '.api_endpoint = $api' > /tmp/rc.json && mv /tmp/rc.json public/runtime-config.json
                       fi
                       npm run build || { echo "ERROR: UI build failed"; exit 1; }
                       if [ ! -f dist/index.html ]; then echo "ERROR: Build produced no output"; exit 1; fi
-                      aws s3 sync dist/ s3://$UI_BUCKET/ --delete --region $AWS_TARGET_REGION
+                      aws s3 sync dist/ "s3://$UI_BUCKET/" --delete --region "$AWS_TARGET_REGION"
                       if [ -n "$CF_DIST_ID" ]; then
-                        aws cloudfront create-invalidation --distribution-id $CF_DIST_ID --paths "/*" --region $AWS_TARGET_REGION || true
+                        aws cloudfront create-invalidation --distribution-id "$CF_DIST_ID" --paths "/*" --region "$AWS_TARGET_REGION" || true
                       fi
                       echo "UI deployed to s3://$UI_BUCKET"
                     fi
@@ -369,7 +409,7 @@ phases:
               fi
               python3 /tmp/merge_outputs.py /tmp/infra_outputs.json /tmp/runtime_outputs.json /tmp/ui_outputs.json
             else
-              TF_DIR=$(find /tmp/workspace -name "*.tf" -printf '%h\n' | sort -u | head -1)
+              TF_DIR=$(find /tmp/workspace -name "*.tf" | sed 's|/[^/]*$||' | sort -u | head -1)
               if [ -z "$TF_DIR" ]; then echo "ERROR: No terraform files found"; exit 1; fi
               echo "Running terraform in $TF_DIR"
               cd "$TF_DIR"
@@ -383,7 +423,7 @@ phases:
                 -backend-config="dynamodb_table=$LOCK_TABLE"
               if [ "${ACTION:-deploy}" = "destroy" ]; then
                 terraform destroy -input=false -auto-approve || exit 1
-                echo '{"deployment_id":"'$DEPLOYMENT_ID'","status":"destroyed"}' > /tmp/outputs.json
+                printf '{"deployment_id":"%s","status":"destroyed"}\n' "$DEPLOYMENT_ID" > /tmp/outputs.json
               else
                 terraform plan -input=false -out=tfplan || exit 1
                 terraform apply -input=false -auto-approve tfplan || exit 1
@@ -393,14 +433,14 @@ phases:
             fi
             ;;
           cdk)
-            CDK_DIR=$(find /tmp/workspace -name "cdk.json" -printf '%h\n' | head -1)
+            CDK_DIR=$(find /tmp/workspace -name "cdk.json" | sed 's|/[^/]*$||' | head -1)
             if [ -z "$CDK_DIR" ]; then echo "ERROR: No cdk.json found"; exit 1; fi
             echo "CDK in $CDK_DIR"
             cd "$CDK_DIR"
             npm install
             cdk deploy --all --require-approval never \
-              --context deploymentId=$DEPLOYMENT_ID \
-              --context projectName=$DEPLOYMENT_NAME \
+              --context "deploymentId=$DEPLOYMENT_ID" \
+              --context "projectName=$DEPLOYMENT_NAME" \
               --outputs-file /tmp/cdk_outputs.json || exit 1
             python3 /tmp/merge_outputs.py /tmp/cdk_outputs.json
             ;;
@@ -408,18 +448,18 @@ phases:
             CFN_TEMPLATE=$(find /tmp/workspace -name "template.yaml" -o -name "template.json" | head -1)
             if [ -z "$CFN_TEMPLATE" ]; then echo "ERROR: No CloudFormation template found"; exit 1; fi
             STACK_NAME="ava-${DEPLOYMENT_NAME}-${DEPLOYMENT_ID}"
-            STACK_NAME=$(echo "$STACK_NAME" | cut -c1-128 | sed 's/[^a-zA-Z0-9-]/-/g')
+            STACK_NAME=$(printf '%s' "$STACK_NAME" | tr '\n' '-' | cut -c1-128 | sed 's/[^a-zA-Z0-9-]/-/g')
             echo "Deploying CFN stack $STACK_NAME"
             aws cloudformation deploy \
               --template-file "$CFN_TEMPLATE" \
               --stack-name "$STACK_NAME" \
               --capabilities CAPABILITY_IAM CAPABILITY_NAMED_IAM CAPABILITY_AUTO_EXPAND \
-              --parameter-overrides ProjectName=$DEPLOYMENT_NAME \
-              --region $AWS_TARGET_REGION \
+              --parameter-overrides "ProjectName=$DEPLOYMENT_NAME" \
+              --region "$AWS_TARGET_REGION" \
               --no-fail-on-empty-changeset || exit 1
             aws cloudformation describe-stacks \
               --stack-name "$STACK_NAME" \
-              --region $AWS_TARGET_REGION \
+              --region "$AWS_TARGET_REGION" \
               --query 'Stacks[0].Outputs' --output json > /tmp/cfn_outputs.json 2>/dev/null || echo '[]' > /tmp/cfn_outputs.json
             python3 /tmp/merge_outputs.py /tmp/cfn_outputs.json
             ;;
@@ -428,7 +468,7 @@ phases:
             ;;
         esac
         fi
-      - aws s3 cp /tmp/outputs.json s3://$STATE_BUCKET/$DEPLOYMENT_ID/outputs.json
+      - aws s3 cp /tmp/outputs.json "s3://$STATE_BUCKET/$DEPLOYMENT_ID/outputs.json"
   post_build:
     commands:
       - echo "Deployment $DEPLOYMENT_ID completed"

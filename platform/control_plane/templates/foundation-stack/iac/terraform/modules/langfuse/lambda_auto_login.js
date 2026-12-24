@@ -17,8 +17,8 @@ const crypto = require('crypto');
 // AVA FSI SSO — shared HMAC secret (from CP terraform's random_password.fsi_app_signing_secret)
 // and AVA UI URL to redirect unauth'd browsers to. Empty signing_secret disables the gate
 // (Langfuse's own login still applies; nothing is auto-signed-in).
-const AVA_SIGNING_SECRET = '${signing_secret}';
-const AVA_LOGIN_URL = '${login_url}';
+const AVA_SIGNING_SECRET = ${jsonencode(signing_secret)};
+const AVA_LOGIN_URL = ${jsonencode(login_url)};
 const REQUIRED_AUDIENCE = 'langfuse-admin';
 
 // ============================================================================

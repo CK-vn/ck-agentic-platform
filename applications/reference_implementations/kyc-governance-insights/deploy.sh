@@ -17,6 +17,11 @@ export AWS_PAGER=""
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REGION="${AWS_REGION:-us-east-1}"
 FRAMEWORK="langchain_langgraph"
+# The AVA pipeline passes the deployment's parameters in deploy.auto.tfvars.json. Read as data.
+if [ -f "$HERE/deploy.auto.tfvars.json" ]; then
+  FRAMEWORK=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1])).get("framework") or sys.argv[2])' \
+    "$HERE/deploy.auto.tfvars.json" "$FRAMEWORK") || { echo "ERROR: could not read deploy.auto.tfvars.json" >&2; exit 1; }
+fi
 SSM_PREFIX="/kyc-gov/demo"
 # Underscore form, used in Terraform state keys and resource naming. Deliberately NOT
 # taken from $USE_CASE_ID: the AVA pipeline injects the hyphenated template id
@@ -38,6 +43,11 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 export AWS_DEFAULT_REGION="$REGION"
+# Part of the Terraform state key, so only the known names are usable.
+case "$FRAMEWORK" in
+  langchain_langgraph) ;;
+  *) echo "ERROR: unsupported framework" >&2; exit 1 ;;
+esac
 
 command -v aws >/dev/null || { echo "ERROR: aws CLI not found" >&2; exit 1; }
 ACCOUNT=$(aws sts get-caller-identity --query Account --output text) || {

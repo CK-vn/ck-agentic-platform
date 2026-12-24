@@ -248,12 +248,15 @@ resource "null_resource" "agentcore_traces_delivery" {
   }
 
   provisioner "local-exec" {
+    # Values go in the environment. The command is constant text, so no variable can change it.
+    environment = {
+      REGION      = var.aws_region
+      RUNTIME_ARN = aws_cloudformation_stack.agentcore_runtime.outputs["AgentRuntimeArn"]
+      SOURCE_NAME = local.traces_source_name
+      DEST_NAME   = local.traces_dest_name
+    }
     command = <<-EOT
       set -e
-      REGION="${var.aws_region}"
-      RUNTIME_ARN="${aws_cloudformation_stack.agentcore_runtime.outputs["AgentRuntimeArn"]}"
-      SOURCE_NAME="${local.traces_source_name}"
-      DEST_NAME="${local.traces_dest_name}"
 
       aws logs put-delivery-source \
         --name "$SOURCE_NAME" \

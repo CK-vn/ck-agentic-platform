@@ -172,7 +172,7 @@ def test_malformed_policy_row_does_not_fail_open(env):
 
 
 def test_pending_approval_persists_intent_and_does_not_deploy(env):
-    resp = _deploy(secret_ref="arn:aws:secretsmanager:us-east-1:000000000000:secret:x")
+    resp = _deploy(region_note="ok")
     assert resp.status_code == 202
     _no_side_effects(env)
     (row,) = env.gate.table.rows.values()
@@ -187,7 +187,7 @@ def test_pending_approval_persists_intent_and_does_not_deploy(env):
 
 
 def test_queue_reads_do_not_expose_the_command_payload(env):
-    _deploy(secret_ref="arn:aws:secretsmanager:us-east-1:000000000000:secret:x")
+    _deploy(region_note="ok")
     rows = _client(role="VIEWER").get("/approval-requests/list").json()["requests"]
     assert rows and all("command_payload" not in r for r in rows)
 
@@ -405,8 +405,11 @@ def test_batch_with_any_failure_is_not_a_200(env):
 
 # ─── write-only secrets never enter the durable intent ────────────────────────────────
 
-SECRETS = {
-    "master_key": "sk-raw-master-Zq7Granite",
+#: The template's supported write-only input. Reference handling through the real route is
+#: covered in test_secure_template_secret_inputs.py.
+SECRETS = {"master_key": "sk-raw-master-Zq7Granite"}
+#: Sensitive, but with no Secrets Manager contract on this template: refused, never carried.
+UNSUPPORTED = {
     "admin_password": "Pw-raw-Ferret-91",
     "client_secret": "cs-raw-Otter-55",
     "db_pass": "typed-password-Heron-3",  # flagged by the template's input_type, not its name
@@ -438,7 +441,7 @@ def _assert_no_raw_secret(env):
 
 def test_pending_approval_storage_contains_no_raw_secret(env, monkeypatch):
     monkeypatch.setattr(deployments, "get_catalog", lambda: SimpleNamespace(get_template=lambda _id: _secret_template()))
-    resp = _deploy(key="idem-secret-1", region_note="ok", master_key_secret_arn=SECRET_REF, **SECRETS)
+    resp = _deploy(key="idem-secret-1", region_note="ok", **SECRETS)
     assert resp.status_code == 202
     import json
 
@@ -446,7 +449,6 @@ def test_pending_approval_storage_contains_no_raw_secret(env, monkeypatch):
     assert sorted(body["write_only_fields"]) == sorted(f"parameters.{k}" for k in SECRETS)
     assert body["idempotency_key"] == "idem-secret-1"
     _assert_no_raw_secret(env)
-    assert SECRET_REF in _stored_text(env), "a secret REFERENCE is safe and must be kept"
     _no_side_effects(env)
 
     # Approval lands, but nothing runs: the secrets are not in the store to run with.
@@ -458,26 +460,38 @@ def test_pending_approval_storage_contains_no_raw_secret(env, monkeypatch):
     _assert_no_raw_secret(env)
 
     # Another principal cannot run it with their own resubmission.
-    other = _deploy(principal=APPROVER_2, key="idem-secret-1", region_note="ok", master_key_secret_arn=SECRET_REF, **SECRETS)
+    other = _deploy(principal=APPROVER_2, key="idem-secret-1", region_note="ok", **SECRETS)
     assert other.status_code == 202
     _no_side_effects(env)
 
     # A changed non-secret field is a different command, not this approval.
     with pytest.raises(HTTPException) as ei:
-        _deploy(key="idem-secret-1", region_note="changed", master_key_secret_arn=SECRET_REF, **SECRETS)
+        _deploy(key="idem-secret-1", region_note="changed", **SECRETS)
     assert ei.value.status_code == 409
 
     # The requester resubmits the same request: it runs once, with the real values in memory.
-    done = _deploy(key="idem-secret-1", region_note="ok", master_key_secret_arn=SECRET_REF, **SECRETS)
+    done = _deploy(key="idem-secret-1", region_note="ok", **SECRETS)
     assert done.deployment_id
     assert env.sfn.start_pipeline.call_count == 1
     delivered = env.s3.deliver_template.call_args.kwargs["parameters"]
     assert all(delivered[k] == v for k, v in SECRETS.items())
-    assert delivered["master_key_secret_arn"] == SECRET_REF
     _assert_no_raw_secret(env)
 
-    _deploy(key="idem-secret-1", region_note="ok", master_key_secret_arn=SECRET_REF, **SECRETS)
+    _deploy(key="idem-secret-1", region_note="ok", **SECRETS)
     assert env.sfn.start_pipeline.call_count == 1
+
+
+@pytest.mark.parametrize("mode", ["require_approval", "auto_approve"])
+@pytest.mark.parametrize("field", sorted(UNSUPPORTED))
+def test_a_secret_the_template_cannot_externalize_is_refused_with_nothing_stored(env, monkeypatch, field, mode):
+    env.gate.policies.policies = [policy(mode=mode)]
+    monkeypatch.setattr(deployments, "get_catalog", lambda: SimpleNamespace(get_template=lambda _id: _secret_template()))
+    with pytest.raises(HTTPException) as ei:
+        _deploy(key="idem-unsupported-1", **SECRETS, **{field: UNSUPPORTED[field]})
+    assert ei.value.status_code == 400
+    assert field in str(ei.value.detail) and UNSUPPORTED[field] not in str(ei.value.detail)
+    assert env.gate.table.rows == {}
+    _no_side_effects(env)
 
 
 def test_auto_approved_deploy_uses_secrets_without_persisting_them(env, monkeypatch):
@@ -693,7 +707,7 @@ def _deploy_client(role="OPERATOR"):
 
 def test_resume_get_is_requester_only_read_only_and_secret_free(env, monkeypatch):
     monkeypatch.setattr(deployments, "get_catalog", lambda: SimpleNamespace(get_template=lambda _id: _secret_template()))
-    _deploy(key="idem-resume-1", rpm=10, master_key_secret_arn=SECRET_REF, **SECRETS)
+    _deploy(key="idem-resume-1", rpm=10, **SECRETS)
     rid = next(iter(env.gate.table.rows))
     writes = env.gate.table.writes
     client = _deploy_client()
@@ -718,7 +732,7 @@ def test_resume_get_is_requester_only_read_only_and_secret_free(env, monkeypatch
     assert "__write_only__" not in text and "command_payload" not in body
     assert body["idempotency_key"] == "idem-resume-1"
     assert sorted(body["write_only_fields"]) == sorted(f"parameters.{k}" for k in SECRETS)
-    assert body["request"]["parameters"] == {"rpm": 10, "master_key_secret_arn": SECRET_REF}
+    assert body["request"]["parameters"] == {"rpm": 10}
     assert body["status"] == "pending"
     assert env.gate.table.writes == writes  # GET wrote nothing
     _no_side_effects(env)
@@ -728,7 +742,7 @@ def test_resume_get_names_server_owned_route_for_alternative_ops_only(env, monke
     import json
 
     monkeypatch.setattr(deployments, "get_catalog", lambda: SimpleNamespace(get_template=lambda _id: _secret_template()))
-    _deploy(key="idem-resume-alt", rpm=10, master_key_secret_arn=SECRET_REF, **SECRETS)
+    _deploy(key="idem-resume-alt", rpm=10, **SECRETS)
     rid, row = next(iter(env.gate.table.rows.items()))
     client = _deploy_client()
     get = lambda: client.get(f"/deployments/intents/{rid}", headers={"x-test-principal": REQUESTER})

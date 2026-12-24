@@ -15,6 +15,9 @@ set -euo pipefail
 #   AWS_TARGET_REGION  target region (falls back to AWS_REGION / us-west-2)
 #   ACTION             deploy | destroy
 #   COGNITO_DOMAIN_PREFIX, ADMIN_EMAIL  optional overrides for Cognito
+#
+# Deployment parameters arrive in deploy.auto.tfvars.json and are read as JSON. They are
+# passed on as arguments or in the environment, never pasted into a script.
 ################################################################################
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -44,6 +47,9 @@ STACK_NAME="secure-agentcore-app-dev-${SUFFIX}"
 TEMPLATES_BUCKET="secure-agentcore-cfn-templates-${ACCOUNT_ID}-${REGION}"
 LAMBDA_BUCKET="secure-agentcore-lambda-code-${ACCOUNT_ID}-${REGION}"
 COGNITO_PREFIX="${COGNITO_DOMAIN_PREFIX:-secure-agentcore-${ACCOUNT_ID}-${SUFFIX}}"
+if [ -z "${ADMIN_EMAIL:-}" ] && [ -f "$SCRIPT_DIR/deploy.auto.tfvars.json" ]; then
+  ADMIN_EMAIL="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1])).get("admin_email") or "")' "$SCRIPT_DIR/deploy.auto.tfvars.json")"
+fi
 ADMIN_EMAIL="${ADMIN_EMAIL:-admin@example.com}"
 
 echo "╔════════════════════════════════════════════════════════════╗"
@@ -71,15 +77,16 @@ done
 
 # ── Generate a real dev-parameters.json from the template ────────────────────
 # (The committed repo only ships *.template files — no account-specific values.)
-python3 - "$PARAMS_DIR/dev-parameters.json.template" "$PARAMS_DIR/dev-parameters.json" <<PY
+python3 - "$PARAMS_DIR/dev-parameters.json.template" "$PARAMS_DIR/dev-parameters.json" \
+  "$TEMPLATES_BUCKET" "$LAMBDA_BUCKET" "$COGNITO_PREFIX" "$ADMIN_EMAIL" <<'PY'
 import json, sys
-src, dst = sys.argv[1], sys.argv[2]
+src, dst, templates_bucket, lambda_bucket, cognito_prefix, admin_email = sys.argv[1:]
 params = json.load(open(src))
 overrides = {
-    "TemplatesBucket": "${TEMPLATES_BUCKET}",
-    "LambdaCodeBucket": "${LAMBDA_BUCKET}",
-    "CognitoDomainPrefix": "${COGNITO_PREFIX}",
-    "AdminEmail": "${ADMIN_EMAIL}",
+    "TemplatesBucket": templates_bucket,
+    "LambdaCodeBucket": lambda_bucket,
+    "CognitoDomainPrefix": cognito_prefix,
+    "AdminEmail": admin_email,
 }
 for p in params:
     k = p.get("ParameterKey")
@@ -102,7 +109,7 @@ OUTPUTS_JSON="$(aws cloudformation describe-stacks \
   --stack-name "$STACK_NAME" --region "$REGION" \
   --query 'Stacks[0].Outputs' --output json 2>/dev/null || echo '[]')"
 
-python3 - "$OUTPUTS_JSON" "$STACK_NAME" <<PY > /tmp/outputs.json
+python3 - "$OUTPUTS_JSON" "$STACK_NAME" <<'PY' > /tmp/outputs.json
 import json, sys
 outs = {o["OutputKey"]: o["OutputValue"] for o in json.loads(sys.argv[1])}
 cf = outs.get("CloudFrontDomainName", "")

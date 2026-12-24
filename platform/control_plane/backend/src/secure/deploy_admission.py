@@ -179,7 +179,24 @@ def op_revision(payload: Dict[str, Any]) -> str:
 
 
 def _execute_deploy(lease: "commands.ExecutionLease") -> Dict[str, Any]:
-    return _OPS[lease.payload["op"]][0](lease)
+    """Run the op, after re-reading everything its approval binds.
+
+    `dispatch` compared the revision before it won the claim. Foundation outputs, the active
+    gateway, a referenced secret or the Security Agent singleton can change in between, so
+    the comparison is repeated here, where nothing has been written yet and nothing else can
+    claim this approval. Changed or unreadable is a definitive no-effect failure."""
+    execute, revision = _OPS[lease.payload["op"]]
+    try:
+        unchanged = revision(lease.payload) == lease.revision
+    except Exception as exc:  # noqa: BLE001 - cannot prove the target is unchanged: do not run
+        raise commands.DefinitiveFailure(
+            f"requires_new_approval: the approved target could not be confirmed ({type(exc).__name__}); "
+            "nothing was written, request a new approval", status_code=409) from None
+    if not unchanged:
+        raise commands.DefinitiveFailure(
+            "requires_new_approval: the target changed after approval; nothing was written, "
+            "request a new approval", status_code=409)
+    return execute(lease)
 
 
 def register_delete(execute: Executor, revision: RevisionFn) -> None:

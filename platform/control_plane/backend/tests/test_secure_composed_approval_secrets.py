@@ -182,7 +182,7 @@ def test_approved_resubmission_runs_once_as_the_requester(world):
 
 
 @pytest.mark.parametrize("ref, tags", [
-    # not a backend-created ck-secure-input ARN -> write-only to C, rejected by B
+    # not a backend-created ck-secure-input ARN
     (f"arn:aws:secretsmanager:{REGION}:{ACCOUNT}:secret:other/x", None),
     # well-formed, but staged by ANOTHER actor
     (REF_PREFIX + "deployment/llm-gateway/master_key/abc",
@@ -196,10 +196,23 @@ def test_bad_or_foreign_reference_is_a_400_before_any_write(world, ref, tags):
         world.aws.sm.describe_secret.return_value = {"ARN": ref, "Tags": tags}
     with pytest.raises(HTTPException) as ei:
         _deploy(master_key_secret_arn=ref)
-    assert ei.value.status_code == 400 and ei.value.detail == "Invalid secret input"
+    assert ei.value.status_code == 400 and "master_key_secret_arn" in ei.value.detail["message"]
     _no_writes(world)
-    (row,) = world.gate.table.rows.values()
-    assert row["execution_state"] == "failed"
+    assert world.gate.table.rows == {}  # refused before the approval row
+
+
+def test_a_reference_that_changed_hands_before_execution_is_refused_without_writes(world):
+    """The request-time check is repeated at execution, where nothing has been written yet."""
+    ref = REF_PREFIX + "deployment/llm-gateway/master_key/abc"
+    tags = {"ck-secure:managed-by": "control-plane", "ck-secure:kind": "deployment/llm-gateway/master_key"}
+    owned_by = lambda who: {"ARN": ref, "Tags": [{"Key": k, "Value": v} for k, v in {**tags, "ck-secure:owner": who}.items()]}  # noqa: E731
+    world.aws.sm.describe_secret.return_value = owned_by(REQUESTER)
+    assert _deploy(master_key_secret_arn=ref).status_code == 202
+    world.aws.sm.describe_secret.return_value = owned_by("mallory@example.com")
+    (rid,) = world.gate.table.rows
+    assert _approve(rid).status_code == 502
+    _no_writes(world)
+    assert world.gate.table.rows[rid]["execution_state"] == "failed"
 
 
 def test_secret_store_failure_is_unknown_and_never_retried(world):

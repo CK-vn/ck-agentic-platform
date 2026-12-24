@@ -12,7 +12,11 @@ else
 fi
 
 # Sanitize identifier the same way deploy.sh does so stack/parameter names match.
-AMPLIFY_ID=$(echo "$DEPLOY_NAME" | sed 's/[-_]//g' | tr '[:upper:]' '[:lower:]' | cut -c1-14)
+AMPLIFY_ID=$(printf '%s' "$DEPLOY_NAME" | LC_ALL=C tr '[:upper:]' '[:lower:]' | LC_ALL=C tr -cd 'a-z0-9' | cut -c1-14)
+if [ -z "$AMPLIFY_ID" ]; then
+  echo "ERROR: project_name needs at least one letter or digit" >&2
+  exit 1
+fi
 echo "Destroy target: $DEPLOY_NAME (deployment id: $AMPLIFY_ID) in $AWS_REGION"
 
 # Override deployment config so CDK finds the right stacks
