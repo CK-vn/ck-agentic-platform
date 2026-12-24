@@ -54,6 +54,8 @@ def set_status(world, deployment_id, status):
     world.deployments.update_item(
         Key={"pk": f"DEPLOY#{deployment_id}", "sk": "META"}, UpdateExpression="SET #s=:s",
         ExpressionAttributeNames={"#s": "status"}, ExpressionAttributeValues={":s": status})
+    if status in ("deployed", "destroyed", "failed"):
+        world.finish(deployment_id)  # the run that wrote this has ended
 
 
 def destroy(world, deployment_id, key="idem-destroy-0001"):
@@ -76,6 +78,15 @@ def foundry(world, name="team-a", key="idem-foundry-0001"):
     set_status(world, did, "deployed")
     require_approval(world)
     return did
+
+
+def legacy_sibling(world, monkeypatch, name, key):
+    """A second live record on the same state, as a release without state leases could leave it."""
+    from services import state_lock
+
+    with monkeypatch.context() as m:
+        m.setattr(state_lock, "_owners", lambda *a: [])
+        return foundry(world, name, key)
 
 
 def seed_record(world, deployment_id, template_id, parameters=None, **over):
@@ -348,28 +359,28 @@ def test_a_foundry_record_without_a_platform_bundle_is_refused(world):
     assert_refused(world, destroy(world, "old-1"), "destroy_manual_teardown_required")
 
 
-def test_deployments_that_share_one_terraform_state_are_not_destroyed_one_by_one(world):
+def test_deployments_that_share_one_terraform_state_are_not_destroyed_one_by_one(world, monkeypatch):
     a = foundry(world, "team-a", "idem-aaaa-0001")
-    b = foundry(world, "team-b", "idem-bbbb-0001")
+    b = legacy_sibling(world, monkeypatch, "team-b", "idem-bbbb-0001")
     clean(world)
     r = destroy(world, a)
     assert_refused(world, r, "destroy_shared_state")
     assert b in json.dumps(r.json())
 
 
-def test_a_failed_sibling_does_not_block_the_live_one_but_cannot_destroy_it(world):
+def test_a_failed_sibling_does_not_block_the_live_one_but_cannot_destroy_it(world, monkeypatch):
     a = foundry(world, "team-a", "idem-aaaa-0001")
-    b = foundry(world, "team-b", "idem-bbbb-0001")
+    b = legacy_sibling(world, monkeypatch, "team-b", "idem-bbbb-0001")
     set_status(world, b, "failed")
     clean(world)
     assert_refused(world, destroy(world, b, "idem-destroy-0002"), "destroy_shared_state")
     assert destroy(world, a).status_code == 202
 
 
-def test_the_executor_checks_again_after_approval(world):
+def test_the_executor_checks_again_after_approval(world, monkeypatch):
     a = foundry(world, "team-a", "idem-aaaa-0001")
     assert destroy(world, a).status_code == 202
-    foundry(world, "team-b", "idem-bbbb-0001")
+    legacy_sibling(world, monkeypatch, "team-b", "idem-bbbb-0001")
     world.sfn.inputs.clear()
     assert approve_last(world).status_code >= 400
     assert world.sfn.inputs == []
@@ -543,6 +554,16 @@ def test_the_inventory_says_what_each_record_needs_and_prints_no_value(world):
     assert rows["surv"]["fixed_project_name_mismatch"] is True and rows["surv"]["bundle_bound"] is False
     assert rows["shop"]["destroy"] == "destroy_manual_teardown_required"
     assert rows["shop"]["legacy_secret_fields"] == ["serp_api_key"]
-    assert rows["gone"]["destroy"] == "destroyed" and rows["gone"]["s3_key"] == "old/x.zip"
+    assert rows["gone"]["destroy"] == "destroyed_unverified" and rows["gone"]["s3_key"] == "old/x.zip"
     assert "sk-raw-value" not in json.dumps(list(rows.values()))
     assert world.effects() == []
+
+
+def test_only_a_confirmed_destroy_is_inventoried_as_destroyed(world):
+    """N3: an earlier release could write `destroyed` while the resources kept running."""
+    from cli import teardown_inventory
+
+    seed_record(world, "old", "foundry-kyc_banking", status="destroyed")
+    seed_record(world, "new", "foundry-kyc_banking", status="destroyed", destroy_confirmed_at="2026-12-24T00:00:00+00:00")
+    rows = {r["deployment_id"]: r["destroy"] for r in teardown_inventory.inventory()}
+    assert (rows["old"], rows["new"]) == ("destroyed_unverified", "destroyed")

@@ -224,9 +224,76 @@ resource "aws_sfn_state_machine" "deployment" {
 
   definition = jsonencode({
     Comment = "CI/CD Deployment Pipeline Orchestration"
-    StartAt = "ValidateInput"
+    StartAt = "CheckLease"
     States = {
       # Stage 1: ValidateInput
+      # The backend claims a lease on what a run works on (services/state_lock.py) before it
+      # starts the run. A run without that lease does nothing and writes nothing, and every
+      # record write below is conditional on the same token: a late or repeated completion
+      # cannot overwrite, confirm or release anything a newer run owns.
+      CheckLease = {
+        Type = "Choice"
+        Choices = [
+          {
+            And = [
+              { Variable = "$.state_lock_key", IsPresent = true },
+              { Variable = "$.state_lock_token", IsPresent = true }
+            ]
+            Next = "ConfirmLease"
+          }
+        ]
+        Default = "LeaseNotHeld"
+      }
+
+      LeaseNotHeld = {
+        Type  = "Fail"
+        Cause = "This execution does not hold the state lease; nothing was built or recorded"
+        Error = "StateLeaseNotHeld"
+      }
+
+      ConfirmLease = {
+        Type     = "Task"
+        Resource = "arn:aws:states:::dynamodb:updateItem"
+        Parameters = {
+          TableName = var.deployments_table_name
+          Key = {
+            pk = { "S.$" = "States.Format('STATE#{}', $.state_lock_key)" }
+            sk = { S = "LOCK" }
+          }
+          UpdateExpression    = "SET holder_execution_arn = :execution"
+          ConditionExpression = "holder_token = :token"
+          ExpressionAttributeValues = {
+            ":token"     = { "S.$" = "$.state_lock_token" }
+            ":execution" = { "S.$" = "$$.Execution.Id" }
+          }
+        }
+        ResultPath = null
+        Next       = "ValidateInput"
+        Catch = [
+          {
+            ErrorEquals = ["DynamoDB.ConditionalCheckFailedException"]
+            ResultPath  = "$.error"
+            Next        = "LeaseNotHeld"
+          },
+          {
+            ErrorEquals = ["States.ALL"]
+            ResultPath  = "$.error"
+            Next        = "RecordFailureLease"
+          }
+        ]
+      }
+
+      RecordFailureLease = {
+        Type = "Pass"
+        Parameters = {
+          "failed_stage" = "ValidateInput"
+          "error"        = { "Cause" = "The state lease could not be confirmed" }
+          "release"      = true
+        }
+        ResultPath = "$.failureInfo"
+        Next       = "RecordFailureWrite"
+      }
+
       ValidateInput = {
         Type     = "Task"
         Resource = "arn:aws:states:::dynamodb:getItem"
@@ -266,8 +333,10 @@ resource "aws_sfn_state_machine" "deployment" {
             sk = { S = "META" }
           }
           UpdateExpression         = "SET #status = :status, updated_at = :ts, status_history = list_append(if_not_exists(status_history, :empty), :entry)"
+          ConditionExpression      = "lifecycle_token = :token"
           ExpressionAttributeNames = { "#status" = "status" }
           ExpressionAttributeValues = {
+            ":token"  = { "S.$" = "$.state_lock_token" }
             ":status" = { S = "validating" }
             ":ts"     = { "S.$" = "$$.State.EnteredTime" }
             ":entry"  = { "L" = [{ "M" = { "status" = { S = "validating" }, "timestamp" = { "S.$" = "$$.State.EnteredTime" }, "message" = { S = "Pipeline validation started" } } }] }
@@ -276,6 +345,13 @@ resource "aws_sfn_state_machine" "deployment" {
         }
         ResultPath = null
         Next       = "PackageTemplate"
+        Catch = [
+          {
+            ErrorEquals = ["States.ALL"]
+            ResultPath  = "$.error"
+            Next        = "RecordFailureValidateInput"
+          }
+        ]
       }
 
       RecordFailureValidateInput = {
@@ -283,6 +359,7 @@ resource "aws_sfn_state_machine" "deployment" {
         Parameters = {
           "failed_stage" = "ValidateInput"
           "error"        = { "Cause" = "Template validation failed" }
+          "release"      = true
         }
         ResultPath = "$.failureInfo"
         Next       = "RecordFailureWrite"
@@ -299,8 +376,10 @@ resource "aws_sfn_state_machine" "deployment" {
             sk = { S = "META" }
           }
           UpdateExpression         = "SET #status = :status, updated_at = :ts, status_history = list_append(if_not_exists(status_history, :empty), :entry)"
+          ConditionExpression      = "lifecycle_token = :token"
           ExpressionAttributeNames = { "#status" = "status" }
           ExpressionAttributeValues = {
+            ":token"  = { "S.$" = "$.state_lock_token" }
             ":status" = { S = "packaging" }
             ":ts"     = { "S.$" = "$$.State.EnteredTime" }
             ":entry"  = { "L" = [{ "M" = { "status" = { S = "packaging" }, "timestamp" = { "S.$" = "$$.State.EnteredTime" }, "message" = { S = "Packaging template" } } }] }
@@ -323,6 +402,7 @@ resource "aws_sfn_state_machine" "deployment" {
         Parameters = {
           "failed_stage" = "PackageTemplate"
           "error"        = { "Cause" = "Template packaging failed" }
+          "release"      = true
         }
         ResultPath = "$.failureInfo"
         Next       = "RecordFailureWrite"
@@ -351,8 +431,10 @@ resource "aws_sfn_state_machine" "deployment" {
             sk = { S = "META" }
           }
           UpdateExpression         = "SET #status = :status, updated_at = :ts, status_history = list_append(if_not_exists(status_history, :empty), :entry)"
+          ConditionExpression      = "lifecycle_token = :token"
           ExpressionAttributeNames = { "#status" = "status" }
           ExpressionAttributeValues = {
+            ":token"  = { "S.$" = "$.state_lock_token" }
             ":status" = { S = "deploying" }
             ":ts"     = { "S.$" = "$$.State.EnteredTime" }
             ":entry"  = { "L" = [{ "M" = { "status" = { S = "deploying" }, "timestamp" = { "S.$" = "$$.State.EnteredTime" }, "message" = { S = "Starting infrastructure deployment" } } }] }
@@ -365,7 +447,7 @@ resource "aws_sfn_state_machine" "deployment" {
           {
             ErrorEquals = ["States.ALL"]
             ResultPath  = "$.error"
-            Next        = "RecordFailureStartBuild"
+            Next        = "RecordFailureBeforeBuild"
           }
         ]
       }
@@ -380,8 +462,10 @@ resource "aws_sfn_state_machine" "deployment" {
             sk = { S = "META" }
           }
           UpdateExpression         = "SET #status = :status, updated_at = :ts, status_history = list_append(if_not_exists(status_history, :empty), :entry)"
+          ConditionExpression      = "lifecycle_token = :token"
           ExpressionAttributeNames = { "#status" = "status" }
           ExpressionAttributeValues = {
+            ":token"  = { "S.$" = "$.state_lock_token" }
             ":status" = { S = "destroying" }
             ":ts"     = { "S.$" = "$$.State.EnteredTime" }
             ":entry"  = { "L" = [{ "M" = { "status" = { S = "destroying" }, "timestamp" = { "S.$" = "$$.State.EnteredTime" }, "message" = { S = "Destroying infrastructure" } } }] }
@@ -394,7 +478,7 @@ resource "aws_sfn_state_machine" "deployment" {
           {
             ErrorEquals = ["States.ALL"]
             ResultPath  = "$.error"
-            Next        = "RecordFailureStartBuild"
+            Next        = "RecordFailureBeforeBuild"
           }
         ]
       }
@@ -456,6 +540,11 @@ resource "aws_sfn_state_machine" "deployment" {
         Next       = "StoreBuildId"
         Catch = [
           {
+            ErrorEquals = ["CodeBuild.AccountLimitExceededException", "CodeBuild.InvalidInputException", "CodeBuild.ResourceNotFoundException"]
+            ResultPath  = "$.error"
+            Next        = "RecordFailureBeforeBuild"
+          },
+          {
             ErrorEquals = ["States.ALL"]
             ResultPath  = "$.error"
             Next        = "RecordFailureStartBuild"
@@ -473,10 +562,40 @@ resource "aws_sfn_state_machine" "deployment" {
             pk = { "S.$" = "States.Format('DEPLOY#{}', $.deployment_id)" }
             sk = { S = "META" }
           }
-          UpdateExpression = "SET build_id = :bid, updated_at = :ts"
+          UpdateExpression    = "SET build_id = :bid, updated_at = :ts"
+          ConditionExpression = "lifecycle_token = :token"
           ExpressionAttributeValues = {
-            ":bid" = { "S.$" = "$.buildResult.Build.Id" }
-            ":ts"  = { "S.$" = "$$.State.EnteredTime" }
+            ":token" = { "S.$" = "$.state_lock_token" }
+            ":bid"   = { "S.$" = "$.buildResult.Build.Id" }
+            ":ts"    = { "S.$" = "$$.State.EnteredTime" }
+          }
+        }
+        ResultPath = null
+        Next       = "StoreLeaseBuild"
+        Catch = [
+          {
+            ErrorEquals = ["States.ALL"]
+            ResultPath  = null
+            Next        = "StoreLeaseBuild"
+          }
+        ]
+      }
+
+      # For the operator who has to tell whether a run whose lease is still held has ended.
+      StoreLeaseBuild = {
+        Type     = "Task"
+        Resource = "arn:aws:states:::dynamodb:updateItem"
+        Parameters = {
+          TableName = var.deployments_table_name
+          Key = {
+            pk = { "S.$" = "States.Format('STATE#{}', $.state_lock_key)" }
+            sk = { S = "LOCK" }
+          }
+          UpdateExpression    = "SET holder_build_id = :build"
+          ConditionExpression = "holder_token = :token"
+          ExpressionAttributeValues = {
+            ":token" = { "S.$" = "$.state_lock_token" }
+            ":build" = { "S.$" = "$.buildResult.Build.Id" }
           }
         }
         ResultPath = null
@@ -495,6 +614,18 @@ resource "aws_sfn_state_machine" "deployment" {
         Parameters = {
           "failed_stage" = "StartBuild"
           "error"        = { "Cause" = "CodeBuild start failed" }
+          "release"      = false
+        }
+        ResultPath = "$.failureInfo"
+        Next       = "RecordFailureWrite"
+      }
+
+      RecordFailureBeforeBuild = {
+        Type = "Pass"
+        Parameters = {
+          "failed_stage" = "StartBuild"
+          "error"        = { "Cause" = "CodeBuild did not start" }
+          "release"      = true
         }
         ResultPath = "$.failureInfo"
         Next       = "RecordFailureWrite"
@@ -527,7 +658,7 @@ resource "aws_sfn_state_machine" "deployment" {
           {
             ErrorEquals = ["States.ALL"]
             ResultPath  = "$.error"
-            Next        = "RecordFailureMonitorBuild"
+            Next        = "RecordFailureBuildUnknown"
           }
         ]
       }
@@ -548,17 +679,17 @@ resource "aws_sfn_state_machine" "deployment" {
           {
             Variable     = "$.buildStatus.Builds[0].BuildStatus"
             StringEquals = "FAULT"
-            Next         = "RecordFailureMonitorBuild"
+            Next         = "RecordFailureBuildUnknown"
           },
           {
             Variable     = "$.buildStatus.Builds[0].BuildStatus"
             StringEquals = "TIMED_OUT"
-            Next         = "RecordFailureMonitorBuild"
+            Next         = "RecordFailureBuildUnknown"
           },
           {
             Variable     = "$.buildStatus.Builds[0].BuildStatus"
             StringEquals = "STOPPED"
-            Next         = "RecordFailureMonitorBuild"
+            Next         = "RecordFailureBuildUnknown"
           }
         ]
         Default = "MonitorBuild"
@@ -569,6 +700,19 @@ resource "aws_sfn_state_machine" "deployment" {
         Parameters = {
           "failed_stage" = "MonitorBuild"
           "error"        = { "Cause" = "CodeBuild execution failed" }
+          "release"      = true
+        }
+        ResultPath = "$.failureInfo"
+        Next       = "RecordFailureWrite"
+      }
+
+      # A killed or unreadable build may have left cloud operations running: the lease stays.
+      RecordFailureBuildUnknown = {
+        Type = "Pass"
+        Parameters = {
+          "failed_stage" = "MonitorBuild"
+          "error"        = { "Cause" = "The CodeBuild outcome is unknown" }
+          "release"      = false
         }
         ResultPath = "$.failureInfo"
         Next       = "RecordFailureWrite"
@@ -585,8 +729,10 @@ resource "aws_sfn_state_machine" "deployment" {
             sk = { S = "META" }
           }
           UpdateExpression         = "SET #status = :status, updated_at = :ts, status_history = list_append(if_not_exists(status_history, :empty), :entry)"
+          ConditionExpression      = "lifecycle_token = :token"
           ExpressionAttributeNames = { "#status" = "status" }
           ExpressionAttributeValues = {
+            ":token"  = { "S.$" = "$.state_lock_token" }
             ":status" = { S = "verifying" }
             ":ts"     = { "S.$" = "$$.State.EnteredTime" }
             ":entry"  = { "L" = [{ "M" = { "status" = { S = "verifying" }, "timestamp" = { "S.$" = "$$.State.EnteredTime" }, "message" = { S = "Verifying deployment outputs" } } }] }
@@ -635,6 +781,7 @@ resource "aws_sfn_state_machine" "deployment" {
         Parameters = {
           "failed_stage" = "CaptureOutputs"
           "error"        = { "Cause" = "Failed to capture deployment outputs" }
+          "release"      = true
         }
         ResultPath = "$.failureInfo"
         Next       = "RecordFailureWrite"
@@ -662,9 +809,11 @@ resource "aws_sfn_state_machine" "deployment" {
             pk = { "S.$" = "States.Format('DEPLOY#{}', $.deployment_id)" }
             sk = { S = "META" }
           }
-          UpdateExpression         = "SET #status = :status, updated_at = :ts, status_history = list_append(if_not_exists(status_history, :empty), :entry)"
+          UpdateExpression         = "SET #status = :status, updated_at = :ts, status_history = list_append(if_not_exists(status_history, :empty), :entry) REMOVE destroy_confirmed_at"
+          ConditionExpression      = "lifecycle_token = :token"
           ExpressionAttributeNames = { "#status" = "status" }
           ExpressionAttributeValues = {
+            ":token"  = { "S.$" = "$.state_lock_token" }
             ":status" = { S = "deployed" }
             ":ts"     = { "S.$" = "$$.State.EnteredTime" }
             ":entry"  = { "L" = [{ "M" = { "status" = { S = "deployed" }, "timestamp" = { "S.$" = "$$.State.EnteredTime" }, "message" = { S = "Deployment completed successfully" } } }] }
@@ -672,7 +821,14 @@ resource "aws_sfn_state_machine" "deployment" {
           }
         }
         ResultPath = null
-        End        = true
+        Next       = "ReleaseLease"
+        Catch = [
+          {
+            ErrorEquals = ["States.ALL"]
+            ResultPath  = "$.error"
+            Next        = "RecordFailureCaptureOutputs"
+          }
+        ]
       }
 
       RecordSuccessDestroy = {
@@ -684,9 +840,11 @@ resource "aws_sfn_state_machine" "deployment" {
             pk = { "S.$" = "States.Format('DEPLOY#{}', $.deployment_id)" }
             sk = { S = "META" }
           }
-          UpdateExpression         = "SET #status = :status, updated_at = :ts, status_history = list_append(if_not_exists(status_history, :empty), :entry)"
+          UpdateExpression         = "SET #status = :status, updated_at = :ts, status_history = list_append(if_not_exists(status_history, :empty), :entry), destroy_confirmed_at = :ts"
+          ConditionExpression      = "lifecycle_token = :token"
           ExpressionAttributeNames = { "#status" = "status" }
           ExpressionAttributeValues = {
+            ":token"  = { "S.$" = "$.state_lock_token" }
             ":status" = { S = "destroyed" }
             ":ts"     = { "S.$" = "$$.State.EnteredTime" }
             ":entry"  = { "L" = [{ "M" = { "status" = { S = "destroyed" }, "timestamp" = { "S.$" = "$$.State.EnteredTime" }, "message" = { S = "Destroy completed successfully" } } }] }
@@ -694,7 +852,45 @@ resource "aws_sfn_state_machine" "deployment" {
           }
         }
         ResultPath = null
+        Next       = "ReleaseLease"
+        Catch = [
+          {
+            ErrorEquals = ["States.ALL"]
+            ResultPath  = "$.error"
+            Next        = "RecordFailureCaptureOutputs"
+          }
+        ]
+      }
+
+      ReleaseLease = {
+        Type     = "Task"
+        Resource = "arn:aws:states:::dynamodb:updateItem"
+        Parameters = {
+          TableName = var.deployments_table_name
+          Key = {
+            pk = { "S.$" = "States.Format('STATE#{}', $.state_lock_key)" }
+            sk = { S = "LOCK" }
+          }
+          UpdateExpression    = "REMOVE holder_token, holder_deployment_id, holder_action, holder_execution_name, holder_state_machine_arn, holder_execution_arn, holder_build_id, acquired_at"
+          ConditionExpression = "holder_token = :token"
+          ExpressionAttributeValues = {
+            ":token" = { "S.$" = "$.state_lock_token" }
+          }
+        }
+        ResultPath = null
         End        = true
+        Catch = [
+          {
+            ErrorEquals = ["States.ALL"]
+            ResultPath  = null
+            Next        = "LeaseStillHeld"
+          }
+        ]
+      }
+
+      # The work is recorded; only the release failed. An operator releases it.
+      LeaseStillHeld = {
+        Type = "Succeed"
       }
 
       # Error Path: RecordFailure -> FailState
@@ -707,9 +903,11 @@ resource "aws_sfn_state_machine" "deployment" {
             pk = { "S.$" = "States.Format('DEPLOY#{}', $.deployment_id)" }
             sk = { S = "META" }
           }
-          UpdateExpression         = "SET #status = :status, updated_at = :ts, error_message = :err, failed_stage = :stage, status_history = list_append(if_not_exists(status_history, :empty), :entry)"
+          UpdateExpression         = "SET #status = :status, updated_at = :ts, error_message = :err, failed_stage = :stage, status_history = list_append(if_not_exists(status_history, :empty), :entry) REMOVE destroy_confirmed_at"
+          ConditionExpression      = "lifecycle_token = :token"
           ExpressionAttributeNames = { "#status" = "status" }
           ExpressionAttributeValues = {
+            ":token"  = { "S.$" = "$.state_lock_token" }
             ":status" = { S = "failed" }
             ":ts"     = { "S.$" = "$$.State.EnteredTime" }
             ":err"    = { "S.$" = "$.failureInfo.error.Cause" }
@@ -719,13 +917,58 @@ resource "aws_sfn_state_machine" "deployment" {
           }
         }
         ResultPath = null
-        Next       = "FailState"
+        Next       = "ReleaseDecision"
         Retry = [
           {
             ErrorEquals     = ["States.TaskFailed"]
             IntervalSeconds = 2
             MaxAttempts     = 3
             BackoffRate     = 2.0
+          }
+        ]
+        Catch = [
+          {
+            ErrorEquals = ["States.ALL"]
+            ResultPath  = null
+            Next        = "ReleaseDecision"
+          }
+        ]
+      }
+
+      ReleaseDecision = {
+        Type = "Choice"
+        Choices = [
+          {
+            Variable      = "$.failureInfo.release"
+            BooleanEquals = true
+            Next          = "ReleaseLeaseAfterFailure"
+          }
+        ]
+        Default = "FailState"
+      }
+
+      ReleaseLeaseAfterFailure = {
+        Type     = "Task"
+        Resource = "arn:aws:states:::dynamodb:updateItem"
+        Parameters = {
+          TableName = var.deployments_table_name
+          Key = {
+            pk = { "S.$" = "States.Format('STATE#{}', $.state_lock_key)" }
+            sk = { S = "LOCK" }
+          }
+          UpdateExpression    = "REMOVE holder_token, holder_deployment_id, holder_action, holder_execution_name, holder_state_machine_arn, holder_execution_arn, holder_build_id, acquired_at"
+          ConditionExpression = "holder_token = :token"
+          ExpressionAttributeValues = {
+            ":token" = { "S.$" = "$.state_lock_token" }
+          }
+        }
+        ResultPath = null
+        Next       = "FailState"
+        Catch = [
+          {
+            ErrorEquals = ["States.ALL"]
+            ResultPath  = null
+            Next        = "FailState"
           }
         ]
       }

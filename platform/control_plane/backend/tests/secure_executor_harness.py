@@ -77,7 +77,7 @@ case "$tool $*" in
   "aws cloudformation describe-stacks"*"--output json"*) echo '[]' ;;
   "aws cloudfront list-distributions"*) echo E123 ;;
   "aws "*"--query"*) echo stub-value ;;
-  "terraform output -json"*) echo '{}' ;;
+  "terraform output -json"*) cat "$HOME/tfoutput/${PWD##*/}.json" 2>/dev/null || echo '{}' ;;
   "terraform output -raw agentcore_ecr_repository"*) echo 123456789012.dkr.ecr.us-east-1.amazonaws.com/repo ;;
   "terraform output -raw"*) echo "tf-$3" ;;
   "node --version"*) echo v22.23.1 ;;

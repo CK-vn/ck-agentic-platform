@@ -24,7 +24,7 @@ export AWS_PAGER=""
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 AGENT_DIR="$(cd "$HERE/../../agent" && pwd)"
 
-REGION="${AWS_REGION:-us-east-1}"
+REGION="${AWS_TARGET_REGION:-${AWS_REGION:-us-east-1}}"
 FRAMEWORK="langchain_langgraph"
 SSM_PREFIX="/kyc-gov/demo"
 GOV_MODE="external"
@@ -45,7 +45,10 @@ while [[ $# -gt 0 ]]; do
     *) echo "Unknown arg: $1" >&2; exit 1 ;;
   esac
 done
-export AWS_DEFAULT_REGION="$REGION"
+# The CLI prefers AWS_REGION, which CodeBuild sets to its own region.
+export AWS_REGION="$REGION" AWS_DEFAULT_REGION="$REGION"
+# The Terraform state bucket and lock table live with the control plane.
+STATE_REGION="${CONTROL_PLANE_REGION:-$REGION}"
 
 case "$FRAMEWORK" in
   langchain_langgraph) ;;
@@ -122,7 +125,7 @@ init_args() {
   [ -n "$STATE_BUCKET" ] || return 0
   INIT_ARGS=(-backend-config="bucket=${STATE_BUCKET}"
              -backend-config="key=$1"
-             -backend-config="region=${REGION}")
+             -backend-config="region=${STATE_REGION}")
   [ -n "$LOCK_TABLE" ] && INIT_ARGS+=(-backend-config="dynamodb_table=${LOCK_TABLE}")
   return 0
 }
@@ -187,6 +190,7 @@ terraform apply -input=false -auto-approve "${TFVARS[@]}" \
   -var "governance_ssm_prefix=$SSM_PREFIX" \
   -var "governance_mode=$GOV_MODE" \
   -var "infra_state_bucket=$STATE_BUCKET" \
+  -var "infra_state_region=$STATE_REGION" \
   -var "infra_state_key=$INFRA_STATE_KEY"
 
 echo

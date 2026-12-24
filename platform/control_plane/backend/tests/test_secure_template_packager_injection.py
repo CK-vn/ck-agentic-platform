@@ -71,6 +71,7 @@ def _deploy(world, template_id, params=None, **over):
     assert r.status_code == 201, r.text
     # A template without pipeline jobs is packaged and delivered to S3, and starts nothing.
     data, sent = world.archives[-1], world.sfn.inputs[-1] if world.sfn.inputs else {}
+    world.finish()
     assert ADMIN_PASSWORD.encode() not in b"".join(unpack(data).values())
     if not sent:
         return data, sent

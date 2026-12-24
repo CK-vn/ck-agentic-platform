@@ -22,6 +22,17 @@ _SHARED_STATE = (FOUNDRY, "app-factory-")
 _NOT_LIVE = frozenset({DeploymentStatus.FAILED.value, DeploymentStatus.DESTROYED.value, DeploymentStatus.ROLLED_BACK.value})
 
 
+#: Templates that ship a destroy.sh the platform must not run, and why.
+_MANUAL_ONLY = {
+    "kyc-governance-insights": "Its destroy script reports success when a CloudFormation stack is not deleted, and "
+                               "earlier deployments may be in another region than the record says.",
+    "agent-safety": "Its destroy script requires a named AWS profile and a typed confirmation.",
+    "agentcore-in-a-box": "Its destroy script asks for a typed confirmation, and when forced in a fresh build it "
+                          "deletes nothing and still succeeds.",
+    "ai-eval-platform": "Its destroy script asks for a typed confirmation.",
+}
+
+
 def is_foundry(deployment: Deployment) -> bool:
     return bool(deployment.template_id and deployment.template_id.startswith(FOUNDRY))
 
@@ -126,6 +137,8 @@ def template_refusal(deployment: Deployment, template: Any, legacy_secrets: List
             "would delete nothing. Nothing was changed. Remove its resources by hand "
             "(docs/secure-teardown-runbook.md).",
             deployment_id=deployment.deployment_id)
+    if deployment.template_id in _MANUAL_ONLY:
+        return _manual(deployment, _MANUAL_ONLY[deployment.template_id])
     if legacy_secrets:
         return {**_manual(deployment, "This record stores raw secret inputs from before secret references; its bundle "
                                       "and scripts predate the current packaging and are not run."),

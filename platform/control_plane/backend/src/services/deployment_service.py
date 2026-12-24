@@ -135,6 +135,10 @@ class DeploymentService:
         for marker in ("gateway_key_claimed_at", "gateway_key_outcome"):
             if not item.get(marker):
                 item.pop(marker, None)
+        # Absent, not NULL: the state machine conditions on the token and readers on the marker.
+        for marker in ("lifecycle_token", "destroy_confirmed_at"):
+            if not item.get(marker):
+                item.pop(marker, None)
         return item
 
     def _from_item(self, item: dict) -> Deployment:

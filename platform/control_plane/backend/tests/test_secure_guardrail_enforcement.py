@@ -464,7 +464,7 @@ def released_template(root, released=RELEASED, **pin):
 
 
 @pytest.fixture
-def rollout(world, monkeypatch, tmp_path_factory):
+def rollout(world, monkeypatch, tmp_path_factory, lease_always_free):
     from api.routes import deployments
 
     w = world

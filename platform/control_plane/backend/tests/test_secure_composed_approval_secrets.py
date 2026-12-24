@@ -27,7 +27,7 @@ from models.deployment import Deployment, DeploymentCreate, DeploymentStatus, St
 from services.deployment_service import DeploymentService
 from services.s3_delivery_service import S3DeliveryService
 
-pytestmark = pytest.mark.usefixtures("released_gateway_image")
+pytestmark = pytest.mark.usefixtures("released_gateway_image", "lease_always_free")  # stand-in deployment table
 
 ACCOUNT = "000000000000"
 REGION = "us-east-1"

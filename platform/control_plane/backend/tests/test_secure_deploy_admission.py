@@ -25,7 +25,7 @@ from core import aws_clients, rbac
 from core.rbac import Role
 from secure import commands, deploy_admission
 
-pytestmark = pytest.mark.usefixtures("released_gateway_image")
+pytestmark = pytest.mark.usefixtures("released_gateway_image", "lease_always_free")  # stand-in deployment table
 
 REQUESTER = "alice@example.com"
 APPROVER = "bob@example.com"
@@ -315,7 +315,7 @@ def test_guardrail_rollout_is_admitted_only_for_its_claimed_deployment(world, mo
     delivered = []
     monkeypatch.setattr(deployments, "get_s3_svc", lambda: SimpleNamespace(
         deliver_template=lambda **kw: delivered.append(kw["deployment_id"]) or "k"))
-    monkeypatch.setattr(deployments, "get_pipeline_svc", lambda: SimpleNamespace(start_pipeline=lambda d, t: "arn:x"))
+    monkeypatch.setattr(deployments, "get_pipeline_svc", lambda: SimpleNamespace(start_pipeline=lambda d, t, lease=None: "arn:x"))
     monkeypatch.setattr(deployments, "get_deploy_svc", lambda: SimpleNamespace(
         table=SimpleNamespace(put_item=lambda **k: None), _to_item=lambda d: {}))
     with deploy_admission.rollout(lease, "gw-1"):

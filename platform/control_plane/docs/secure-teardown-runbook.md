@@ -8,16 +8,22 @@ operator to run deliberately; the platform and its pipeline run none of them.
 
 | Deployment | What the build runs |
 | --- | --- |
-| Template with a `destroy.sh` | that script, from a freshly packaged bundle |
+| Template with a `destroy.sh` (merchant-onboarding, sales-recommend, secure-agentcore-app, shopping-concierge-agent) | that script, from a freshly packaged bundle |
+| kyc-governance-insights, agent-safety, agentcore-in-a-box, ai-eval-platform | nothing: their `destroy.sh` is refused before approval (section 3) |
 | Single-directory Terraform template | `terraform destroy` |
-| FSI Foundry and App Factory (`ui_iac`, `runtime`, `infra`) | `terraform destroy` in reverse order: UI, runtime, infrastructure |
+| FSI Foundry (`ui_iac`, `runtime`, `infra`) | `terraform destroy` in reverse order: UI, runtime, infrastructure |
+| App Factory | nothing: the API answers 404 `Template not found` (section 3) |
 | Anything else (`deploy.sh` only, CDK or CloudFormation without `destroy.sh`, no pipeline jobs) | nothing: refused before approval |
 
-A destroy never runs deploy code. The record becomes `destroyed` only after the teardown
-build succeeds. The LLM Gateway virtual key of a Foundry deployment is revoked on the first
-read of the record (`GET /deployments/{id}` or `/status`) after it becomes `destroyed`, and only
-if the key is provably that deployment's own (llm-gateway-key-ownership.md). Nobody reading the
-record means no revocation: after a teardown, open the deployment once and check its history.
+A destroy never runs deploy code. The pipeline writes `destroyed`, with `destroy_confirmed_at`,
+only after the teardown build succeeds. That means the build exited successfully, not that the
+account was inspected; section 9 lists what a successful build can leave behind.
+
+Only one pipeline run at a time works on a state (section 4). The LLM Gateway virtual key of a
+Foundry deployment is revoked on the first read of the record (`GET /deployments/{id}` or
+`/status`) after it becomes `destroyed`, and only if the key is provably that deployment's own
+(llm-gateway-key-ownership.md). Nobody reading the record means no revocation: after a
+teardown, open the deployment once and check its history.
 
 ## 1. Inventory
 
@@ -33,14 +39,32 @@ One line per record. `bundle_bound: false` marks a record whose archive was writ
 bundles carried a digest. `legacy_secret_fields` names parameters that hold raw secrets.
 No values are printed.
 
+A row with `destroy: destroyed_unverified` says `destroyed` without `destroy_confirmed_at`.
+Every record destroyed before this release is one. The earlier release could write `destroyed`
+while Foundry, case-management or market-surveillance resources kept running, and could run a
+deploy script for a destroy. Before rollout, reconcile each of them:
+
+1. Take the account, region and names from the record (`aws_region`, `outputs`, `parameters`)
+   and the template's state or stack names (section 3).
+2. Look for them in that region **and in the control plane's region**: earlier builds of some
+   templates ignored the record's region. List CloudFormation stacks, the Terraform state
+   object and what it holds (`terraform state pull`), AgentCore runtimes, and buckets.
+3. If something is still there, remove it by hand (section 3), after checking that no other
+   record owns it (section 4).
+4. Note the result in the ticket. The record is not edited; it stays `destroyed_unverified`.
+
 ## 2. Refusal codes
 
 | `destroy` | Meaning | Action |
 | --- | --- | --- |
 | `supported` | the platform can tear it down | use the normal destroy, with its approval |
+| `destroyed` | a teardown build completed | nothing, apart from section 9 |
+| `destroyed_unverified` | marked destroyed, never confirmed | section 1, reconcile |
+| `state_busy` (destroy, redeploy or deploy request) | another run on the same resources has not ended, or its outcome is unknown | section 4 |
+| `state_in_use` | another record owns the same resources | section 4 |
 | `destroy_unsupported` | the template has no teardown (market-surveillance, case-management) | section 3 |
 | `destroy_manual_teardown_required` with `fields` | the record holds raw legacy secrets | section 6, then the normal destroy; or section 3 |
-| `destroy_manual_teardown_required` | no recorded bundle, a Git-built Foundry app, or no state owner | section 3 |
+| `destroy_manual_teardown_required` | no recorded bundle, a Git-built Foundry app, no state owner, or a teardown script the platform must not run | section 3 |
 | `destroy_shared_state` | other live records use the same Terraform state | section 4 |
 | `destroy_identifiers_invalid` | a stored region, IaC type or build value is one the build refuses | section 5 |
 | `no_destroy_path` | the template runs no pipeline job | remove whatever the delivered bundle was used to create |
@@ -55,6 +79,20 @@ No values are printed.
      `market-surveillance-tf-state-new-<account>`, shared by every region of the account);
      remove the web application that `scripts/deploy-webapp-ec2.sh` created as well.
    - case-management: `cleanup.sh`, then check for the AgentCore SAR stack.
+   - kyc-governance-insights: `destroy.sh --region <region it was applied in>` with
+     `STATE_BUCKET`, `LOCK_TABLE` and `CONTROL_PLANE_REGION` set. Earlier releases built in the
+     control plane's region whatever the record says. The script ignores a failed stack
+     deletion: afterwards list `aws cloudformation describe-stacks` yourself and delete every
+     remaining `kyc-gov-*` and `kyc-origin-verify-authorizer` stack.
+   - agent-safety: `destroy-all.sh --profile <profile> --region <region> [--agent-name <name>]`.
+   - agentcore-in-a-box: do **not** rely on `destroy.sh` or `--force`. It reads an outputs file
+     that only the deploy build had, finds none, deletes nothing and succeeds. Delete the CDK
+     stack `AgentCoreDemoStack-u<first 6 characters of the deployment id, dashes removed>` and
+     the AgentCore runtime, gateway, memory, policy engine, credential providers and other
+     resources carrying that suffix, then list them again.
+   - ai-eval-platform: `scripts/destroy.sh` from the template, with `PROJECT` and `REGION` set
+     as the deployment used them; it asks for a typed confirmation.
+   - App Factory: the Terraform state is `foundry/<use case>/<framework>/{ui,runtime,infra}`.
    - Terraform templates: `terraform init` against the deployment's backend key
      (`deployments/<deployment_id>/terraform.tfstate`, or
      `foundry/<use case>/<framework>/{ui,runtime,infra}/terraform.tfstate`), then
@@ -70,16 +108,61 @@ If an archive must be read to learn what was created, download it into a new emp
 directory, list it (`unzip -l`) and read the files. **Do not execute anything from it**:
 archives written before this change could be replaced after their approval.
 
-## 4. Shared Terraform state
+## 4. Shared state and the state lease
 
-Foundry and App Factory deployments of the same use case and framework write one state.
-Destroying one removes what the others run. Decide which record owns the resources:
+### What shares what
+
+| Template | Runs and ownership are keyed by |
+| --- | --- |
+| Foundry, App Factory | use case and framework (`foundry/<use case>/<framework>`) |
+| kyc-governance-insights, agent-safety, case-management, market-surveillance | the template: one per account |
+| merchant-onboarding, ai-eval-platform, shopping-concierge-agent | the project name the scripts derive |
+| agentcore-in-a-box, sales-recommend, foundation-stack, llm-gateway | the deployment id |
+| secure-agentcore-app | the region, to keep runs apart only (stacks are per deployment) |
+
+### Two records on one state
+
+A second deployment on a state that another live record owns is now refused (`state_in_use`).
+A record that ever started a build owns its state until it is destroyed, also when that run
+failed. Records made by earlier releases can still share one, and then none of them can be
+destroyed while another is live:
 
 - if the others are stale, confirm in the account, then tear down manually (section 3) once;
-- if several are in use, do not destroy; deploy under a different use case or framework.
+- if several are in use, do not destroy; deploy under a different use case, framework or
+  project name. There is no action that takes over or merges ownership.
 
-A record that `failed` does not block a live sibling, and cannot itself be destroyed while
-that sibling is live.
+### The lease
+
+Before an execution starts, the platform claims a lease on the state with one conditional
+write. The state machine releases it when the build is over. It has **no expiry**. It stays held
+when the outcome cannot be known: a start call that timed out, a build that was stopped or
+timed out, a build whose status could not be read, or an execution that was stopped by hand.
+Every request on that state then answers `state_busy`.
+
+From `backend/src`, with the backend's environment:
+
+```bash
+python -m cli.state_locks                          # what is held, and a verdict for each
+python -m cli.state_locks release <state>          # only when the run is provably over
+```
+
+| `verdict` | Meaning | `release` |
+| --- | --- | --- |
+| `running` | the execution or the build is still running | refused |
+| `over` | the build ended `SUCCEEDED` or `FAILED`, or no execution was ever created | releases |
+| `unknown` | the outcome cannot be established | refused without `--checked-nothing-running` |
+| `offline` | held by a procedure outside the pipeline, such as a state migration | never; that procedure releases it |
+
+Use `--checked-nothing-running` only after looking in CodeBuild and in the resources' own
+services that no build **and no cloud operation it began** (a CloudFormation update, an ECS
+deployment) is still in progress. Releasing changes no record and no resource; look at the
+record's status and the account, then redeploy or destroy. Never redrive or restart an old
+execution: without its lease it stops and builds nothing.
+
+An offline procedure that writes a Terraform state (moving it, importing resources) must hold
+the lease for it: `services.state_lock.claim(table, key, deployment_id=..., action="migration")`,
+then `release(table, key, token)` after the result is verified. `foundation-stack` and
+`llm-gateway` use `deployment/<deployment id>`.
 
 ## 5. Stored values the build refuses
 
@@ -139,12 +222,17 @@ Nothing here has been applied to a live account. In order:
    |---|---|
    | Backend, with its frontend | `backend/`, `frontend/` |
    | Deployment build commands | `infrastructure/modules/codebuild/buildspec.yml` |
-   | Deployment state machine (passes `ARCHIVE_SHA256`) | `infrastructure/modules/step_functions/main.tf` |
+   | Deployment state machine (passes `ARCHIVE_SHA256`, holds and releases the state lease) | `infrastructure/modules/step_functions/main.tf` |
    | Frontier build commands and state machine | `infrastructure/modules/frontier_agents_pipeline/` |
 
    The build refuses an S3 archive without a matching `ARCHIVE_SHA256`, so an old backend with
    the new build, or the new backend with an old state machine, fails every archive build
-   before anything runs. Roll back all of them together too.
+   before anything runs. Roll back all of them together too. The new state machine refuses an
+   execution without a state lease, so an old backend with it starts nothing.
+
+   An execution started before the rollout holds no lease, and nothing stops a new run on the
+   same state while it is still going. **Wait until no old execution or build is running** before
+   the new backend takes requests.
 3. IAM. In `infrastructure/modules/ecs` the backend task role already has the Secrets Manager
    actions that per-deployment keys use (`CreateSecret`, `TagResource`, `DescribeSecret`,
    `GetSecretValue`, `DeleteSecret`), and the CodeBuild role already has `ecr:*`.
@@ -156,20 +244,38 @@ Nothing here has been applied to a live account. In order:
    `litellm-overlay-release.json` (see "Releasing the gateway image" in
    `templates/llm-gateway/README.md`). Until then those requests return 409. Running
    gateways and destroy are not affected.
-5. Approvals still pending from before the rollout were requested without these checks; read
+5. Reconcile every `destroyed_unverified` row (section 1), and check kyc-governance-insights
+   records whose `aws_region` differs from the control plane's region: their resources are
+   probably in the control plane's region. A kyc deploy now stops when the existing state was
+   applied in another region than requested.
+6. Approvals still pending from before the rollout were requested without these checks; read
    the inventory before approving them, or reject them and request again.
 
 ## 9. Known limits
 
-- Some shipped `destroy.sh` scripts cannot run unattended and fail the build (the record
-  stays `failed`, not `destroyed`): agent-safety (needs `--profile` and a confirmation),
-  agentcore-in-a-box and ai-eval-platform (confirmation prompt). Tear those down manually.
+A successful teardown is not a complete one:
+
 - Foundry teardown leaves the AgentCore traces log delivery source and destination, the
   account-wide X-Ray resource policy and the shared dashboard.
-- A new deployment of the same use case and framework started while a destroy is running is
-  stopped only by the Terraform state lock.
-- The CodeBuild role can still write to the deployment buckets; the digest in the execution
-  input is what stops a changed archive from being run.
+- sales-recommend reports `destroyed` without a sweep when its state holds no project name (a
+  deploy that failed before recording one, or state that was never written). Check the account.
+- secure-agentcore-app deletes its template and code staging buckets best-effort; they are
+  shared per account and region, and a failure to delete them is ignored.
+- shopping-concierge-agent takes its region from `parameters.aws_region` (default `us-east-1`),
+  for deploy and destroy alike, not from the record's region.
+- kyc-governance-insights, agent-safety, agentcore-in-a-box, ai-eval-platform,
+  market-surveillance, case-management, App Factory and Git-built Foundry apps have no platform
+  teardown at all (section 3).
+
+Access and ownership:
+
+- The CodeBuild role is broad: besides writing the deployment buckets it has `s3:*`,
+  `states:*`, `codebuild:*`, `dynamodb:*` and IAM write on `*`. A build, or anyone with that
+  role, can rewrite the S3-hosted buildspec that checks the archive digest, start an execution
+  with its own digest, or change a state lease. The digest and the lease protect against the
+  platform's own requests, not against that role.
+- The state lease covers runs the platform starts. A `terraform` or script run by hand, or a
+  build started directly in CodeBuild, takes none.
 - A destroyed deployment's gateway key is revoked when somebody next reads the record. A
   destroyed record that nobody opens keeps its key until then.
 - Market surveillance now has one fixed project name. A record made under another name
