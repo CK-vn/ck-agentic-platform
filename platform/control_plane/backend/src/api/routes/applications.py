@@ -14,7 +14,7 @@ import boto3
 from models.deployment import (
     Deployment, DeploymentCreate, DeploymentResponse, DeploymentStatus, normalize_scope_use_case_id,
 )
-from services.deployment_service import DeploymentService
+from services.deployment_service import DeploymentService, _get_current_account
 from services.pipeline_service import PipelineService
 from services.pipeline_inputs import FoundryPipelineInput
 from services.foundry_catalog import FoundryCatalog
@@ -25,7 +25,7 @@ from core import aws_clients
 from core.config import settings
 from fastapi import Depends as RBACDepends
 from core.rbac import Role, require_role
-from secure import deploy_admission
+from secure import deploy_admission, deploy_inputs
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/applications", tags=["applications"])
@@ -224,9 +224,10 @@ def _deploy_foundry_now(req: FoundryDeployRequest, created_by: str) -> Deploymen
         foundation_outputs = {}
         logger.warning("No active foundation-stack deployment found — Langfuse tracing will not be linked")
 
-    # Merge foundation outputs with request parameters (request params take precedence)
+    # Merge foundation outputs with request parameters (request params take precedence).
+    # A secret-valued output is never copied into this deployment's row or pipeline input.
     merged_params = {
-        **foundation_outputs,
+        **deploy_inputs.safe_outputs(foundation_outputs),
         **req.parameters,
         "USE_CASE_ID": req.use_case_name,
         "FRAMEWORK": req.framework,
@@ -299,11 +300,10 @@ def _deploy_foundry_now(req: FoundryDeployRequest, created_by: str) -> Deploymen
         # Deployment ID isn't created yet at this point, so we use a stable
         # synthetic id derived from name+framework. The real deployment_id
         # is used on destroy by re-deriving the same secret name.
-        synthetic_deployment_id = f"{req.use_case_name}-{req.framework}-{req.deployment_name}"
         gw_info = gw_provisioner.provision_virtual_key(
             use_case_name=req.use_case_name,
             framework=req.framework,
-            deployment_id=synthetic_deployment_id,
+            deployment_id=_gateway_key_id(req.model_dump()),
         )
         if gw_info:
             merged_params["LLM_GATEWAY_BASE_URL"] = gw_info["gateway_endpoint"]
@@ -526,11 +526,10 @@ def _deploy_foundry_from_git_now(req: FoundryDeployFromGitRequest, created_by: s
             region=req.aws_region,
             deployments_table_name=settings.DEPLOYMENTS_TABLE_NAME,
         )
-        synthetic_deployment_id = f"{req.use_case_name}-{req.framework}-{req.deployment_name}"
         gw_info = gw_provisioner.provision_virtual_key(
             use_case_name=req.use_case_name,
             framework=req.framework,
-            deployment_id=synthetic_deployment_id,
+            deployment_id=_gateway_key_id(req.model_dump()),
         )
         if gw_info:
             git_params["LLM_GATEWAY_BASE_URL"] = gw_info["gateway_endpoint"]
@@ -599,11 +598,15 @@ def _deploy_foundry_from_git_now(req: FoundryDeployFromGitRequest, created_by: s
     return deployment
 
 
+def _gateway_key_id(request: Dict[str, Any]) -> str:
+    """Id the gateway virtual key is minted under, before a deployment id exists."""
+    return f"{request['use_case_name']}-{request['framework']}-{request['deployment_name']}"
+
+
 def _foundry_executor(model, run):
     def execute(lease) -> Dict[str, Any]:
-        from api.routes.deployments import _merge_write_only
-
-        req = model(**_merge_write_only(lease.payload["request"], lease.transient))
+        # No write-only inputs: the approved request is the whole request.
+        req = model(**deploy_inputs.approved_request("foundry", lease.payload))
         deployment = run(req, lease.requested_by)
         return {"deployment_id": deployment.deployment_id, "execution_arn": deployment.execution_arn or "",
                 "_deployment": deployment}
@@ -628,12 +631,27 @@ def _foundation_outputs() -> Dict[str, Any]:
         return {}
 
 
+def _platform_facts(op: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+    """What a Foundry request resolves to on this platform, read-only: foundation outputs,
+    the active gateway, and the ARN behind every secret reference it carries. Raises when a
+    reference is out of scope or a fact cannot be read."""
+    request = deploy_inputs.approved_request(op, payload)
+    foundation = _foundation_outputs()
+    gateway = LLMGatewayProvisioningService(
+        region=request["aws_region"], deployments_table_name=settings.DEPLOYMENTS_TABLE_NAME,
+    ).read_active_gateway()
+    return {"foundation": foundation, "gateway": gateway,
+            "references": deploy_inputs.foundry_references(
+                request, foundation=foundation, gateway=gateway, gateway_key_id=_gateway_key_id(request),
+                account=_get_current_account)}
+
+
 def _foundry_revision(payload: Dict[str, Any]) -> str:
-    """S3 deploy: request + packaged source contents + foundation outputs + server config."""
+    """S3 deploy: request + packaged source contents + platform facts + server config."""
     from api.routes.deployments import bound_revision
 
     return bound_revision(payload, paths=_foundry_package_sources(payload["request"]),
-                          extra={"foundation": _foundation_outputs()})
+                          extra=_platform_facts("foundry", payload))
 
 
 def _foundry_git_revision(payload: Dict[str, Any]) -> str:
@@ -643,13 +661,11 @@ def _foundry_git_revision(payload: Dict[str, Any]) -> str:
 
     req = payload["request"]
     current = _resolve_commit(req["codecommit_repo"], req.get("codecommit_branch") or "main")
-    return bound_revision(payload, extra={"commit": current, "foundation": _foundation_outputs()})
+    return bound_revision(payload, extra={"commit": current, **_platform_facts("foundry_git", payload)})
 
 
 def _execute_foundry_git(lease) -> Dict[str, Any]:
-    from api.routes.deployments import _merge_write_only
-
-    req = FoundryDeployFromGitRequest(**_merge_write_only(lease.payload["request"], lease.transient))
+    req = FoundryDeployFromGitRequest(**deploy_inputs.approved_request("foundry_git", lease.payload))
     commit = (lease.payload.get("server") or {}).get("codecommit_commit")
     deployment = _deploy_foundry_from_git_now(req, lease.requested_by, approved_commit=commit)
     return {"deployment_id": deployment.deployment_id, "execution_arn": deployment.execution_arn or "",

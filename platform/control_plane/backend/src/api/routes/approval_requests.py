@@ -25,6 +25,7 @@ from typing import Any, Dict, List, Optional
 import boto3
 from botocore.exceptions import ClientError
 from fastapi import APIRouter, HTTPException, Depends as RBACDepends, Header, Request
+from fastapi.encoders import jsonable_encoder
 from pydantic import BaseModel, Field, field_validator
 
 from core import aws_clients
@@ -517,11 +518,13 @@ def _record_decision(
         except Exception as e:  # noqa: BLE001 - reported, and recorded as unknown by dispatch
             errors.append(f"execution failed ({type(e).__name__})")
     if errors:
-        raise HTTPException(status_code=502, detail={
+        # Encoded: the row's numbers are `Decimal`, and an error detail is not run through a
+        # response model, so the reason would be lost in a 500.
+        raise HTTPException(status_code=502, detail=jsonable_encoder({
             "code": "decision_recorded_side_effect_failed",
             "message": f"The {state.status} decision was recorded, but: " + "; ".join(errors),
             "request": commands.public_row(commands.get_intent(request_id).row) if state.row.get("command_action") else out,
-        })
+        }))
     return out
 
 

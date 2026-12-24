@@ -20,6 +20,7 @@ from core.deployment_outputs import RUNTIME_ARN_OUTPUT_KEYS
 # written to satisfy either was invisible to the other. A literal here would re-open it.
 from core.use_case_scope import AGENT_USE_CASE_TAG
 from core import aws_clients
+from secure import deploy_inputs
 from secure.secrets import TEMPLATE_SECRET_INPUTS, SecretInputError, externalize_secret_parameters
 from models.deployment import (
     Deployment, DeploymentCreate, DeploymentStatus, StatusHistoryEntry, VALID_TRANSITIONS
@@ -143,6 +144,10 @@ class DeploymentService:
         from secure import deploy_admission
 
         deploy_admission.require((deploy_admission.ACTION_DEPLOY,))
+        # Foundry / Frontier / App Factory ids have no secret contract, so a raw secret that
+        # reached this point would be persisted as is. The gate refuses it first; this is
+        # the check nobody can route around.
+        deploy_inputs.refuse_raw_parameters(req.template_id, req.parameters)
         # Write-only secret inputs (LiteLLM master key, Langfuse admin password) become
         # backend-created Secrets Manager references BEFORE anything is persisted. The
         # swap is IN PLACE on req.parameters on purpose: the route hands that same dict

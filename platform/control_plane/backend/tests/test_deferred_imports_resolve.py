@@ -288,7 +288,7 @@ def test_resolving_them_mutates_no_environment_variable(resolution):
 #: reviewer sees. Two have a stated justification - `_get_service` and `_svc_for` are the
 #: `aws_clients.process_cached` memos, i.e. the ONE decision about which table, region and
 #: fallback a service reads, so constructing a second instance would be cheap and wrong. A third:
-#: `deployments._merge_write_only` is how a leased approval resume (applications.py, frontier_agents.py) puts the
+#: `deployments._merge_write_only` is how a leased approval resume (llm_gateway.py) puts the
 #: write-only fields back into the stored request, and it must be the SAME merge the first request used, so there is
 #: one implementation rather than a copy per route (added with the F1 immutable-approval resume).
 _PRIVATE_TARGETS = {

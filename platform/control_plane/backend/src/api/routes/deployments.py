@@ -43,7 +43,7 @@ from core import aws_clients
 from core.security_utils import mask_aws_error
 from core.deployment_outputs import mask_outputs
 from secure import commands
-from secure import deploy_admission
+from secure import deploy_admission, deploy_inputs
 from secure import secrets as secure_secrets
 
 logger = logging.getLogger(__name__)
@@ -502,7 +502,7 @@ def _create_revision(payload: Dict[str, Any]) -> str:
     dep_outputs = get_deploy_svc().resolve_dependencies(deps) if deps else {}
     # Redacted like a request: a secret-valued output must not become a persisted,
     # enumerable digest inside the revision.
-    dep_outputs = _split_write_only({"parameters": dep_outputs}, None)[0]["parameters"]
+    dep_outputs = redacted_outputs(dep_outputs)
     return commands.revision_of({
         "payload": payload,
         "template": [template.metadata.id, getattr(template.metadata, "version", ""),
@@ -863,17 +863,23 @@ def gated_deploy(
     label: str,
     justification: str,
     scope_use_case_id: Optional[str] = None,
-    secret_template: Any = None,
     server_fields: Optional[Dict[str, Any]] = None,
 ):
     """The one admission path for every deploy route (F1).
 
-    Splits write-only inputs out of `request_body` (names stored, values in memory only),
-    persists the `application:deploy` intent with `payload["op"] == op` BEFORE any side
-    effect, and runs it only through `commands.dispatch` -> the admitted executor
+    `secure.deploy_inputs` declares which secret inputs `op` has. Declared raw values are
+    write-only (names stored, values in memory only); declared references stay in the
+    approved request; any other secret-looking field refuses the request with nothing
+    written. Then this persists the `application:deploy` intent with `payload["op"] == op`
+    BEFORE any side effect, and runs it only through `commands.dispatch` -> the admitted executor
     registered for `op` in `secure.deploy_admission`. Returns the pending 202 response or
     the executed/replayed `Deployment`."""
-    body, secrets = _split_write_only(request_body, secret_template)
+    try:
+        deploy_inputs.check(op, request_body)
+    except secure_secrets.SecretInputError as e:
+        raise _input_refused(e)
+    secrets = {n: request_body[n] for n in deploy_inputs.SCHEMAS[op].raw if request_body.get(n) not in (None, "")}
+    body = {**request_body, **{n: _WRITE_ONLY for n in secrets}}
     payload = {"op": op, "request": body, "write_only_fields": sorted(secrets)}
     if server_fields:
         # Server-derived, never client-supplied (e.g. the resolved commit a git deploy is
@@ -883,23 +889,52 @@ def gated_deploy(
         revision = deploy_admission.op_revision(payload)
     except HTTPException:
         raise
+    except commands.CommandError as e:
+        raise _gate_http(e)
+    except secure_secrets.SecretInputError as e:
+        raise _input_refused(e)
     except Exception:  # noqa: BLE001 - the target could not be described: refuse, write nothing
         raise HTTPException(status_code=503, detail="Deployment target could not be read; nothing was written")
     try:
-        intent = commands.prepare_command(
-            commands.actor_from_request(request, role),
-            _DEPLOY_ACTION,
-            target,
-            revision,
-            _idempotency_key(idempotency_key),
-            payload=payload,
-            label=label,
-            justification=justification,
-            scope_use_case_id=scope_use_case_id,
-        )
+        try:
+            intent = commands.prepare_command(
+                commands.actor_from_request(request, role),
+                _DEPLOY_ACTION,
+                target,
+                revision,
+                _idempotency_key(idempotency_key),
+                payload=payload,
+                label=label,
+                justification=justification,
+                scope_use_case_id=scope_use_case_id,
+            )
+        except commands.IdempotencyConflict as e:
+            intent = _resubmitted_intent(e, payload)
     except commands.CommandError as e:
         raise _gate_http(e)
     return _run_intent(intent, transient=secrets)
+
+
+def _input_refused(e: "secure_secrets.SecretInputError") -> HTTPException:
+    """400 naming the refused fields (messages of `secure.deploy_inputs` carry no value)."""
+    return HTTPException(status_code=400, detail={"code": "unsupported_secret_input", "message": str(e)})
+
+
+def _resubmitted_intent(conflict: "commands.IdempotencyConflict", payload: Dict[str, Any]) -> "commands.CommandIntent":
+    """The caller's own intent when only SERVER facts changed since; else the conflict.
+
+    The key is scoped to this principal, action and target. The same request that already
+    ran is a retry: report that run (a deploy often changes the facts it was bound to).
+    The same request that has not run is no longer what was approved."""
+    stored = commands.get_intent(conflict.context["intent_id"])
+    was, now = commands.payload_of(stored.row), json.loads(json.dumps(payload, default=str))
+    if any(was.get(k) != now[k] for k in ("op", "request", "write_only_fields")):
+        raise conflict
+    if stored.execution_state == commands.EXEC_NONE:
+        raise commands.RequiresNewApproval(
+            "the deployment target changed since this request was submitted; "
+            "submit it again with a new Idempotency-Key for a new approval", intent_id=stored.intent_id)
+    return stored
 
 
 def execution_config() -> Dict[str, Any]:
@@ -922,8 +957,13 @@ def bound_revision(payload: Dict[str, Any], *, paths: Any = (), extra: Optional[
 
 
 def redacted_outputs(outputs: Dict[str, Any]) -> Dict[str, Any]:
-    """Dependency outputs with secret values removed, safe to hash into a stored revision."""
-    return _split_write_only({"parameters": dict(outputs or {})}, None)[0]["parameters"]
+    """Dependency outputs with secret values removed, safe to hash into a stored revision.
+
+    An output that NAMES a platform secret keeps its value: pointing it at another secret
+    must change the revision."""
+    outputs = dict(outputs or {})
+    return {**_split_write_only({"parameters": outputs}, None)[0]["parameters"],
+            **deploy_inputs.reference_outputs(outputs)}
 
 
 deploy_admission.register_op("create", _execute_create, _create_revision)

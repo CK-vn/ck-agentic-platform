@@ -30,6 +30,16 @@ from core import aws_clients
 
 logger = logging.getLogger(__name__)
 
+#: `managed_by` tag on every virtual-key secret this service stores.
+KEY_MANAGED_BY = "ava-llm-gateway-provisioning"
+
+
+def virtual_key_secret_name(use_case_name: str, framework: str, deployment_id: str) -> str:
+    """Secrets Manager name of a deployment's virtual key. Kept short and grep-friendly so
+    the agentcore IAM policy `secret:llm-gateway-*` matches."""
+    safe = lambda value, limit: re.sub(r"[^a-zA-Z0-9_-]", "-", value)[:limit]  # noqa: E731
+    return f"llm-gateway-foundry-{safe(use_case_name, 24)}-{safe(framework, 16)}-{safe(deployment_id, 8)}"
+
 
 class LLMGatewayProvisioningService:
     """Provisions LiteLLM virtual keys for FSI Foundry deployments."""
@@ -57,47 +67,49 @@ class LLMGatewayProvisioningService:
             return self._cached_gateway or None
 
         try:
-            resp = self._ddb.scan(
-                FilterExpression="template_id = :t AND #s = :status",
-                ExpressionAttributeNames={"#s": "status"},
-                ExpressionAttributeValues={
-                    ":t": "llm-gateway",
-                    ":status": "deployed",
-                },
-            )
-            items = resp.get("Items", []) or []
-            if not items:
-                logger.info("llm_gateway_provisioning: no deployed gateway found")
-                self._cached_gateway = {}
-                return None
-
-            # Pick the most recently created
-            items.sort(key=lambda i: str(i.get("created_at", "")), reverse=True)
-            inst = items[0]
-            outputs = inst.get("outputs") or {}
-            endpoint = str(outputs.get("gateway_endpoint", ""))
-            master_secret = str(outputs.get("master_key_secret_arn", ""))
-
-            if not endpoint or not master_secret:
-                logger.warning(
-                    "llm_gateway_provisioning: found gateway %s but outputs incomplete",
-                    inst.get("deployment_id"),
-                )
-                self._cached_gateway = {}
-                return None
-
-            result = {
-                "deployment_id": str(inst.get("deployment_id", "")),
-                "endpoint": endpoint,
-                "master_key_secret_arn": master_secret,
-                "region": str(inst.get("region", self.region)),
-            }
-            self._cached_gateway = result
-            return result
+            result = self.read_active_gateway()
         except Exception as exc:
             logger.warning("llm_gateway_provisioning: gateway discovery failed: %s", exc)
-            self._cached_gateway = {}
+            result = None
+        self._cached_gateway = result or {}
+        return result
+
+    def read_active_gateway(self) -> Optional[Dict[str, str]]:
+        """The gateway `find_active_gateway` selects, but a failed read RAISES.
+
+        An approval binds this fact, and "could not read" must not be recorded as "there is
+        no gateway"."""
+        query = {
+            "FilterExpression": "template_id = :t AND #s = :status",
+            "ExpressionAttributeNames": {"#s": "status"},
+            "ExpressionAttributeValues": {":t": "llm-gateway", ":status": "deployed"},
+        }
+        resp = self._ddb.scan(**query)
+        items = list(resp.get("Items") or [])
+        while resp.get("LastEvaluatedKey"):
+            resp = self._ddb.scan(**query, ExclusiveStartKey=resp["LastEvaluatedKey"])
+            items += resp.get("Items") or []
+        if not items:
+            logger.info("llm_gateway_provisioning: no deployed gateway found")
             return None
+
+        # Pick the most recently created
+        inst = max(items, key=lambda i: str(i.get("created_at", "")))
+        outputs = inst.get("outputs") or {}
+        endpoint = str(outputs.get("gateway_endpoint", ""))
+        master_secret = str(outputs.get("master_key_secret_arn", ""))
+        if not endpoint or not master_secret:
+            logger.warning(
+                "llm_gateway_provisioning: found gateway %s but outputs incomplete",
+                inst.get("deployment_id"),
+            )
+            return None
+        return {
+            "deployment_id": str(inst.get("deployment_id", "")),
+            "endpoint": endpoint,
+            "master_key_secret_arn": master_secret,
+            "region": str(inst.get("region", self.region)),
+        }
 
     # ------------------------------------------------------------------
     # Virtual key lifecycle
@@ -131,13 +143,7 @@ class LLMGatewayProvisioningService:
         if not gateway:
             return None
 
-        # Sanitize names — Secrets Manager limits to 512 chars; we keep
-        # them short + grep-friendly so the agentcore IAM policy
-        # `secret:llm-gateway-*` matches.
-        safe_id = re.sub(r"[^a-zA-Z0-9_-]", "-", deployment_id)[:8]
-        safe_uc = re.sub(r"[^a-zA-Z0-9_-]", "-", use_case_name)[:24]
-        safe_fw = re.sub(r"[^a-zA-Z0-9_-]", "-", framework)[:16]
-        secret_name = f"llm-gateway-foundry-{safe_uc}-{safe_fw}-{safe_id}"
+        secret_name = virtual_key_secret_name(use_case_name, framework, deployment_id)
 
         # Idempotency — if a secret already exists for this deployment,
         # reuse it. Avoids leaking virtual keys on redeploy.
@@ -171,7 +177,7 @@ class LLMGatewayProvisioningService:
         # Mint the virtual key via LiteLLM admin API
         try:
             payload = {
-                "key_alias": f"foundry-{safe_uc}-{safe_fw}-{safe_id}",
+                "key_alias": secret_name.removeprefix("llm-gateway-"),
                 "metadata": {
                     "use_case": use_case_name,
                     "framework": framework,
@@ -257,7 +263,7 @@ class LLMGatewayProvisioningService:
                     {"Key": "use_case", "Value": use_case_name},
                     {"Key": "framework", "Value": framework},
                     {"Key": "deployment_id", "Value": deployment_id},
-                    {"Key": "managed_by", "Value": "ava-llm-gateway-provisioning"},
+                    {"Key": "managed_by", "Value": KEY_MANAGED_BY},
                 ],
             )
             secret_arn = create_resp.get("ARN", "")
@@ -289,10 +295,7 @@ class LLMGatewayProvisioningService:
         leave a spendable virtual key in circulation. Best-effort — failures
         are logged but never block destroy.
         """
-        safe_id = re.sub(r"[^a-zA-Z0-9_-]", "-", deployment_id)[:8]
-        safe_uc = re.sub(r"[^a-zA-Z0-9_-]", "-", use_case_name)[:24]
-        safe_fw = re.sub(r"[^a-zA-Z0-9_-]", "-", framework)[:16]
-        secret_name = f"llm-gateway-foundry-{safe_uc}-{safe_fw}-{safe_id}"
+        secret_name = virtual_key_secret_name(use_case_name, framework, deployment_id)
 
         # Fetch the virtual key for /key/delete before nuking the secret.
         virtual_key: Optional[str] = None
