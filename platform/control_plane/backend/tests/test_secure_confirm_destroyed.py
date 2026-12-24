@@ -196,6 +196,47 @@ def test_without_the_apply_flags_it_only_reports(world, capsys):
     assert world.deployments.scan()["Items"] == before and world.writes() == [] and world.audited == []
 
 
+def test_the_report_shows_what_an_emptied_state_last_held(world, capsys):
+    """An empty state can be written over one that held resources; the operator has to see that."""
+    a = foundry(world)
+    put_state(world, STAGES[0], tfstate("aws_s3_bucket", "aws_iam_role"))
+    put_state(world, STAGES[0], tfstate("aws_sqs_queue", "aws_sqs_queue"))
+    put_state(world, STAGES[0], b"not a state")
+    put_state(world, STAGES[0])
+    put_state(world, STAGES[1])
+
+    code, out = run(world, capsys, a, apply=False)
+
+    states = {s["key"]: s for s in out["states"]}
+    last = states[STAGES[0]]["last_nonempty"]
+    assert code == 0 and (last["resources"], last["types"]) == (2, ["aws_sqs_queue"]), out
+    assert last["version_id"] and last["last_modified"]
+    assert states[STAGES[1]]["last_nonempty"] is None
+
+
+def test_the_confirmation_records_which_versions_still_held_resources(world, capsys):
+    a = foundry(world)
+    put_state(world, STAGES[0], tfstate("aws_s3_bucket"))
+    put_state(world, STAGES[0])
+
+    code, out = run(world, capsys, a)
+
+    version = next(s for s in out["states"] if s["key"] == STAGES[0])["last_nonempty"]["version_id"]
+    assert code == 0 and out["confirmed"], out
+    assert version in str(world.audited[0][0])
+
+
+def test_a_deleted_state_is_refused_and_says_what_it_held(world, capsys):
+    a = foundry(world)
+    put_state(world, STAGES[0], tfstate("aws_s3_bucket"))
+    world.s3.delete_object(Bucket=STATE, Key=STAGES[0])
+
+    code, out = run(world, capsys, a)
+
+    held = next(s for s in out["states"] if s["key"] == STAGES[0])
+    assert code == 2 and held["last_nonempty"]["types"] == ["aws_s3_bucket"], out
+
+
 @pytest.mark.parametrize("flag", [["--reason", "x"], ["--checked-no-resources"]])
 def test_applying_needs_both_a_reason_and_the_operators_statement(world, capsys, flag):
     a = foundry(world)

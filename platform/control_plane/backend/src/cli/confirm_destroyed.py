@@ -175,6 +175,23 @@ class Recovery:
                 return None  # its own lock table was never made, so it holds nothing
             raise Refused(f"Terraform's lock table could not be read ({_code(exc)})") from None
 
+    def _last_nonempty(self, bucket: str, key: str) -> Optional[Dict[str, Any]]:
+        """The newest version of this state that held resources, if any did. An empty state can
+        be written over such a one, so the operator sees it before confirming."""
+        for page in self.s3.get_paginator("list_object_versions").paginate(Bucket=bucket, Prefix=key):
+            for version in page.get("Versions", []):  # S3 lists a key's versions newest first
+                if version["Key"] != key:
+                    continue
+                body = self.s3.get_object(Bucket=bucket, Key=key, VersionId=version["VersionId"])["Body"].read()
+                try:
+                    held = [str(r["type"]) for r in json.loads(body).get("resources", []) if r.get("mode") == "managed"]
+                except (ValueError, KeyError, TypeError, AttributeError):
+                    continue  # not a state: look further back
+                if held:
+                    return {"version_id": version["VersionId"], "last_modified": str(version["LastModified"]),
+                            "resources": len(held), "types": sorted(set(held))}
+        return None
+
     def _scan(self, location: Location) -> Tuple[List[Dict[str, Any]], List[str]]:
         latest = self._latest(location)
         if latest is None:
@@ -190,6 +207,8 @@ class Recovery:
             if key in latest:
                 if latest[key]:
                     refusals.append(f"{where} was deleted; its earlier versions have to be looked at")
+                    states.append({"bucket": location.bucket, "key": key, "present": False, "resources": 0,
+                                   "last_nonempty": self._last_nonempty(location.bucket, key)})
                     continue
                 data = self.s3.get_object(Bucket=location.bucket, Key=key)["Body"].read()
                 try:
@@ -206,7 +225,9 @@ class Recovery:
             digest = self._lock_row(location, key, "-md5")
             if digest and (data is None or digest.get("Digest") != hashlib.md5(data).hexdigest()):  # noqa: S324
                 refusals.append(f"the lock table's checksum for {where} does not match the stored state")
-            states.append({"bucket": location.bucket, "key": key, "present": data is not None, "resources": resources})
+            states.append({"bucket": location.bucket, "key": key, "present": data is not None, "resources": resources,
+                           "last_nonempty": self._last_nonempty(location.bucket, key)
+                           if data is not None and not resources else None})
         return states, refusals
 
     def _running(self, row: Dict[str, Any]) -> List[str]:
@@ -297,7 +318,9 @@ class Recovery:
             if report["refusals"]:
                 return report
             details = {"reason": reason, "previous_status": row.get("status"),
-                       "states": [s["key"] for s in report["states"] if s["present"]]}
+                       "states": [s["key"] for s in report["states"] if s["present"]],
+                       "emptied": [f"{s['key']}@{s['last_nonempty']['version_id']}"
+                                   for s in report["states"] if s["last_nonempty"]]}
             self._audit("requested", details)
             self._mark(row, token, reason)
             report["confirmed"] = True

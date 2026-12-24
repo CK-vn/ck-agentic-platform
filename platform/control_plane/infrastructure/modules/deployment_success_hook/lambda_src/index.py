@@ -115,6 +115,10 @@ def _owns_runtime(deployment: Dict[str, Any], value: str) -> bool:
                 expected = boto3.client("sts").get_caller_identity()["Account"]
             if region not in ("", deployment.get("aws_region") or AWS_REGION) or account != expected:
                 return False
+        # The control plane's own names are no deployment's, recorded or not.
+        prefix = DEPLOYMENTS_TABLE.removesuffix("-deployments")
+        if prefix != DEPLOYMENTS_TABLE and runtime_id.startswith((prefix, prefix.replace("-", "_"))):
+            return False
         kwargs: Dict[str, Any] = {"ConsistentRead": True}
         while True:
             page = _ddb.scan(**kwargs)

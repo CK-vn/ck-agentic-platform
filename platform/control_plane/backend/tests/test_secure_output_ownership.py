@@ -363,6 +363,49 @@ def test_evaluations_do_not_offer_another_deployments_runtime(world, monkeypatch
         "vic": "", "att": "", "far": "", "ok": arn("ava_email_lg-Own0000003")}
 
 
+# --- the control plane's own resources ---------------------------------------------------
+
+CONTROL = "ava-cp-dev-223333"
+SERVICE_RUNTIME = "approval_agent-Ctrl000001"
+CONTROL_RUNTIMES = ["ava_cp_dev_223333_sa-Ctrl000002", f"{CONTROL}-internal-Ctrl000003", SERVICE_RUNTIME]
+
+
+@pytest.fixture
+def control_plane(monkeypatch):
+    from services import output_ownership
+
+    monkeypatch.setattr(output_ownership, "settings", SimpleNamespace(
+        DEPLOYMENTS_TABLE_NAME=f"{CONTROL}-deployments", AWS_REGION=REGION,
+        SERVICE_APPROVAL_AGENT_RUNTIME_ARN=arn(SERVICE_RUNTIME)))
+
+
+@pytest.mark.parametrize("runtime_id", CONTROL_RUNTIMES, ids=["underscore", "hyphen", "approval-agent"])
+def test_a_control_plane_runtime_is_no_deployments_even_unrecorded(world, control_plane, logs, invoked, runtime_id):
+    seed(world, "att", outputs={"runtime_arn": arn(runtime_id), "agentcore_runtime_id": runtime_id,
+                                "agentcore_log_group_name": log_group(runtime_id)})
+
+    refused(world.http.get("/deployments/att/runtime-logs"))
+    refused(world.http.post("/deployments/att/test", json={"payload": {}}))
+    assert logs == [] and invoked == []
+
+
+def test_a_control_plane_bucket_is_no_data_bucket(world, control_plane, puts):
+    seed(world, "att", outputs={"s3_data_bucket": f"{CONTROL}-x-data-agentcore-cccccccc"})
+
+    refused(upload(world, "att"))
+    assert puts == []
+
+
+def test_the_success_hook_leaves_control_plane_runtimes_alone(world, monkeypatch):
+    seed(world, "att", outputs={"runtime_arn": arn(CONTROL_RUNTIMES[0])}, scope_use_case_id="uc-a1b2c3d4e5")
+    hook = load_hook(monkeypatch)
+    monkeypatch.setattr(hook, "DEPLOYMENTS_TABLE", f"{CONTROL}-deployments")
+    record = world.deployments.get_item(Key={"pk": "DEPLOY#att", "sk": "META"})["Item"]
+
+    assert hook._owns_runtime(record, arn(CONTROL_RUNTIMES[0])) is False
+    assert hook._owns_runtime(record, arn(OWN_ID)) is True
+
+
 # --- the success hook, which runs outside the backend ----------------------------------
 
 

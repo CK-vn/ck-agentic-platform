@@ -40,6 +40,17 @@ def _current_account() -> str:
     return aws_clients.client("sts", None).get_caller_identity()["Account"]
 
 
+def _reserved(name: str) -> bool:
+    """Named like the control plane's own resources: no deployment's, recorded or not. The build
+    boundary keeps every build off these names (`modules/build_authority`)."""
+    approval = str(getattr(settings, "SERVICE_APPROVAL_AGENT_RUNTIME_ARN", "") or "")
+    if approval and name == approval.rsplit("/", 1)[-1]:
+        return True
+    table = settings.DEPLOYMENTS_TABLE_NAME
+    prefix = table.removesuffix("-deployments")
+    return prefix != table and name.startswith((prefix, prefix.replace("-", "_")))
+
+
 def _lineage(record: Any) -> str:
     """Records with the same answer create and destroy the same resources."""
     key, owned = state_lock._key_of(record)
@@ -75,8 +86,8 @@ class Ownership:
             and any(isinstance(v, str) and names(v) for v in (other.outputs or {}).values())
             for other in self._records)
 
-    def _claimed_runtime(self, runtime_id: str) -> bool:
-        return self._claimed_elsewhere(
+    def _not_mine(self, runtime_id: str) -> bool:
+        return _reserved(runtime_id) or self._claimed_elsewhere(
             lambda v: v == runtime_id or v.endswith(f"/{runtime_id}") or f":runtime/{runtime_id}/" in v)
 
     def runtime_arn(self, value: Optional[str]) -> str:
@@ -87,7 +98,7 @@ class Ownership:
             raise NotOwned("runtime ARN")
         region, account, runtime_id = found.groups()
         if (region not in ("", self.record.aws_region or settings.AWS_REGION) or account != self._account()
-                or self._claimed_runtime(runtime_id)):
+                or self._not_mine(runtime_id)):
             raise NotOwned("runtime ARN")
         return str(value)
 
@@ -97,7 +108,7 @@ class Ownership:
                for k in RUNTIME_ARN_OUTPUT_KEYS if self.outputs.get(k)}
         named = str(self.outputs.get("agentcore_runtime_id") or "")
         if named:
-            if not re.fullmatch(_RUNTIME_ID, named) or self._claimed_runtime(named):
+            if not re.fullmatch(_RUNTIME_ID, named) or self._not_mine(named):
                 raise NotOwned("runtime")
             ids.add(named)
         if len(ids) > 1:
@@ -121,7 +132,7 @@ class Ownership:
             # The bucket the platform created for this deployment, in the platform's account.
             return (own, self._account(target=False)) if own else ("", "")
         if (not str(self.record.template_id).startswith(_FOUNDRY_TEMPLATES)
-                or not _FOUNDRY_DATA_BUCKET.fullmatch(named)
+                or not _FOUNDRY_DATA_BUCKET.fullmatch(named) or _reserved(named)
                 or self._claimed_elsewhere(lambda v: v == named)):
             raise NotOwned("data bucket")
         return named, self._account()

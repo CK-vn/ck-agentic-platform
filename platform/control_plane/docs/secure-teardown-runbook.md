@@ -136,6 +136,15 @@ have kept Terraform state. Only when each is empty or was never written does it 
 gateway key cleanup then revokes the key. It cannot see resources made outside Terraform: that is
 what `--checked-no-resources` states, in your name.
 
+**Read `last_nonempty` in the report-only run first.** For each empty or deleted state it shows the
+newest earlier version that held resources: its version id, time and resource types. After a real
+destroy that is expected. A build can also write an empty state over one that still describes live
+resources, so check in the account that those types are gone before you confirm.
+
+For a gateway or foundation whose state was moved (section 8, step 9): the old location then holds
+only a delete marker, which this command refuses. Run `migrate_state purge` for that record first.
+Purge only after the state at the new location has been checked, because it is permanent.
+
 After removing resources by hand, let Terraform record it (`terraform destroy`, or
 `terraform state rm` for what is gone). Never delete a state object: a deleted or missing state
 of something that was deployed is refused.
@@ -360,6 +369,14 @@ The build boundary steps are detailed in [secure-build-boundary.md](secure-build
     `build_gateway_distribution_arns` or `build_foundation_distribution_arns`. Before a
     market-surveillance deployment is redeployed or destroyed, add its guardrail to
     `build_shared_guardrail_arns`, or the build stops there.
+11. **Before any shared (untrusted) template is built again**, for every gateway and foundation that
+    existed before the rollout. Until this is done, do not approve shared template deploys.
+    - Redeploy it, so that its networks carry the tag the build boundary protects. An older
+      deployment's network is untagged.
+    - Rotate every password and key that its moved state holds, the database passwords included. An
+      accepted state can carry a value somebody else chose, and Terraform keeps it.
+    - Rotate every secret that an old task definition revision holds. Those revisions stay readable
+      after the redeploy.
 
 Leases that stay held after a lost, stopped or timed-out run are reconciled by a person (section 4).
 Records of templates the platform no longer builds are removed by hand (section 3).
