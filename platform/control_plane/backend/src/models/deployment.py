@@ -309,6 +309,21 @@ class Deployment(BaseModel):
     aws_region: Optional[str] = Field(default_factory=lambda: _DEFAULT_REGION)
     s3_bucket: Optional[str] = "unknown"
     s3_key: Optional[str] = None
+    # SHA-256 of the bundle last uploaded to `s3_key`; the build refuses any other bytes.
+    s3_sha256: Optional[str] = None
+    # Where the Terraform state is when the template has a build of its own ("gateway" or
+    # "foundation", secure.build_boundary). Set at creation or by the migration tool, else unset.
+    state_root: Optional[str] = None
+    # Written by the earlier revoke-on-read, which no longer exists (the key's own GWKEY row holds
+    # cleanup state). Declared so that saving an old record does not drop them. Never read.
+    gateway_key_claimed_at: Optional[str] = None
+    gateway_key_outcome: Optional[str] = None
+    # Token of the latest run admitted for this record (services/state_lock.py). The state machine
+    # writes only under it.
+    lifecycle_token: Optional[str] = None
+    # Set only by the state machine, when the destroy build of that run succeeded. A `destroyed`
+    # record without it was marked by an older release and is unverified.
+    destroy_confirmed_at: Optional[str] = None
     parameters: Dict[str, Any] = Field(default_factory=dict)
     status: DeploymentStatus = DeploymentStatus.PENDING
     status_history: List[StatusHistoryEntry] = Field(default_factory=list)
@@ -342,6 +357,7 @@ class Deployment(BaseModel):
         if new_status not in VALID_TRANSITIONS.get(current, set()):
             raise ValueError(f"Invalid transition: {current} -> {new_status}")
         self.status = new_status
+        self.destroy_confirmed_at = None
         self.updated_at = datetime.utcnow().isoformat()
         self.status_history.append(StatusHistoryEntry(
             status=new_status.value, timestamp=self.updated_at, message=message

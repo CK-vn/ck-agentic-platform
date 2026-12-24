@@ -55,6 +55,20 @@ from models.deployment import (
 from models.template import DeploymentPattern, Job, Template, TemplateMetadata
 from services.pipeline_service import PipelineService
 
+pytestmark = pytest.mark.usefixtures("lease_always_free")  # stand-in deployment table
+
+
+@pytest.fixture(autouse=True)
+def _secure_gate_auto_approves(monkeypatch):
+    """Secure T04: deploy/destroy go through secure.commands. These tests are about what
+    happens AFTER the gate, so it is wired with the seeded auto-approve shape."""
+    from secure_gate_fakes import install_gate, policy
+
+    install_gate(monkeypatch, [
+        policy(mode="auto_approve", required_role="OPERATOR"),
+        policy(policy_id="p-app-delete", action_pattern="delete", mode="auto_approve", required_role="OPERATOR"),
+    ], principal="operator@example.com")
+
 # Documentation-shaped account ids. Never a real one.
 #
 # 123456789012 is the one twelve-digit literal this repo's secret scanner accepts as a
@@ -315,7 +329,7 @@ class _FakeDeployService:
         self.stored: Deployment | None = None
         self.table = MagicMock()
 
-    def create_deployment(self, req: DeploymentCreate) -> Deployment:
+    def create_deployment(self, req: DeploymentCreate, created_by: str = "system") -> Deployment:
         self.stored = Deployment(
             deployment_name=req.deployment_name,
             template_id=req.template_id,
@@ -550,6 +564,7 @@ class TestNothingRecomputes:
             s3_bucket="fsi-foundation-stack-0101010101",
             s3_key="bundles/foundation-stack.zip",
             parameters={"project_name": f"fdn-{self.OLD_TAG}"},
+            state_root="foundation" if template_id == "foundation-stack" else None,
             status=DeploymentStatus.DEPLOYED,
             status_history=[
                 StatusHistoryEntry(status="deployed", timestamp="2026-10-24T00:00:00"),
@@ -600,33 +615,26 @@ class TestNothingRecomputes:
         assert "project_name" not in sfn_input["parameters"]
         assert "PROJECT_NAME" not in sfn_input["parameters"]
 
-    def test_the_secrets_manager_lookup_uses_the_stored_name_verbatim(self):
-        """The lookup the old residual-exposure note named as the migration blocker. Two
-        facts about it: it reads the STORED name (so it tracks whatever DynamoDB holds),
-        and it is gated on a `foundry-` template id while the rewrite fires only for
-        `type == "foundation"` - so it never sees a tagged name in the first place."""
+    def test_the_secrets_manager_lookup_uses_the_stored_reference_and_id(self):
+        """The lookup the old residual-exposure note named as the migration blocker. It uses
+        the reference and the deployment id stored on the record, never a name, so nothing
+        about it can be recomputed from the account."""
+        from services import gateway_key_cleanup as cleanup
+
         record = self._old_form_record("foundry-claims")
-        record.parameters = {"FRAMEWORK": "strands"}
-        svc = MagicMock()
-        svc.get_deployment.return_value = record
-        svc.update_status.return_value = record
-        pipeline_svc = MagicMock()
-        pipeline_svc.sfn_client.start_execution.return_value = {
-            "executionArn": f"arn:aws:states:us-east-2:{ACCOUNT}:execution:ava:destroy-1"
-        }
+        item = {**record.dict(), "status": "destroyed", "parameters": {
+            "FRAMEWORK": "strands", "USE_CASE_ID": "claims", "LLM_GATEWAY_API_KEY_SECRET_ARN": "arn:stored"}}
+        row = {"pk": f"DEPLOY#{record.deployment_id}", "key_region": "us-east-1", "key_secret_name": "named-in-the-row",
+               "key_use_case": "claims", "key_framework": "strands", "key_gateway_id": "", "key_gateway_endpoint": "",
+               "key_opened_at": "2026-01-01T00:00:00Z"}
         provisioner = MagicMock()
 
-        import services.llm_gateway_provisioning as gw
-
-        with patch.object(deployments, "get_deploy_svc", return_value=svc), \
-                patch.object(deployments, "get_pipeline_svc", return_value=pipeline_svc), \
-                patch.object(gw, "LLMGatewayProvisioningService", return_value=provisioner):
-            deployments.destroy_deployment(record.deployment_id)
+        with patch.object(cleanup.keys, "LLMGatewayProvisioningService", return_value=provisioner):
+            cleanup._revoke(row, item)
 
         kwargs = provisioner.revoke_virtual_key.call_args.kwargs
-        assert kwargs["deployment_id"] == f"claims-strands-langfuse-{self.OLD_TAG}", (
-            "the synthetic id was rebuilt from something other than the stored name"
-        )
+        assert kwargs == {"secret_id": "arn:stored", "use_case_name": "claims", "framework": "strands",
+                          "deployment_id": record.deployment_id, "minted_on": {"deployment_id": "", "endpoint": ""}}
 
     def test_no_consumer_rederives_a_name_from_the_account_id(self):
         """The structural floor under everything above. Walks the route module and fails on

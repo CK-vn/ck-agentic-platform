@@ -57,6 +57,22 @@ resource "aws_iam_role_policy_attachment" "ecs_task_execution" {
   policy_arn = "arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy"
 }
 
+resource "aws_iam_role_policy" "ecs_task_execution_signing" {
+  name = "signing-secrets"
+  role = aws_iam_role.ecs_task_execution.id
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Effect   = "Allow"
+        Action   = "secretsmanager:GetSecretValue"
+        Resource = values(var.signing_secret_arns)
+      }
+    ]
+  })
+}
+
 # ECS Task Role (for application permissions)
 resource "aws_iam_role" "ecs_task" {
   name = "${var.name_prefix}-ecs-task-role"
@@ -122,10 +138,10 @@ resource "aws_iam_role_policy" "ecs_task_dynamodb" {
 
 # Policy for Security Agent existence detection.
 # The aws-security frontier agent's deploy route auto-detects whether an
-# AWS::SecurityAgent::Application already exists in the account before
-# zipping the IaC. Without these permissions the singleton-aware logic
-# falls back to user-supplied parameters and re-creates the singleton
-# resource, which then fails CFN/Terraform with "Application already exists".
+# AWS::SecurityAgent::Application already exists in the account, and binds
+# that fact to the approval. Without these permissions every aws-security
+# deploy is refused with `requires_new_approval`; there is no fallback to
+# user-supplied parameters.
 resource "aws_iam_role_policy" "ecs_task_security_agent_detect" {
   name = "security-agent-detect"
   role = aws_iam_role.ecs_task.id
@@ -978,6 +994,10 @@ resource "aws_ecs_task_definition" "main" {
           value = var.vpc_id
         },
         {
+          name  = "BUILD_PEER_DEPLOYMENT_IDS"
+          value = join(",", var.build_peer_deployment_ids)
+        },
+        {
           name  = "APP_FACTORY_TABLE_NAME"
           value = var.app_factory_table_name
         },
@@ -1019,14 +1039,16 @@ resource "aws_ecs_task_definition" "main" {
         {
           name  = "COGNITO_REGION"
           value = data.aws_region.current.name
-        },
-        # FSI Foundry SSO — HMAC secret shared with each FSI app's CloudFront
-        # Function. Backend uses it to sign handoff tokens AFTER real Cognito
-        # RS256 verification of the caller's id_token succeeds.
-        {
-          name  = "FSI_APP_SIGNING_SECRET"
-          value = var.fsi_app_signing_secret
         }
+      ]
+
+      # Keys that sign the edge tokens, after real Cognito RS256 verification of the caller's
+      # id_token. References, never values: whoever may call ecs:DescribeTaskDefinition reads the
+      # environment above, and IAM cannot limit that call to some task definitions.
+      secrets = [
+        { name = "FSI_APP_SIGNING_SECRET", valueFrom = var.signing_secret_arns.fsi_app },
+        { name = "LANGFUSE_EDGE_SIGNING_SECRET", valueFrom = var.signing_secret_arns.langfuse },
+        { name = "LITELLM_EDGE_SIGNING_SECRET", valueFrom = var.signing_secret_arns.litellm }
       ]
 
       logConfiguration = {
@@ -1309,12 +1331,10 @@ resource "aws_iam_role_policy" "ecs_task_agentcore_policy" {
 }
 
 # Policy for Secrets Manager access (Langfuse project provisioning +
-# LLM Gateway virtual-key lifecycle). DeleteSecret is required by the
-# offboarding path in services/llm_gateway_provisioning.py -- when a
-# use case is destroyed, the CP revokes the LiteLLM virtual key AND
-# deletes the corresponding Secrets Manager secret so a redeploy mints
-# fresh credentials instead of reusing a key that has been purged from
-# LiteLLM's DB.
+# LLM Gateway virtual-key lifecycle). DeleteSecret is needed when a deploy
+# fails before its pipeline starts: the backend then revokes the key it just
+# minted and deletes the key's secret. Keys of destroyed deployments are
+# revoked by the scheduled task in key_cleanup.tf, which has its own role.
 resource "aws_iam_role_policy" "ecs_task_secrets_manager" {
   name = "secrets-manager-access"
   role = aws_iam_role.ecs_task.id
@@ -1326,6 +1346,8 @@ resource "aws_iam_role_policy" "ecs_task_secrets_manager" {
         Effect = "Allow"
         Action = [
           "secretsmanager:GetSecretValue",
+          # Metadata only: secret references are accepted on their name, ARN and tags.
+          "secretsmanager:DescribeSecret",
           "secretsmanager:CreateSecret",
           "secretsmanager:PutSecretValue",
           "secretsmanager:DeleteSecret",

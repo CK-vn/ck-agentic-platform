@@ -5,31 +5,22 @@ resource "aws_security_group" "ecs_tasks" {
   vpc_id      = data.aws_vpc.vpc.id
 
   ingress {
-    protocol    = "tcp"
-    from_port   = 3000
-    to_port     = 3000
-    cidr_blocks = [data.aws_vpc.vpc.cidr_block]
+    description     = "Langfuse from the load balancer"
+    protocol        = "tcp"
+    from_port       = 3000
+    to_port         = 3000
+    security_groups = [aws_security_group.alb.id]
   }
 
-  ingress {
-    protocol    = "tcp"
-    from_port   = 8123
-    to_port     = 8123
-    cidr_blocks = [data.aws_vpc.vpc.cidr_block]
-  }
-
-  ingress {
-    protocol    = "tcp"
-    from_port   = 9000
-    to_port     = 9000
-    cidr_blocks = [data.aws_vpc.vpc.cidr_block]
-  }
-
-  ingress {
-    protocol    = "-1"
-    from_port   = 0
-    to_port     = 0
-    cidr_blocks = [data.aws_vpc.vpc.cidr_block]
+  # ClickHouse, for the web and worker tasks. All three services share this group.
+  dynamic "ingress" {
+    for_each = [8123, 9000]
+    content {
+      protocol  = "tcp"
+      from_port = ingress.value
+      to_port   = ingress.value
+      self      = true
+    }
   }
 
   egress {

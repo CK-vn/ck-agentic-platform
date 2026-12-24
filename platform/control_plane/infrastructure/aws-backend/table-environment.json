@@ -28,5 +28,7 @@
   "APPROVAL_POLICIES_TABLE_NAME": "ck-agentic-platform-approval-policies",
   "APPROVAL_REQUESTS_TABLE_NAME": "ck-agentic-platform-approval-requests",
   "GOVERN_MARKETPLACE_TABLE_NAME": "ck-agentic-platform-govern-marketplace",
-  "GOVERN_KILLSWITCH_TABLE_NAME": "ck-agentic-platform-harness-killswitch"
+  "GOVERN_KILLSWITCH_TABLE_NAME": "ck-agentic-platform-harness-killswitch",
+  "SECURE_INTEGRATIONS_TABLE_NAME": "ck-agentic-platform-secure-integrations",
+  "SECURE_OPERATIONS_TABLE_NAME": "ck-agentic-platform-secure-operations"
 }

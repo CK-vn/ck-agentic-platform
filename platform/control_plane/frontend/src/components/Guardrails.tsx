@@ -4,6 +4,7 @@ import GuardrailBuilder from './guardrails/GuardrailBuilder';
 import GuardrailTemplateList from './guardrails/GuardrailTemplateList';
 import FSIGuardrailTemplates, { type FSITemplate } from './guardrails/FSIGuardrailTemplates';
 import GuardrailPlayground from './guardrails/GuardrailPlayground';
+import GuardrailAssignmentView from './guardrails/GuardrailAssignmentView';
 import GuardrailVersionHistory from './guardrails/GuardrailVersionHistory';
 import GuardrailComparison from './guardrails/GuardrailComparison';
 import GuardrailImportExport from './guardrails/GuardrailImportExport';
@@ -24,11 +25,34 @@ import type { IconName } from './govern/icons';
 
 type Tab = 'builder' | 'templates' | 'observability' | 'fsi-library' | 'playground' | 'tools';
 
+type ToolPanel = 'history' | 'compare' | 'import-export' | 'reasoning' | 'regex' | 'topics' | 'grounding';
+const TOOL_PANELS: readonly ToolPanel[] = ['history', 'compare', 'import-export', 'reasoning', 'regex', 'topics', 'grounding'];
+
+function readToolParam(): ToolPanel | null {
+  if (typeof window === 'undefined') return null;
+  const v = new URLSearchParams(window.location.search).get('tool');
+  return TOOL_PANELS.find((t) => t === v) ?? null;
+}
+
+function writeToolParam(tool: ToolPanel | null) {
+  if (typeof window === 'undefined') return;
+  const url = new URL(window.location.href);
+  if (tool) url.searchParams.set('tool', tool);
+  else url.searchParams.delete('tool');
+  window.history.replaceState(window.history.state, '', url);
+}
+
 export default function Guardrails({ initialTab }: { initialTab?: Tab }) {
   const navigate = useNavigate();
   const activeTab: Tab = initialTab || 'templates';
   const [selectedFSITemplate, setSelectedFSITemplate] = useState<FSITemplate | null>(null);
-  const [activeToolPanel, setActiveToolPanel] = useState<'history' | 'compare' | 'import-export' | 'reasoning' | 'regex' | 'topics' | 'grounding' | null>(null);
+  // The open tool lives in the URL (?tool=...), so a browser refresh reopens it and the
+  // panel re-reads its data from the backend instead of showing a stale or empty page.
+  const [activeToolPanel, setToolPanelState] = useState<ToolPanel | null>(readToolParam);
+  const setActiveToolPanel = (next: ToolPanel | null) => {
+    setToolPanelState(next);
+    writeToolParam(next);
+  };
   const [activeObservabilityPanel, setActiveObservabilityPanel] = useState<'metrics' | 'feed' | 'alerting' | 'coverage' | 'validation' | 'reports' | 'audit' | null>('metrics');
 
   const tabs: { id: Tab; label: string; path: string; icon: React.ReactNode }[] = [
@@ -219,7 +243,10 @@ export default function Guardrails({ initialTab }: { initialTab?: Tab }) {
             />
           )}
           {activeTab === 'playground' && (
-            <GuardrailPlayground />
+            <div className="space-y-6">
+              <GuardrailPlayground />
+              <GuardrailAssignmentView />
+            </div>
           )}
           {activeTab === 'tools' && (
             <div className="space-y-6">

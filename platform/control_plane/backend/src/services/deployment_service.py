@@ -3,11 +3,13 @@
 import boto3
 import logging
 import json
+import uuid
 from typing import Dict, List, Optional
 from datetime import datetime
 
 from botocore.exceptions import BotoCoreError, ClientError
 
+from core.safe_url import safe_https_url
 from core.security_utils import mask_arn, mask_arn_in_text
 from core.deployment_outputs import RUNTIME_ARN_OUTPUT_KEYS
 
@@ -20,6 +22,9 @@ from core.deployment_outputs import RUNTIME_ARN_OUTPUT_KEYS
 # written to satisfy either was invisible to the other. A literal here would re-open it.
 from core.use_case_scope import AGENT_USE_CASE_TAG
 from core import aws_clients
+from secure import deploy_inputs
+from services import output_ownership
+from secure.secrets import TEMPLATE_SECRET_INPUTS, SecretInputError, externalize_secret_parameters
 from models.deployment import (
     Deployment, DeploymentCreate, DeploymentStatus, StatusHistoryEntry, VALID_TRANSITIONS
 )
@@ -128,6 +133,12 @@ class DeploymentService:
         # paths writing NULL, and the next one added would default to wrong.
         if not item.get("scope_use_case_id"):
             item.pop("scope_use_case_id", None)
+        # Absent, not NULL, for every marker a conditional write tests for: the legacy revocation
+        # claim, the state migration (`state_root`), the run token and the destroy marker.
+        for marker in ("gateway_key_claimed_at", "gateway_key_outcome", "state_root", "lifecycle_token",
+                       "destroy_confirmed_at"):
+            if not item.get(marker):
+                item.pop(marker, None)
         return item
 
     def _from_item(self, item: dict) -> Deployment:
@@ -135,9 +146,43 @@ class DeploymentService:
         item.pop("sk", None)
         return Deployment(**item)
 
-    def create_deployment(self, req: DeploymentCreate, created_by: str = "system") -> Deployment:
-        bucket_name = _generate_bucket_name(req.template_id)
+    def create_deployment(self, req: DeploymentCreate, created_by: str = "system",
+                          deployment_id: Optional[str] = None) -> Deployment:
+        """`deployment_id`: the id to create under, for a caller that already tagged a
+        resource with it (the gateway key of a Foundry deploy)."""
+        # ADMISSION FIRST (F1): Secrets Manager, the bucket and the deployment row are all
+        # protected effects. Only an executor running under a claimed approval lease
+        # (secure.deploy_admission) may pass; a caller "having checked" is not enough.
+        from secure import app_factory_gate, build_boundary, deploy_admission
+
+        deploy_admission.require((deploy_admission.ACTION_DEPLOY,))
+        app_factory_gate.refuse_template(req.template_id)
+        # Foundry / Frontier / App Factory ids have no secret contract, so a raw secret that
+        # reached this point would be persisted as is. The gate refuses it first; this is
+        # the check nobody can route around.
+        deploy_inputs.refuse_raw_parameters(req.template_id, req.parameters)
+        # Write-only secret inputs (LiteLLM master key, Langfuse admin password) become
+        # backend-created Secrets Manager references BEFORE anything is persisted. The
+        # swap is IN PLACE on req.parameters on purpose: the route hands that same dict
+        # to S3DeliveryService.deliver_template next, so the tfvars archive gets the
+        # reference too without the route changing. This is the EXECUTION step: callers
+        # gate approval before calling it, so a denied/pending request never writes a
+        # secret. `created_by` must be the verified executing actor: supplied references
+        # are accepted only if they were created for that actor and input.
         account_id = _get_current_account()
+        if TEMPLATE_SECRET_INPUTS.get(req.template_id):
+            if req.target_account_id:
+                raise SecretInputError(
+                    "cross-account targets cannot read control-plane secret references yet"
+                )
+            ext = externalize_secret_parameters(
+                req.template_id, req.parameters, owner=created_by, region=req.aws_region,
+                account=account_id,
+            )
+            req.parameters.clear()
+            req.parameters.update(ext.parameters)
+
+        bucket_name = _generate_bucket_name(req.template_id)
 
         # Create the bucket in the same account
         s3 = aws_clients.client("s3", self.region)
@@ -147,6 +192,7 @@ class DeploymentService:
         s3.create_bucket(**create_args)
 
         deployment = Deployment(
+            deployment_id=deployment_id or str(uuid.uuid4()),
             deployment_name=req.deployment_name,
             template_id=req.template_id,
             iac_type=req.iac_type,
@@ -154,6 +200,7 @@ class DeploymentService:
             aws_account=account_id,
             aws_region=req.aws_region,
             s3_bucket=bucket_name,
+            state_root=build_boundary.state_root(req.template_id),
             parameters=req.parameters,
             # Carried through verbatim. None stays None: this service does not resolve a
             # Foundry slug to a use case, so it has nothing to fall back to.
@@ -326,6 +373,15 @@ class DeploymentService:
             )
             return
 
+        try:
+            output_ownership.of(self, deployment).runtime_arn(runtime_arn)
+        except Exception as e:  # not this deployment's, or unprovable: never fails the deploy
+            logger.warning(
+                "No %s tag written for deployment %s: %s", AGENT_USE_CASE_TAG,
+                getattr(deployment, "deployment_id", "?"), mask_arn_in_text(str(e)),
+            )
+            return
+
         region = (
             _region_from_arn(runtime_arn)
             or getattr(deployment, "aws_region", None)
@@ -376,13 +432,8 @@ class DeploymentService:
             # produced an agent record. We could dedupe by tag, but for v1 we
             # publish once per deployment_id and let the registry accumulate —
             # matches how MCP/A2A behave.
-            frontend_url = (
-                outputs.get("ui_url")
-                or outputs.get("app_url")
-                or outputs.get("AmplifyUrl")
-                or outputs.get("dashboard_url")
-                or ""
-            )
+            frontend_url = next((url for url in (safe_https_url(outputs.get(k)) for k in (
+                "ui_url", "app_url", "AmplifyUrl", "dashboard_url")) if url), "")
             # PRE-EXISTING BUG, fixed. This read only two of the three spellings and
             # missed `runtime_arn` - the CANONICAL output name every Foundry template
             # declares in `iac/terraform/outputs.tf`, which the buildspec copies into the
@@ -392,8 +443,14 @@ class DeploymentService:
             # `_runtime_arn_for_tagging` checks all three in preference order and rejects
             # a non-AgentCore ARN. The same fix is applied in the
             # deployment_success_hook Lambda, which is the path that actually runs.
-            runtime_arn = _runtime_arn_for_tagging(outputs) or ""
-            runtime_id  = outputs.get("agentcore_runtime_id") or ""
+            try:
+                owned = output_ownership.of(self, deployment)
+                runtime_arn = owned.runtime_arn(_runtime_arn_for_tagging(outputs))
+                runtime_id  = owned.runtime_id() if outputs.get("agentcore_runtime_id") else ""
+            except output_ownership.NotOwned as e:
+                # The record must not name another deployment's runtime.
+                logger.warning(f"Agent record for {deployment.deployment_id} carries no runtime: {e}")
+                runtime_arn = runtime_id = ""
             if frontend_url:
                 runtime = "web-app"
                 runtime_ref = frontend_url
@@ -545,6 +602,8 @@ class DeploymentService:
                 runtime_id = deployment.outputs.get("agentcore_runtime_id")
             if runtime_id:
                 try:
+                    # Never repoint another deployment's runtime.
+                    output_ownership.of(self, deployment).runtime_id()
                     # Get current runtime config (need all required fields for update)
                     runtime_detail = agentcore.get_agent_runtime(agentRuntimeId=runtime_id)
                     env_vars = runtime_detail.get("environmentVariables", {})

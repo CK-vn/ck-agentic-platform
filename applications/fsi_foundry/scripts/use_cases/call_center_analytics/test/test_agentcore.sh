@@ -67,7 +67,7 @@ if [[ $? -eq 0 ]] && [[ -f "$RF" ]]; then
     # Business logic: check compliance score is between 0 and 1
     COMPLIANCE=$(echo "$PARSED" | jq -r '.call_monitoring.compliance_score // -1' 2>/dev/null)
     if [[ "$COMPLIANCE" != "-1" ]] && [[ "$COMPLIANCE" != "null" ]]; then
-        IS_VALID=$(python3 -c "print('yes' if 0 <= float('$COMPLIANCE') <= 1 else 'no')" 2>/dev/null)
+        IS_VALID=$(python3 -c 'import sys; print("yes" if 0 <= float(sys.argv[1]) <= 1 else "no")' "$COMPLIANCE" 2>/dev/null)
         if [[ "$IS_VALID" == "yes" ]]; then
             echo -e "${GREEN}✓ Compliance score valid: ${COMPLIANCE}${NC}"; ((PASS++))
         else echo -e "${RED}✗ Compliance score out of range: ${COMPLIANCE}${NC}"; ((FAIL++)); fi

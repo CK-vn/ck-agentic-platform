@@ -1,136 +1,25 @@
 'use strict';
 
-const https = require('https');
-const querystring = require('querystring');
 const crypto = require('crypto');
 
-// Injected at deploy time via Terraform templatefile
-const LANGFUSE_EMAIL = '${langfuse_email}';
-const LANGFUSE_PASSWORD = '${langfuse_password}';
+// Langfuse viewer-request edge gate (Lambda@Edge).
+//
+// It used to sign every browser in as the shared init admin (email/password baked into
+// this file) and inject that NextAuth session. That auto-login is gone: the shared admin
+// credential is no longer a template input here, and no session is created at the edge.
+// What remains is an admin-audience gate: only a handoff token minted by the AVA backend
+// for an ADMIN with aud="langfuse-admin" opens the Langfuse login page, where the admin
+// signs in personally (Cognito SSO or their own Langfuse account).
+//
+// The file and function keep their old names so the Lambda@Edge resource is updated in
+// place rather than replaced.
 
-// AVA FSI SSO — shared HMAC secret (from CP terraform's random_password.fsi_app_signing_secret)
-// and AVA UI URL to redirect unauth'd browsers to. Empty signing_secret disables the SSO gate.
-const AVA_SIGNING_SECRET = '${signing_secret}';
-const AVA_LOGIN_URL = '${login_url}';
-
-// Cookie name used by NextAuth
-const SESSION_COOKIE = '__Secure-next-auth.session-token';
-
-// Cache the session to avoid authenticating on every request
-let cachedSession = null;
-let cachedSessionExpiry = 0;
-
-function hasSessionCookie(headers) {
-  if (!headers.cookie) return false;
-  for (const cookieHeader of headers.cookie) {
-    if (cookieHeader.value.includes(SESSION_COOKIE)) {
-      return true;
-    }
-  }
-  return false;
-}
-
-function getHost(headers) {
-  if (headers.host && headers.host[0]) {
-    return headers.host[0].value;
-  }
-  return null;
-}
-
-function httpRequest(options, postData) {
-  return new Promise((resolve, reject) => {
-    const req = https.request(options, (res) => {
-      let body = '';
-      res.on('data', (chunk) => body += chunk);
-      res.on('end', () => resolve({ statusCode: res.statusCode, headers: res.headers, body }));
-    });
-    req.on('error', reject);
-    if (postData) req.write(postData);
-    req.end();
-  });
-}
-
-function extractCookies(headers) {
-  const cookies = [];
-  const setCookie = headers['set-cookie'];
-  if (setCookie) {
-    for (const c of (Array.isArray(setCookie) ? setCookie : [setCookie])) {
-      cookies.push(c);
-    }
-  }
-  return cookies;
-}
-
-function cookieString(cookies) {
-  return cookies.map(c => c.split(';')[0]).join('; ');
-}
-
-// Build the same X-Ava-S2s header our server-to-server callers use. When this
-// Lambda calls Langfuse's own auth endpoints from itself the requests hit the
-// AVA SSO gate again — without this header the gate 302s the calls to the AVA
-// login page and auto-login silently fails. Signing with AVA_SIGNING_SECRET
-// proves this Lambda holds the shared secret; matches verifyS2sHeader().
-function s2sHeader(path) {
-  if (!AVA_SIGNING_SECRET) return {};
-  const ts = String(Math.floor(Date.now() / 1000));
-  const sig = crypto
-    .createHmac('sha256', AVA_SIGNING_SECRET)
-    .update(ts + ':' + path)
-    .digest('hex');
-  return { 'X-Ava-S2s': ts + '.' + sig };
-}
-
-async function authenticate(host) {
-  // Return cached session if still valid (cache for 10 minutes)
-  const now = Date.now();
-  if (cachedSession && cachedSessionExpiry > now) {
-    return cachedSession;
-  }
-
-  // Step 1: Get CSRF token
-  const csrfPath = '/api/auth/csrf';
-  const csrfRes = await httpRequest({
-    hostname: host,
-    path: csrfPath,
-    method: 'GET',
-    headers: { 'Accept': 'application/json', ...s2sHeader(csrfPath) }
-  });
-
-  const csrfData = JSON.parse(csrfRes.body);
-  const csrfToken = csrfData.csrfToken;
-  const csrfCookies = extractCookies(csrfRes.headers);
-
-  // Step 2: Sign in
-  const postData = querystring.stringify({
-    email: LANGFUSE_EMAIL,
-    password: LANGFUSE_PASSWORD,
-    csrfToken: csrfToken,
-    callbackUrl: 'https://' + host,
-    json: 'true'
-  });
-
-  const signInPath = '/api/auth/callback/credentials';
-  const signInRes = await httpRequest({
-    hostname: host,
-    path: signInPath,
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/x-www-form-urlencoded',
-      'Content-Length': Buffer.byteLength(postData),
-      'Cookie': cookieString(csrfCookies),
-      ...s2sHeader(signInPath),
-    }
-  }, postData);
-
-  const allCookies = [...csrfCookies, ...extractCookies(signInRes.headers)];
-  const sessionCookie = cookieString(allCookies);
-
-  // Cache for 10 minutes
-  cachedSession = sessionCookie;
-  cachedSessionExpiry = now + 10 * 60 * 1000;
-
-  return sessionCookie;
-}
+// HMAC key for this console alone (the control plane's edge_signing.tf, audience langfuse-admin)
+// and AVA UI URL to redirect unauth'd browsers to. Empty signing_secret disables the gate
+// (Langfuse's own login still applies; nothing is auto-signed-in).
+const AVA_SIGNING_SECRET = ${jsonencode(signing_secret)};
+const AVA_LOGIN_URL = ${jsonencode(login_url)};
+const REQUIRED_AUDIENCE = 'langfuse-admin';
 
 // ============================================================================
 // AVA FSI SSO gate — HMAC verification of handoff tokens from AVA backend
@@ -171,6 +60,7 @@ function avaVerifyToken(token) {
   const payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString());
   const now = Math.floor(Date.now() / 1000);
   if (!payload.exp || payload.exp < now) throw new Error('expired');
+  if (payload.aud !== REQUIRED_AUDIENCE) throw new Error('wrong_audience');
 }
 
 // Read cookie value by name from CloudFront viewer-request headers.
@@ -229,7 +119,7 @@ function isAvaBypassPath(uri) {
 //
 // The timestamp bounds replay to a 5-minute window. Anyone without the secret
 // (i.e. anyone on the internet) cannot forge a valid header. Only backend code
-// running in-account with the fsi_app_signing_secret env var can.
+// holding this console's key can; the builds of FSI apps have another one.
 function verifyS2sHeader(request) {
   const h = request.headers['x-ava-s2s'];
   if (!h || !h[0] || !h[0].value) return false;
@@ -269,6 +159,11 @@ function avaSsoGate(request) {
         'set-cookie': [{
           key: 'Set-Cookie',
           value: 'ava_session=' + paramToken + '; Path=/; Secure; HttpOnly; SameSite=None; Max-Age=3600',
+        }, {
+          // Expire any shared init-admin session the old auto-login pushed to this
+          // browser. NEXTAUTH_SECRET rotation is still the real cutoff for copies.
+          key: 'Set-Cookie',
+          value: '__Secure-next-auth.session-token=; Path=/; Secure; HttpOnly; SameSite=None; Max-Age=0',
         }],
       },
     };
@@ -279,47 +174,15 @@ function avaSsoGate(request) {
   if (!cookieToken) return avaUnauthorized('no_ava_session');
   try { avaVerifyToken(cookieToken); }
   catch (e) { return avaUnauthorized(e.message); }
-  return null;  // AVA-authenticated, fall through to auto-login
+  return null;  // AVA admin-authenticated; Langfuse's own login takes over
 }
 
 exports.handler = async (event) => {
   const request = event.Records[0].cf.request;
-
-  // ────────────────────────────────────────────────────────────────────
-  // AVA SSO gate FIRST — before anything else, including auto-login.
-  // ────────────────────────────────────────────────────────────────────
   const gateResponse = avaSsoGate(request);
   if (gateResponse) return gateResponse;
-
-  // If user already has a session cookie, pass through
-  if (hasSessionCookie(request.headers)) {
-    return request;
-  }
-
-  // Skip only the specific auth endpoints the Lambda calls to avoid loops
-  if (request.uri === '/api/auth/csrf' || request.uri.startsWith('/api/auth/callback/')) {
-    return request;
-  }
-
-  const host = getHost(request.headers);
-  if (!host) {
-    return request;
-  }
-
-  try {
-    const sessionCookie = await authenticate(host);
-
-    // Inject the session cookie into the request headers
-    // This makes the origin think the user is already authenticated
-    if (request.headers.cookie) {
-      request.headers.cookie[0].value += '; ' + sessionCookie;
-    } else {
-      request.headers.cookie = [{ key: 'Cookie', value: sessionCookie }];
-    }
-
-    return request;
-  } catch (err) {
-    console.error('Auto-login failed:', err);
-    return request;
-  }
+  return request;
 };
+
+// Exported for offline tests only; Lambda@Edge uses `handler`.
+exports._test = { avaVerifyToken, avaSsoGate };

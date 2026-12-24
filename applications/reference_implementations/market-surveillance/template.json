@@ -12,7 +12,7 @@
     {"id": "terraform", "name": "Terraform", "description": "Multi-module Terraform deployment (Foundations + App Infrastructure)", "path": "."}
   ],
   "parameters": [
-    {"name": "project_name", "type": "string", "description": "Project name", "required": true, "default": "market-surveillance"},
+    {"name": "project_name", "type": "string", "description": "Fixed: resource names and Terraform state use it, so one deployment per account", "required": false, "default": "market-surveillance", "enum": ["market-surveillance"]},
     {"name": "aws_region", "type": "string", "description": "AWS region", "required": false, "default": "us-east-1", "enum": ["us-east-1", "us-east-2", "us-west-2"]}
   ],
   "example_use_cases": [

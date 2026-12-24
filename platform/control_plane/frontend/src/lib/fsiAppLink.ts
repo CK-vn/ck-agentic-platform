@@ -7,6 +7,8 @@
 
 import { CognitoUserPool } from 'amazon-cognito-identity-js';
 
+import { openExternal, safeHttpsUrl } from './safeUrl';
+
 async function currentCognitoIdToken(): Promise<string | null> {
   const poolId = import.meta.env.VITE_COGNITO_USER_POOL_ID as string | undefined;
   const clientId = import.meta.env.VITE_COGNITO_CLIENT_ID as string | undefined;
@@ -24,7 +26,14 @@ async function currentCognitoIdToken(): Promise<string | null> {
   });
 }
 
-async function fetchHandoffToken(): Promise<string | null> {
+/**
+ * Audiences the backend mints. `fsi-app` is the generic FSI Foundry handoff (VIEWER+).
+ * The vendor admin audiences are ADMIN-only and only open the edge gate in front of the
+ * vendor's OWN login page: no shared admin session is created anywhere.
+ */
+export type VendorAdminAudience = 'litellm-admin' | 'langfuse-admin';
+
+async function fetchHandoffToken(audience?: VendorAdminAudience): Promise<string | null> {
   const idToken = await currentCognitoIdToken();
   if (!idToken) return null;
 
@@ -36,6 +45,7 @@ async function fetchHandoffToken(): Promise<string | null> {
         'Authorization': `Bearer ${idToken}`,
         'Content-Type': 'application/json',
       },
+      body: audience ? JSON.stringify({ audience }) : undefined,
     });
     if (!resp.ok) return null;
     const body = await resp.json();
@@ -43,6 +53,13 @@ async function fetchHandoffToken(): Promise<string | null> {
   } catch {
     return null;
   }
+}
+
+/** `url` with the handoff token added, leaving its own query and fragment as they are. */
+function withToken(url: string, token: string): string {
+  const u = new URL(url);
+  u.search = `${u.search ? `${u.search}&` : '?'}ava_token=${encodeURIComponent(token)}`;
+  return u.href;
 }
 
 /**
@@ -53,32 +70,33 @@ async function fetchHandoffToken(): Promise<string | null> {
  *  - Backend didn't mint a token (endpoint disabled or errored)
  * In the fallback case, the app's CloudFront edge will 302 to the AVA
  * login page if edge auth is enforced.
+ *
+ * The URL is a build output: anything but plain https opens nothing and mints no token.
  */
 export async function openFsiApp(url: string | undefined | null): Promise<void> {
-  if (!url) return;
+  const safe = safeHttpsUrl(url);
+  if (!safe) return;
 
   const token = await fetchHandoffToken();
-  if (!token) {
-    window.open(url, '_blank');
-    return;
-  }
-
-  const sep = url.includes('?') ? '&' : '?';
-  window.open(`${url}${sep}ava_token=${encodeURIComponent(token)}`, '_blank');
+  openExternal(token ? withToken(safe, token) : safe);
 }
 
 /**
- * Return the given URL with an SSO handoff token appended as ?ava_token=...,
- * suitable for use as an iframe src or an <a href>. Falls back to the raw
- * URL if a token can't be minted (same conditions as openFsiApp).
+ * Open a Secure vendor admin console (LiteLLM / Langfuse) in a new tab for an ADMIN.
  *
- * Use this when you need the URL as a string (iframe/link) rather than
- * navigating to it. For programmatic navigation, prefer openFsiApp().
+ * Unlike openFsiApp this never falls back to the bare URL and never embeds: if the
+ * backend refuses the admin-audience token (viewer/operator, or SSO not configured) it
+ * returns false and opens nothing. Past the edge gate the admin signs in to the vendor
+ * console personally.
  */
-export async function withAvaToken(url: string | undefined | null): Promise<string | undefined> {
-  if (!url) return url ?? undefined;
-  const token = await fetchHandoffToken();
-  if (!token) return url;
-  const sep = url.includes('?') ? '&' : '?';
-  return `${url}${sep}ava_token=${encodeURIComponent(token)}`;
+export async function openVendorAdminConsole(
+  url: string | undefined | null,
+  audience: VendorAdminAudience,
+): Promise<boolean> {
+  const safe = safeHttpsUrl(url);
+  if (!safe) return false;
+  const token = await fetchHandoffToken(audience);
+  if (!token) return false;
+  openExternal(withToken(safe, token));
+  return true;
 }

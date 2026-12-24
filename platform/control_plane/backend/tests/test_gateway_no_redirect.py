@@ -34,7 +34,11 @@ import threading
 import types
 import urllib.request
 
+from unittest.mock import MagicMock
+
 import pytest
+
+from secure_gate_fakes import admit_deploy, end_admission
 from fastapi import HTTPException
 
 from api.routes import llm_gateway as routes
@@ -45,6 +49,8 @@ from services.llm_gateway_provisioning import LLMGatewayProvisioningService
 # Deliberately not shaped like any real provider's key, so the secret scanner has
 # nothing to flag and a reader cannot mistake it for a live credential.
 MASTER_TOKEN = "test-master-token-not-a-secret"
+# The caller's own scoped virtual key. The playground never substitutes the master key.
+SCOPED_KEY = "test-scoped-virtual-key-not-a-secret"
 
 
 @contextlib.contextmanager
@@ -203,10 +209,10 @@ def test_playground_refuses_the_redirect_and_leaks_no_target(monkeypatch):
         with _serving(_redirect_to(f"{attacker.url}/v1/chat/completions")) as gateway:
             _patch_instance(monkeypatch, gateway.url)
             req = routes.PlaygroundRequest(
-                model="m", messages=[{"role": "user", "content": "hi"}]
+                model="m", messages=[{"role": "user", "content": "hi"}], virtual_key=SCOPED_KEY
             )
             with pytest.raises(HTTPException) as excinfo:
-                routes.playground("g", req, _anon_request())
+                routes.playground("g", req, _authed_request(monkeypatch))
 
     assert attacker.received == []
     # Reason only. The host and the resolved address stay in the logs: echoing them
@@ -228,20 +234,31 @@ def _anon_request():
     return _StarletteRequest({"type": "http", "headers": [], "method": "POST", "path": "/"})
 
 
+def _authed_request(monkeypatch):
+    """A dev-auth caller with an identity, so the playground/key routes accept it."""
+    from starlette.requests import Request as _StarletteRequest
+
+    monkeypatch.setattr(routes.settings, "USE_DEV_AUTH", True, raising=False)
+    return _StarletteRequest({
+        "type": "http", "method": "POST", "path": "/",
+        "headers": [(b"x-user-email", b"engineer@example.com")],
+    })
+
+
 def test_playground_relays_a_normal_completion(monkeypatch):
     answer = {"choices": [{"message": {"role": "assistant", "content": "hi"}}]}
     with _serving(_json_ok(answer)) as gateway:
         _patch_instance(monkeypatch, gateway.url)
         req = routes.PlaygroundRequest(
-            model="m", messages=[{"role": "user", "content": "hi"}], max_tokens=42
+            model="m", messages=[{"role": "user", "content": "hi"}], virtual_key=SCOPED_KEY, max_tokens=42
         )
-        out = routes.playground("g", req, _anon_request())
+        out = routes.playground("g", req, _authed_request(monkeypatch))
 
     assert out == answer
     sent = gateway.received[0]
     assert sent["method"] == "POST"
     assert sent["path"] == "/v1/chat/completions"
-    assert sent["headers"]["authorization"] == f"Bearer {MASTER_TOKEN}"
+    assert sent["headers"]["authorization"] == f"Bearer {SCOPED_KEY}"
     assert json.loads(sent["body"])["max_tokens"] == 42
 
 
@@ -259,10 +276,10 @@ def test_playground_still_relays_the_gateway_error_body(monkeypatch):
     with _serving(lambda h: (400, {"Content-Type": "application/json"}, body)) as gateway:
         _patch_instance(monkeypatch, gateway.url)
         req = routes.PlaygroundRequest(
-            model="nope", messages=[{"role": "user", "content": "hi"}]
+            model="nope", messages=[{"role": "user", "content": "hi"}], virtual_key=SCOPED_KEY
         )
         with pytest.raises(HTTPException) as excinfo:
-            routes.playground("g", req, _anon_request())
+            routes.playground("g", req, _authed_request(monkeypatch))
 
     assert excinfo.value.status_code == 502
     assert excinfo.value.detail == "Gateway request failed: model not found"
@@ -278,42 +295,23 @@ def test_playground_bounds_a_non_json_error_body(monkeypatch):
     with _serving(lambda h: (502, {"Content-Type": "text/html"}, body)) as gateway:
         _patch_instance(monkeypatch, gateway.url)
         req = routes.PlaygroundRequest(
-            model="m", messages=[{"role": "user", "content": "hi"}]
+            model="m", messages=[{"role": "user", "content": "hi"}], virtual_key=SCOPED_KEY
         )
         with pytest.raises(HTTPException) as excinfo:
-            routes.playground("g", req, _anon_request())
+            routes.playground("g", req, _authed_request(monkeypatch))
 
     relayed = excinfo.value.detail.removeprefix("Gateway request failed: ")
     assert len(relayed) == routes._ERROR_SNIPPET_CHARS
     assert relayed.startswith("<html>")
 
 
-def test_create_virtual_key_refuses_the_redirect(monkeypatch):
-    with _serving(_json_ok({"key": "stolen"})) as attacker:
-        with _serving(_redirect_to(f"{attacker.url}/key/generate")) as gateway:
-            _patch_instance(monkeypatch, gateway.url)
-            req = routes.VirtualKeyCreate(name="my-key")
-            with pytest.raises(HTTPException) as excinfo:
-                routes.create_virtual_key("g", req)
-
-    assert attacker.received == []
-    assert excinfo.value.detail == "LiteLLM /key/generate failed: too_many_redirects"
-
-
-def test_create_virtual_key_still_mints_on_200(monkeypatch):
-    with _serving(_json_ok({"key": "vk-minted", "key_alias": "my-key"})) as gateway:
+def test_legacy_create_virtual_key_is_closed_and_sends_nothing(monkeypatch):
+    """Keys are issued only by the bounded, approval-gated binding route now."""
+    with _serving(_json_ok({"key": "vk-minted"})) as gateway:
         _patch_instance(monkeypatch, gateway.url)
-        req = routes.VirtualKeyCreate(name="my-key", budget_duration="30d")
-        out = routes.create_virtual_key("g", req)
-
-    assert out == {"key": "vk-minted", "key_alias": "my-key"}
-    sent = gateway.received[0]
-    assert sent["path"] == "/key/generate"
-    assert sent["headers"]["authorization"] == f"Bearer {MASTER_TOKEN}"
-    # The name -> key_alias mapping LiteLLM needs must survive the conversion.
-    body = json.loads(sent["body"])
-    assert body["key_alias"] == "my-key"
-    assert "name" not in body
+        with pytest.raises(HTTPException) as excinfo:
+            routes.create_virtual_key("g", routes.VirtualKeyCreate(name="my-key"), _authed_request(monkeypatch))
+    assert excinfo.value.status_code == 503 and gateway.received == []
 
 
 def test_list_virtual_keys_returns_empty_when_the_gateway_redirects(monkeypatch):
@@ -411,7 +409,7 @@ class _FakeSecretsManager:
         class ResourceNotFoundException(Exception):
             pass
 
-        class ResourceAlreadyExistsException(Exception):
+        class ResourceExistsException(Exception):
             pass
 
     def __init__(self):
@@ -420,6 +418,9 @@ class _FakeSecretsManager:
     def get_secret_value(self, SecretId=None):  # noqa: N803 (boto3 kwarg name)
         if SecretId == "arn:master":
             return {"SecretString": json.dumps({"master_key": MASTER_TOKEN})}
+        raise self.exceptions.ResourceNotFoundException()
+
+    def describe_secret(self, SecretId=None):  # noqa: N803
         raise self.exceptions.ResourceNotFoundException()
 
     def create_secret(self, Name=None, SecretString=None, Tags=None):  # noqa: N803
@@ -433,7 +434,7 @@ def _provisioning_service(endpoint: str) -> LLMGatewayProvisioningService:
     svc.region = "us-east-1"
     svc.deployments_table_name = "deployments"
     svc._sm = _FakeSecretsManager()
-    svc._ddb = None  # unused: _cached_gateway short-circuits find_active_gateway
+    svc._ddb = MagicMock()  # only the key row is written there; _cached_gateway answers for the gateway
     svc._cached_gateway = {
         "deployment_id": "d1",
         "endpoint": endpoint,
@@ -481,7 +482,30 @@ def test_provision_virtual_key_rejects_a_non_2xx_body():
         assert svc._sm.created == {}
 
 
-def test_revoke_virtual_key_refuses_the_redirect(monkeypatch):
+def _owned_key(svc) -> list:
+    """A key secret this deployment provably owns, on this gateway. Returns the deletions."""
+    from services.llm_gateway_provisioning import _key_tags, virtual_key_secret_name
+
+    gateway, deleted = svc._cached_gateway, []
+    tags = _key_tags("uc", "strands", "dep12345", gateway)
+    name = virtual_key_secret_name("uc", "strands", "dep12345", gateway["deployment_id"])
+    svc._sm.describe_secret = lambda SecretId=None: {
+        "Name": name, "ARN": f"arn:secret:{name}", "Tags": [{"Key": k, "Value": v} for k, v in tags.items()]}
+    svc._sm.get_secret_value = lambda SecretId=None: {"SecretString": json.dumps(
+        {"master_key": MASTER_TOKEN} if SecretId == "arn:master" else {**tags, "key": "vk-old"})}
+    svc._sm.delete_secret = lambda SecretId=None, ForceDeleteWithoutRecovery=None: deleted.append(SecretId)
+    record = {"deployment_id": "d1", "template_id": "llm-gateway", "status": "deployed", "outputs": {
+        "gateway_endpoint": gateway["endpoint"], "master_key_secret_arn": "arn:master"}}
+    svc._ddb = MagicMock()
+    svc._ddb.get_item.return_value = {"Item": record}
+    return deleted
+
+
+def _revoke(svc) -> str:
+    return svc.revoke_virtual_key(secret_id="arn:key", use_case_name="uc", framework="strands", deployment_id="dep12345")
+
+
+def test_revoke_virtual_key_refuses_the_redirect():
     """Offboarding is best-effort, so it must not raise - and must not leak the key.
 
     The fake dispatches on SecretId. Answering every lookup with the virtual-key
@@ -493,18 +517,11 @@ def test_revoke_virtual_key_refuses_the_redirect(monkeypatch):
     with _serving(_json_ok({"deleted": 1})) as attacker:
         with _serving(_redirect_to(f"{attacker.url}/key/delete")) as gateway:
             svc = _provisioning_service(gateway.url)
-            monkeypatch.setattr(
-                svc._sm,
-                "get_secret_value",
-                lambda SecretId=None: (
-                    {"SecretString": json.dumps({"master_key": MASTER_TOKEN})}
-                    if SecretId == "arn:master"
-                    else {"SecretString": json.dumps({"key": "vk-old"})}
-                ),
-            )
-            svc._sm.delete_secret = lambda SecretId=None, ForceDeleteWithoutRecovery=None: None
-            svc.revoke_virtual_key("uc", "strands", "dep12345")
+            deleted = _owned_key(svc)
+            assert _revoke(svc).outcome == "retry"
 
+    # Not revoked, so the secret stays: it is the only way to revoke the key later.
+    assert deleted == []
     assert attacker.received == []
     sent = gateway.received[0]
     assert sent["method"] == "POST"
@@ -513,27 +530,16 @@ def test_revoke_virtual_key_refuses_the_redirect(monkeypatch):
     assert json.loads(sent["body"]) == {"keys": ["vk-old"]}
 
 
-def test_revoke_virtual_key_deletes_on_200(monkeypatch):
+def test_revoke_virtual_key_deletes_on_200():
     """The working path, so the redirect test above cannot pass by being a no-op."""
-    deleted: list = []
-
     with _serving(_json_ok({"deleted": 1})) as gateway:
         svc = _provisioning_service(gateway.url)
-        monkeypatch.setattr(
-            svc._sm,
-            "get_secret_value",
-            lambda SecretId=None: (
-                {"SecretString": json.dumps({"master_key": MASTER_TOKEN})}
-                if SecretId == "arn:master"
-                else {"SecretString": json.dumps({"key": "vk-old"})}
-            ),
-        )
-        svc._sm.delete_secret = lambda SecretId=None, ForceDeleteWithoutRecovery=None: deleted.append(SecretId)
-        svc.revoke_virtual_key("uc", "strands", "dep12345")
+        deleted = _owned_key(svc)
+        assert _revoke(svc).outcome == "revoked"
 
     assert gateway.received[0]["path"] == "/key/delete"
     assert json.loads(gateway.received[0]["body"]) == {"keys": ["vk-old"]}
-    assert deleted == ["llm-gateway-foundry-uc-strands-dep12345"]
+    assert len(deleted) == 1 and deleted[0].startswith("arn:secret:llm-gateway-foundry-uc-strands-")
 
 
 # ---------------------------------------------------------------------------
@@ -662,7 +668,7 @@ def test_the_playground_attributes_spend_to_the_authenticated_person(monkeypatch
     with _serving(_json_ok(answer)) as gateway:
         _patch_instance(monkeypatch, gateway.url)
         req = routes.PlaygroundRequest(
-            model="m", messages=[{"role": "user", "content": "hi"}], max_tokens=5
+            model="m", messages=[{"role": "user", "content": "hi"}], max_tokens=5, virtual_key=SCOPED_KEY
         )
         routes.playground("g", req, authed)
 
@@ -685,24 +691,30 @@ def test_the_playground_attributes_spend_to_the_authenticated_person(monkeypatch
     )
 
 
-def test_an_unauthenticated_playground_call_omits_user_rather_than_sending_an_empty_one(
-    monkeypatch,
-):
-    """An empty `user` would create a nameless end-user bucket that LOOKS like a person.
+def test_an_unauthenticated_playground_call_is_refused_and_sends_nothing(monkeypatch):
+    """No verified identity means no relay at all.
 
-    LiteLLM groups spend by the string it is given, so `""` becomes a row in the per-user
-    report indistinguishable from a real one with a blank name. Omitting the key leaves
-    the spend unattributed, which is the honest state.
+    This used to relay with `user` omitted. A request nobody can be held to is now
+    refused before the gateway is contacted, so no unattributed spend is created.
     """
+    monkeypatch.setattr(routes.settings, "USE_DEV_AUTH", False, raising=False)
     answer = {"choices": [{"message": {"role": "assistant", "content": "hi"}}]}
     with _serving(_json_ok(answer)) as gateway:
         _patch_instance(monkeypatch, gateway.url)
         req = routes.PlaygroundRequest(
-            model="m", messages=[{"role": "user", "content": "hi"}], max_tokens=5
+            model="m", messages=[{"role": "user", "content": "hi"}], max_tokens=5, virtual_key=SCOPED_KEY
         )
-        routes.playground("g", req, _anon_request())
+        with pytest.raises(HTTPException) as excinfo:
+            routes.playground("g", req, _anon_request())
 
-    body = json.loads(gateway.received[0]["body"])
-    assert "user" not in body, (
-        f"an unattributable call must omit the key, not send a blank: {body.get('user')!r}"
-    )
+    assert excinfo.value.status_code == 401
+    assert gateway.received == []
+
+
+@pytest.fixture(autouse=True)
+def _admitted_deploy(monkeypatch):
+    """Secure F1: these exercise the deploy EXECUTION (DeploymentService / gateway key
+    provisioning), which now runs only under a claimed approval lease."""
+    admit_deploy(monkeypatch)
+    yield
+    end_admission()

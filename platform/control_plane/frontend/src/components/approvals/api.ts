@@ -22,13 +22,19 @@ httpClient.interceptors.request.use((c) => {
   return c;
 });
 
-async function req<T>(method: 'get' | 'post' | 'patch' | 'delete', path: string, body?: unknown): Promise<T> {
+async function req<T>(method: 'get' | 'post' | 'patch' | 'delete', path: string, body?: unknown,
+  headers?: Record<string, string>): Promise<T> {
   try {
-    const r = await httpClient.request<T>({ url: path, method, data: body });
+    const r = await httpClient.request<T>({ url: path, method, data: body, headers });
     return r.data;
   } catch (e) {
     const err = e as { response?: { status?: number; data?: unknown }; message?: string };
-    const detail = (err.response?.data as { detail?: string })?.detail || err.message || 'Request failed';
+    // Secure T04 gate errors carry a structured detail ({code, message, ...}); render its
+    // message rather than "[object Object]".
+    const raw = (err.response?.data as { detail?: unknown })?.detail;
+    const detail = (typeof raw === 'string' ? raw
+      : raw && typeof raw === 'object' && 'message' in raw ? String((raw as { message: unknown }).message)
+      : raw ? JSON.stringify(raw) : '') || err.message || 'Request failed';
     throw new Error(`${err.response?.status ?? '?'}: ${detail}`);
   }
 }
@@ -48,6 +54,22 @@ export interface ApprovalPolicy {
   status: string;
   created_at: string;
   updated_at: string;
+}
+
+/** The 202 body of a policy change: requested, not applied. */
+export interface PolicyChangePending {
+  status: 'pending_approval' | 'executed';
+  approval_request_id: string;
+  policy_id: string;
+  op?: 'create' | 'update' | 'delete';
+  required_role?: string;
+  quorum?: number;
+  expires_at?: string;
+  message?: string;
+}
+
+export function policyChangeKey(): string {
+  return `policy-ui-${crypto.randomUUID()}`;
 }
 
 export interface ApprovalPolicyReference {
@@ -73,10 +95,46 @@ export interface ApprovalPolicyReference {
 // imports the Python lists and parses THIS declaration, asserting both ordered and exact.
 // Adding a kind on either side fails until it is added on the other.
 export const APPROVAL_POLICY_REFERENCE_FALLBACK: ApprovalPolicyReference = {
-  resource_kinds: ['application', 'harness', 'memory', 'mcp', 'a2a', 'identity', 'model', 'agent', 'skill', 'custom', '*'],
-  action_verbs:   ['deploy', 'delete', 'invoke', 'update', 'register', '*'],
+  resource_kinds: ['application', 'harness', 'memory', 'mcp', 'a2a', 'identity', 'model', 'agent', 'skill', 'custom', 'integration', 'llm_gateway_key', 'guardrail', '*'],
+  action_verbs:   ['deploy', 'delete', 'invoke', 'update', 'register', 'discover', 'verify', 'reconcile', 'create', 'revoke', 'rotate', '*'],
   ava_roles:      ['ADMIN', 'OPERATOR'],
 };
+
+// Option labels for verbs whose meaning is not obvious from the word alone. The option VALUE is
+// always the bare verb the backend matches on; only the visible text is extended.
+export const ACTION_VERB_LABELS: Record<string, string> = {
+  discover: 'discover (apply integration discovery)',
+  verify: 'verify (probe and record an integration)',
+  reconcile: 'reconcile (refresh an integration\'s config revision)',
+  create: 'create (issue a gateway virtual key)',
+  revoke: 'revoke (delete a gateway virtual key)',
+  rotate: 'rotate (replace a gateway virtual key)',
+};
+
+// What a policy for a kind actually governs, shown beside the form. Only kinds whose scope is
+// not self-explanatory have an entry. `integration` is the Secure integration registry: its
+// actions are never auto-approved by default, a missing policy means ADMIN approval.
+export const KIND_SCOPE_HINTS: Record<string, string> = {
+  integration:
+    'Secure integration registry changes. discover applies a previewed plan (resource id "integration-registry"); ' +
+    'verify and reconcile act on one integration (resource id "sec-…"). With no matching policy these actions still ' +
+    'require ADMIN approval; a policy here can only change the role, quorum or SLA, or set auto_approve on purpose.',
+  llm_gateway_key:
+    'LLM Gateway virtual keys: create, revoke and rotate (resource id "sec-…" for create, "sec-…/<key hash>" for ' +
+    'revoke and rotate). With no matching policy these actions still require ADMIN approval; a policy here can only ' +
+    'change the role, quorum or SLA, or set auto_approve on purpose.',
+  guardrail:
+    'Secure Guardrail commands: register, update and invoke (test drafts). With no matching policy these actions still ' +
+    'require ADMIN approval; a policy here can only change the role, quorum or SLA, or set auto_approve on purpose.',
+};
+
+export function kindScopeHint(kind: string): string | null {
+  return KIND_SCOPE_HINTS[kind] ?? null;
+}
+
+export function actionVerbLabel(verb: string): string {
+  return ACTION_VERB_LABELS[verb] ?? verb;
+}
 
 // Kinds a REQUEST can be about. DERIVED from the list above rather than restated, so a
 // new kind reaches both pickers. `*` is the one value removed and the reason is not
@@ -103,12 +161,36 @@ export const approvalPoliciesApi = {
   reference: () => req<ApprovalPolicyReference>('get', `${P}/reference`),
   list: () => req<{ policies: ApprovalPolicy[]; warning?: string }>('get', `${P}/list`),
   get: (id: string) => req<ApprovalPolicy>('get', `${P}/${id}`),
-  create: (r: ApprovalPolicyCreate) => req<ApprovalPolicy>('post', P, r),
-  update: (id: string, r: ApprovalPolicyUpdate) => req<ApprovalPolicy>('patch', `${P}/${id}`, r),
-  remove: (id: string) => req<void>('delete', `${P}/${id}`),
+  /**
+   * Policy changes are approval-gated (Secure F4): each answers 202 with the approval
+   * request, and NOTHING changes until another ADMIN approves it in the Approval Queue.
+   * One Idempotency-Key per user action, so a retried click replays the same request.
+   */
+  create: (r: ApprovalPolicyCreate, idempotencyKey: string) =>
+    req<PolicyChangePending>('post', P, r, { 'Idempotency-Key': idempotencyKey }),
+  update: (id: string, r: ApprovalPolicyUpdate, idempotencyKey: string) =>
+    req<PolicyChangePending>('patch', `${P}/${id}`, r, { 'Idempotency-Key': idempotencyKey }),
+  remove: (id: string, idempotencyKey: string) =>
+    req<PolicyChangePending>('delete', `${P}/${id}`, undefined, { 'Idempotency-Key': idempotencyKey }),
   match: (resource_kind: string, resource_id: string, action: string) =>
     req<{ matches: ApprovalPolicy[] }>('post', `${P}/match`, { resource_kind, resource_id, action }),
+  /** No-write verdict from the same evaluator the protected routes use (Secure T04). */
+  preview: (resource_kind: string, resource_id: string, action: string) =>
+    req<ApprovalPolicyPreview>('post', `${P}/preview`, { resource_kind, resource_id, action }),
 };
+
+export interface ApprovalPolicyPreview {
+  writes: false;
+  mode: 'auto_approve' | 'require_approval' | 'deny' | string;
+  governed: boolean;
+  policy_id: string;
+  policy_name: string;
+  required_role: string;
+  quorum: number;
+  sla_hours: number;
+  reason: string;
+  self_approval_allowed: false;
+}
 
 // ─── Approval Requests (Operate) ─────────────────────────────────────────
 
@@ -119,7 +201,43 @@ export interface ApprovalDecision {
   at: string;
 }
 
+/** One value of a review. Withheld items carry the reason and never a value. */
+export interface ApprovalReviewItem {
+  name: string;
+  value?: string;
+  withheld?: 'write-only' | 'sensitive';
+  truncated?: boolean;
+}
+
+/** Server-built from the payload the approval binds (`secure/approval_review.py`). Redacted. */
+export interface ApprovalReview {
+  operation: string;
+  title: string;
+  revision: string;
+  source: { kind: string; repository?: string; branch?: string; commit?: string; deployment_id?: string };
+  model_access: {
+    mode: 'llm-gateway' | 'direct-bedrock' | 'not-recorded' | 'template-defined' | 'not-applicable';
+    gateway_deployment_id?: string;
+    endpoint?: string;
+  };
+  /** The deployment a redeploy or destroy acts on, as recorded when it was requested. */
+  target?: ApprovalReviewItem[];
+  /** Set when this runs an LLM gateway: the released image, by digest. */
+  gateway_image?: { repository?: string; digest?: string; source_tag?: string };
+  fields: ApprovalReviewItem[];
+  parameters: ApprovalReviewItem[];
+  platform: ApprovalReviewItem[];
+  omitted: number;
+  write_only_inputs: string[];
+  not_shown: string[];
+  warnings: string[];
+}
+
 export interface ApprovalRequest {
+  /** Deploy, destroy and guardrail rows, and only for a caller who could vote on this row. */
+  review?: ApprovalReview;
+  /** Set instead of `review` when the caller cannot vote: the role that can see it. */
+  review_requires_role?: string;
   request_id: string;
   resource_kind: string;
   resource_id: string;
@@ -133,6 +251,19 @@ export interface ApprovalRequest {
   sla_hours: number;
   requested_by: string;
   status: 'pending' | 'approved' | 'denied' | 'expired' | 'cancelled';
+  /** Server-computed: a pending row past its SLA reads as expired (GET never writes). */
+  effective_status?: 'expired';
+  /** Distinct approving principals so far, and their count (quorum progress). */
+  approvers?: string[];
+  approvals_count?: number;
+  /** Set on durable command intents (e.g. a gated deploy): "<kind>:<verb>". */
+  command_action?: string;
+  /** none | claimed | succeeded | failed | unknown — exactly-once execution state. */
+  execution_state?: string;
+  /** Names (never values) of secret inputs the intent did not store. */
+  write_only_fields?: string[];
+  /** 'awaiting_write_only_inputs': approved; runs when the requester resubmits. */
+  effective_execution_state?: string;
   decisions: ApprovalDecision[];
   created_at: string;
   updated_at: string;
@@ -352,10 +483,15 @@ export interface ApprovalRequestCreate {
   resource_label?: string;
   action: string;
   justification?: string;
+  /** @deprecated Ignored by the server since Secure T04: policy terms are derived server-side. */
   policy_id?: string;
+  /** @deprecated Ignored by the server. */
   policy_name?: string;
+  /** @deprecated Ignored by the server. */
   required_role?: string;
+  /** @deprecated Ignored by the server. */
   quorum?: number;
+  /** @deprecated Ignored by the server. */
   sla_hours?: number;
   /**
    * The use case this request is about. OPTIONAL, and omitted entirely when there is none.

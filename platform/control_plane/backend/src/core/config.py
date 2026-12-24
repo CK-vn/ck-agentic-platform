@@ -217,10 +217,14 @@ class Settings(BaseSettings):
         ),
     )
 
-    # FSI Foundry SSO — shared HMAC secret. AVA backend signs handoff tokens
-    # AFTER real Cognito RS256 verification succeeds; each FSI app's edge
-    # verifies the HMAC with the same secret. Empty disables the endpoint.
-    FSI_APP_SIGNING_SECRET: str = Field(default="", description="HMAC secret for FSI Foundry SSO handoff tokens")
+    # Edge sign-in. The backend signs handoff tokens AFTER real Cognito RS256 verification
+    # succeeds; the edge in front of each app verifies the HMAC. One key per audience: the build
+    # that deploys an edge knows its key, so a shared key would let any template build sign itself
+    # into the Langfuse and LiteLLM consoles. An empty key refuses that audience; none stands in
+    # for another (core/edge_signing.py).
+    FSI_APP_SIGNING_SECRET: str = Field(default="", description="HMAC key for FSI Foundry app handoff tokens")
+    LANGFUSE_EDGE_SIGNING_SECRET: str = Field(default="", description="HMAC key for the Langfuse console's edge gate")
+    LITELLM_EDGE_SIGNING_SECRET: str = Field(default="", description="HMAC key for the LiteLLM console's edge gate")
     DEPLOYMENTS_TABLE_NAME: str = Field(default="fsi-control-plane-deployments")
     GUARDRAILS_TABLE_NAME: str = Field(default="fsi-control-plane-guardrails")
     EVALUATIONS_TABLE_NAME: str = Field(default="fsi-control-plane-evaluations")
@@ -585,6 +589,10 @@ class Settings(BaseSettings):
 
     # Infrastructure
     CONTROL_PLANE_VPC_ID: str = Field(default="", description="Control plane VPC ID for foundation stack reuse")
+    BUILD_PEER_DEPLOYMENT_IDS: str = Field(
+        default="",
+        description="Comma-separated gateway and foundation deployments whose network the build policies close to "
+        "other builds: the keys of Terraform's build_peer_networks. No other build starts while one is missing.")
 
     # Templates
     #

@@ -13,7 +13,7 @@ langfuse:
       name: langfuse
       key: salt
   nextauth:
-    url: "${var.enable_https ? "https" : "http"}://${local.effective_domain}"
+    url: ${jsonencode("${var.enable_https ? "https" : "http"}://${local.effective_domain}")}
     secret:
       secretKeyRef:
         name: langfuse
@@ -298,20 +298,26 @@ resource "null_resource" "wait_for_alb" {
   }
 
   provisioner "local-exec" {
+    # Values go in the environment. The command is constant text, so no variable can change it.
+    environment = {
+      CLUSTER    = aws_eks_cluster.langfuse.name
+      REGION     = data.aws_region.current.region
+      MODULE_DIR = path.module
+    }
     command = <<-EOT
-      aws eks update-kubeconfig --name ${aws_eks_cluster.langfuse.name} --region ${data.aws_region.current.region} --kubeconfig /tmp/kubeconfig-${aws_eks_cluster.langfuse.name}
+      aws eks update-kubeconfig --name "$CLUSTER" --region "$REGION" --kubeconfig "/tmp/kubeconfig-$CLUSTER"
       for i in $(seq 1 30); do
-        ADDR=$(kubectl --kubeconfig /tmp/kubeconfig-${aws_eks_cluster.langfuse.name} get ingress langfuse -n langfuse -o jsonpath='{.status.loadBalancer.ingress[0].hostname}' 2>/dev/null)
+        ADDR=$(kubectl --kubeconfig "/tmp/kubeconfig-$CLUSTER" get ingress langfuse -n langfuse -o jsonpath='{.status.loadBalancer.ingress[0].hostname}' 2>/dev/null)
         if [ -n "$ADDR" ] && [ "$ADDR" != "" ]; then
-          echo "$ADDR" > ${path.module}/alb_dns.txt
-          rm -f /tmp/kubeconfig-${aws_eks_cluster.langfuse.name}
+          echo "$ADDR" > "$MODULE_DIR/alb_dns.txt"
+          rm -f "/tmp/kubeconfig-$CLUSTER"
           exit 0
         fi
         echo "Waiting for ALB address... (attempt $i/30)"
         sleep 10
       done
-      echo "PENDING" > ${path.module}/alb_dns.txt
-      rm -f /tmp/kubeconfig-${aws_eks_cluster.langfuse.name}
+      echo "PENDING" > "$MODULE_DIR/alb_dns.txt"
+      rm -f "/tmp/kubeconfig-$CLUSTER"
     EOT
   }
 

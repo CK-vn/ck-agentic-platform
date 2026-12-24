@@ -1,0 +1,1374 @@
+{
+ "Comment": "CI/CD Deployment Pipeline Orchestration",
+ "StartAt": "CheckLease",
+ "States": {
+  "CaptureOutputs": {
+   "Catch": [
+    {
+     "ErrorEquals": [
+      "States.ALL"
+     ],
+     "Next": "RecordFailureCaptureOutputs",
+     "ResultPath": "$.error"
+    }
+   ],
+   "Next": "FindOutputs",
+   "Parameters": {
+    "ConditionExpression": "lifecycle_token = :token",
+    "ExpressionAttributeNames": {
+     "#status": "status"
+    },
+    "ExpressionAttributeValues": {
+     ":empty": {
+      "L": []
+     },
+     ":entry": {
+      "L": [
+       {
+        "M": {
+         "message": {
+          "S": "Verifying deployment outputs"
+         },
+         "status": {
+          "S": "verifying"
+         },
+         "timestamp": {
+          "S.$": "$$.State.EnteredTime"
+         }
+        }
+       }
+      ]
+     },
+     ":status": {
+      "S": "verifying"
+     },
+     ":token": {
+      "S.$": "$.state_lock_token"
+     },
+     ":ts": {
+      "S.$": "$$.State.EnteredTime"
+     }
+    },
+    "Key": {
+     "pk": {
+      "S.$": "States.Format('DEPLOY#{}', $.deployment_id)"
+     },
+     "sk": {
+      "S": "META"
+     }
+    },
+    "TableName": "ava-cp-dev-223333-deployments",
+    "UpdateExpression": "SET #status = :status, updated_at = :ts, status_history = list_append(if_not_exists(status_history, :empty), :entry)"
+   },
+   "Resource": "arn:aws:states:::dynamodb:updateItem",
+   "ResultPath": null,
+   "Type": "Task"
+  },
+  "CheckBuildStatus": {
+   "Catch": [
+    {
+     "ErrorEquals": [
+      "States.ALL"
+     ],
+     "Next": "RecordFailureBuildUnknown",
+     "ResultPath": "$.error"
+    }
+   ],
+   "Next": "EvaluateBuildStatus",
+   "Parameters": {
+    "Ids.$": "States.Array($.buildResult.Build.Id)"
+   },
+   "Resource": "arn:aws:states:::aws-sdk:codebuild:batchGetBuilds",
+   "ResultPath": "$.buildStatus",
+   "Retry": [
+    {
+     "BackoffRate": 2,
+     "ErrorEquals": [
+      "States.TaskFailed"
+     ],
+     "IntervalSeconds": 5,
+     "MaxAttempts": 3
+    }
+   ],
+   "Type": "Task"
+  },
+  "CheckLease": {
+   "Choices": [
+    {
+     "And": [
+      {
+       "IsPresent": true,
+       "Variable": "$.state_lock_key"
+      },
+      {
+       "IsPresent": true,
+       "Variable": "$.state_lock_token"
+      }
+     ],
+     "Next": "ConfirmLease"
+    }
+   ],
+   "Default": "LeaseNotHeld",
+   "Type": "Choice"
+  },
+  "ConfirmLease": {
+   "Catch": [
+    {
+     "ErrorEquals": [
+      "DynamoDB.ConditionalCheckFailedException"
+     ],
+     "Next": "LeaseNotHeld",
+     "ResultPath": "$.error"
+    },
+    {
+     "ErrorEquals": [
+      "States.ALL"
+     ],
+     "Next": "RecordFailureLease",
+     "ResultPath": "$.error"
+    }
+   ],
+   "Next": "ValidateInput",
+   "Parameters": {
+    "ConditionExpression": "holder_token = :token",
+    "ExpressionAttributeValues": {
+     ":execution": {
+      "S.$": "$$.Execution.Id"
+     },
+     ":token": {
+      "S.$": "$.state_lock_token"
+     }
+    },
+    "Key": {
+     "pk": {
+      "S.$": "States.Format('STATE#{}', $.state_lock_key)"
+     },
+     "sk": {
+      "S": "LOCK"
+     }
+    },
+    "TableName": "ava-cp-dev-223333-deployments",
+    "UpdateExpression": "SET holder_execution_arn = :execution"
+   },
+   "Resource": "arn:aws:states:::dynamodb:updateItem",
+   "ResultPath": null,
+   "Type": "Task"
+  },
+  "EvaluateBuildStatus": {
+   "Choices": [
+    {
+     "Next": "CaptureOutputs",
+     "StringEquals": "SUCCEEDED",
+     "Variable": "$.buildStatus.Builds[0].BuildStatus"
+    },
+    {
+     "Next": "RecordFailureMonitorBuild",
+     "StringEquals": "FAILED",
+     "Variable": "$.buildStatus.Builds[0].BuildStatus"
+    },
+    {
+     "Next": "RecordFailureBuildUnknown",
+     "StringEquals": "FAULT",
+     "Variable": "$.buildStatus.Builds[0].BuildStatus"
+    },
+    {
+     "Next": "RecordFailureBuildUnknown",
+     "StringEquals": "TIMED_OUT",
+     "Variable": "$.buildStatus.Builds[0].BuildStatus"
+    },
+    {
+     "Next": "RecordFailureBuildUnknown",
+     "StringEquals": "STOPPED",
+     "Variable": "$.buildStatus.Builds[0].BuildStatus"
+    }
+   ],
+   "Default": "MonitorBuild",
+   "Type": "Choice"
+  },
+  "FailState": {
+   "Cause": "Deployment pipeline failed",
+   "Error": "DeploymentPipelineError",
+   "Type": "Fail"
+  },
+  "FindOutputs": {
+   "Choices": [
+    {
+     "Next": "RecordSuccess",
+     "StringEquals": "destroy",
+     "Variable": "$.action"
+    },
+    {
+     "And": [
+      {
+       "IsPresent": true,
+       "Variable": "$.buildStatus.Builds[0].ExportedEnvironmentVariables[0].Value"
+      },
+      {
+       "Not": {
+        "StringEquals": "",
+        "Variable": "$.buildStatus.Builds[0].ExportedEnvironmentVariables[0].Value"
+       }
+      }
+     ],
+     "Next": "ReadOutputArtifact"
+    }
+   ],
+   "Default": "RecordFailureCaptureOutputs",
+   "Type": "Choice"
+  },
+  "InvokeCodeBuild": {
+   "Catch": [
+    {
+     "ErrorEquals": [
+      "CodeBuild.AccountLimitExceededException",
+      "CodeBuild.InvalidInputException",
+      "CodeBuild.ResourceNotFoundException"
+     ],
+     "Next": "RecordFailureBeforeBuild",
+     "ResultPath": "$.error"
+    },
+    {
+     "ErrorEquals": [
+      "States.ALL"
+     ],
+     "Next": "RecordFailureStartBuild",
+     "ResultPath": "$.error"
+    }
+   ],
+   "Next": "StoreBuildId",
+   "Parameters": {
+    "EnvironmentVariablesOverride": [
+     {
+      "Name": "DEPLOYMENT_ID",
+      "Type": "PLAINTEXT",
+      "Value.$": "$.deployment_id"
+     },
+     {
+      "Name": "TEMPLATE_ID",
+      "Type": "PLAINTEXT",
+      "Value.$": "$.template_id"
+     },
+     {
+      "Name": "DEPLOYMENT_NAME",
+      "Type": "PLAINTEXT",
+      "Value.$": "$.deployment_name"
+     },
+     {
+      "Name": "IAC_TYPE",
+      "Type": "PLAINTEXT",
+      "Value.$": "$.iac_type"
+     },
+     {
+      "Name": "AWS_TARGET_REGION",
+      "Type": "PLAINTEXT",
+      "Value.$": "$.aws_region"
+     },
+     {
+      "Name": "STATE_BUCKET",
+      "Type": "PLAINTEXT",
+      "Value": "ava-cp-dev-223333-tf-state"
+     },
+     {
+      "Name": "ARCHIVE_BUCKET",
+      "Type": "PLAINTEXT",
+      "Value.$": "$.s3_bucket"
+     },
+     {
+      "Name": "ARCHIVE_KEY",
+      "Type": "PLAINTEXT",
+      "Value.$": "$.s3_key"
+     },
+     {
+      "Name": "ARCHIVE_SHA256",
+      "Type": "PLAINTEXT",
+      "Value.$": "$.s3_sha256"
+     },
+     {
+      "Name": "CODECOMMIT_REPO",
+      "Type": "PLAINTEXT",
+      "Value.$": "$.codecommit_repo"
+     },
+     {
+      "Name": "CODECOMMIT_BRANCH",
+      "Type": "PLAINTEXT",
+      "Value.$": "$.codecommit_branch"
+     },
+     {
+      "Name": "CODECOMMIT_COMMIT",
+      "Type": "PLAINTEXT",
+      "Value.$": "$.codecommit_commit"
+     },
+     {
+      "Name": "DEPLOYMENTS_TABLE",
+      "Type": "PLAINTEXT",
+      "Value": "ava-cp-dev-223333-deployments"
+     },
+     {
+      "Name": "USE_CASE_ID",
+      "Type": "PLAINTEXT",
+      "Value.$": "$.parameters.USE_CASE_ID"
+     },
+     {
+      "Name": "FRAMEWORK",
+      "Type": "PLAINTEXT",
+      "Value.$": "$.parameters.FRAMEWORK"
+     },
+     {
+      "Name": "DEPLOYMENT_PATTERN",
+      "Type": "PLAINTEXT",
+      "Value.$": "$.parameters.DEPLOYMENT_PATTERN"
+     },
+     {
+      "Name": "ENABLE_TRACING",
+      "Type": "PLAINTEXT",
+      "Value.$": "$.parameters.ENABLE_TRACING"
+     },
+     {
+      "Name": "LANGFUSE_HOST",
+      "Type": "PLAINTEXT",
+      "Value.$": "$.parameters.LANGFUSE_HOST"
+     },
+     {
+      "Name": "LANGFUSE_SECRET_NAME",
+      "Type": "PLAINTEXT",
+      "Value.$": "$.parameters.LANGFUSE_SECRET_NAME"
+     },
+     {
+      "Name": "GUARDRAIL_ID",
+      "Type": "PLAINTEXT",
+      "Value.$": "$.parameters.GUARDRAIL_ID"
+     },
+     {
+      "Name": "GUARDRAIL_VERSION",
+      "Type": "PLAINTEXT",
+      "Value.$": "$.parameters.GUARDRAIL_VERSION"
+     },
+     {
+      "Name": "SUBMISSION_ID",
+      "Type": "PLAINTEXT",
+      "Value.$": "$.parameters.SUBMISSION_ID"
+     },
+     {
+      "Name": "APP_FACTORY_TABLE_NAME",
+      "Type": "PLAINTEXT",
+      "Value.$": "$.parameters.APP_FACTORY_TABLE_NAME"
+     },
+     {
+      "Name": "ENABLE_AGENTCORE_OBSERVABILITY",
+      "Type": "PLAINTEXT",
+      "Value.$": "$.parameters.ENABLE_AGENTCORE_OBSERVABILITY"
+     },
+     {
+      "Name": "ENABLE_XRAY_TRANSACTION_SEARCH",
+      "Type": "PLAINTEXT",
+      "Value.$": "$.parameters.ENABLE_XRAY_TRANSACTION_SEARCH"
+     },
+     {
+      "Name": "CREATE_FLEET_DASHBOARD",
+      "Type": "PLAINTEXT",
+      "Value.$": "$.parameters.CREATE_FLEET_DASHBOARD"
+     },
+     {
+      "Name": "LLM_GATEWAY_BASE_URL",
+      "Type": "PLAINTEXT",
+      "Value.$": "$.parameters.LLM_GATEWAY_BASE_URL"
+     },
+     {
+      "Name": "LLM_GATEWAY_API_KEY_SECRET_ARN",
+      "Type": "PLAINTEXT",
+      "Value.$": "$.parameters.LLM_GATEWAY_API_KEY_SECRET_ARN"
+     },
+     {
+      "Name": "STATE_EXPECTED",
+      "Type": "PLAINTEXT",
+      "Value.$": "$.state_expected"
+     },
+     {
+      "Name": "ACTION",
+      "Type": "PLAINTEXT",
+      "Value.$": "$.action"
+     }
+    ],
+    "ProjectName.$": "$.build.project"
+   },
+   "Resource": "arn:aws:states:::codebuild:startBuild",
+   "ResultPath": "$.buildResult",
+   "Type": "Task"
+  },
+  "LeaseNotHeld": {
+   "Cause": "This execution does not hold the state lease; nothing was built or recorded",
+   "Error": "StateLeaseNotHeld",
+   "Type": "Fail"
+  },
+  "LeaseStillHeld": {
+   "Type": "Succeed"
+  },
+  "MonitorBuild": {
+   "Next": "CheckBuildStatus",
+   "Seconds": 30,
+   "Type": "Wait"
+  },
+  "NormalizeBuildInput": {
+   "Next": "SelectBuild",
+   "OutputPath": "$.result",
+   "Parameters": {
+    "result.$": "States.JsonMerge(States.StringToJson('{\"s3_bucket\":\"\",\"s3_key\":\"\",\"codecommit_repo\":\"\",\"codecommit_branch\":\"\",\"codecommit_commit\":\"\",\"s3_sha256\":\"\",\"state_expected\":\"\"}'), $, false)"
+   },
+   "Type": "Pass"
+  },
+  "PackageTemplate": {
+   "Catch": [
+    {
+     "ErrorEquals": [
+      "States.ALL"
+     ],
+     "Next": "RecordFailurePackageTemplate",
+     "ResultPath": "$.error"
+    }
+   ],
+   "Next": "StartBuild",
+   "Parameters": {
+    "ConditionExpression": "lifecycle_token = :token",
+    "ExpressionAttributeNames": {
+     "#status": "status"
+    },
+    "ExpressionAttributeValues": {
+     ":empty": {
+      "L": []
+     },
+     ":entry": {
+      "L": [
+       {
+        "M": {
+         "message": {
+          "S": "Packaging template"
+         },
+         "status": {
+          "S": "packaging"
+         },
+         "timestamp": {
+          "S.$": "$$.State.EnteredTime"
+         }
+        }
+       }
+      ]
+     },
+     ":status": {
+      "S": "packaging"
+     },
+     ":token": {
+      "S.$": "$.state_lock_token"
+     },
+     ":ts": {
+      "S.$": "$$.State.EnteredTime"
+     }
+    },
+    "Key": {
+     "pk": {
+      "S.$": "States.Format('DEPLOY#{}', $.deployment_id)"
+     },
+     "sk": {
+      "S": "META"
+     }
+    },
+    "TableName": "ava-cp-dev-223333-deployments",
+    "UpdateExpression": "SET #status = :status, updated_at = :ts, status_history = list_append(if_not_exists(status_history, :empty), :entry)"
+   },
+   "Resource": "arn:aws:states:::dynamodb:updateItem",
+   "ResultPath": null,
+   "Type": "Task"
+  },
+  "ReadOutputArtifact": {
+   "Catch": [
+    {
+     "ErrorEquals": [
+      "States.ALL"
+     ],
+     "Next": "RecordFailureCaptureOutputs",
+     "ResultPath": "$.error"
+    }
+   ],
+   "Next": "StoreBuildOutputs",
+   "Parameters": {
+    "Bucket": "ava-cp-dev-223333-tf-state",
+    "Key.$": "States.Format('{}{}/outputs.ddb.json', $.build.output_prefix, $.deployment_id)",
+    "VersionId.$": "$.buildStatus.Builds[0].ExportedEnvironmentVariables[0].Value"
+   },
+   "Resource": "arn:aws:states:::aws-sdk:s3:getObject",
+   "ResultPath": "$.outputArtifact",
+   "ResultSelector": {
+    "Body.$": "$.Body"
+   },
+   "Retry": [
+    {
+     "BackoffRate": 2,
+     "ErrorEquals": [
+      "States.TaskFailed"
+     ],
+     "IntervalSeconds": 5,
+     "MaxAttempts": 3
+    }
+   ],
+   "Type": "Task"
+  },
+  "RecheckLease": {
+   "Catch": [
+    {
+     "ErrorEquals": [
+      "States.ALL"
+     ],
+     "Next": "RecordFailureBeforeBuild",
+     "ResultPath": "$.error"
+    }
+   ],
+   "Next": "InvokeCodeBuild",
+   "Parameters": {
+    "ConditionExpression": "holder_token = :token",
+    "ExpressionAttributeValues": {
+     ":execution": {
+      "S.$": "$$.Execution.Id"
+     },
+     ":token": {
+      "S.$": "$.state_lock_token"
+     }
+    },
+    "Key": {
+     "pk": {
+      "S.$": "States.Format('STATE#{}', $.state_lock_key)"
+     },
+     "sk": {
+      "S": "LOCK"
+     }
+    },
+    "TableName": "ava-cp-dev-223333-deployments",
+    "UpdateExpression": "SET holder_execution_arn = :execution"
+   },
+   "Resource": "arn:aws:states:::dynamodb:updateItem",
+   "ResultPath": null,
+   "Type": "Task"
+  },
+  "RecordFailureBeforeBuild": {
+   "Next": "RecordFailureWrite",
+   "Parameters": {
+    "error": {
+     "Cause": "CodeBuild did not start"
+    },
+    "failed_stage": "StartBuild",
+    "release": true
+   },
+   "ResultPath": "$.failureInfo",
+   "Type": "Pass"
+  },
+  "RecordFailureBuildUnknown": {
+   "Next": "RecordFailureWrite",
+   "Parameters": {
+    "error": {
+     "Cause": "The CodeBuild outcome is unknown"
+    },
+    "failed_stage": "MonitorBuild",
+    "release": false
+   },
+   "ResultPath": "$.failureInfo",
+   "Type": "Pass"
+  },
+  "RecordFailureCaptureOutputs": {
+   "Next": "RecordFailureWrite",
+   "Parameters": {
+    "error": {
+     "Cause": "Failed to capture deployment outputs"
+    },
+    "failed_stage": "CaptureOutputs",
+    "release": true
+   },
+   "ResultPath": "$.failureInfo",
+   "Type": "Pass"
+  },
+  "RecordFailureLease": {
+   "Next": "RecordFailureWrite",
+   "Parameters": {
+    "error": {
+     "Cause": "The state lease could not be confirmed"
+    },
+    "failed_stage": "ValidateInput",
+    "release": true
+   },
+   "ResultPath": "$.failureInfo",
+   "Type": "Pass"
+  },
+  "RecordFailureMonitorBuild": {
+   "Next": "RecordFailureWrite",
+   "Parameters": {
+    "error": {
+     "Cause": "CodeBuild execution failed"
+    },
+    "failed_stage": "MonitorBuild",
+    "release": true
+   },
+   "ResultPath": "$.failureInfo",
+   "Type": "Pass"
+  },
+  "RecordFailurePackageTemplate": {
+   "Next": "RecordFailureWrite",
+   "Parameters": {
+    "error": {
+     "Cause": "Template packaging failed"
+    },
+    "failed_stage": "PackageTemplate",
+    "release": true
+   },
+   "ResultPath": "$.failureInfo",
+   "Type": "Pass"
+  },
+  "RecordFailureStartBuild": {
+   "Next": "RecordFailureWrite",
+   "Parameters": {
+    "error": {
+     "Cause": "CodeBuild start failed"
+    },
+    "failed_stage": "StartBuild",
+    "release": false
+   },
+   "ResultPath": "$.failureInfo",
+   "Type": "Pass"
+  },
+  "RecordFailureValidateInput": {
+   "Next": "RecordFailureWrite",
+   "Parameters": {
+    "error": {
+     "Cause": "Template validation failed"
+    },
+    "failed_stage": "ValidateInput",
+    "release": true
+   },
+   "ResultPath": "$.failureInfo",
+   "Type": "Pass"
+  },
+  "RecordFailureWrite": {
+   "Catch": [
+    {
+     "ErrorEquals": [
+      "States.ALL"
+     ],
+     "Next": "ReleaseDecision",
+     "ResultPath": null
+    }
+   ],
+   "Next": "ReleaseDecision",
+   "Parameters": {
+    "ConditionExpression": "lifecycle_token = :token",
+    "ExpressionAttributeNames": {
+     "#status": "status"
+    },
+    "ExpressionAttributeValues": {
+     ":empty": {
+      "L": []
+     },
+     ":entry": {
+      "L": [
+       {
+        "M": {
+         "message": {
+          "S.$": "States.Format('Failed at stage: {}', $.failureInfo.failed_stage)"
+         },
+         "status": {
+          "S": "failed"
+         },
+         "timestamp": {
+          "S.$": "$$.State.EnteredTime"
+         }
+        }
+       }
+      ]
+     },
+     ":err": {
+      "S.$": "$.failureInfo.error.Cause"
+     },
+     ":stage": {
+      "S.$": "$.failureInfo.failed_stage"
+     },
+     ":status": {
+      "S": "failed"
+     },
+     ":token": {
+      "S.$": "$.state_lock_token"
+     },
+     ":ts": {
+      "S.$": "$$.State.EnteredTime"
+     }
+    },
+    "Key": {
+     "pk": {
+      "S.$": "States.Format('DEPLOY#{}', $.deployment_id)"
+     },
+     "sk": {
+      "S": "META"
+     }
+    },
+    "TableName": "ava-cp-dev-223333-deployments",
+    "UpdateExpression": "SET #status = :status, updated_at = :ts, error_message = :err, failed_stage = :stage, status_history = list_append(if_not_exists(status_history, :empty), :entry) REMOVE destroy_confirmed_at"
+   },
+   "Resource": "arn:aws:states:::dynamodb:updateItem",
+   "ResultPath": null,
+   "Retry": [
+    {
+     "BackoffRate": 2,
+     "ErrorEquals": [
+      "States.TaskFailed"
+     ],
+     "IntervalSeconds": 2,
+     "MaxAttempts": 3
+    }
+   ],
+   "Type": "Task"
+  },
+  "RecordStatusDeploying": {
+   "Catch": [
+    {
+     "ErrorEquals": [
+      "States.ALL"
+     ],
+     "Next": "RecordFailureBeforeBuild",
+     "ResultPath": "$.error"
+    }
+   ],
+   "Next": "NormalizeBuildInput",
+   "Parameters": {
+    "ConditionExpression": "lifecycle_token = :token",
+    "ExpressionAttributeNames": {
+     "#status": "status"
+    },
+    "ExpressionAttributeValues": {
+     ":empty": {
+      "L": []
+     },
+     ":entry": {
+      "L": [
+       {
+        "M": {
+         "message": {
+          "S": "Starting infrastructure deployment"
+         },
+         "status": {
+          "S": "deploying"
+         },
+         "timestamp": {
+          "S.$": "$$.State.EnteredTime"
+         }
+        }
+       }
+      ]
+     },
+     ":status": {
+      "S": "deploying"
+     },
+     ":token": {
+      "S.$": "$.state_lock_token"
+     },
+     ":ts": {
+      "S.$": "$$.State.EnteredTime"
+     }
+    },
+    "Key": {
+     "pk": {
+      "S.$": "States.Format('DEPLOY#{}', $.deployment_id)"
+     },
+     "sk": {
+      "S": "META"
+     }
+    },
+    "TableName": "ava-cp-dev-223333-deployments",
+    "UpdateExpression": "SET #status = :status, updated_at = :ts, status_history = list_append(if_not_exists(status_history, :empty), :entry)"
+   },
+   "Resource": "arn:aws:states:::dynamodb:updateItem",
+   "ResultPath": null,
+   "Type": "Task"
+  },
+  "RecordStatusDestroying": {
+   "Catch": [
+    {
+     "ErrorEquals": [
+      "States.ALL"
+     ],
+     "Next": "RecordFailureBeforeBuild",
+     "ResultPath": "$.error"
+    }
+   ],
+   "Next": "NormalizeBuildInput",
+   "Parameters": {
+    "ConditionExpression": "lifecycle_token = :token",
+    "ExpressionAttributeNames": {
+     "#status": "status"
+    },
+    "ExpressionAttributeValues": {
+     ":empty": {
+      "L": []
+     },
+     ":entry": {
+      "L": [
+       {
+        "M": {
+         "message": {
+          "S": "Destroying infrastructure"
+         },
+         "status": {
+          "S": "destroying"
+         },
+         "timestamp": {
+          "S.$": "$$.State.EnteredTime"
+         }
+        }
+       }
+      ]
+     },
+     ":status": {
+      "S": "destroying"
+     },
+     ":token": {
+      "S.$": "$.state_lock_token"
+     },
+     ":ts": {
+      "S.$": "$$.State.EnteredTime"
+     }
+    },
+    "Key": {
+     "pk": {
+      "S.$": "States.Format('DEPLOY#{}', $.deployment_id)"
+     },
+     "sk": {
+      "S": "META"
+     }
+    },
+    "TableName": "ava-cp-dev-223333-deployments",
+    "UpdateExpression": "SET #status = :status, updated_at = :ts, status_history = list_append(if_not_exists(status_history, :empty), :entry)"
+   },
+   "Resource": "arn:aws:states:::dynamodb:updateItem",
+   "ResultPath": null,
+   "Type": "Task"
+  },
+  "RecordSuccess": {
+   "Choices": [
+    {
+     "Next": "RecordSuccessDestroy",
+     "StringEquals": "destroy",
+     "Variable": "$.action"
+    }
+   ],
+   "Default": "RecordSuccessDeploy",
+   "Type": "Choice"
+  },
+  "RecordSuccessDeploy": {
+   "Catch": [
+    {
+     "ErrorEquals": [
+      "States.ALL"
+     ],
+     "Next": "RecordFailureCaptureOutputs",
+     "ResultPath": "$.error"
+    }
+   ],
+   "Next": "ReleaseLease",
+   "Parameters": {
+    "ConditionExpression": "lifecycle_token = :token",
+    "ExpressionAttributeNames": {
+     "#status": "status"
+    },
+    "ExpressionAttributeValues": {
+     ":empty": {
+      "L": []
+     },
+     ":entry": {
+      "L": [
+       {
+        "M": {
+         "message": {
+          "S": "Deployment completed successfully"
+         },
+         "status": {
+          "S": "deployed"
+         },
+         "timestamp": {
+          "S.$": "$$.State.EnteredTime"
+         }
+        }
+       }
+      ]
+     },
+     ":status": {
+      "S": "deployed"
+     },
+     ":token": {
+      "S.$": "$.state_lock_token"
+     },
+     ":ts": {
+      "S.$": "$$.State.EnteredTime"
+     }
+    },
+    "Key": {
+     "pk": {
+      "S.$": "States.Format('DEPLOY#{}', $.deployment_id)"
+     },
+     "sk": {
+      "S": "META"
+     }
+    },
+    "TableName": "ava-cp-dev-223333-deployments",
+    "UpdateExpression": "SET #status = :status, updated_at = :ts, status_history = list_append(if_not_exists(status_history, :empty), :entry) REMOVE destroy_confirmed_at"
+   },
+   "Resource": "arn:aws:states:::dynamodb:updateItem",
+   "ResultPath": null,
+   "Type": "Task"
+  },
+  "RecordSuccessDestroy": {
+   "Catch": [
+    {
+     "ErrorEquals": [
+      "States.ALL"
+     ],
+     "Next": "RecordFailureCaptureOutputs",
+     "ResultPath": "$.error"
+    }
+   ],
+   "Next": "ReleaseLease",
+   "Parameters": {
+    "ConditionExpression": "lifecycle_token = :token",
+    "ExpressionAttributeNames": {
+     "#status": "status"
+    },
+    "ExpressionAttributeValues": {
+     ":empty": {
+      "L": []
+     },
+     ":entry": {
+      "L": [
+       {
+        "M": {
+         "message": {
+          "S": "Destroy completed successfully"
+         },
+         "status": {
+          "S": "destroyed"
+         },
+         "timestamp": {
+          "S.$": "$$.State.EnteredTime"
+         }
+        }
+       }
+      ]
+     },
+     ":status": {
+      "S": "destroyed"
+     },
+     ":token": {
+      "S.$": "$.state_lock_token"
+     },
+     ":ts": {
+      "S.$": "$$.State.EnteredTime"
+     }
+    },
+    "Key": {
+     "pk": {
+      "S.$": "States.Format('DEPLOY#{}', $.deployment_id)"
+     },
+     "sk": {
+      "S": "META"
+     }
+    },
+    "TableName": "ava-cp-dev-223333-deployments",
+    "UpdateExpression": "SET #status = :status, updated_at = :ts, status_history = list_append(if_not_exists(status_history, :empty), :entry), destroy_confirmed_at = :ts"
+   },
+   "Resource": "arn:aws:states:::dynamodb:updateItem",
+   "ResultPath": null,
+   "Type": "Task"
+  },
+  "RefuseBuildSource": {
+   "Next": "RecordFailureWrite",
+   "Parameters": {
+    "error": {
+     "Cause": "This template is built only from the bundle the platform packaged. No build was started."
+    },
+    "failed_stage": "StartBuild",
+    "release": true
+   },
+   "ResultPath": "$.failureInfo",
+   "Type": "Pass"
+  },
+  "ReleaseDecision": {
+   "Choices": [
+    {
+     "BooleanEquals": true,
+     "Next": "ReleaseLeaseAfterFailure",
+     "Variable": "$.failureInfo.release"
+    }
+   ],
+   "Default": "FailState",
+   "Type": "Choice"
+  },
+  "ReleaseLease": {
+   "Catch": [
+    {
+     "ErrorEquals": [
+      "States.ALL"
+     ],
+     "Next": "LeaseStillHeld",
+     "ResultPath": null
+    }
+   ],
+   "End": true,
+   "Parameters": {
+    "ConditionExpression": "holder_token = :token",
+    "ExpressionAttributeValues": {
+     ":token": {
+      "S.$": "$.state_lock_token"
+     }
+    },
+    "Key": {
+     "pk": {
+      "S.$": "States.Format('STATE#{}', $.state_lock_key)"
+     },
+     "sk": {
+      "S": "LOCK"
+     }
+    },
+    "TableName": "ava-cp-dev-223333-deployments",
+    "UpdateExpression": "REMOVE holder_token, holder_deployment_id, holder_action, holder_execution_name, holder_state_machine_arn, holder_execution_arn, holder_build_id, acquired_at"
+   },
+   "Resource": "arn:aws:states:::dynamodb:updateItem",
+   "ResultPath": null,
+   "Type": "Task"
+  },
+  "ReleaseLeaseAfterFailure": {
+   "Catch": [
+    {
+     "ErrorEquals": [
+      "States.ALL"
+     ],
+     "Next": "FailState",
+     "ResultPath": null
+    }
+   ],
+   "Next": "FailState",
+   "Parameters": {
+    "ConditionExpression": "holder_token = :token",
+    "ExpressionAttributeValues": {
+     ":token": {
+      "S.$": "$.state_lock_token"
+     }
+    },
+    "Key": {
+     "pk": {
+      "S.$": "States.Format('STATE#{}', $.state_lock_key)"
+     },
+     "sk": {
+      "S": "LOCK"
+     }
+    },
+    "TableName": "ava-cp-dev-223333-deployments",
+    "UpdateExpression": "REMOVE holder_token, holder_deployment_id, holder_action, holder_execution_name, holder_state_machine_arn, holder_execution_arn, holder_build_id, acquired_at"
+   },
+   "Resource": "arn:aws:states:::dynamodb:updateItem",
+   "ResultPath": null,
+   "Type": "Task"
+  },
+  "SelectBuild": {
+   "Choices": [
+    {
+     "And": [
+      {
+       "StringEquals": "foundation-stack",
+       "Variable": "$.template_id"
+      },
+      {
+       "StringEquals": "",
+       "Variable": "$.codecommit_repo"
+      },
+      {
+       "Not": {
+        "StringEquals": "",
+        "Variable": "$.s3_sha256"
+       }
+      }
+     ],
+     "Next": "UseFoundationBuild"
+    },
+    {
+     "And": [
+      {
+       "StringEquals": "llm-gateway",
+       "Variable": "$.template_id"
+      },
+      {
+       "StringEquals": "",
+       "Variable": "$.codecommit_repo"
+      },
+      {
+       "Not": {
+        "StringEquals": "",
+        "Variable": "$.s3_sha256"
+       }
+      }
+     ],
+     "Next": "UseGatewayBuild"
+    },
+    {
+     "Next": "RefuseBuildSource",
+     "StringEquals": "foundation-stack",
+     "Variable": "$.template_id"
+    },
+    {
+     "Next": "RefuseBuildSource",
+     "StringEquals": "llm-gateway",
+     "Variable": "$.template_id"
+    }
+   ],
+   "Default": "UseSharedBuild",
+   "Type": "Choice"
+  },
+  "StartBuild": {
+   "Choices": [
+    {
+     "Next": "RecordStatusDestroying",
+     "StringEquals": "destroy",
+     "Variable": "$.action"
+    }
+   ],
+   "Default": "RecordStatusDeploying",
+   "Type": "Choice"
+  },
+  "StoreBuildId": {
+   "Catch": [
+    {
+     "ErrorEquals": [
+      "States.ALL"
+     ],
+     "Next": "StoreLeaseBuild",
+     "ResultPath": null
+    }
+   ],
+   "Next": "StoreLeaseBuild",
+   "Parameters": {
+    "ConditionExpression": "lifecycle_token = :token",
+    "ExpressionAttributeValues": {
+     ":bid": {
+      "S.$": "$.buildResult.Build.Id"
+     },
+     ":token": {
+      "S.$": "$.state_lock_token"
+     },
+     ":ts": {
+      "S.$": "$$.State.EnteredTime"
+     }
+    },
+    "Key": {
+     "pk": {
+      "S.$": "States.Format('DEPLOY#{}', $.deployment_id)"
+     },
+     "sk": {
+      "S": "META"
+     }
+    },
+    "TableName": "ava-cp-dev-223333-deployments",
+    "UpdateExpression": "SET build_id = :bid, updated_at = :ts"
+   },
+   "Resource": "arn:aws:states:::dynamodb:updateItem",
+   "ResultPath": null,
+   "Type": "Task"
+  },
+  "StoreBuildOutputs": {
+   "Catch": [
+    {
+     "ErrorEquals": [
+      "States.ALL"
+     ],
+     "Next": "RecordFailureCaptureOutputs",
+     "ResultPath": "$.error"
+    }
+   ],
+   "Next": "RecordSuccess",
+   "Parameters": {
+    "ConditionExpression": "lifecycle_token = :token",
+    "ExpressionAttributeValues": {
+     ":o": {
+      "M.$": "States.StringToJson($.outputArtifact.Body)"
+     },
+     ":token": {
+      "S.$": "$.state_lock_token"
+     }
+    },
+    "Key": {
+     "pk": {
+      "S.$": "States.Format('DEPLOY#{}', $.deployment_id)"
+     },
+     "sk": {
+      "S": "META"
+     }
+    },
+    "TableName": "ava-cp-dev-223333-deployments",
+    "UpdateExpression": "SET outputs = :o"
+   },
+   "Resource": "arn:aws:states:::dynamodb:updateItem",
+   "ResultPath": null,
+   "Type": "Task"
+  },
+  "StoreLeaseBuild": {
+   "Catch": [
+    {
+     "ErrorEquals": [
+      "States.ALL"
+     ],
+     "Next": "MonitorBuild",
+     "ResultPath": null
+    }
+   ],
+   "Next": "MonitorBuild",
+   "Parameters": {
+    "ConditionExpression": "holder_token = :token",
+    "ExpressionAttributeValues": {
+     ":build": {
+      "S.$": "$.buildResult.Build.Id"
+     },
+     ":token": {
+      "S.$": "$.state_lock_token"
+     }
+    },
+    "Key": {
+     "pk": {
+      "S.$": "States.Format('STATE#{}', $.state_lock_key)"
+     },
+     "sk": {
+      "S": "LOCK"
+     }
+    },
+    "TableName": "ava-cp-dev-223333-deployments",
+    "UpdateExpression": "SET holder_build_id = :build"
+   },
+   "Resource": "arn:aws:states:::dynamodb:updateItem",
+   "ResultPath": null,
+   "Type": "Task"
+  },
+  "UpdateStatusValidating": {
+   "Catch": [
+    {
+     "ErrorEquals": [
+      "States.ALL"
+     ],
+     "Next": "RecordFailureValidateInput",
+     "ResultPath": "$.error"
+    }
+   ],
+   "Next": "PackageTemplate",
+   "Parameters": {
+    "ConditionExpression": "lifecycle_token = :token",
+    "ExpressionAttributeNames": {
+     "#status": "status"
+    },
+    "ExpressionAttributeValues": {
+     ":empty": {
+      "L": []
+     },
+     ":entry": {
+      "L": [
+       {
+        "M": {
+         "message": {
+          "S": "Pipeline validation started"
+         },
+         "status": {
+          "S": "validating"
+         },
+         "timestamp": {
+          "S.$": "$$.State.EnteredTime"
+         }
+        }
+       }
+      ]
+     },
+     ":status": {
+      "S": "validating"
+     },
+     ":token": {
+      "S.$": "$.state_lock_token"
+     },
+     ":ts": {
+      "S.$": "$$.State.EnteredTime"
+     }
+    },
+    "Key": {
+     "pk": {
+      "S.$": "States.Format('DEPLOY#{}', $.deployment_id)"
+     },
+     "sk": {
+      "S": "META"
+     }
+    },
+    "TableName": "ava-cp-dev-223333-deployments",
+    "UpdateExpression": "SET #status = :status, updated_at = :ts, status_history = list_append(if_not_exists(status_history, :empty), :entry)"
+   },
+   "Resource": "arn:aws:states:::dynamodb:updateItem",
+   "ResultPath": null,
+   "Type": "Task"
+  },
+  "UseFoundationBuild": {
+   "Next": "RecheckLease",
+   "Result": {
+    "output_prefix": "foundation/",
+    "project": "ava-cp-dev-223333-foundation-deployment"
+   },
+   "ResultPath": "$.build",
+   "Type": "Pass"
+  },
+  "UseGatewayBuild": {
+   "Next": "RecheckLease",
+   "Result": {
+    "output_prefix": "gateway/",
+    "project": "ava-cp-dev-223333-gateway-deployment"
+   },
+   "ResultPath": "$.build",
+   "Type": "Pass"
+  },
+  "UseSharedBuild": {
+   "Next": "RecheckLease",
+   "Result": {
+    "output_prefix": "",
+    "project": "ava-cp-dev-223333-deployment"
+   },
+   "ResultPath": "$.build",
+   "Type": "Pass"
+  },
+  "ValidateInput": {
+   "Catch": [
+    {
+     "ErrorEquals": [
+      "States.ALL"
+     ],
+     "Next": "RecordFailureValidateInput",
+     "ResultPath": "$.error"
+    }
+   ],
+   "Next": "UpdateStatusValidating",
+   "Parameters": {
+    "Key": {
+     "application_id": {
+      "S.$": "$.template_id"
+     },
+     "version": {
+      "S": "latest"
+     }
+    },
+    "TableName": "ava-cp-dev-223333-application-catalog"
+   },
+   "Resource": "arn:aws:states:::dynamodb:getItem",
+   "ResultPath": "$.catalogData",
+   "Retry": [
+    {
+     "BackoffRate": 2,
+     "ErrorEquals": [
+      "States.TaskFailed"
+     ],
+     "IntervalSeconds": 2,
+     "MaxAttempts": 3
+    }
+   ],
+   "Type": "Task"
+  }
+ }
+}

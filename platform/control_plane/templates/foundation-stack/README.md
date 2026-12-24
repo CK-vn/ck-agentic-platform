@@ -45,7 +45,7 @@ foundation-stack/
     │       ├── ecs.tf                  # 3 task defs, 3 services, EFS, service discovery
     │       ├── alb.tf                  # SGs, ALB, target group, ECS cluster, log groups
     │       ├── cloudfront.tf           # distribution + origin-response Lambda@Edge
-    │       ├── lambda_edge.tf          # viewer-request Lambda@Edge (auto-login + SSO gate)
+    │       ├── lambda_edge.tf          # viewer-request Lambda@Edge (admin-audience SSO gate)
     │       ├── lambda_auto_login.js    # viewer-request handler source
     │       ├── lambda_origin_response.js # origin-response handler source
     │       ├── ecr.tf                  # 3 ECR repos + docker pull/push via local-exec
@@ -71,7 +71,7 @@ no `backend "s3"` block is checked in.
 graph TB
     B[Browser] -->|HTTPS| CF[CloudFront<br/>PriceClass_100, default cert]
     AG[Agent SDK / OTEL<br/>/api/public/*] -->|HTTPS| CF
-    CF -->|viewer-request| LE1[Lambda@Edge<br/>AVA SSO gate + auto-login]
+    CF -->|viewer-request| LE1[Lambda@Edge<br/>AVA admin SSO gate]
     CF -->|origin-response| LE2[Lambda@Edge<br/>strip frame headers]
     CF -->|HTTP + x-origin-verify| ALB[ALB :80<br/>default action: 403]
     ALB --> WEB[ECS Fargate<br/>langfuse web :3000]
@@ -138,7 +138,7 @@ seven; the remaining five are set out-of-band (see the notes).
 | `cognito_user_pool_id` | no | `""` | Enables the optional Cognito OIDC client. **Not functional as wired — see "Declared but not wired".** |
 | `cognito_region` | no | `""` | Falls back to `aws_region` when empty. |
 | `tags` | no | `{}` | Merged into the networking resources only. The Langfuse module applies its own `Name` tags and does not receive this map. |
-| `fsi_app_signing_secret` | no | `""` | Shared HMAC secret with the AVA backend. Empty disables the SSO gate. Exported by CodeBuild as `TF_VAR_fsi_app_signing_secret`. |
+| `fsi_app_signing_secret` | no | `""` | Key the AVA backend signs Langfuse console tokens with, separate from every other console and app. Empty disables the SSO gate; the platform's own build refuses that. Exported by CodeBuild as `TF_VAR_fsi_app_signing_secret`. |
 | `ava_ui_login_url` | no | `""` | Where the gate redirects unauthenticated browsers. Exported by CodeBuild as `TF_VAR_ava_ui_login_url`. |
 
 **`project_name` is rewritten server-side.** For any `type == "foundation"` template the
@@ -204,41 +204,38 @@ lift the anonymous pull rate limit. No such secret is created by this template.
 `|| true`, followed by `sleep 10`. So the apply identity needs
 `iam:CreateServiceLinkedRole`, and a genuine failure there is swallowed.
 
-## Edge behaviour: auto-login and the optional SSO gate
+## Edge behaviour: admin-audience SSO gate (no auto-login)
 
 Two Lambda@Edge functions are attached to the single default cache behaviour, which runs
 with `CACHING_DISABLED`-equivalent TTLs (min/default/max all `0`) and forwards all
 cookies.
 
-**`viewer-request` — `lambda_auto_login.js`.** Runs an AVA SSO gate first, then
-auto-login:
+**`viewer-request` — `lambda_auto_login.js`.** The file keeps its old name so the
+function is updated in place, but it no longer signs anyone in. It runs the AVA SSO gate
+only (when `fsi_app_signing_secret` is non-empty):
 
-1. **SSO gate** (only when `fsi_app_signing_secret` is non-empty). Bypasses
-   `/api/public/*`, `/api/ingestion*` and `/api/health` so agent OTEL traffic is never
-   gated. Bypasses any request carrying a valid `X-Ava-S2s: <ts>.<hmac>` header inside a
-   5-minute window, which is how the backend's `LangfuseProvisioningService` reaches
-   `/api/auth/*` and `/api/trpc/*` to create per-app projects. Otherwise it accepts a
-   `?ava_token=` bootstrap (verifies the HMAC, sets an `ava_session` cookie with
-   `SameSite=None` for iframe embedding, then 302s to strip the param) or requires a
-   valid `ava_session` cookie. Failures 302 to `ava_ui_login_url`.
-2. **Auto-login.** If the viewer has no NextAuth session cookie, the function performs
-   `GET /api/auth/csrf` then `POST /api/auth/callback/credentials` **as the seeded admin
-   user**, caches the resulting cookie for 10 minutes in the Lambda's module scope, and
-   injects it into the request.
+- Bypasses `/api/public/*`, `/api/ingestion*` and `/api/health` so agent OTEL traffic is
+  never gated, and any request carrying a valid `X-Ava-S2s: <ts>.<hmac>` header inside a
+  5-minute window (the backend's `LangfuseProvisioningService`).
+- Otherwise accepts a `?ava_token=` bootstrap or an `ava_session` cookie whose HMAC,
+  expiry AND `aud == "langfuse-admin"` verify. The backend mints that audience for ADMIN
+  callers only; a generic FSI app token is refused. Bootstrap also expires any old
+  `__Secure-next-auth.session-token` cookie.
+- Past the gate the admin signs in to Langfuse personally (Cognito SSO or their own
+  account). The init admin email/password are not template inputs of either edge
+  function any more.
 
-> **Security characteristic, stated plainly: with `fsi_app_signing_secret` empty — its
-> default — the gate is disabled and auto-login applies to every viewer.** Anyone who
-> reaches the CloudFront domain is silently signed in as the Langfuse admin. The admin
-> email and password are also substituted into the function source at synth time via
-> `templatefile`, so they are present in the published Lambda code and in the terraform
-> plan. Treat an un-gated deployment as public.
+With `fsi_app_signing_secret` empty the gate is disabled and Langfuse's own login page
+applies to every viewer.
 
 **`origin-response` — `lambda_origin_response.js`.** Deletes `X-Frame-Options`, rewrites
-`Content-Security-Policy` `frame-ancestors` to `*`, and rewrites every `Set-Cookie` to
-`SameSite=None`, all so Langfuse can be embedded in the control plane's iframe. It then
-performs its own admin credential login to inject NextAuth cookies for client-side JS.
-This second function does **not** send the `X-Ava-S2s` header, so its internal auth calls
-are subject to the SSO gate when the gate is enabled.
+`Content-Security-Policy` `frame-ancestors` to `*` and every `Set-Cookie` to
+`SameSite=None`. It no longer injects a shared admin session.
+
+Rollout note: copies of the shared NextAuth session issued before this change stay valid
+until they expire or `NEXTAUTH_SECRET` is rotated; rotate it (and the init admin password)
+after the new edge code is live. `scripts/e2e_smoke.py` `login()` relied on the old
+auto-login and now needs a real credential.
 
 ## The two unregistered EKS patterns
 
@@ -291,10 +288,9 @@ inferred from the manifest or the central doc.
 6. **`aws_rds_cluster_parameter_group.postgres` is created but never attached.**
    `aws_rds_cluster.postgres` sets no `db_cluster_parameter_group_name`, so the group is
    an orphan and any parameter added to it is unreachable.
-7. **`aws_security_group.redis_client_sg` holds no workload.** It exists only to be
-   named in the server SG's ingress rule; ECS tasks run in `aws_security_group.ecs_tasks`
-   and reach the cache through a separate rule that admits port 6379 from the whole VPC
-   CIDR.
+7. **`aws_security_group.redis_client_sg` is unused.** The cache admits the ECS tasks' group
+   only. The group stays for one release because an existing foundation's server group rule
+   still names it, and Terraform would delete it before changing that rule.
 8. **`local.azs` slices three AZs and is never used.** The subnets in the root module are
    `count = 2` over the first two AZ names.
 9. **The Langfuse container health check is commented out** (`ecs.tf:462-468`). The live

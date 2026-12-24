@@ -4,6 +4,7 @@ import uuid
 import logging
 import json
 import os
+import re
 import io
 import zipfile
 from datetime import datetime, timezone
@@ -11,18 +12,21 @@ from pathlib import Path
 
 import boto3
 from botocore.exceptions import ClientError
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, Header, HTTPException, Request
 
 from core.rbac import require_role, Role
 from pydantic import BaseModel
-from typing import Optional
+from typing import Any, Dict, Optional
 
 from core import aws_clients
 from core import region_config
 from core.config import settings
-from models.deployment import DeploymentCreate, DeploymentResponse, DeploymentStatus
+from models.deployment import Deployment, DeploymentCreate, DeploymentStatus
+from secure import app_factory_gate, commands, deploy_admission
+from services import state_lock
 from services.deployment_service import DeploymentService
 from services.pipeline_service import PipelineService
+from services.s3_delivery_service import record_bundle, upload_bundle
 from services.pipeline_inputs import AppFactoryPipelineInput
 
 logger = logging.getLogger(__name__)
@@ -461,17 +465,57 @@ def create_submission(body: AppFactorySubmission, _=Depends(require_role(Role.OP
         "submission_id": submission_id,
         "catalog_id": catalog_id,
         "created_at": created_at,
+        "deploy": app_factory_gate.availability(),
     }
 
 
 @router.post("/submissions/{submission_id}/deploy", status_code=201)
-def deploy_submission(submission_id: str, _=Depends(require_role(Role.OPERATOR))):
+def deploy_submission(
+    submission_id: str,
+    request: Request,
+    role=Depends(require_role(Role.OPERATOR)),
+    idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
+):
+    """Refused: see `secure.app_factory_gate`. Nothing is read or written, and no approval is
+    requested, because nobody could approve code that does not exist yet."""
+    try:
+        app_factory_gate.refuse()
+    except app_factory_gate.AppFactoryDeployDisabled as e:
+        raise HTTPException(status_code=e.status_code, detail=e.to_detail()) from None
+
+
+def _use_case_name(item: Dict[str, Any]) -> str:
+    """The generated package's name. It becomes a Python module, a directory, a Terraform state
+    key and an image build argument, so only an identifier is accepted: nothing is stripped out."""
+    name = str(item["use_case_name"]).strip().replace("-", "_").replace(" ", "_").lower().strip("_")
+    if not re.fullmatch(r"[a-z0-9_]{1,64}", name):
+        raise HTTPException(status_code=400, detail="use_case_name may contain only letters, digits, spaces, '-' and '_'")
+    return name
+
+
+def _submission_revision(payload: Dict[str, Any]) -> str:
+    """No revision can match: an approval stored by an earlier version stops before its claim."""
+    app_factory_gate.refuse()
+
+
+def _execute_submission(lease) -> Dict[str, Any]:
+    try:
+        app_factory_gate.refuse()
+    except app_factory_gate.AppFactoryDeployDisabled as e:
+        raise commands.DefinitiveFailure(e.message, status_code=e.status_code) from None
+
+
+def _deploy_submission_now(submission_id: str, created_by: str) -> Deployment:
     """Trigger code generation + deployment for an App Factory submission.
 
     Creates a deployment record (same as other deployments), packages the
     App Factory builder + reference code into a zip, and starts the Step
     Functions pipeline with a special app-factory buildspec.
+
+    Turned off (`secure.app_factory_gate`): it always refuses. The body below is the old
+    one-step build, kept as the record of what the staged flow has to replace.
     """
+    app_factory_gate.refuse()
     # Fetch the submission
     response = get_table().get_item(
         Key={"pk": f"SUBMISSION#{submission_id}", "sk": "META"}
@@ -480,7 +524,7 @@ def deploy_submission(submission_id: str, _=Depends(require_role(Role.OPERATOR))
     if not item:
         raise HTTPException(status_code=404, detail=f"Submission {submission_id} not found")
 
-    use_case_name = item["use_case_name"].strip().replace("-", "_").replace(" ", "_").lower().strip("_")
+    use_case_name = _use_case_name(item)
 
     # Create a deployment record (same table as all other deployments)
     deploy_req = DeploymentCreate(
@@ -502,7 +546,7 @@ def deploy_submission(submission_id: str, _=Depends(require_role(Role.OPERATOR))
     )
 
     svc = get_deploy_svc()
-    deployment = svc.create_deployment(deploy_req)
+    deployment = svc.create_deployment(deploy_req, created_by=created_by)
 
     # Package the App Factory builder + FSI Foundry source into a zip
     try:
@@ -569,8 +613,7 @@ def deploy_submission(submission_id: str, _=Depends(require_role(Role.OPERATOR))
                 _add_dir_to_zip(zf, str(fsi_data), "data")
 
         s3_key = f"deployments/{deployment.deployment_id}/{use_case_name}.zip"
-        s3_client.put_object(Bucket=deployment.s3_bucket, Key=s3_key, Body=buf.getvalue())
-        deployment.s3_key = s3_key
+        record_bundle(deployment, upload_bundle(s3_client, deployment.s3_bucket, s3_key, buf.getvalue()))
         logger.info(f"Packaged app-factory bundle to s3://{deployment.s3_bucket}/{s3_key}")
     except Exception as e:
         logger.error(f"App Factory packaging failed: {e}")
@@ -589,6 +632,7 @@ def deploy_submission(submission_id: str, _=Depends(require_role(Role.OPERATOR))
             "aws_region": settings.AWS_REGION,
             "s3_bucket": deployment.s3_bucket,
             "s3_key": deployment.s3_key,
+            "s3_sha256": deployment.s3_sha256,
             "parameters": AppFactoryPipelineInput.from_dict(deploy_req.parameters).to_sfn_parameters(),
             "target_account_id": None,
             "target_role_arn": None,
@@ -600,10 +644,9 @@ def deploy_submission(submission_id: str, _=Depends(require_role(Role.OPERATOR))
             },
         }
         execution_name = f"appfactory-{deployment.deployment_id}"
-        response = pipeline_svc.sfn_client.start_execution(
-            stateMachineArn=pipeline_svc.state_machine_arn,
-            name=execution_name,
-            input=json.dumps(sf_input),
+        response = state_lock.start(
+            pipeline_svc.sfn_client, svc, deployment, action="deploy",
+            state_machine_arn=pipeline_svc.state_machine_arn, name=execution_name, sf_input=sf_input,
         )
         deployment.execution_arn = response["executionArn"]
         svc.table.put_item(Item=svc._to_item(deployment))
@@ -626,7 +669,10 @@ def deploy_submission(submission_id: str, _=Depends(require_role(Role.OPERATOR))
     except Exception:
         logger.warning(f"Failed to update submission {submission_id} with deployment_id")
 
-    return DeploymentResponse(**deployment.dict())
+    return deployment
+
+
+deploy_admission.register_op("app_factory", _execute_submission, _submission_revision)
 
 
 @router.get("/submissions")
@@ -663,6 +709,7 @@ def get_submission(submission_id: str, _=Depends(require_role(Role.VIEWER))):
             raise HTTPException(status_code=404, detail="Submission not found")
         item.pop("pk", None)
         item.pop("sk", None)
+        item["deploy"] = app_factory_gate.availability()
         return item
     except HTTPException:
         raise

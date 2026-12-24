@@ -14,7 +14,11 @@ else
 fi
 
 # Sanitize identifier for Amplify (alphanumeric only, no hyphens/underscores, max 14 chars)
-AMPLIFY_ID=$(echo "$DEPLOY_NAME" | sed 's/[-_]//g' | tr '[:upper:]' '[:lower:]' | cut -c1-14)
+AMPLIFY_ID=$(printf '%s' "$DEPLOY_NAME" | LC_ALL=C tr '[:upper:]' '[:lower:]' | LC_ALL=C tr -cd 'a-z0-9' | cut -c1-14)
+if [ -z "$AMPLIFY_ID" ]; then
+  echo "ERROR: project_name needs at least one letter or digit" >&2
+  exit 1
+fi
 echo "Deployment name: $DEPLOY_NAME (Amplify ID: $AMPLIFY_ID)"
 
 # Write sanitized ID to deployment-config.json (Amplify rejects hyphens)
@@ -112,7 +116,7 @@ npm run deploy:frontend || { echo "ERROR: Frontend deployment failed"; exit 1; }
 
 # Collect outputs from CloudFormation stacks
 echo "=== Collecting deployment outputs ==="
-python3 -c "
+AMPLIFY_ID="$AMPLIFY_ID" python3 -c "
 import boto3, json, os
 cf = boto3.client('cloudformation', region_name=os.environ.get('AWS_REGION', 'us-east-1'))
 outputs = {'deployment_id': os.environ.get('DEPLOYMENT_ID', ''), 'status': 'success'}
@@ -144,7 +148,7 @@ paginator = cf.get_paginator('list_stacks')
 for page in paginator.paginate(StackStatusFilter=['CREATE_COMPLETE', 'UPDATE_COMPLETE']):
     for stack in page['StackSummaries']:
         name = stack['StackName']
-        if '$AMPLIFY_ID' in name or 'concierge' in name.lower() or 'agentstack' in name.lower() or 'cartstack' in name.lower() or 'shoppingstack' in name.lower() or 'frontendstack' in name.lower():
+        if os.environ['AMPLIFY_ID'] in name or 'concierge' in name.lower() or 'agentstack' in name.lower() or 'cartstack' in name.lower() or 'shoppingstack' in name.lower() or 'frontendstack' in name.lower():
             try:
                 desc = cf.describe_stacks(StackName=name)['Stacks'][0]
                 for o in desc.get('Outputs', []):

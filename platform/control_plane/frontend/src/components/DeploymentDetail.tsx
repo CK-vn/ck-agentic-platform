@@ -1,6 +1,7 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import { Link, useParams, useNavigate } from 'react-router-dom';
-import { deploymentsApi } from '../api/client';
+import { deploymentsApi, deployErrorMessage, newIdempotencyKey, type DeployApprovalPending } from '../api/client';
+import ApprovalPendingNotice from './deployments/ApprovalPendingNotice';
 import type { Deployment, DeploymentStatus, AppUseCase } from '../types';
 import StatusBadge from './StatusBadge';
 import LoadingSpinner from './LoadingSpinner';
@@ -34,6 +35,13 @@ export default function DeploymentDetail() {
   const [destroyError, setDestroyError] = useState<string | null>(null);
   const [redeploying, setRedeploying] = useState(false);
   const [redeployError, setRedeployError] = useState<string | null>(null);
+  // Secure T04: a gated destroy/redeploy answers 202. That is a WAIT, rendered as a
+  // notice; the deployment record itself is untouched until the approval runs it.
+  const [gatePending, setGatePending] = useState<{ op: string; pending: DeployApprovalPending } | null>(null);
+  // One Idempotency-Key per operation while this page is open, so a double click (or a
+  // second click while pending) replays the same approval request instead of opening two.
+  const opKeys = useRef<Record<string, string>>({});
+  const opKey = (op: string) => (opKeys.current[op] ??= newIdempotencyKey());
   const [testDrawerOpen, setTestDrawerOpen] = useState(false);
   const [useCase, setUseCase] = useState<AppUseCase | undefined>(undefined);
   const [downloadingSource, setDownloadingSource] = useState(false);
@@ -88,10 +96,16 @@ export default function DeploymentDetail() {
     setDestroying(true);
     setDestroyError(null);
     try {
-      const updated = await deploymentsApi.destroyDeployment(id);
+      const outcome = await deploymentsApi.submitDestroy(id, opKey('destroy'));
+      if (outcome.kind === 'pending_approval') {
+        setGatePending({ op: 'destroy', pending: outcome.pending });
+        return;
+      }
+      const updated = outcome.deployment;
+      delete opKeys.current['destroy'];
       setDeployment(prev => prev ? { ...prev, ...updated } : prev);
-    } catch (e: any) {
-      setDestroyError(e.message || 'Failed to initiate destroy');
+    } catch (e: unknown) {
+      setDestroyError(deployErrorMessage(e, 'Failed to initiate destroy'));
     } finally {
       setDestroying(false);
     }
@@ -141,10 +155,16 @@ export default function DeploymentDetail() {
     setRedeploying(true);
     setRedeployError(null);
     try {
-      const updated = await deploymentsApi.redeployDeployment(id);
+      const outcome = await deploymentsApi.submitRedeploy(id, opKey('redeploy'));
+      if (outcome.kind === 'pending_approval') {
+        setGatePending({ op: 'redeploy', pending: outcome.pending });
+        return;
+      }
+      const updated = outcome.deployment;
+      delete opKeys.current['redeploy'];
       setDeployment(prev => prev ? { ...prev, ...updated } : prev);
-    } catch (e: any) {
-      setRedeployError(e.message || 'Failed to initiate redeploy');
+    } catch (e: unknown) {
+      setRedeployError(deployErrorMessage(e, 'Failed to initiate redeploy'));
     } finally {
       setRedeploying(false);
     }
@@ -430,6 +450,13 @@ export default function DeploymentDetail() {
               </div>
             )}
 
+            {deployment.template_id?.startsWith('foundry-') && !deployment.parameters?.LLM_GATEWAY_BASE_URL && (
+              <div className="mt-3 p-3 bg-white border border-amber-200 rounded-xl text-xs text-amber-900">
+                <span className="font-semibold">Direct Bedrock access.</span> This agent was deployed without an LLM
+                gateway, so the gateway's guardrails, budget and audit log do not apply to it.
+              </div>
+            )}
+
             {/* LLM Gateway routing badge — present when the deploy handler
                 provisioned a virtual key. Lets operators see at a glance
                 whether the agent's model calls are flowing through the
@@ -578,6 +605,12 @@ export default function DeploymentDetail() {
           </div>
         )}
 
+        {gatePending && (
+          <div className="mb-4">
+            <ApprovalPendingNotice pending={gatePending.pending} operation={gatePending.op}
+              onDismiss={() => setGatePending(null)} />
+          </div>
+        )}
         {destroyError && (
           <div className="card bg-red-50 border-red-200 mb-6 animate-fade-in">
             <p className="text-red-700">{destroyError}</p>

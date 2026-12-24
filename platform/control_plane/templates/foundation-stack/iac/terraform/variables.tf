@@ -28,9 +28,21 @@ variable "langfuse_admin_email" {
 }
 
 variable "langfuse_admin_password" {
-  description = "Password for the initial Langfuse admin user"
+  description = "LEGACY raw password for the initial Langfuse admin user. New deployments pass langfuse_admin_password_secret_arn; set exactly one."
   type        = string
   sensitive   = true
+  default     = ""
+}
+
+variable "langfuse_admin_password_secret_arn" {
+  description = "Backend-created Secrets Manager reference (JSON field langfuse_admin_password) for the initial Langfuse admin user."
+  type        = string
+  default     = ""
+
+  validation {
+    condition     = var.langfuse_admin_password_secret_arn == "" || can(regex("^arn:aws[a-z-]*:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:ck-secure-input/", var.langfuse_admin_password_secret_arn))
+    error_message = "langfuse_admin_password_secret_arn must be a ck-secure-input/ Secrets Manager ARN."
+  }
 }
 
 variable "existing_vpc_id" {
@@ -62,11 +74,11 @@ variable "tags" {
 # =============================================================================
 # CodeBuild exports these as TF_VAR_fsi_app_signing_secret and
 # TF_VAR_ava_ui_login_url at the top of the terraform stage, sourced from
-# CP's random_password.fsi_app_signing_secret + module.cloudfront.frontend_url.
+# the platform's signing key for this console alone (edge_signing.tf) + module.cloudfront.frontend_url.
 # See platform/control_plane/infrastructure/modules/codebuild/buildspec.yml.
 
 variable "fsi_app_signing_secret" {
-  description = "Shared HMAC secret with AVA backend. Empty disables SSO gating on Langfuse."
+  description = "Key with which the AVA backend signs tokens for the Langfuse console, and no other. Empty disables SSO gating on Langfuse."
   type        = string
   default     = ""
   sensitive   = true

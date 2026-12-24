@@ -9,8 +9,10 @@ v1 scope:
   * DDB-backed CRUD (single-table, pk=policy_id).
   * Simple glob-style matcher (`*` wildcards) — not Cedar. Reserved for
     future when we integrate with Cedar Policy.
-  * No enforcement wiring yet: existing routes (deploy, delete) do NOT
-    consult these policies. UI carries an explicit "demo-only" banner.
+  * Enforcement: `secure.commands` evaluates these policies before protected
+    operations (today: application deploy/redeploy/destroy and manual approval
+    requests; registry routes via enqueue_approval). Other Secure mutating routes
+    adopt the same gate separately. `POST /preview` is the no-write verdict.
 """
 
 from __future__ import annotations
@@ -23,12 +25,15 @@ from typing import Any, Dict, List, Optional
 
 import boto3
 from botocore.exceptions import ClientError
-from fastapi import APIRouter, HTTPException, Depends as RBACDepends
+from fastapi import APIRouter, Header, HTTPException, Request, Depends as RBACDepends
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from core import aws_clients
 from core.config import settings
+from core.region_config import table_region
 from core.rbac import Role, require_role
+from secure import commands, policy_gate
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/approval-policies", tags=["approval-policies"])
@@ -39,7 +44,7 @@ def _table():
     # and a process-lifetime memo starts raising ExpiredToken ~50 minutes in.
     return aws_clients.process_cached(
         "approval_policies:table",
-        lambda: aws_clients.resource("dynamodb", settings.AWS_REGION).Table(
+        lambda: aws_clients.resource("dynamodb", table_region("APPROVAL_POLICIES")).Table(
             settings.APPROVAL_POLICIES_TABLE_NAME
         ),
     )
@@ -81,15 +86,53 @@ AVA_ROLES = ["ADMIN", "OPERATOR"]  # VIEWER can't approve anything
 # `memory` are authorable here and seeded by nothing (see `UNSEEDED_KINDS` in
 # tests/test_approval_policy_coverage.py), so a decision about either self-approves on a
 # fresh deployment.
+# `integration` ADDED 2026-12-23 for the Secure integration registry mutations
+# (`secure/registry_gate.py`: integration:discover | verify | reconcile). Nothing is seeded for
+# it and nothing may be: an unmatched action is fail-closed `require_approval` (ADMIN) in the
+# engine, so the kind needs no policy to be safe, and a policy is only ever authored here.
+# `llm_gateway_key` ADDED 2026-12-23 for Secure gateway virtual keys
+# (`api/routes/llm_gateway.py`: llm_gateway_key:create | revoke | rotate) and `guardrail` for
+# Secure Guardrail commands (register | update | invoke, existing verbs). Same rule as
+# `integration`: nothing is seeded, an unmatched action is fail-closed ADMIN approval.
 RESOURCE_KINDS = [
     "application", "harness", "memory", "mcp", "a2a", "identity", "model",
-    "agent", "skill", "custom", "*",
+    "agent", "skill", "custom", "integration", "llm_gateway_key", "guardrail", "*",
 ]
 
 # Coarse action verbs. Enforcement code turns its own operation into one of
 # these when checking a policy. Everything not listed here today is
 # authored as `*` (matches anything).
-ACTION_VERBS = ["deploy", "delete", "invoke", "update", "register", "*"]
+# `discover`, `verify`, `reconcile` are the integration-registry verbs (kind `integration`).
+# `create`, `revoke`, `rotate` are the gateway virtual-key verbs (kind `llm_gateway_key`).
+ACTION_VERBS = ["deploy", "delete", "invoke", "update", "register", "discover", "verify", "reconcile",
+                "create", "revoke", "rotate", "*"]
+
+_GLOB_CHARS = frozenset("*?[")
+
+
+def _valid_action_pattern(pattern: str) -> bool:
+    """A listed verb (or `*`), or a glob that matches at least one listed verb."""
+    if pattern in ACTION_VERBS:
+        return True
+    if not (_GLOB_CHARS & set(pattern)):
+        return False
+    return any(fnmatch.fnmatchcase(v, pattern) for v in ACTION_VERBS if v != "*")
+
+
+def _check_action_pattern(pattern: str) -> None:
+    if not _valid_action_pattern(pattern):
+        raise HTTPException(
+            status_code=400,
+            detail=f"action_pattern must be one of {ACTION_VERBS} or a glob matching one of them",
+        )
+
+
+def _check_match_inputs(req: "PolicyMatchRequest") -> None:
+    """A match/preview names ONE concrete kind and verb; the wildcard is policy-only."""
+    if req.resource_kind not in RESOURCE_KINDS or req.resource_kind == "*":
+        raise HTTPException(status_code=400, detail=f"resource_kind must be one of {[k for k in RESOURCE_KINDS if k != '*']}")
+    if req.action not in ACTION_VERBS or req.action == "*":
+        raise HTTPException(status_code=400, detail=f"action must be one of {[v for v in ACTION_VERBS if v != '*']}")
 
 
 class PolicyCreate(BaseModel):
@@ -164,17 +207,77 @@ def get_policy(policy_id: str, _=RBACDepends(require_role(Role.VIEWER))):
         raise HTTPException(status_code=500, detail=str(e))
 
 
-@router.post("", status_code=201)
-def create_policy(req: PolicyCreate, _=RBACDepends(require_role(Role.ADMIN))):
+# ─── Policy changes are approval-gated commands (F4, secure/policy_gate.py) ─────────────
+#
+# create / update (including disable) / delete never write here. They persist a
+# server-defined `approval_policy:<op>` intent and answer 202; the write happens only
+# when ANOTHER admin approves it (POST /approval-requests/{id}/approve dispatches the
+# executor). Reads are unchanged.
+
+policy_gate.table_provider = lambda: _table()
+
+
+def _gate_error(e: "commands.CommandError") -> HTTPException:
+    return HTTPException(status_code=e.status_code, detail=e.to_detail())
+
+
+def _policy_command(request: Request, role: Any, idempotency_key: Optional[str], op: str, policy_id: str,
+                    before: Optional[Dict[str, Any]], after: Optional[Dict[str, Any]], label: str):
+    if not settings.APPROVAL_POLICIES_TABLE_NAME:
+        raise HTTPException(status_code=503, detail="APPROVAL_POLICIES_TABLE_NAME not configured")
+    try:
+        actor = commands.actor_from_request(request, role)
+        intent = policy_gate.submit(actor, op, policy_id, before, after,
+                                    (idempotency_key or "").strip() or f"policy-{uuid.uuid4().hex}", label)
+    except commands.CommandError as e:
+        raise _gate_error(e) from None
+    if intent.status == commands.PENDING:
+        return JSONResponse(status_code=202, content={
+            "status": "pending_approval", "approval_request_id": intent.intent_id, "action": intent.action,
+            "target": intent.target, "policy_id": policy_id, "op": op,
+            "required_role": intent.required_role, "quorum": intent.quorum, "expires_at": intent.expires_at,
+            "message": "Policy change requested. It takes effect only after another ADMIN approves it; "
+                       "nothing has been written.",
+        })
+    if intent.execution_state == commands.EXEC_SUCCEEDED:
+        return {"status": "executed", "replayed": True, "approval_request_id": intent.intent_id, "policy_id": policy_id}
+    raise HTTPException(status_code=409, detail={
+        "code": "intent_not_executable", "approval_request_id": intent.intent_id,
+        "message": f"policy change request is {intent.status} with execution {intent.execution_state}",
+    })
+
+
+def _read_or_404(policy_id: str) -> Dict[str, Any]:
+    try:
+        row = policy_gate.read_current(policy_id)
+    except commands.CommandError as e:
+        raise _gate_error(e) from None
+    if not row:
+        raise HTTPException(status_code=404, detail=f"Approval policy {policy_id} not found")
+    return row
+
+
+@router.post("", status_code=202)
+def create_policy(
+    req: PolicyCreate,
+    request: Request,
+    role=RBACDepends(require_role(Role.ADMIN)),
+    idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
+):
+    """Request a NEW policy (202). `mode` cannot be supplied: an authored policy is always
+    require_approval at the stated role/quorum."""
     if req.resource_kind not in RESOURCE_KINDS:
         raise HTTPException(status_code=400, detail=f"resource_kind must be one of {RESOURCE_KINDS}")
     if req.required_role not in AVA_ROLES:
         raise HTTPException(status_code=400, detail=f"required_role must be one of {AVA_ROLES}")
-    if not settings.APPROVAL_POLICIES_TABLE_NAME:
-        raise HTTPException(status_code=503, detail="APPROVAL_POLICIES_TABLE_NAME not configured")
-    now = datetime.now(timezone.utc).isoformat()
-    item: Dict[str, Any] = {
-        "policy_id": str(uuid.uuid4()),
+    _check_action_pattern((req.action_pattern or "").strip())  # the model default is "*"; an explicit "" is refused, as on update
+    key = (idempotency_key or "").strip() or f"policy-{uuid.uuid4().hex}"
+    try:
+        policy_id = policy_gate.policy_id_for(commands.actor_from_request(request, role).principal, key)
+    except commands.CommandError as e:
+        raise _gate_error(e) from None
+    after: Dict[str, Any] = {
+        "policy_id": policy_id,
         "name": req.name.strip(),
         "description": (req.description or "").strip(),
         "resource_kind": req.resource_kind,
@@ -184,18 +287,21 @@ def create_policy(req: PolicyCreate, _=RBACDepends(require_role(Role.ADMIN))):
         "quorum": req.quorum,
         "sla_hours": req.sla_hours,
         "status": "active",
-        "created_at": now,
-        "updated_at": now,
     }
-    try:
-        _table().put_item(Item=item)
-        return item
-    except ClientError as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    # A create is bound to "absent" (revision before=None) so a replay of the same key
+    # after it ran still matches; the executor's write is conditional on absence.
+    return _policy_command(request, role, key, "create", policy_id, None, after, after["name"])
 
 
 @router.patch("/{policy_id}")
-def update_policy(policy_id: str, req: PolicyUpdate, _=RBACDepends(require_role(Role.ADMIN))):
+def update_policy(
+    policy_id: str,
+    req: PolicyUpdate,
+    request: Request,
+    role=RBACDepends(require_role(Role.ADMIN)),
+    idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
+):
+    """Request a change (202), including disable. Bound to the row as it is now."""
     updates = {k: v for k, v in req.model_dump().items() if v is not None}
     if not updates:
         raise HTTPException(status_code=400, detail="No fields to update")
@@ -203,31 +309,27 @@ def update_policy(policy_id: str, req: PolicyUpdate, _=RBACDepends(require_role(
         raise HTTPException(status_code=400, detail=f"resource_kind must be one of {RESOURCE_KINDS}")
     if "required_role" in updates and updates["required_role"] not in AVA_ROLES:
         raise HTTPException(status_code=400, detail=f"required_role must be one of {AVA_ROLES}")
+    if "action_pattern" in updates:
+        _check_action_pattern(str(updates["action_pattern"]).strip())
     if "status" in updates and updates["status"] not in ("active", "disabled"):
         raise HTTPException(status_code=400, detail="status must be 'active' or 'disabled'")
-    updates["updated_at"] = datetime.now(timezone.utc).isoformat()
-    expr_names = {f"#{k}": k for k in updates}
-    expr_values = {f":{k}": v for k, v in updates.items()}
-    set_clause = ", ".join(f"#{k} = :{k}" for k in updates)
-    try:
-        resp = _table().update_item(
-            Key={"policy_id": policy_id},
-            UpdateExpression=f"SET {set_clause}",
-            ExpressionAttributeNames=expr_names,
-            ExpressionAttributeValues=expr_values,
-            ReturnValues="ALL_NEW",
-        )
-        return resp.get("Attributes") or {}
-    except ClientError as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    before = _read_or_404(policy_id)
+    after = {**(policy_gate.content(before) or {}), **updates, "policy_id": policy_id}
+    return _policy_command(request, role, idempotency_key, "update", policy_id, before, after,
+                           str(after.get("name") or policy_id))
 
 
-@router.delete("/{policy_id}", status_code=204)
-def delete_policy(policy_id: str, _=RBACDepends(require_role(Role.ADMIN))):
-    try:
-        _table().delete_item(Key={"policy_id": policy_id})
-    except ClientError as e:
-        raise HTTPException(status_code=500, detail=str(e))
+@router.delete("/{policy_id}", status_code=202)
+def delete_policy(
+    policy_id: str,
+    request: Request,
+    role=RBACDepends(require_role(Role.ADMIN)),
+    idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
+):
+    """Request deletion (202). Bound to the row as it is now."""
+    before = _read_or_404(policy_id)
+    return _policy_command(request, role, idempotency_key, "delete", policy_id, before, None,
+                           str(before.get("name") or policy_id))
 
 
 @router.post("/match")
@@ -239,8 +341,11 @@ def match_policies(req: PolicyMatchRequest, _=RBACDepends(require_role(Role.VIEW
     endpoint so it can be unit-tested and observed independently of the
     actions that consume it. NOT WIRED YET into deploy/delete handlers.
     """
+    _check_match_inputs(req)
     if not settings.APPROVAL_POLICIES_TABLE_NAME:
-        return {"matches": []}
+        # Not "no matches": nothing was read. An empty list here rendered as "no policy
+        # applies" in the Simulate preview while the gate itself refuses (503).
+        raise HTTPException(status_code=503, detail="APPROVAL_POLICIES_TABLE_NAME not configured; no policy could be read")
     try:
         resp = _table().scan()
         matches: List[Dict[str, Any]] = []
@@ -258,3 +363,36 @@ def match_policies(req: PolicyMatchRequest, _=RBACDepends(require_role(Role.VIEW
         return {"matches": matches}
     except ClientError as e:
         raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.post("/preview")
+def preview_verdict(req: PolicyMatchRequest, _=RBACDepends(require_role(Role.VIEWER))):
+    """NO-WRITE preview of what the gate would decide for (kind, resource_id, action).
+
+    Replaces the production "Simulate request" that wrote a real queue row. Runs the SAME
+    evaluator the protected routes use (`approval_policy_engine.evaluate`), so the answer
+    includes priority resolution, the unmatched-gap rule and the server-derived approver
+    role/quorum/SLA. The client supplies only the three match inputs. An unreadable store
+    is a 503, never an empty preview.
+    """
+    from services import approval_policy_engine as engine
+
+    _check_match_inputs(req)
+    try:
+        verdict = engine.evaluate(kind=req.resource_kind, resource_id=req.resource_id, action=req.action)
+    except Exception as e:  # noqa: BLE001 - a preview of an unevaluable gate is an error
+        raise HTTPException(status_code=503, detail=f"approval policy could not be evaluated ({type(e).__name__})")
+    if not verdict.policy_read_ok:
+        raise HTTPException(status_code=503, detail=verdict.reason or "approval policy store unreadable")
+    return {
+        "writes": False,
+        "mode": verdict.mode,
+        "governed": verdict.governed,
+        "policy_id": verdict.policy_id,
+        "policy_name": verdict.policy_name,
+        "required_role": verdict.required_role,
+        "quorum": verdict.quorum,
+        "sla_hours": verdict.sla_hours,
+        "reason": verdict.reason,
+        "self_approval_allowed": False,
+    }

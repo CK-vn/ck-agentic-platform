@@ -101,6 +101,8 @@ resource "aws_iam_role_policy" "hook" {
         Action = [
           "dynamodb:GetItem",
           "dynamodb:Query",
+          # A runtime the build names must be named by no other deployment.
+          "dynamodb:Scan",
         ]
         Resource = [
           var.deployments_table_arn,

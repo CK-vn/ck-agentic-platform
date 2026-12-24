@@ -659,6 +659,7 @@ def enqueue_approval(
     initial_status: str = "pending",  # 'pending' | 'approved' — for audit-only rows
     action: str = "publish",  # 'publish' | 'deploy' | 'delete' | ...
     scope_use_case_id: Optional[str] = None,
+    verified_principal: Optional[str] = None,
 ) -> Optional[str]:
     """Best-effort — write an Approval Queue row for the just-created
     record. If a `verdict` is supplied (from approval_policy_engine.evaluate)
@@ -692,6 +693,28 @@ def enqueue_approval(
     if not settings.APPROVAL_REQUESTS_TABLE_NAME:
         logger.warning("APPROVAL_REQUESTS_TABLE_NAME not set; skipping queue row for record")
         return None
+
+    # ── WHO REQUESTED THIS, AND CAN THE GATE TRUST IT? (Secure T04 identity) ─────────
+    # `requested_by` is whatever the caller passed - today `audit_actor(...)`, which is the
+    # verified email claim OR the raw x-user-email header OR "unknown", and the string does
+    # not say which. Trust is therefore NEVER inferred from it. Only a caller that passes
+    # `verified_principal` (the identity from a VERIFIED token, e.g.
+    # `core.rbac.authenticated_principal` without its dev-auth marker) gets the canonical
+    # requester and `identity_semantics_version`, which lets the vote engine compare an
+    # opaque subject exactly. Everything else is written as before WITHOUT the marker, so
+    # `secure.commands.require_comparable_identity` keeps such a row usable only when its
+    # principals are emails, and fails it closed otherwise ("unknown", opaque, dev).
+    identity_marker: Dict[str, Any] = {}
+    from secure.access import canonical_principal
+
+    trusted = canonical_principal(verified_principal) if verified_principal else None
+    # A verified email or subject never contains whitespace; both dev-auth spellings
+    # ("x (dev-auth, unverified)", "dev-auth (unverified)") do, and are never trusted.
+    if trusted and not any(c.isspace() for c in trusted) and trusted not in ("unknown", "dev-auth"):
+        from secure.commands import IDENTITY_SEMANTICS_VERSION
+
+        requested_by = trusted
+        identity_marker = {"identity_semantics_version": IDENTITY_SEMANTICS_VERSION}
 
     from datetime import datetime, timedelta, timezone
 
@@ -828,9 +851,14 @@ def enqueue_approval(
         # "omit", and omission is the contract - see the docstring and
         # `core.use_case_scope.scope_item_attrs`.
         **scope_item_attrs(scope_use_case_id),
+        **identity_marker,
     }
     try:
-        ddb = aws_clients.resource("dynamodb", settings.AWS_REGION).Table(
+        # table_region, not AWS_REGION: the same resolution the approval gate and the
+        # queue routes use, so a relocated approval table does not lose registry rows.
+        from core.region_config import table_region
+
+        ddb = aws_clients.resource("dynamodb", table_region("APPROVAL_REQUESTS")).Table(
             settings.APPROVAL_REQUESTS_TABLE_NAME
         )
         ddb.put_item(Item=row)

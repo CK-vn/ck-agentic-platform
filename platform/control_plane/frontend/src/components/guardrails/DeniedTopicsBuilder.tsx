@@ -1,9 +1,13 @@
 /**
- * DeniedTopicsBuilder — Visual drag-and-drop drafting aid for denied topics. Nothing is saved or tested from this panel.
+ * DeniedTopicsBuilder: draft denied topics, then test them against Bedrock.
+ *
+ * Drafting is local and saves nothing. Testing sends your own cases through Bedrock
+ * ApplyGuardrail, on a saved guardrail version or on a temporary guardrail built from this
+ * draft (and deleted afterwards). Results are Bedrock's, not a browser keyword match.
  */
 
 import { useState, useRef } from 'react';
-import { NotConfiguredPanel } from '../secure/SourceState';
+import GuardrailCaseRunner from './GuardrailCaseRunner';
 
 interface DeniedTopic {
   id: string;
@@ -162,7 +166,7 @@ export default function DeniedTopicsBuilder({ topics: initialTopics, onTopicsCha
       <div className="flex items-center justify-between">
         <div>
           <h2 className="text-lg font-semibold text-slate-900">Denied Topics Builder</h2>
-          <p className="text-sm text-slate-500 mt-1">Drag presets or create custom topics. Drafting aid only: nothing is saved or tested from this panel.</p>
+          <p className="text-sm text-slate-500 mt-1">Drag presets or create custom topics. Drafting is local and saves nothing; the test panel calls Bedrock.</p>
         </div>
         {onClose && (
           <button onClick={onClose} className="p-2 hover:bg-slate-100 rounded-lg">
@@ -296,11 +300,15 @@ export default function DeniedTopicsBuilder({ topics: initialTopics, onTopicsCha
 
         {/* Right: Testing Area */}
         <div className="space-y-4">
-          <h3 className="text-sm font-semibold text-slate-900">Testing</h3>
-          <NotConfiguredPanel
-            title="Topic testing"
-            system="Guardrail evaluation (no backend)"
-            reason="No guardrail evaluation endpoint is connected, so topics cannot be tested here. A browser keyword matcher with random confidence was removed."
+          <GuardrailCaseRunner
+            kind="topics"
+            draftHint="Add at least one enabled topic with a definition to test this draft."
+            draft={() => {
+              const usable = topics.filter(t => t.enabled && t.definition.trim());
+              return usable.length
+                ? { name: 'topics-draft', denied_topics: usable.map(t => ({ name: t.name, definition: t.definition, examples: t.examples })) }
+                : null;
+            }}
           />
         </div>
       </div>

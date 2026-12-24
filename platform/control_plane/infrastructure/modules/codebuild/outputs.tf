@@ -1,14 +1,19 @@
+output "projects" {
+  description = "The three deployment projects by authority: shared, gateway, foundation."
+  value       = { for k, p in aws_codebuild_project.deployment : k => { name = p.name, arn = p.arn } }
+}
+
 output "project_name" {
-  description = "CodeBuild project name"
-  value       = aws_codebuild_project.deployment.name
+  description = "Name of the shared project"
+  value       = aws_codebuild_project.deployment["shared"].name
 }
 
 output "project_arn" {
-  description = "CodeBuild project ARN"
-  value       = aws_codebuild_project.deployment.arn
+  description = "ARN of the shared project"
+  value       = aws_codebuild_project.deployment["shared"].arn
 }
 
 output "role_arn" {
-  description = "CodeBuild IAM role ARN"
-  value       = aws_iam_role.codebuild.arn
+  description = "Service role of the shared project"
+  value       = aws_iam_role.codebuild["shared"].arn
 }

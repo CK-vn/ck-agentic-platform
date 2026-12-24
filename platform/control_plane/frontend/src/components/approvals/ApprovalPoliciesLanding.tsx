@@ -3,9 +3,13 @@ import { Link } from 'react-router-dom';
 import {
   approvalPoliciesApi,
   APPROVAL_POLICY_REFERENCE_FALLBACK,
+  actionVerbLabel,
+  kindScopeHint,
   type ApprovalPolicy,
   type ApprovalPolicyReference,
   type ApprovalPolicyCreate,
+  type PolicyChangePending,
+  policyChangeKey,
 } from './api';
 
 // Approval Policies live under Secure — they're rules authored once, reviewed
@@ -45,6 +49,8 @@ export default function ApprovalPoliciesLanding() {
   const [err, setErr] = useState('');
   const [showForm, setShowForm] = useState(false);
   const [editing, setEditing] = useState<ApprovalPolicy | null>(null);
+  // Secure F4: a change is REQUESTED, not applied; the list stays as it is until approval.
+  const [changePending, setChangePending] = useState<PolicyChangePending | null>(null);
 
   const sortForDisplay = (policies: ApprovalPolicy[]): ApprovalPolicy[] => {
     const rank = (name: string) => {
@@ -77,14 +83,14 @@ export default function ApprovalPoliciesLanding() {
   const toggleStatus = async (p: ApprovalPolicy) => {
     try {
       const next = p.status === 'active' ? 'disabled' : 'active';
-      await approvalPoliciesApi.update(p.policy_id, { status: next });
+      setChangePending(await approvalPoliciesApi.update(p.policy_id, { status: next }, policyChangeKey()));
       load();
     } catch (e) { setErr(String(e)); }
   };
 
   const remove = async (p: ApprovalPolicy) => {
     if (!window.confirm(`Delete approval policy "${p.name}"?\n\nAny in-flight requests already opened by this policy remain in the queue.`)) return;
-    try { await approvalPoliciesApi.remove(p.policy_id); load(); }
+    try { setChangePending(await approvalPoliciesApi.remove(p.policy_id, policyChangeKey())); load(); }
     catch (e) { setErr(String(e)); }
   };
 
@@ -126,16 +132,30 @@ export default function ApprovalPoliciesLanding() {
           <path strokeLinecap="round" strokeLinejoin="round" d="M9 12.75L11.25 15 15 9.75M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
         </svg>
         <div>
-          <strong>Live enforcement</strong> for MCP Servers, A2A Agents, and Identity Providers — registration
-          matching an active policy routes through Operate → Approval Queue.
+          <strong>Enforced before side effects</strong> for application deploy, redeploy and destroy: nothing is
+          packaged, provisioned or started until the request is approved by the policy&apos;s quorum of distinct
+          approvers (never the requester), and an approved request runs once. Registrations for MCP Servers,
+          A2A Agents, Skills, Agents, Custom resources and Identity Providers route through Operate → Approval Queue.
           <span className="text-emerald-800/80">
-            {' '}Harness, Memory, and Application actions aren&apos;t consulting the engine yet — coming as more
-            routes wire in. Use the queue&apos;s <em>Simulate request</em> button to see the end-to-end flow.
+            {' '}Not yet gated here: LLM Gateway keys/config, guardrail binding/publish, Policy mode, IdP activation,
+            Foundry/App Factory/Frontier deploys, Harness and Memory. A deny or an unreadable policy store blocks
+            gated actions. Use the queue&apos;s <em>Preview policy</em> to check a rule without writing anything.
           </span>
         </div>
       </div>
 
       {err && <div className="rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700 mb-3">{err}</div>}
+
+      {changePending && (
+        <div role="status" data-testid="policy-change-pending"
+          className="rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900 mb-3">
+          <strong>Policy change requested — not applied yet.</strong>{' '}
+          It takes effect only after {changePending.quorum ?? 1} other {changePending.required_role || 'ADMIN'}{' '}
+          approval{(changePending.quorum ?? 1) === 1 ? '' : 's'} in the{' '}
+          <Link to="/operate/approvals" className="underline">Approval Queue</Link>; you cannot approve your own change.
+          <button type="button" onClick={() => setChangePending(null)} className="ml-2 underline text-xs">Dismiss</button>
+        </div>
+      )}
 
       {/* Render the form as soon as showForm is true. Previously we gated on
           `ref` too — if /reference 500s or returns null, clicking Create
@@ -147,7 +167,7 @@ export default function ApprovalPoliciesLanding() {
           reference={ref || APPROVAL_POLICY_REFERENCE_FALLBACK}
           initial={editing}
           onCancel={closeForm}
-          onSaved={() => { closeForm(); load(); }}
+          onSaved={(pending) => { closeForm(); setChangePending(pending); load(); }}
           setErr={setErr}
         />
       )}
@@ -232,10 +252,12 @@ function PolicyForm({
   reference: ApprovalPolicyReference;
   initial: ApprovalPolicy | null;
   onCancel: () => void;
-  onSaved: () => void;
+  onSaved: (pending: PolicyChangePending) => void;
   setErr: (v: string) => void;
 }) {
   const isEdit = !!initial;
+  // One key per opened form: a retried Save replays the same request instead of a second one.
+  const [changeKey] = useState(policyChangeKey);
   const [name, setName] = useState(initial?.name || '');
   const [description, setDescription] = useState(initial?.description || '');
   const [resourceKind, setResourceKind] = useState(initial?.resource_kind || 'application');
@@ -260,12 +282,10 @@ function PolicyForm({
         quorum,
         sla_hours: slaHours,
       };
-      if (isEdit && initial) {
-        await approvalPoliciesApi.update(initial.policy_id, payload);
-      } else {
-        await approvalPoliciesApi.create(payload);
-      }
-      onSaved();
+      const pending = isEdit && initial
+        ? await approvalPoliciesApi.update(initial.policy_id, payload, changeKey)
+        : await approvalPoliciesApi.create(payload, changeKey);
+      onSaved(pending);
     } catch (e) { setErr(String(e)); }
     finally { setSubmitting(false); }
   };
@@ -322,10 +342,15 @@ function PolicyForm({
         <Field label="Action">
           <select value={actionPattern} onChange={(e) => setActionPattern(e.target.value)}
             className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm bg-white focus:outline-none focus:ring-2 focus:ring-amber-400/40">
-            {reference.action_verbs.map((a) => <option key={a} value={a}>{a}</option>)}
+            {reference.action_verbs.map((a) => <option key={a} value={a}>{actionVerbLabel(a)}</option>)}
           </select>
         </Field>
       </div>
+      {kindScopeHint(resourceKind) && (
+        <p data-testid="kind-scope-hint" className="text-xs text-slate-600 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">
+          {kindScopeHint(resourceKind)}
+        </p>
+      )}
 
       <div className="grid grid-cols-3 gap-4">
         <Field label="Required role">

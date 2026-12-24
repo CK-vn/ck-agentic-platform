@@ -45,16 +45,17 @@ graph TB
 | `project_name` | yes | `llm-gateway` | Resource name prefix |
 | `aws_region` | no | `us-east-1` | Deployment region |
 | `environment` | no | `dev` | dev / staging / prod |
-| `master_key` | yes | — | LiteLLM admin master key — sealed in Secrets Manager |
+| `master_key` | no | — | Legacy write-only master key. Leave empty: the control plane generates one into a `ck-secure-input/` secret and passes `master_key_secret_arn` |
+| `master_key_secret_arn` | no | — | Backend-created secret reference (`{"master_key": ...}`); ECS reads it at runtime. Set exactly one of the two |
 | `enabled_models` | no | Claude Haiku 4.5 + Sonnet 5 + Nova | Bedrock model IDs to expose (Claude 3.5 and older excluded) |
 | `attach_guardrail_id` | no | — | Bedrock Guardrail ID to apply on every call |
 | `attach_guardrail_version` | no | `DRAFT` | Guardrail version |
 | `langfuse_host` | no | — | Foundation Stack output — enables trace emission when set |
 | `langfuse_public_key_secret_arn` | no | — | Secrets Manager ARN for Langfuse public key |
 | `langfuse_secret_key_secret_arn` | no | — | Secrets Manager ARN for Langfuse secret key |
-| `existing_vpc_id` | no | — | Reuse the Foundation Stack VPC (recommended) |
+| `existing_vpc_id` | no | — | Reuse a VPC. Not this platform's, nor a Foundation Stack's: IAM closes both to the gateway build |
 | `cognito_user_pool_id` | no | — | Optional admin-UI SSO |
-| `litellm_version` | no | `v1.106.6` | LiteLLM container tag. Must be an exact release (`vX.Y.Z`); floating tags are rejected |
+| `litellm_version` | no | `v1.106.6` | LiteLLM release. Must equal the reviewed release in `runtime/litellm-upstream.json`; any other value fails the plan |
 
 ## Deployment
 
@@ -62,7 +63,7 @@ Deploy from the Control Plane:
 
 1. Navigate to **Secure → LLM Gateway**
 2. Click **Deploy Gateway**
-3. Set `master_key`, choose enabled models, optionally pick a Bedrock Guardrail
+3. Choose enabled models (the master key is generated server-side), optionally pick a Bedrock Guardrail
 4. Click **Deploy**
 
 The deployment provisions:
@@ -71,11 +72,50 @@ The deployment provisions:
 - Aurora PostgreSQL Serverless v2 cluster (2 instances)
 - ElastiCache Valkey 7.2 replication group
 - ALB with HTTP→target group health check on `/health/liveliness`
-- ECR repository + first pull/push of `ghcr.io/berriai/litellm-database:<version>`
+- No gateway image: ECS runs the released image by digest (see "Releasing the gateway image"). The per-gateway ECR repository only keeps images of earlier versions
 - Secrets Manager secret (master_key, db password, redis password, salt)
 - SSM Parameter `/llm-gateway/<env>/litellm/config.yaml` — the live config
 - CloudWatch log group `/aws/ecs/<name>/litellm` (30-day retention)
 - IAM task role with `bedrock:InvokeModel`, `bedrock:Converse*`, `bedrock:ApplyGuardrail`
+
+## Upgrading LiteLLM
+
+`runtime/litellm-upstream.json` is the only place the upstream image is named: release, image digest, and the
+SHA-256 of the SDK files the mandatory guardrail depends on. The image tag hashes it, so a new digest is a new tag
+and needs a new release. To move it, change the pin, the `litellm_version` defaults and `PINNED_LITELLM` together, rerun
+`runtime/test_secure_guardrail_enforcement.py`, commit, then run
+`backend/scripts/verify-litellm-overlay-image.sh` (needs Docker) on that commit, and release the image.
+
+## Releasing the gateway image
+
+A gateway runs exactly one image: the digest in `litellm-overlay-release.json`. **While that digest is empty, or the
+runtime files have changed since the release, every gateway deploy, redeploy and guardrail rollout is refused** (409 in
+the API, a failed plan in Terraform). Running gateways keep running, and destroy still works. There is no fallback to a
+tag or to a build inside the deploy job.
+
+An administrator does this, not the platform:
+
+1. Once per account and region that runs a gateway, deploy `infrastructure/litellm-overlay/repository.yaml` with the
+   roles that may push (`ReleasePrincipalArns`) and the shared build roles (`SharedBuildRoleArns`).
+2. From a trusted machine with Docker and the credentials of a release principal, run
+   `REF=<commit> backend/scripts/release-litellm-overlay.sh <region> [<region> ...]`. It builds the image from the
+   commit, runs every check inside it, pushes that same image and writes its digest to `litellm-overlay-release.json`.
+3. Review and merge that file, then release the control plane, which carries the template. Approvals made before the
+   change no longer apply.
+
+The script covers several regions of one account. The record holds one digest, and a second build can come out with
+another one, so a gateway in another account needs the released image copied into that account's repository by digest
+(for example with `crane copy`), not a second release.
+
+What this rests on:
+
+- Whoever runs step 2, their machine, and the people who review the record are trusted. Nothing in AWS vouches for the
+  digest: not the tag, not a label on the image, not a parameter or table, because the shared build role can write those.
+- A template build that can push to ECR cannot change what a gateway runs: a digest names the bytes.
+- The shared build role can still do harm another way. It has wide ECS, IAM and S3 rights and can, for example, register
+  its own task definition. Readback then shows a digest mismatch, but only narrowing that role prevents it.
+- The repository policy keeps the shared build role from pushing to or deleting from the release repository. It protects
+  availability; the digest is what protects integrity.
 
 ## Outputs
 

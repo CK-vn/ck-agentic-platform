@@ -62,6 +62,8 @@ import re
 from typing import Any, Dict, List, Optional
 
 import pytest
+
+from secure_gate_fakes import route_gate
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -258,6 +260,8 @@ def _queue_row(
         "action": "invoke",
         "status": status,
         "decisions": [],
+        # A real queue row always names its requester; a row without one now fails closed.
+        "requested_by": "requester@example.com",
         "created_at": "2026-11-12T09:00:00+00:00",
         "updated_at": "2026-11-12T09:00:00+00:00",
     }
@@ -404,6 +408,7 @@ def _approval_app(monkeypatch, table: _FakeTable):
     monkeypatch.setattr(rbac, "_extract_role", lambda _request: Role.ADMIN)
     monkeypatch.setattr(ar.settings, "APPROVAL_REQUESTS_TABLE_NAME", _TABLE)
     monkeypatch.setattr(ar, "_table", lambda: table)
+    route_gate(monkeypatch, table)  # Secure T04: decisions go through secure.commands
     monkeypatch.setattr(ar, "_record_model_approval_change", lambda *a, **kw: None)
     app = FastAPI()
     app.include_router(ar.router)

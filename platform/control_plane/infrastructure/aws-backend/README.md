@@ -13,7 +13,7 @@ with the repository's real FastAPI backend. AWS profile: `default`; account:
 
 - `ck-agentic-platform-backend-core`: VPC, two public and two isolated subnets,
   security groups, ECR, private PostgreSQL 16 on RDS, Secrets Manager credentials,
-  encrypted artifact storage, 33 DynamoDB stores, and Cognito authentication.
+  encrypted artifact storage, 35 DynamoDB stores, and Cognito authentication.
 - `ck-agentic-platform-backend-service`: one Fargate task (1 vCPU, 3 GiB), an
   internal ALB, API Gateway VPC Link, and a JWT-protected HTTP API.
 - `ck-agentic-platform-web`: the existing private S3/CloudFront stack. Its
@@ -30,6 +30,10 @@ The initial administrator is `admin@example.com`. Cognito sends its
 initial password invitation and requires a new password on first sign-in. Ordinary
 corporate-email signups use the repository's domain check, become viewers, and
 produce login audit events in DynamoDB.
+
+The keys that sign for the Langfuse and LiteLLM consoles are two secrets of the core stack
+(`LangfuseSigningSecretArn`, `LitellmSigningSecretArn`). An existing installation has to update the core
+stack before the service stack and the pipeline, which take them as inputs.
 
 ## Rebuilding infrastructure and code
 
@@ -64,6 +68,121 @@ Build the frontend with `VITE_COGNITO_USER_POOL_ID`, `VITE_COGNITO_CLIENT_ID`, a
 routing. Upload hashed assets before `index.html`, keep previous assets, and invalidate
 `/`, `/index.html`, and `/build-info.json`. The deployment stamp must describe the dirty
 working tree and exact image digest rather than claim a clean Git commit.
+
+## Secure integration stores and grants
+
+`core.json` adds `ck-agentic-platform-secure-integrations` (gateway bindings) and
+`ck-agentic-platform-secure-operations` (jobs, revisions, alerts). Both are encrypted,
+point-in-time-recoverable and retained on stack deletion; the task receives their names
+as `SECURE_INTEGRATIONS_TABLE_NAME` and `SECURE_OPERATIONS_TABLE_NAME`.
+
+`service.json` takes four optional `CommaDelimitedList` parameters. Each defaults to empty,
+which grants nothing. Pass the full ARNs the integration registry reports for each managed
+gateway:
+
+| Parameter | Grants | Condition |
+|---|---|---|
+| `SecureGatewaySecretArns` | `secretsmanager:GetSecretValue`, `DescribeSecret` on exactly these secrets (gateway master key, Langfuse project key) | non-empty |
+| `SecureConfigParameterArns` | `ssm:GetParameter` on exactly these parameters | non-empty |
+| `SecureRolloutParameterArns` | `ssm:PutParameter` on exactly these parameters | non-empty, for the later rollout lane |
+| `SecureRolloutServiceArns` | `ecs:UpdateService` on exactly these services | non-empty, for the later rollout lane |
+
+Read and rollout permissions are separate policies. `SecureIntegrationDiscovery` adds
+read-only `cloudfront:GetDistribution` and ELB `Describe*` (the latter has no
+resource-level scoping) for endpoint confirmation. `SecureInputSecrets` serves the backend-created write-only inputs (lane B): `CreateSecret` and
+`TagResource` on `secret:ck-secure-input/*` in the stack region and account, only when the request
+carries `ck-secure:managed-by=control-plane` and only the keys `ck-secure:kind`, `ck-secure:owner`,
+`ck-secure:managed-by`; `GetSecretValue` and `DescribeSecret` only on secrets that carry the managed-by tag (the backend
+verifies a reference's ARN, tags, kind and owner with `DescribeSecret` before accepting it; AWS
+documents `aws:ResourceTag` support for both actions). There is no
+put/update/delete/rotate/list/batch-get. The `ck-secure-input/` prefix and tag keys must stay in
+step with `secure/secrets.py`. Gateway ECS execution roles are not changed here: the llm-gateway
+module grants them the exact `master_key_secret_arn` it is given.
+
+Gateway runtime reads (lane E): the per-binding config read is `ssm:GetParameter` with the binding's
+config parameter ARN as `Name` (plain String, no `WithDecryption`, so no `kms:Decrypt`), once per registered
+binding, in that binding's region. Pass every registered binding's `config_parameter_arn` in
+`SecureConfigParameterArns`; AWS supports resource-level scoping for this action (resource type `parameter`),
+so there is no wildcard and no `GetParametersByPath`. A binding whose ARN is not in the list gets
+`config_access_denied`, never a silent fallback. The model-availability probe calls
+`bedrock:GetFoundationModelAvailability`, which has no resource type and no condition key in the AWS
+Service Authorization Reference, so `SecureGatewayModelAvailability` grants exactly that one read-only action
+on `*` (the older `bedrock:Get*` statement already covered it).
+
+Governed regions: `SecureGovernedRegions` (CommaDelimitedList, default `us-east-1`, which must include the
+configured `GOVERN_AWS_REGION`) is the allowlist for Bedrock guardrail and Automated Reasoning writes. It replaces
+the stack region in `aws:RequestedRegion`, because the governed region may differ from the stack region. ARNs for
+those writes pin partition and account and use a region wildcard bounded by this condition (a list parameter cannot
+be expanded into ARNs). `BedrockGuardrailManagement` now uses it for create, update, version and delete.
+
+Automated Reasoning authoring (guardrail tools lane), `BedrockAutomatedReasoningAuthoring`:
+- `bedrock:CreateAutomatedReasoningPolicy` and its dependent `bedrock:TagResource` require the request tags
+  `managed-by=control-plane`, `ck:owner=secure-guardrails`, `ck:purpose=automated-reasoning-authoring` and a present
+  `ck:requested-by`, with `aws:TagKeys` exactly those four. Create has no resource type (`*`); TagResource is limited to
+  automated-reasoning-policy ARNs.
+- `StartAutomatedReasoningPolicyBuildWorkflow`, `StartAutomatedReasoningPolicyTestWorkflow` and its dependent read
+  `InvokeAutomatedReasoningPolicy` apply only to automated-reasoning-policy ARNs whose resource tags carry the three
+  constant ownership tags.
+- Reads (`GetAutomatedReasoningPolicy`, `ListTagsForResource`, test results, `sts:GetCallerIdentity`) were already
+  granted. No test-case, version, update, delete, cancel, export or bearer-token action is granted.
+
+The older `fdn-*-langfuse*`,
+`ck-gw-litellm-*-secrets-*` and `ecs:UpdateService` wildcard statements under
+`InfrastructureDeploymentPipeline` are unchanged; narrowing them to the exact ARNs is a
+follow-up once both gateways are bound.
+
+### Secure validation jobs (T09)
+
+`service.json` always creates the jobs queue `ck-agentic-platform-secure-jobs` and its dead-letter queue
+(`...-secure-jobs-dlq`, retained, 14 days). Both use SSE and deny non-TLS. The queue carries a job id and nothing
+else. Visibility is 1800 s (six times the worker timeout, so a redelivery cannot overlap a live lease), and
+`maxReceiveCount` is 3. The API task may only `sqs:SendMessage` to the jobs queue.
+
+Every run is a `guardrail:invoke` approval-gated command (`secure.commands`): a pending, denied, expired or unreadable approval
+queues nothing, reserves nothing and sends nothing. The worker re-proves the approval before each attempt and every 10 cases, so it
+needs read access to the approval tables (below).
+
+The workers are Lambda **container functions** and do not exist until an image is supplied:
+
+| Parameter | Effect |
+|---|---|
+| `SecureWorkerImageUri` | Empty (default): no function, schedule or mapping is created, and the API answers `503 worker_not_configured` to `POST /secure/validation-runs` instead of queueing into the void. Set to the ECR URI of `backend/Dockerfile.secure-worker` to create them. |
+| `SecureWorkerLangfuseSecretArns` | Full ARNs of Langfuse **project** key secrets the worker may read (`secretsmanager:GetSecretValue`, nothing else). Never a gateway master key secret. Empty: the worker records no scores and says `not_configured`. |
+| `SecureWorkerGatewayInference` | `false` (default). `true` opts in to `validation:gateway_inference` runs (real requests through a registered gateway with the requester's scoped key). It switches on the API admission flag and adds the key-reference grants below. |
+
+One image, two functions, separate concurrency (a documented budget that the IaC tests pin):
+
+| Function | Command | Event source | Reserved concurrency | Timeout |
+|---|---|---|---|---|
+| `ck-agentic-platform-secure-worker` | `secure.worker.handler` | the jobs queue, batch size 1, `ReportBatchItemFailures`, **maximum concurrency 2** | **2** (equal to the mapping's maximum) | 300 s |
+| `ck-agentic-platform-secure-maintenance` | `secure.worker.maintenance_handler` | EventBridge `rate(5 minutes)` only | **1** | 240 s |
+
+Total reserved: 3. The mapping's maximum concurrency equals the jobs function's reserved concurrency, so SQS never polls a job it cannot
+run: a throttled invocation cannot inflate a receive count and dead-letter a healthy job. The DLQ is not an event source (the
+maintenance function polls it), so it adds no demand, and the schedule can never take a slot from the jobs function. Keep the account's
+unreserved concurrency at 100 or more. The maintenance function sends unsent job messages, settles abandoned jobs from the ledger,
+marks dead-lettered jobs, deletes gateway key references nobody can use, and deletes expired temporary guardrail drafts
+(`GuardrailToolsService.reconcile_temp_drafts`, built with `auto_sync=False`). No VPC.
+
+IAM is one statement group per source, per role. **Jobs function:** the jobs queue (receive only), the operations table (item actions, no
+Scan), the integrations table (read), the audit table (`PutItem`), the approval-requests table (`GetItem`) and approval-policies table
+(`Scan`, read only), `s3:GetObject` on `secure-jobs/datasets/*` of the artifacts bucket only, `bedrock:ApplyGuardrail` in the governed
+regions, and, when enabled, `GetSecretValue` on Langfuse project secrets by exact ARN and `GetSecretValue`/`DescribeSecret` on
+`ck-secure-input/secure-gateway-inference-key/*` secrets carrying the managed-by and kind tags. **Maintenance function:** receive/delete on
+the DLQ, send to the jobs queue, the operations table, the temp-draft cleanup (guardrails table Scan/Get/Put, `bedrock:ListGuardrails` on
+`*` because AWS has no resource scoping for it, Get/Delete on guardrail ARNs in the governed regions; IAM cannot limit deletes to the
+`ck-tmp-` name, so the code deletes only guardrails named by a ledger row) and, when enabled, `DeleteSecret` on the same key-reference
+prefix with the same tags. The API task role gets `DeleteSecret` on that prefix only when enabled, to remove a reference it staged and
+could not ledger. Neither function can read a gateway master key secret or call a gateway admin API.
+
+Retention: the operations table has `TimeToLiveSpecification` on `ttl`. Jobs, cases, scores, listings and daily counters expire after 90
+days; dataset rows and their listings after 180. The artifacts bucket gets a lifecycle rule for `secure-jobs/` only: objects expire after 181
+days (a day after their row), noncurrent versions after 7 days, expired delete markers and incomplete uploads are cleaned. A key reference
+no job claims is deleted after 24 hours, and one claimed by a job when the job is final.
+
+Nothing in this section was applied or deployed, and no worker image was built or run on Lambda. `backend/scripts/verify-secure-worker-image.sh`
+builds `Dockerfile.secure-worker` and runs the import-closure and cold-start probe inside the image (exit 3 = no Docker daemon: pending, not
+verified); `backend/scripts/verify_secure_worker_package.py` runs the same probe on the copied source plus installed dependencies without Docker.
 
 ## Verification and recovery
 
@@ -115,7 +234,9 @@ managed by CloudFormation. Use the default profile and region `us-east-1`.
 
 Pass the actual frontend origin as `-var="frontend_url=https://your-site.example.com"`
 when planning/applying `pipeline/`. Pass its `state_machine_arn` output as the service stack's
-`DeploymentStateMachineArn` parameter. The API task has archive access limited to
+`DeploymentStateMachineArn` parameter, and its `build_peer_deployment_ids` output as
+`BuildPeerDeploymentIds`: until every deployed gateway and foundation is listed there, the API
+starts no build of a catalog or customer template (docs/secure-build-boundary.md, section 6). The API task has archive access limited to
 `fsi-*` deployment buckets and invocation access to this pipeline. The CodeBuild role
 owns IaC provisioning permissions separately. Runtime signing material is injected
 from Secrets Manager rather than copied into a plaintext build environment variable.

@@ -41,7 +41,8 @@ EXPECTED_CALLERS = {
     "a2a.py",
     "agents.py",
     "custom_resources.py",
-    "deployments.py",
+    # deployments.py left in Secure T04: its queue row is the durable command intent
+    # written by secure/commands.py, which always stores `policy_evaluated: True`.
     "identity_providers.py",
     "mcp.py",
     "skills.py",

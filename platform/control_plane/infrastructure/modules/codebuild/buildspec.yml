@@ -1,4 +1,9 @@
 version: 0.2
+env:
+  # The version of outputs.ddb.json this build wrote. The state machine reads exactly that version
+  # and stores it: a build has no access to the deployments table.
+  exported-variables:
+    - OUTPUTS_VERSION
 phases:
   install:
     commands:
@@ -37,14 +42,65 @@ phases:
           done
         fi
       - node --version
-      - npm i -g aws-cdk typescript ts-node
-      - cdk --version 2>/dev/null || true
+      - npm i -g typescript ts-node
   pre_build:
     commands:
+      # Which templates this project may build. BUILD_AUTHORITY and BUILD_TEMPLATE_ID are set on the
+      # project; the state machine already chose the project, this is the second check. The gateway
+      # and foundation roles can do more than the shared one, so they build one platform template
+      # each, and only from the bundle the server packaged: a Git repository can be anyone's.
+      - |
+        (
+          stop() { echo "ERROR: $1; refusing to build" >&2; exit 1; }
+          case "$BUILD_AUTHORITY" in
+            shared)
+              case "$TEMPLATE_ID" in
+                llm-gateway|foundation-stack) stop "this template has its own build project" ;;
+              esac ;;
+            gateway|foundation)
+              [ -n "$BUILD_TEMPLATE_ID" ] && [ "$TEMPLATE_ID" = "$BUILD_TEMPLATE_ID" ] || stop "this build project does not build this template"
+              [ -z "$CODECOMMIT_REPO$CODECOMMIT_BRANCH$CODECOMMIT_COMMIT" ] || stop "this template is not built from a Git repository"
+              printf '%s\n' "$ARCHIVE_SHA256" | grep -Eq '^[0-9a-f]{64}$' || stop "the approved bundle hash is missing" ;;
+            *) stop "BUILD_AUTHORITY is not set on this project" ;;
+          esac
+          # Both create roles through CloudFormation, which this pipeline cannot hold to the
+          # permissions boundary. docs/secure-build-boundary.md has the manual path.
+          case "$IAC_TYPE" in cdk|cloudformation|sam) stop "CDK, CloudFormation and SAM are not built by this pipeline" ;; esac
+          case "$STATE_EXPECTED" in ""|true) ;; *) stop "STATE_EXPECTED is not valid" ;; esac
+        ) || exit 1
+      # Contract for the variables the state machine passes in. These become state keys, image
+      # tags, resource names and tool options, where no quoting makes a value like `../x`
+      # safe, so anything but an identifier stops the build before the first tool runs. The
+      # API refuses the same values (`secure/deploy_inputs.py`). Free text such as
+      # DEPLOYMENT_NAME or LANGFUSE_HOST is not restricted: below it is only ever a quoted
+      # argument, an environment variable or a JSON value, never part of a program.
+      - |
+        (
+          LC_ALL=C; export LC_ALL
+          bad() { echo "ERROR: $1 is not valid; refusing to build" >&2; exit 1; }
+          word() {
+            case "$2" in *[!A-Za-z0-9_-]*|-*) bad "$1" ;; esac
+            [ "${#2}" -le "$3" ] || bad "$1"
+          }
+          flag() { case "$2" in ""|true|false) ;; *) bad "$1" ;; esac; }
+          [ -n "$DEPLOYMENT_ID" ] || bad DEPLOYMENT_ID
+          word DEPLOYMENT_ID "$DEPLOYMENT_ID" 128
+          word USE_CASE_ID "$USE_CASE_ID" 64
+          word FRAMEWORK "$FRAMEWORK" 64
+          word DEPLOYMENT_PATTERN "$DEPLOYMENT_PATTERN" 64
+          word IAC_TYPE "$IAC_TYPE" 64
+          case "$ACTION" in ""|deploy|destroy) ;; *) bad ACTION ;; esac
+          case "$AWS_TARGET_REGION" in *[!a-z0-9-]*) bad AWS_TARGET_REGION ;; esac
+          printf '%s\n' "$AWS_TARGET_REGION" | grep -Eq '^[a-z]{2}(-[a-z]+){1,3}-[0-9]{1,2}$' || bad AWS_TARGET_REGION
+          flag ENABLE_TRACING "$ENABLE_TRACING"
+          flag ENABLE_AGENTCORE_OBSERVABILITY "$ENABLE_AGENTCORE_OBSERVABILITY"
+          flag ENABLE_XRAY_TRANSACTION_SEARCH "$ENABLE_XRAY_TRANSACTION_SEARCH"
+          flag CREATE_FLEET_DASHBOARD "$CREATE_FLEET_DASHBOARD"
+        ) || exit 1
       - |
         ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
         ECR_BASE="${ACCOUNT_ID}.dkr.ecr.${AWS_TARGET_REGION}.amazonaws.com"
-        aws ecr get-login-password --region ${AWS_TARGET_REGION} | docker login --username AWS --password-stdin ${ECR_BASE} 2>/dev/null
+        aws ecr get-login-password --region "$AWS_TARGET_REGION" | docker login --username AWS --password-stdin "$ECR_BASE" 2>/dev/null
         for img in python:3.11-slim; do
           docker pull "${ECR_BASE}/cached/${img}" 2>/dev/null && \
             docker tag "${ECR_BASE}/cached/${img}" "${img}" 2>/dev/null && \
@@ -54,47 +110,68 @@ phases:
       - echo "Deployment $DEPLOYMENT_ID for template $TEMPLATE_ID (IaC=$IAC_TYPE)"
       - mkdir -p /tmp/workspace
       - |
-        if [ -n "$CODECOMMIT_REPO" ] && [ -n "$CODECOMMIT_BRANCH" ]; then
+        if [ -n "$CODECOMMIT_REPO" ]; then
+          # >>> approved-git-source
+          # The approval binds ONE immutable commit. Build exactly that commit, never the
+          # branch tip: no branch clone, no re-resolving, no fallback when the fetch fails,
+          # and nothing from the repository (hooks, scripts) runs before HEAD is verified.
           echo "=== CodeCommit Source Detected ==="
           echo "Repository: $CODECOMMIT_REPO"
-          echo "Branch: $CODECOMMIT_BRANCH"
-          echo "Commit: ${CODECOMMIT_COMMIT:-HEAD}"
-          if ! command -v git &>/dev/null; then
+          echo "Branch (informational only): $CODECOMMIT_BRANCH"
+          echo "Approved commit: ${CODECOMMIT_COMMIT:-<missing>}"
+          case "$CODECOMMIT_COMMIT" in
+            *[!0-9a-f]*|"") echo "ERROR: approved commit is missing or malformed; refusing to build" >&2; exit 1 ;;
+          esac
+          if [ "${#CODECOMMIT_COMMIT}" -ne 40 ]; then
+            echo "ERROR: approved commit is not a full 40-hex SHA; refusing to build" >&2; exit 1
+          fi
+          if ! command -v git >/dev/null 2>&1; then
             yum install -y git 2>/dev/null || apt-get install -y git 2>/dev/null || true
           fi
           git config --global credential.helper '!aws codecommit credential-helper $@'
           git config --global credential.UseHttpPath true
-          REPO_URL=$(aws codecommit get-repository --repository-name "$CODECOMMIT_REPO" --region ${AWS_TARGET_REGION:-us-east-1} --query 'repositoryMetadata.cloneUrlHttp' --output text)
-          echo "Cloning from $REPO_URL..."
-          git clone --depth 1 --branch "$CODECOMMIT_BRANCH" "$REPO_URL" /tmp/workspace
-
-          if [ -n "$CODECOMMIT_COMMIT" ]; then
-            cd /tmp/workspace
-            git fetch --depth 1 origin "$CODECOMMIT_COMMIT"
-            git checkout "$CODECOMMIT_COMMIT"
-            cd /tmp
+          REPO_URL=$(aws codecommit get-repository --repository-name "$CODECOMMIT_REPO" --region "$AWS_TARGET_REGION" --query 'repositoryMetadata.cloneUrlHttp' --output text) \
+            || { echo "ERROR: CodeCommit repository could not be resolved" >&2; exit 1; }
+          if [ -z "$REPO_URL" ] || [ "$REPO_URL" = "None" ]; then
+            echo "ERROR: CodeCommit repository has no clone URL" >&2; exit 1
           fi
-          echo "Source fetched from CodeCommit"
+          # Hooks are disabled for every git call (core.hooksPath) and the repo is created
+          # with an empty template, so no hook exists either way.
+          g() { git -C /tmp/workspace -c core.hooksPath=/dev/null -c advice.detachedHead=false "$@"; }
+          rm -rf /tmp/workspace && git -c core.hooksPath=/dev/null init -q --template= /tmp/workspace \
+            && g remote add origin "$REPO_URL" \
+            || { echo "ERROR: could not prepare the source workspace" >&2; exit 1; }
+          echo "Fetching approved commit $CODECOMMIT_COMMIT..."
+          g fetch -q --no-tags --no-recurse-submodules --depth 1 origin "$CODECOMMIT_COMMIT" \
+            || { echo "ERROR: approved commit could not be fetched; refusing to build" >&2; exit 1; }
+          g checkout -q --detach "$CODECOMMIT_COMMIT" \
+            || { echo "ERROR: approved commit could not be checked out" >&2; exit 1; }
+          HEAD_SHA=$(g rev-parse --verify -q "HEAD^{commit}")
+          if [ "$HEAD_SHA" != "$CODECOMMIT_COMMIT" ]; then
+            echo "ERROR: workspace HEAD ${HEAD_SHA:-<none>} is not the approved commit" >&2; exit 1
+          fi
+          echo "Source verified at approved commit $HEAD_SHA"
+          : > /tmp/source_verified
+          # <<< approved-git-source
           ls -la /tmp/workspace/
         elif [ -n "$ARCHIVE_BUCKET" ] && [ -n "$ARCHIVE_KEY" ]; then
           echo "=== S3 Archive Source Detected ==="
           echo "Bucket: $ARCHIVE_BUCKET"
           echo "Key: $ARCHIVE_KEY"
-          aws s3 cp s3://$ARCHIVE_BUCKET/$ARCHIVE_KEY /tmp/template.zip
+          aws s3 cp "s3://$ARCHIVE_BUCKET/$ARCHIVE_KEY" /tmp/template.zip \
+            || { echo "ERROR: the archive could not be downloaded" >&2; exit 1; }
+          # The server hashed the bytes it packaged for the approved command and passed the
+          # hash in the execution input. Anything else at this key is not unzipped.
+          python3 -c 'import hashlib, sys; sys.exit(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest() != sys.argv[2])' \
+            /tmp/template.zip "$ARCHIVE_SHA256" \
+            || { echo "ERROR: the archive does not match the approved bundle (ARCHIVE_SHA256); refusing to build" >&2; exit 1; }
           unzip -o /tmp/template.zip -d /tmp/workspace
           echo "Template extracted from S3"
+          : > /tmp/source_verified
           ls -la /tmp/workspace/
         else
           echo "ERROR: No valid source specified (neither CodeCommit nor S3 archive)"
           exit 1
-        fi
-      - |
-        if [ -n "$TARGET_ROLE_ARN" ]; then
-          echo "Assuming cross-account role $TARGET_ROLE_ARN"
-          CREDS=$(aws sts assume-role --role-arn "$TARGET_ROLE_ARN" --role-session-name "deploy-$DEPLOYMENT_ID" --output json)
-          export AWS_ACCESS_KEY_ID=$(echo $CREDS | jq -r '.Credentials.AccessKeyId')
-          export AWS_SECRET_ACCESS_KEY=$(echo $CREDS | jq -r '.Credentials.SecretAccessKey')
-          export AWS_SESSION_TOKEN=$(echo $CREDS | jq -r '.Credentials.SessionToken')
         fi
       - |
         cat > /tmp/merge_outputs.py << 'PYEOF'
@@ -104,6 +181,8 @@ phases:
             try:
                 raw = json.load(open(path))
                 for k, v in raw.items():
+                    # Outputs are stored on the deployment record and pass through the execution history.
+                    if isinstance(v, dict) and v.get('sensitive'): continue
                     merged[k] = str(v.get('value','') if isinstance(v, dict) else v)
             except: pass
         import os
@@ -112,8 +191,93 @@ phases:
         merged['iac_type'] = os.environ.get('IAC_TYPE', 'terraform')
         json.dump(merged, open('/tmp/outputs.json', 'w'))
         PYEOF
+        # Terraform variables as JSON: a JSON string cannot end early, add an assignment or
+        # hold an expression. `name=value` is a string, `name:=true` a boolean, and
+        # `name@VARIABLE` reads the environment so that a secret never appears in an argv.
+        # The name sorts before `deploy.auto.tfvars.json`, so an archive's own values win,
+        # as they did when this was `deploy.auto.tfvars`.
+        cat > /tmp/write_tfvars.py << 'PYEOF'
+        import json, os, re, sys
+        values = {}
+        for arg in sys.argv[2:]:
+            name, kind, value = re.match(r"([a-z_]+)(:=|=|@)(.*)\Z", arg, re.S).groups()
+            values[name] = {"true": True, "false": False}[value] if kind == ":=" else os.environ.get(value, "") if kind == "@" else value
+        with open(os.path.join(sys.argv[1], "ck-executor.auto.tfvars.json"), "w") as f:
+            json.dump(values, f, indent=2)
+        PYEOF
+        # >>> build-identity
+        cat > /tmp/build_identity.py << 'PYEOF'
+        """Puts the IAM objects of the verified source on this build's path, with its boundary.
+
+        IAM refuses this build any role, policy or instance profile elsewhere. Instead of asking
+        every template for that, one Terraform override file is added next to the .tf files that
+        declare one. The source is not edited, and the same source always gives the same files.
+        """
+        import hashlib, json, os, pathlib, re, sys
+        root = pathlib.Path(sys.argv[1])
+        path, boundary = os.environ["BUILD_IAM_PATH"], os.environ["BUILD_PERMISSIONS_BOUNDARY"]
+        assert re.fullmatch(r"/ck-build/[a-z]+/", path) and re.fullmatch(r"arn:aws:iam::[0-9]{12}:policy/[\w-]+", boundary)
+        kinds = {"aws_iam_role": {"path": path, "permissions_boundary": boundary}, "aws_iam_policy": {"path": path}, "aws_iam_instance_profile": {"path": path}}
+        name = "zz_ck_build_identity_override.tf.json"
+        found = {}
+        for file in sorted(root.rglob("*.tf.json")):
+            if set(kinds) & set(re.findall(r'"(aws_iam_\w+)"', file.read_text())):
+                sys.exit(f"ERROR: {file.relative_to(root)} declares IAM resources in JSON, which this build cannot place under its boundary")
+        for file in sorted(root.rglob("*.tf")):
+            text = re.sub(r"/\*.*?\*/", "", file.read_text(), flags=re.S)
+            for kind, label in re.findall(r'^[ \t]*resource[ \t]+"?(\w+)"?[ \t]+"?([\w-]+)"?[ \t]*\{', text, re.M):
+                if kind in kinds:
+                    found.setdefault(file.parent, {}).setdefault(kind, {})[label] = kinds[kind]
+        for folder in sorted(found):
+            body = json.dumps({"resource": found[folder]}, indent=2, sort_keys=True) + "\n"
+            (folder / name).write_text(body)
+            print(f"build identity: {(folder / name).relative_to(root)} sha256={hashlib.sha256(body.encode()).hexdigest()}")
+        PYEOF
+        # <<< build-identity
+        # The outputs as DynamoDB attribute values, for the state machine to store.
+        cat > /tmp/ddb_outputs.py << 'PYEOF'
+        import json
+        def attribute(v):
+            if v is None: return {"NULL": True}
+            if isinstance(v, bool): return {"BOOL": v}
+            if isinstance(v, (int, float)): return {"N": str(v)}
+            if isinstance(v, str): return {"S": v}
+            if isinstance(v, list): return {"L": [attribute(i) for i in v]}
+            return {"M": {k: attribute(i) for k, i in v.items()}}
+        with open("/tmp/outputs.json") as f:
+            outputs = json.load(f)
+        with open("/tmp/outputs.ddb.json", "w") as f:
+            json.dump({k: attribute(v) for k, v in outputs.items() if k not in ("deployment_id", "status")}, f)
+        PYEOF
+        # What a state file says it manages: `terraform state pull | managed_resources`.
+        cat > /tmp/managed_resources.py << 'PYEOF'
+        import json, sys
+        raw = sys.stdin.read().strip()
+        print(sum(1 for r in (json.loads(raw) if raw else {}).get("resources", []) if r.get("mode") == "managed"))
+        PYEOF
   build:
     commands:
+      # Defense in depth: nothing builds unless the source step verified the workspace.
+      - |
+        test -f /tmp/source_verified || { echo "ERROR: source was not verified; refusing to build" >&2; exit 1; }
+      # State and outputs of the isolated builds live under their own prefix, closed to every other
+      # build. A deployment made before that still has its state at the old key: building it here
+      # would create everything a second time, or destroy nothing and report success. Once this build
+      # has state of its own, the old key says nothing any more: other builds can write there, and an
+      # object planted at it must not stop this one.
+      - |
+        STATE_ROOT=deployments; OUTPUT_PREFIX=""
+        case "$BUILD_AUTHORITY" in
+          gateway|foundation)
+            STATE_ROOT="$BUILD_AUTHORITY"; OUTPUT_PREFIX="$BUILD_AUTHORITY/"
+            OWN=$(aws s3api list-objects-v2 --bucket "$STATE_BUCKET" --prefix "$STATE_ROOT/$DEPLOYMENT_ID/terraform.tfstate" --query 'length(Contents || `[]`)' --output text) || exit 1
+            LEGACY=$(aws s3api list-objects-v2 --bucket "$STATE_BUCKET" --prefix "deployments/$DEPLOYMENT_ID/terraform.tfstate" --query 'length(Contents || `[]`)' --output text) || exit 1
+            [ "$LEGACY" = "0" ] || [ "$OWN" != "0" ] || { echo "ERROR: this deployment's Terraform state is still at its old location; an administrator must move it first (docs/secure-build-boundary.md). Nothing was changed." >&2; exit 1; } ;;
+        esac
+      # The verified source, and what is added to it, are both on record in this log.
+      - |
+        echo "verified source: archive sha256=${ARCHIVE_SHA256:-none} commit=${CODECOMMIT_COMMIT:-none}"
+        python3 /tmp/build_identity.py /tmp/workspace || exit 1
       - cd /tmp/workspace
       - |
         if [ "${ACTION:-deploy}" = "destroy" ] && [ -f "/tmp/workspace/destroy.sh" ]; then
@@ -126,13 +290,16 @@ phases:
             if [ -f /tmp/outputs.json ]; then
               echo "Outputs collected from destroy.sh"
             else
-              echo '{"deployment_id":"'$DEPLOYMENT_ID'","status":"destroyed"}' > /tmp/outputs.json
+              printf '{"deployment_id":"%s","status":"destroyed"}\n' "$DEPLOYMENT_ID" > /tmp/outputs.json
             fi
           else
             echo "ERROR: destroy.sh failed with exit code $? — NOT marking as destroyed"
-            echo '{"deployment_id":"'$DEPLOYMENT_ID'","status":"failed","error":"destroy.sh exited with non-zero status"}' > /tmp/outputs.json
+            printf '{"deployment_id":"%s","status":"failed","error":"destroy.sh exited with non-zero status"}\n' "$DEPLOYMENT_ID" > /tmp/outputs.json
             exit 1
           fi
+        elif [ "${ACTION:-deploy}" = "destroy" ] && [ -f "/tmp/workspace/deploy.sh" ]; then
+          echo "ERROR: this bundle has no destroy.sh, so there is no teardown to run. deploy.sh is never run for a destroy; remove the resources manually." >&2
+          exit 1
         elif [ -f "/tmp/workspace/deploy.sh" ]; then
           echo "Running deploy.sh"
           chmod +x /tmp/workspace/deploy.sh
@@ -140,22 +307,29 @@ phases:
             if [ -f /tmp/outputs.json ]; then
               echo "Outputs collected from deploy.sh"
             else
-              echo '{"deployment_id":"'$DEPLOYMENT_ID'","status":"success"}' > /tmp/outputs.json
+              printf '{"deployment_id":"%s","status":"success"}\n' "$DEPLOYMENT_ID" > /tmp/outputs.json
             fi
           else
             echo "ERROR: deploy.sh failed with exit code $?"
-            echo '{"deployment_id":"'$DEPLOYMENT_ID'","status":"failed","error":"deploy.sh exited with non-zero status"}' > /tmp/outputs.json
+            printf '{"deployment_id":"%s","status":"failed","error":"deploy.sh exited with non-zero status"}\n' "$DEPLOYMENT_ID" > /tmp/outputs.json
             exit 1
           fi
         else
         case "$IAC_TYPE" in
           terraform)
-            # AVA FSI SSO — export as TF_VAR_* so terraform picks them up
-            # uniformly for every terraform template (foundation-stack,
-            # FSI Foundry multi-stage, ref-impl single-dir, future templates).
-            # Empty values are opt-in — templates that don't declare these
-            # variables ignore them.
-            export TF_VAR_fsi_app_signing_secret="${AVA_FSI_APP_SIGNING_SECRET:-}"
+            # The key of the edge gate this template deploys, as TF_VAR_* so that every template
+            # gets it the same way; one that does not declare the variable ignores it. Each build
+            # has another key. Without one the Langfuse and LiteLLM templates leave their gate out,
+            # so those two are not deployed without it.
+            case "$BUILD_AUTHORITY" in
+              gateway|foundation)
+                if [ -z "${AVA_EDGE_SIGNING_SECRET:-}" ] && [ "${ACTION:-deploy}" != "destroy" ]; then
+                  echo "ERROR: this build has no signing key for its edge gate; refusing to deploy a console without one" >&2
+                  exit 1
+                fi
+                export TF_VAR_fsi_app_signing_secret="${AVA_EDGE_SIGNING_SECRET:-}" ;;
+              *) export TF_VAR_fsi_app_signing_secret="${AVA_FSI_APP_SIGNING_SECRET:-}" ;;
+            esac
             export TF_VAR_ava_ui_login_url="${AVA_UI_LOGIN_URL:-}"
             if [ -d "/tmp/workspace/infra" ] && [ -d "/tmp/workspace/runtime" ]; then
               echo "Multi-stage TF"
@@ -168,35 +342,168 @@ phases:
               if [ -d /tmp/workspace/shared ]; then
                 ln -sf /tmp/workspace/shared /tmp/shared 2>/dev/null || true
               fi
-              cat > /tmp/workspace/infra/deploy.auto.tfvars << TFVARS
-        aws_region="$AWS_TARGET_REGION"
-        use_case_id="${USE_CASE_ID:-unknown}"
-        use_case_name="${USE_CASE_ID:-unknown}"
-        framework="${FRAMEWORK:-strands}"
-        data_path="/tmp/workspace/data/samples"
-        TFVARS
+              python3 /tmp/write_tfvars.py /tmp/workspace/infra \
+                "aws_region=$AWS_TARGET_REGION" \
+                "use_case_id=${USE_CASE_ID:-unknown}" \
+                "use_case_name=${USE_CASE_ID:-unknown}" \
+                "framework=${FRAMEWORK:-strands}" \
+                "data_path=/tmp/workspace/data/samples"
               # Unique, immutable image tag per build. AgentCore pulls by plain
               # tag (it cannot pull "<tag>@sha256:<digest>"), so a fresh tag each
               # deploy is what busts the runtime's image cache. The build/push
               # (Stage 2) and this tfvar MUST use the same tag.
               IMAGE_TAG="${FRAMEWORK:-strands}-$(date -u +%Y%m%d%H%M%S)"
-              cat > /tmp/workspace/runtime/deploy.auto.tfvars << TFVARS
-        aws_region="$AWS_TARGET_REGION"
-        use_case_id="${USE_CASE_ID:-unknown}"
-        use_case_name="${USE_CASE_ID:-unknown}"
-        framework="${FRAMEWORK:-strands}"
-        image_tag="${IMAGE_TAG}"
-        enable_tracing="${ENABLE_TRACING:-false}"
-        langfuse_host="${LANGFUSE_HOST:-}"
-        langfuse_secret_name="${LANGFUSE_SECRET_NAME:-}"
-        guardrail_id="${GUARDRAIL_ID:-}"
-        guardrail_version="${GUARDRAIL_VERSION:-}"
-        enable_agentcore_observability=${ENABLE_AGENTCORE_OBSERVABILITY:-false}
-        enable_xray_transaction_search=${ENABLE_XRAY_TRANSACTION_SEARCH:-false}
-        create_fleet_dashboard=${CREATE_FLEET_DASHBOARD:-false}
-        llm_gateway_base_url="${LLM_GATEWAY_BASE_URL:-}"
-        llm_gateway_api_key_secret_arn="${LLM_GATEWAY_API_KEY_SECRET_ARN:-}"
-        TFVARS
+              python3 /tmp/write_tfvars.py /tmp/workspace/runtime \
+                "aws_region=$AWS_TARGET_REGION" \
+                "use_case_id=${USE_CASE_ID:-unknown}" \
+                "use_case_name=${USE_CASE_ID:-unknown}" \
+                "framework=${FRAMEWORK:-strands}" \
+                "image_tag=${IMAGE_TAG}" \
+                "enable_tracing=${ENABLE_TRACING:-false}" \
+                "langfuse_host=${LANGFUSE_HOST:-}" \
+                "langfuse_secret_name=${LANGFUSE_SECRET_NAME:-}" \
+                "guardrail_id=${GUARDRAIL_ID:-}" \
+                "guardrail_version=${GUARDRAIL_VERSION:-}" \
+                "enable_agentcore_observability:=${ENABLE_AGENTCORE_OBSERVABILITY:-false}" \
+                "enable_xray_transaction_search:=${ENABLE_XRAY_TRANSACTION_SEARCH:-false}" \
+                "create_fleet_dashboard:=${CREATE_FLEET_DASHBOARD:-false}" \
+                "llm_gateway_base_url=${LLM_GATEWAY_BASE_URL:-}" \
+                "llm_gateway_api_key_secret_arn=${LLM_GATEWAY_API_KEY_SECRET_ARN:-}"
+              if [ "${ACTION:-deploy}" = "destroy" ]; then
+                # >>> multi-stage-teardown
+                # The deploy order reversed: UI, runtime, infrastructure. Nothing is applied.
+                # A stage is destroyed only when its own state holds resources, and only the
+                # buckets and repositories in that state are emptied. The first failure stops
+                # the build, so a partial teardown is recorded FAILED and can be run again.
+                cat > /tmp/tf_state.py << 'PYEOF'
+        import json, sys
+        raw = sys.stdin.read().strip()
+        state = json.loads(raw) if raw else {}
+        managed = [r for r in state.get("resources", []) if r.get("mode") == "managed"]
+        what = sys.argv[1]
+        if what == "count":
+            print(len(managed))
+        elif what == "output":
+            print((state.get("outputs", {}).get(sys.argv[2]) or {}).get("value", ""))
+        elif what == "addresses":
+            for r in managed:
+                if r.get("type") in sys.argv[2:]:
+                    print(".".join(filter(None, [r.get("module"), r["type"], r["name"]])))
+        else:
+            for r in managed:
+                if r.get("type") == what:
+                    for i in r.get("instances", []):
+                        value = (i.get("attributes") or {}).get(sys.argv[2])
+                        if value:
+                            print(value)
+        PYEOF
+                STATE_PREFIX="foundry/${USE_CASE_ID}/${FRAMEWORK}"
+                if [ -d /tmp/workspace/ui_iac ] && ! grep -rq 'backend "s3"' /tmp/workspace/ui_iac/*.tf 2>/dev/null; then
+                  printf 'terraform {\n  backend "s3" {}\n}\n' > /tmp/workspace/ui_iac/backend_override.tf
+                fi
+                # Read every stage's state before destroying anything.
+                TOTAL=0
+                for STAGE in ui_iac:ui runtime:runtime infra:infra; do
+                  DIR=${STAGE%:*}; KEY="$STATE_PREFIX/${STAGE#*:}/terraform.tfstate"
+                  : > "/tmp/state-$DIR.json"
+                  if [ -d "/tmp/workspace/$DIR" ]; then
+                    cd "/tmp/workspace/$DIR"
+                    terraform init -input=false \
+                      -backend-config="bucket=$STATE_BUCKET" \
+                      -backend-config="key=$KEY" \
+                      -backend-config="region=${CONTROL_PLANE_REGION:-$AWS_TARGET_REGION}" \
+                      -backend-config="dynamodb_table=$LOCK_TABLE" || exit 1
+                    terraform state pull > "/tmp/state-$DIR.json" || exit 1
+                  else
+                    # No configuration to destroy it with: it must be shown to hold nothing.
+                    # A listing or download that fails proves nothing.
+                    FOUND=$(aws s3api list-objects-v2 --bucket "$STATE_BUCKET" --prefix "$KEY" --query 'length(Contents || `[]`)' --output text) || exit 1
+                    if [ "$FOUND" != "0" ]; then aws s3 cp "s3://$STATE_BUCKET/$KEY" "/tmp/state-$DIR.json" || exit 1; fi
+                    [ "$(python3 /tmp/tf_state.py count < "/tmp/state-$DIR.json")" = "0" ] \
+                      || { echo "ERROR: $DIR state holds resources but the bundle has no configuration for them; tear down manually" >&2; exit 1; }
+                  fi
+                  COUNT=$(python3 /tmp/tf_state.py count < "/tmp/state-$DIR.json") || exit 1
+                  TOTAL=$((TOTAL + COUNT))
+                done
+                if [ "$TOTAL" -eq 0 ]; then
+                  echo "ERROR: no Terraform state holds any resource for this deployment; refusing to report it destroyed" >&2
+                  exit 1
+                fi
+                STATE_REGION=$(python3 /tmp/tf_state.py output aws_region < /tmp/state-infra.json)
+                if [ -n "$STATE_REGION" ] && [ "$STATE_REGION" != "$AWS_TARGET_REGION" ]; then
+                  echo "ERROR: this state was last applied in another region; refusing to destroy it" >&2
+                  exit 1
+                fi
+                empty_bucket() {
+                  aws s3api head-bucket --bucket "$1" >/dev/null 2>&1 || return 0
+                  echo "Emptying bucket $1 (every version)"
+                  ROUNDS=0
+                  while :; do
+                    ROUNDS=$((ROUNDS + 1))
+                    [ "$ROUNDS" -le 1000 ] || { echo "ERROR: bucket $1 did not empty" >&2; exit 1; }
+                    aws s3api list-object-versions --bucket "$1" --max-keys 500 --output json > /tmp/versions.json || exit 1
+                    BATCH=$(python3 -c 'import json, sys
+        raw = sys.stdin.read().strip()
+        page = json.loads(raw) if raw else {}
+        items = [{"Key": o["Key"], "VersionId": o["VersionId"]} for o in (page.get("Versions") or []) + (page.get("DeleteMarkers") or [])]
+        print(json.dumps({"Objects": items, "Quiet": True}) if items else "")' < /tmp/versions.json) || exit 1
+                    [ -n "$BATCH" ] || break
+                    RESULT=$(aws s3api delete-objects --bucket "$1" --delete "$BATCH" --output json) || exit 1
+                    case "$RESULT" in *'"Errors"'*) echo "ERROR: objects in $1 could not be deleted" >&2; exit 1 ;; esac
+                  done
+                }
+                empty_repository() {
+                  aws ecr describe-repositories --repository-names "$1" --region "$AWS_TARGET_REGION" >/dev/null 2>&1 || return 0
+                  echo "Deleting the images in $1"
+                  ROUNDS=0
+                  while :; do
+                    ROUNDS=$((ROUNDS + 1))
+                    [ "$ROUNDS" -le 100 ] || { echo "ERROR: repository $1 did not empty" >&2; exit 1; }
+                    IMAGES=$(aws ecr list-images --repository-name "$1" --region "$AWS_TARGET_REGION" --query 'imageIds[:100]' --output json) || exit 1
+                    case "$IMAGES" in ""|"[]"|null) break ;; esac
+                    aws ecr batch-delete-image --repository-name "$1" --region "$AWS_TARGET_REGION" --image-ids "$IMAGES" >/dev/null || exit 1
+                  done
+                }
+                destroy_stage() {
+                  if [ "$(python3 /tmp/tf_state.py count < "/tmp/state-$1.json")" = "0" ]; then
+                    echo "=== $1: nothing in state ==="; return 0
+                  fi
+                  echo "=== Destroying $1 ==="
+                  cd "/tmp/workspace/$1"
+                  # A plan that cannot be built must fail before state is edited or data deleted.
+                  terraform plan -destroy -input=false >/dev/null || { echo "ERROR: $1 cannot be planned for destroy" >&2; exit 1; }
+                  # Account-wide resources every deployment relies on are dropped from state, not deleted.
+                  for ADDRESS in $(python3 /tmp/tf_state.py addresses aws_xray_resource_policy aws_cloudwatch_dashboard < "/tmp/state-$1.json"); do
+                    terraform state rm "$ADDRESS" || exit 1
+                  done
+                  for BUCKET in $(python3 /tmp/tf_state.py aws_s3_bucket bucket < "/tmp/state-$1.json"); do empty_bucket "$BUCKET"; done
+                  for REPOSITORY in $(python3 /tmp/tf_state.py aws_ecr_repository name < "/tmp/state-$1.json"); do empty_repository "$REPOSITORY"; done
+                  terraform destroy -input=false -auto-approve || { echo "ERROR: $1 destroy failed" >&2; exit 1; }
+                }
+                # The runtime configuration reads the infrastructure outputs from a local file.
+                copy_infra_state() {
+                  aws s3 cp "s3://$STATE_BUCKET/$STATE_PREFIX/infra/terraform.tfstate" /tmp/workspace/infra/terraform.tfstate || exit 1
+                }
+                if [ -d /tmp/workspace/ui_iac ]; then
+                  RUNTIME_ARN=$(python3 /tmp/tf_state.py output agentcore_runtime_arn < /tmp/state-runtime.json)
+                  # Required with no default. During a teardown it only has to be well formed.
+                  python3 /tmp/write_tfvars.py /tmp/workspace/ui_iac \
+                    "aws_region=$AWS_TARGET_REGION" \
+                    "use_case_id=${USE_CASE_ID:-unknown}" \
+                    "use_case_name=${USE_CASE_ID:-unknown}" \
+                    "framework=${FRAMEWORK:-strands}" \
+                    "agentcore_runtime_arn=${RUNTIME_ARN:-arn:aws:bedrock-agentcore:${AWS_TARGET_REGION}:${ACCOUNT_ID}:runtime/pending-destroy}" \
+                    "fsi_app_signing_secret@AVA_FSI_APP_SIGNING_SECRET" \
+                    "ava_ui_login_url=${AVA_UI_LOGIN_URL:-}"
+                fi
+                destroy_stage ui_iac
+                if [ "$(python3 /tmp/tf_state.py count < /tmp/state-runtime.json)" != "0" ]; then copy_infra_state; fi
+                destroy_stage runtime
+                rm -f /tmp/workspace/infra/terraform.tfstate
+                destroy_stage infra
+                printf '{"deployment_id":"%s","status":"destroyed"}\n' "$DEPLOYMENT_ID" > /tmp/outputs.json
+                # <<< multi-stage-teardown
+              else
               echo "=== Stage 1: Infrastructure ==="
               cd /tmp/workspace/infra
               terraform init -input=false \
@@ -235,7 +542,7 @@ phases:
               if [ -n "$ECR_REPO" ] && [ -f /tmp/workspace/docker/Dockerfile.agentcore ]; then
                 echo "=== Stage 2: Docker Build + Push ==="
                 ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
-                aws ecr get-login-password --region $AWS_TARGET_REGION | docker login --username AWS --password-stdin ${ACCOUNT_ID}.dkr.ecr.${AWS_TARGET_REGION}.amazonaws.com
+                aws ecr get-login-password --region "$AWS_TARGET_REGION" | docker login --username AWS --password-stdin "${ACCOUNT_ID}.dkr.ecr.${AWS_TARGET_REGION}.amazonaws.com"
                 # IMAGE_TAG was computed once above (unique per build); reuse it
                 # so the pushed tag matches the runtime image_tag tfvar exactly.
                 docker build \
@@ -251,12 +558,12 @@ phases:
               fi
               echo "=== Stage 3: Runtime ==="
               cd /tmp/workspace/runtime
-              RT_STACK="ava-${USE_CASE_CFN}-$(echo $FW_SHORT | tr '_' '-')-agentcore-runtime-${REGION_SUFFIX}"
-              RT_STATUS=$(aws cloudformation describe-stacks --stack-name "$RT_STACK" --query 'Stacks[0].StackStatus' --output text --region $AWS_TARGET_REGION 2>/dev/null || true)
+              RT_STACK="ava-${USE_CASE_CFN}-$(echo "$FW_SHORT" | tr '_' '-')-agentcore-runtime-${REGION_SUFFIX}"
+              RT_STATUS=$(aws cloudformation describe-stacks --stack-name "$RT_STACK" --query 'Stacks[0].StackStatus' --output text --region "$AWS_TARGET_REGION" 2>/dev/null || true)
               if [ "$RT_STATUS" = "ROLLBACK_COMPLETE" ]; then
                 echo "Deleting ROLLBACK_COMPLETE stack: $RT_STACK"
-                aws cloudformation delete-stack --stack-name "$RT_STACK" --region $AWS_TARGET_REGION
-                aws cloudformation wait stack-delete-complete --stack-name "$RT_STACK" --region $AWS_TARGET_REGION 2>/dev/null || true
+                aws cloudformation delete-stack --stack-name "$RT_STACK" --region "$AWS_TARGET_REGION"
+                aws cloudformation wait stack-delete-complete --stack-name "$RT_STACK" --region "$AWS_TARGET_REGION" 2>/dev/null || true
               fi
               terraform init -input=false \
                 -backend-config="bucket=$STATE_BUCKET" \
@@ -271,7 +578,7 @@ phases:
               terraform apply -input=false -auto-approve tfplan || { echo "ERROR: Runtime terraform apply failed"; exit 1; }
               terraform output -json > /tmp/runtime_outputs.json 2>/dev/null || echo '{}' > /tmp/runtime_outputs.json
               if [ -d "/tmp/workspace/ui_iac" ] && [ -d "/tmp/workspace/ui" ]; then
-                UI_USE_CASE=$(find /tmp/workspace/ui/ -maxdepth 2 -name "package.json" -printf '%h\n' 2>/dev/null | head -1 | xargs -r basename)
+                UI_USE_CASE=$(find /tmp/workspace/ui/ -maxdepth 2 -name "package.json" 2>/dev/null | head -1 | sed 's|/[^/]*$||; s|.*/||')
                 if [ -n "$UI_USE_CASE" ]; then
                   echo "=== Stage 4: UI Deployment for $UI_USE_CASE ==="
                   RUNTIME_ARN=$(cd /tmp/workspace/runtime && terraform output -raw agentcore_runtime_arn 2>/dev/null || true)
@@ -279,15 +586,14 @@ phases:
                     if ! grep -rq 'backend "s3"' /tmp/workspace/ui_iac/*.tf 2>/dev/null; then
                       printf 'terraform {\n  backend "s3" {}\n}\n' > /tmp/workspace/ui_iac/backend_override.tf
                     fi
-                    cat > /tmp/workspace/ui_iac/deploy.auto.tfvars << TFVARS
-        aws_region="$AWS_TARGET_REGION"
-        use_case_id="${USE_CASE_ID:-unknown}"
-        use_case_name="${USE_CASE_ID:-unknown}"
-        framework="${FRAMEWORK:-strands}"
-        agentcore_runtime_arn="$RUNTIME_ARN"
-        fsi_app_signing_secret="${AVA_FSI_APP_SIGNING_SECRET:-}"
-        ava_ui_login_url="${AVA_UI_LOGIN_URL:-}"
-        TFVARS
+                    python3 /tmp/write_tfvars.py /tmp/workspace/ui_iac \
+                      "aws_region=$AWS_TARGET_REGION" \
+                      "use_case_id=${USE_CASE_ID:-unknown}" \
+                      "use_case_name=${USE_CASE_ID:-unknown}" \
+                      "framework=${FRAMEWORK:-strands}" \
+                      "agentcore_runtime_arn=$RUNTIME_ARN" \
+                      "fsi_app_signing_secret@AVA_FSI_APP_SIGNING_SECRET" \
+                      "ava_ui_login_url=${AVA_UI_LOGIN_URL:-}"
                     cd /tmp/workspace/ui_iac
                     terraform init -input=false \
                       -backend-config="bucket=$STATE_BUCKET" \
@@ -319,16 +625,16 @@ phases:
                         curl -fsSL https://nodejs.org/dist/v22.15.0/node-v22.15.0-linux-arm64.tar.xz | tar -xJ -C /usr/local --strip-components=1
                         echo "Node.js: $(node --version)"
                       fi
-                      cd /tmp/workspace/ui/$UI_USE_CASE
+                      cd "/tmp/workspace/ui/$UI_USE_CASE"
                       npm install --legacy-peer-deps
                       if [ -n "$API_ENDPOINT" ]; then
                         cat public/runtime-config.json | jq --arg api "$API_ENDPOINT" '.api_endpoint = $api' > /tmp/rc.json && mv /tmp/rc.json public/runtime-config.json
                       fi
                       npm run build || { echo "ERROR: UI build failed"; exit 1; }
                       if [ ! -f dist/index.html ]; then echo "ERROR: Build produced no output"; exit 1; fi
-                      aws s3 sync dist/ s3://$UI_BUCKET/ --delete --region $AWS_TARGET_REGION
+                      aws s3 sync dist/ "s3://$UI_BUCKET/" --delete --region "$AWS_TARGET_REGION"
                       if [ -n "$CF_DIST_ID" ]; then
-                        aws cloudfront create-invalidation --distribution-id $CF_DIST_ID --paths "/*" --region $AWS_TARGET_REGION || true
+                        aws cloudfront create-invalidation --distribution-id "$CF_DIST_ID" --paths "/*" --region "$AWS_TARGET_REGION" || true
                       fi
                       echo "UI deployed to s3://$UI_BUCKET"
                     fi
@@ -342,8 +648,9 @@ phases:
                 echo '{}' > /tmp/ui_outputs.json
               fi
               python3 /tmp/merge_outputs.py /tmp/infra_outputs.json /tmp/runtime_outputs.json /tmp/ui_outputs.json
+              fi
             else
-              TF_DIR=$(find /tmp/workspace -name "*.tf" -printf '%h\n' | sort -u | head -1)
+              TF_DIR=$(find /tmp/workspace -name "*.tf" | sed 's|/[^/]*$||' | sort -u | head -1)
               if [ -z "$TF_DIR" ]; then echo "ERROR: No terraform files found"; exit 1; fi
               echo "Running terraform in $TF_DIR"
               cd "$TF_DIR"
@@ -352,12 +659,20 @@ phases:
               fi
               terraform init -input=false \
                 -backend-config="bucket=$STATE_BUCKET" \
-                -backend-config="key=deployments/$DEPLOYMENT_ID/terraform.tfstate" \
+                -backend-config="key=$STATE_ROOT/$DEPLOYMENT_ID/terraform.tfstate" \
                 -backend-config="region=${CONTROL_PLANE_REGION:-$AWS_TARGET_REGION}" \
-                -backend-config="dynamodb_table=$LOCK_TABLE"
+                -backend-config="dynamodb_table=$LOCK_TABLE" || exit 1
+              if [ "${ACTION:-deploy}" = "destroy" ] || [ "$STATE_EXPECTED" = "true" ]; then
+                terraform state pull > /tmp/state-current.json || exit 1
+                MANAGED=$(python3 /tmp/managed_resources.py < /tmp/state-current.json) || exit 1
+                if [ "$MANAGED" = "0" ]; then
+                  echo "ERROR: no Terraform state holds any resource for this deployment; refusing to deploy it again or to report it destroyed" >&2
+                  exit 1
+                fi
+              fi
               if [ "${ACTION:-deploy}" = "destroy" ]; then
                 terraform destroy -input=false -auto-approve || exit 1
-                echo '{"deployment_id":"'$DEPLOYMENT_ID'","status":"destroyed"}' > /tmp/outputs.json
+                printf '{"deployment_id":"%s","status":"destroyed"}\n' "$DEPLOYMENT_ID" > /tmp/outputs.json
               else
                 terraform plan -input=false -out=tfplan || exit 1
                 terraform apply -input=false -auto-approve tfplan || exit 1
@@ -366,61 +681,20 @@ phases:
               fi
             fi
             ;;
-          cdk)
-            CDK_DIR=$(find /tmp/workspace -name "cdk.json" -printf '%h\n' | head -1)
-            if [ -z "$CDK_DIR" ]; then echo "ERROR: No cdk.json found"; exit 1; fi
-            echo "CDK in $CDK_DIR"
-            cd "$CDK_DIR"
-            npm install
-            cdk deploy --all --require-approval never \
-              --context deploymentId=$DEPLOYMENT_ID \
-              --context projectName=$DEPLOYMENT_NAME \
-              --outputs-file /tmp/cdk_outputs.json || exit 1
-            python3 /tmp/merge_outputs.py /tmp/cdk_outputs.json
-            ;;
-          cloudformation)
-            CFN_TEMPLATE=$(find /tmp/workspace -name "template.yaml" -o -name "template.json" | head -1)
-            if [ -z "$CFN_TEMPLATE" ]; then echo "ERROR: No CloudFormation template found"; exit 1; fi
-            STACK_NAME="ava-${DEPLOYMENT_NAME}-${DEPLOYMENT_ID}"
-            STACK_NAME=$(echo "$STACK_NAME" | cut -c1-128 | sed 's/[^a-zA-Z0-9-]/-/g')
-            echo "Deploying CFN stack $STACK_NAME"
-            aws cloudformation deploy \
-              --template-file "$CFN_TEMPLATE" \
-              --stack-name "$STACK_NAME" \
-              --capabilities CAPABILITY_IAM CAPABILITY_NAMED_IAM CAPABILITY_AUTO_EXPAND \
-              --parameter-overrides ProjectName=$DEPLOYMENT_NAME \
-              --region $AWS_TARGET_REGION \
-              --no-fail-on-empty-changeset || exit 1
-            aws cloudformation describe-stacks \
-              --stack-name "$STACK_NAME" \
-              --region $AWS_TARGET_REGION \
-              --query 'Stacks[0].Outputs' --output json > /tmp/cfn_outputs.json 2>/dev/null || echo '[]' > /tmp/cfn_outputs.json
-            python3 /tmp/merge_outputs.py /tmp/cfn_outputs.json
-            ;;
           *)
             echo "Unsupported IAC_TYPE: $IAC_TYPE" && exit 1
             ;;
         esac
         fi
-      - aws s3 cp /tmp/outputs.json s3://$STATE_BUCKET/$DEPLOYMENT_ID/outputs.json
+      # Last: the state machine only reads what a finished build wrote.
+      - |
+        if [ "${ACTION:-deploy}" != "destroy" ]; then
+          python3 /tmp/ddb_outputs.py || exit 1
+          OUTPUTS_VERSION=$(aws s3api put-object --bucket "$STATE_BUCKET" --key "${OUTPUT_PREFIX}${DEPLOYMENT_ID}/outputs.ddb.json" --body /tmp/outputs.ddb.json --query VersionId --output text) || exit 1
+          case "$OUTPUTS_VERSION" in ""|None|null) echo "ERROR: the state bucket is not versioned; the outputs cannot be recorded" >&2; exit 1 ;; esac
+          export OUTPUTS_VERSION
+        fi
   post_build:
     commands:
       - echo "Deployment $DEPLOYMENT_ID completed"
       - cat /tmp/outputs.json
-      - |
-        python3 -c "
-        import boto3, json, os
-        ddb = boto3.resource('dynamodb', region_name=os.environ.get('CONTROL_PLANE_REGION') or os.environ['AWS_TARGET_REGION'])
-        table = ddb.Table(os.environ['DEPLOYMENTS_TABLE'])
-        with open('/tmp/outputs.json') as f:
-            outputs = json.load(f)
-        outputs.pop('deployment_id', None)
-        outputs.pop('status', None)
-        if outputs:
-            table.update_item(
-                Key={'pk': f'DEPLOY#{os.environ[\"DEPLOYMENT_ID\"]}', 'sk': 'META'},
-                UpdateExpression='SET outputs = :o',
-                ExpressionAttributeValues={':o': outputs}
-            )
-            print(f'Stored {len(outputs)} outputs to DynamoDB')
-        " || echo "Warning: failed to write outputs to DynamoDB"

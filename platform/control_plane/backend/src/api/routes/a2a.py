@@ -37,6 +37,7 @@ from pydantic import BaseModel, Field
 from core import safe_fetch
 from core.config import settings
 from core.rbac import Role, audit_actor, require_role
+from secure.commands import verified_principal_from_request
 from core.safe_fetch import SafeFetchError
 from services import agent_registry_client as reg
 from services import approval_policy_engine as policy
@@ -376,8 +377,9 @@ def register_agent(
     req: A2aAgentCreate,
     request: Request,
     x_user_email: Optional[str] = Header(default=None, alias="x-user-email"),
-    # VIEWER floor — the policy engine decides whether approval is needed.
-    _=RBACDepends(require_role(Role.VIEWER)),
+    # OPERATOR floor (the sibling DELETE's level); the policy engine then decides whether
+    # approval is needed. VIEWER could create governed records it could not remove.
+    _=RBACDepends(require_role(Role.OPERATOR)),
 ):
     """Publish an A2A server. Policy engine decides auto-approve vs. queue vs. deny.
 
@@ -463,6 +465,8 @@ def register_agent(
             record=record,
             kind="a2a",
             requested_by=audit_actor(request, x_user_email),
+            # Marks the stored requester trusted ONLY when a verified token says who it is.
+            verified_principal=verified_principal_from_request(request),
             justification=f"Register A2A server '{req.name.strip()}' at {req.endpoint.strip()}",
             verdict=verdict,
         )

@@ -29,6 +29,8 @@ import inspect
 from unittest.mock import MagicMock, patch
 
 import pytest
+
+from secure_gate_fakes import admit_deploy, end_admission
 from pydantic import ValidationError
 
 import api.routes.applications as applications
@@ -394,7 +396,7 @@ class _FakeDeploySvc:
         # skips the Langfuse provisioning branch.
         raise ValueError("no active foundation-stack deployment")
 
-    def create_deployment(self, req, created_by="system"):
+    def create_deployment(self, req, created_by="system", deployment_id=None):
         self.req = req
         raise _Captured()
 
@@ -423,17 +425,32 @@ def _run_route(coro_fn, req):
          patch.object(applications, "LangfuseProvisioningService", MagicMock()), \
          patch.object(applications, "LLMGatewayProvisioningService", MagicMock()):
         applications.LLMGatewayProvisioningService.return_value.provision_virtual_key.return_value = None
+        applications.aws_clients.client.return_value.get_branch.return_value = {"branch": {"commitId": "ab" * 20}}
         with pytest.raises(_Captured):
-            asyncio.run(coro_fn(req))
+            coro_fn(req, "operator@example.com")
     assert fake.req is not None
     return fake.req
 
 
+#: The approved platform snapshot of an account with neither foundation nor gateway.
+PLATFORM = {"foundation": {}, "gateway": None, "references": {}}
+
+# Since Secure F1 the route handlers only GATE; the deploy body runs in these execution
+# functions, which are reachable only under a claimed approval lease (`admit_deploy`).
 ROUTES = [
-    (applications.deploy_foundry_use_case, applications.FoundryDeployRequest, {}),
-    (applications.deploy_foundry_from_git, applications.FoundryDeployFromGitRequest,
-     {"codecommit_repo": "kyc-repo"}),
+    (lambda req, actor: applications._deploy_foundry_now(req, actor, PLATFORM), applications.FoundryDeployRequest, {}),
+    # Git deploys run only against the commit the approval pinned (Secure F1 review).
+    (lambda req, actor: applications._deploy_foundry_from_git_now(
+        req, actor, PLATFORM, approved_commit=applications._resolve_commit(req.codecommit_repo, req.codecommit_branch)),
+     applications.FoundryDeployFromGitRequest, {"codecommit_repo": "kyc-repo"}),
 ]
+
+
+@pytest.fixture(autouse=True)
+def _admitted(monkeypatch):
+    admit_deploy(monkeypatch)
+    yield
+    end_admission()
 
 
 @pytest.mark.parametrize("handler,request_model,extra", ROUTES)
@@ -467,7 +484,7 @@ def test_route_leaves_the_use_case_id_slug_plumbing_exactly_as_it_was(handler, r
     assert deploy_req.template_id == "foundry-kyc_banking"
 
 
-@pytest.mark.parametrize("handler", [applications.deploy_foundry_use_case, applications.deploy_foundry_from_git])
+@pytest.mark.parametrize("handler", [applications._deploy_foundry_now, applications._deploy_foundry_from_git_now])
 def test_handler_source_still_sets_use_case_id_from_the_slug(handler):
     """A structural pin on the line above, so a future edit that drops the slug key fails
     here rather than downstream in FinOps attribution, where the symptom is unattributed
@@ -475,7 +492,7 @@ def test_handler_source_still_sets_use_case_id_from_the_slug(handler):
     assert '"USE_CASE_ID": req.use_case_name' in inspect.getsource(handler)
 
 
-@pytest.mark.parametrize("handler", [applications.deploy_foundry_use_case, applications.deploy_foundry_from_git])
+@pytest.mark.parametrize("handler", [applications._deploy_foundry_now, applications._deploy_foundry_from_git_now])
 def test_handler_does_not_derive_the_anchor_from_the_slug(handler):
     """No slug-to-uc mapping in this module: the resolver can find zero or two claimants,
     and picking one here would attribute spend to the wrong initiative."""

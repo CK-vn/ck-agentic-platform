@@ -29,9 +29,16 @@ variable "public_subnet_ids" {
 }
 
 variable "master_key" {
-  description = "LiteLLM master/admin key"
+  description = "LEGACY raw LiteLLM master/admin key. Empty when master_key_secret_arn is set."
   type        = string
   sensitive   = true
+  default     = ""
+}
+
+variable "master_key_secret_arn" {
+  description = "Secrets Manager ARN holding {\"master_key\": ...}. Takes the place of master_key."
+  type        = string
+  default     = ""
 }
 
 variable "enabled_models" {
@@ -44,6 +51,12 @@ variable "litellm_version" {
   type        = string
 }
 
+variable "overlay_release" {
+  description = "Only for this module's own tests. The root module does not set it, so a deployment always uses the reviewed litellm-overlay-release.json"
+  type        = object({ repository = string, source_tag = string, digest = string })
+  default     = null
+}
+
 variable "attach_guardrail_id" {
   description = "Bedrock Guardrail id (optional)"
   type        = string
@@ -51,9 +64,27 @@ variable "attach_guardrail_id" {
 }
 
 variable "attach_guardrail_version" {
-  description = "Bedrock Guardrail version"
+  description = "Published numeric Bedrock Guardrail version bound to every request"
   type        = string
-  default     = "DRAFT"
+  default     = ""
+}
+
+variable "guardrail_binding_revision" {
+  description = "CK binding revision for the attached guardrail (partitions the response cache, checked by readiness)"
+  type        = number
+  default     = 1
+}
+
+variable "guardrail_mode" {
+  description = "enforce blocks/anonymizes; observe records would-block and does not enforce"
+  type        = string
+  default     = "enforce"
+}
+
+variable "require_mandatory_guardrail" {
+  description = "Refuse to render a gateway config without a mandatory guardrail"
+  type        = bool
+  default     = false
 }
 
 variable "langfuse_host" {

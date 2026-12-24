@@ -15,8 +15,13 @@ set -euo pipefail
 export AWS_PAGER=""
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REGION="${AWS_REGION:-us-east-1}"
+REGION="${AWS_TARGET_REGION:-${AWS_REGION:-us-east-1}}"
 FRAMEWORK="langchain_langgraph"
+# The AVA pipeline passes the deployment's parameters in deploy.auto.tfvars.json. Read as data.
+if [ -f "$HERE/deploy.auto.tfvars.json" ]; then
+  FRAMEWORK=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1])).get("framework") or sys.argv[2])' \
+    "$HERE/deploy.auto.tfvars.json" "$FRAMEWORK") || { echo "ERROR: could not read deploy.auto.tfvars.json" >&2; exit 1; }
+fi
 SSM_PREFIX="/kyc-gov/demo"
 # Underscore form, used in Terraform state keys and resource naming. Deliberately NOT
 # taken from $USE_CASE_ID: the AVA pipeline injects the hyphenated template id
@@ -37,7 +42,15 @@ while [[ $# -gt 0 ]]; do
     *) echo "Unknown arg: $1" >&2; exit 1 ;;
   esac
 done
-export AWS_DEFAULT_REGION="$REGION"
+# The CLI prefers AWS_REGION, which CodeBuild sets to its own region.
+export AWS_REGION="$REGION" AWS_DEFAULT_REGION="$REGION"
+# The Terraform state bucket and lock table live with the control plane.
+STATE_REGION="${CONTROL_PLANE_REGION:-$REGION}"
+# Part of the Terraform state key, so only the known names are usable.
+case "$FRAMEWORK" in
+  langchain_langgraph) ;;
+  *) echo "ERROR: unsupported framework" >&2; exit 1 ;;
+esac
 
 command -v aws >/dev/null || { echo "ERROR: aws CLI not found" >&2; exit 1; }
 ACCOUNT=$(aws sts get-caller-identity --query Account --output text) || {
@@ -54,6 +67,26 @@ if aws configure export-credentials --format env >/dev/null 2>&1; then
 fi
 
 echo "==> account=$ACCOUNT region=$REGION framework=$FRAMEWORK ssm_prefix=$SSM_PREFIX"
+
+# Earlier releases ignored the deployment region and built in the build's own region. Applying that
+# state in another region would leave the old resources running and untracked, so stop first.
+if [ -n "${STATE_BUCKET:-}" ]; then
+  PRIOR=$(
+    cd "$HERE/iac/terraform/infra" || exit 1
+    rm -f zz_local_backend_override.tf
+    terraform init -input=false -reconfigure \
+      -backend-config="bucket=${STATE_BUCKET}" \
+      -backend-config="key=foundry/${UC_ID}/${FRAMEWORK}/infra/terraform.tfstate" \
+      -backend-config="region=${STATE_REGION}" \
+      ${LOCK_TABLE:+-backend-config="dynamodb_table=${LOCK_TABLE}"} >/dev/null || exit 1
+    terraform output -json | python3 -c 'import json, sys; print((json.load(sys.stdin).get("aws_region") or {}).get("value", ""))'
+  ) || { echo "ERROR: could not read the existing Terraform state" >&2; exit 1; }
+  if [ -n "$PRIOR" ] && [ "$PRIOR" != "$REGION" ]; then
+    echo "ERROR: this use case is already applied in another region ($PRIOR, requested $REGION)." >&2
+    echo "       Tear that deployment down first (docs/secure-teardown-runbook.md)." >&2
+    exit 1
+  fi
+fi
 
 echo
 echo "############ 1/5  governance services (publish SSM function names) ############"
@@ -157,7 +190,7 @@ if [ "$SKIP_UI" -eq 0 ]; then
       terraform init -input=false -reconfigure \
         -backend-config="bucket=${STATE_BUCKET}" \
         -backend-config="key=foundry/${UC_ID}/${FRAMEWORK}/ui/terraform.tfstate" \
-        -backend-config="region=${REGION}" \
+        -backend-config="region=${STATE_REGION}" \
         ${LOCK_TABLE:+-backend-config="dynamodb_table=${LOCK_TABLE}"} >/dev/null
     else
       # Standalone: neutralise the partial S3 backend so local state is used.

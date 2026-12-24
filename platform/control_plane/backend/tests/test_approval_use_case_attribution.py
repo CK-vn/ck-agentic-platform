@@ -78,6 +78,8 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 import pytest
+
+from secure_gate_fakes import route_gate
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
@@ -193,6 +195,11 @@ def _client(monkeypatch, table: FakeApprovalTable, role: str = "ADMIN") -> TestC
     monkeypatch.setattr(rbac, "_extract_role", lambda _request: getattr(Role, role))
     monkeypatch.setattr(routes, "_table", lambda: table)
     monkeypatch.setattr(routes.settings, "APPROVAL_REQUESTS_TABLE_NAME", _TABLE, raising=False)
+    route_gate(monkeypatch, table)  # Secure T04: create/decide go through secure.commands
+    # The approve hook flips the AWS registry record; it used to fail silently here and
+    # still answer 200. Stubbed so these tests stay about provenance and attribution.
+    import services.agent_registry_client as arc
+    monkeypatch.setattr(arc, "set_status", lambda *a, **k: None)
     # The spine hook is a cache drop with a resource_kind guard; it imports a heavy service
     # for `resource_kind == "model"` rows only. Neutered so a test choosing that kind does
     # not pay an import, and so a failure in it cannot be mistaken for a failure here.
@@ -822,8 +829,17 @@ def test_exactly_one_enqueue_call_site_passes_a_scope_and_it_is_the_deploy_one()
             total_calls += 1
             if any(kw.arg == "scope_use_case_id" for kw in node.keywords):
                 with_scope.append(path.name)
-    assert total_calls >= 7, f"only found {total_calls} enqueue_approval call sites"
-    assert with_scope == ["deployments.py"], with_scope
+    # Secure T04: deployments.py no longer calls enqueue_approval; its durable intent
+    # (secure.commands.prepare_command) IS the queue row and carries the scope.
+    assert total_calls >= 6, f"only found {total_calls} enqueue_approval call sites"
+    assert with_scope == [], with_scope
+    deploy_tree = ast.parse((routes / "deployments.py").read_text("utf8"))
+    prepare_scoped = [
+        n for n in ast.walk(deploy_tree)
+        if isinstance(n, ast.Call) and getattr(n.func, "attr", "") == "prepare_command"
+        and any(kw.arg == "scope_use_case_id" for kw in n.keywords)
+    ]
+    assert prepare_scoped, "the deploy gate must carry the use-case scope onto its intent"
 
 
 def test_the_provenance_reader_keeps_absent_apart_from_unknown():

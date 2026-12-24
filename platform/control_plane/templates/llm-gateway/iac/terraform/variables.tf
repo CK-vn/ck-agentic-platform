@@ -53,9 +53,16 @@ variable "existing_vpc_id" {
 }
 
 variable "master_key" {
-  description = "LiteLLM master key (admin). Stored in Secrets Manager; never logged."
+  description = "LEGACY raw LiteLLM master key. New deployments pass master_key_secret_arn instead; set exactly one."
   type        = string
   sensitive   = true
+  default     = ""
+}
+
+variable "master_key_secret_arn" {
+  description = "Backend-created Secrets Manager reference (JSON field master_key). ECS reads it at runtime; Terraform never reads the value."
+  type        = string
+  default     = ""
 }
 
 variable "enabled_models" {
@@ -79,9 +86,39 @@ variable "attach_guardrail_id" {
 }
 
 variable "attach_guardrail_version" {
-  description = "Bedrock Guardrail version (DRAFT or numeric)"
+  description = "Published numeric Bedrock Guardrail version (DRAFT is never bound to gateway traffic)"
   type        = string
-  default     = "DRAFT"
+  default     = ""
+  validation {
+    condition     = var.attach_guardrail_version == "" || can(regex("^[1-9][0-9]{0,7}$", var.attach_guardrail_version))
+    error_message = "attach_guardrail_version must be a published numeric version such as 3. DRAFT is mutable and is not accepted."
+  }
+}
+
+variable "guardrail_binding_revision" {
+  description = "CK Secure binding revision for the attached guardrail"
+  type        = number
+  default     = 1
+  validation {
+    condition     = var.guardrail_binding_revision >= 1 && floor(var.guardrail_binding_revision) == var.guardrail_binding_revision
+    error_message = "guardrail_binding_revision must be a positive integer."
+  }
+}
+
+variable "guardrail_mode" {
+  description = "enforce (block/anonymize) or observe (record would-block only, not enforced)"
+  type        = string
+  default     = "enforce"
+  validation {
+    condition     = contains(["enforce", "observe"], var.guardrail_mode)
+    error_message = "guardrail_mode must be enforce or observe."
+  }
+}
+
+variable "require_mandatory_guardrail" {
+  description = "Fail the plan when no guardrail is attached (Secure protected gateways set this)"
+  type        = bool
+  default     = false
 }
 
 variable "langfuse_host" {
@@ -133,7 +170,7 @@ variable "additional_ingress_cidrs" {
 }
 
 variable "fsi_app_signing_secret" {
-  description = "Shared HMAC secret used by the AVA SSO gate CloudFront Function on the LLM Gateway distribution. Leave empty to disable the gate."
+  description = "Key with which the AVA backend signs tokens for the LiteLLM console, and no other; the CloudFront Function on the gateway distribution verifies them. Leave empty to disable the gate."
   type        = string
   default     = ""
   sensitive   = true

@@ -12,12 +12,13 @@ import io
 import json
 import logging
 import os
+import re
 import uuid
 import zipfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter, HTTPException, Request, Depends as RBACDepends
+from fastapi import APIRouter, Header, HTTPException, Request, Depends as RBACDepends
 from pydantic import BaseModel, Field
 
 from core import aws_clients
@@ -27,10 +28,13 @@ from core.rbac import Role, authenticated_principal, require_role
 from models.govern_control_audit import ControlAuditReceipt
 from services.govern_control_audit_service import GovernControlAuditService
 from core.safe_fetch import SafeFetchError, is_allowlistable_refusal
+from core.safe_url import safe_https_url
 from core.security_utils import mask_arn, mask_aws_error
-from models.deployment import DeploymentCreate, DeploymentResponse, DeploymentStatus
+from models.deployment import Deployment, DeploymentCreate, DeploymentResponse, DeploymentStatus
+from secure import build_boundary, commands, deploy_admission, deploy_inputs
 from services.deployment_service import DeploymentService
 from services.pipeline_service import PipelineService
+from services.s3_delivery_service import record_bundle, upload_bundle
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/frontier-agents", tags=["frontier-agents"])
@@ -216,15 +220,121 @@ def get_frontier_agent(agent_id: str, _=RBACDepends(require_role(Role.VIEWER))):
 @router.post("/deploy", status_code=201, response_model=DeploymentResponse)
 def deploy_frontier_agent(
     req: FrontierAgentDeployRequest,
-    _=RBACDepends(require_role(Role.OPERATOR)),
+    request: Request,
+    role=RBACDepends(require_role(Role.OPERATOR)),
+    idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
 ):
+    """Gate, then deploy (F1). 202 while approval is pending; nothing is written before."""
+    from api.routes import deployments as gate
+
+    agent = _find_agent(req.agent_id)
+    refused = build_boundary.frontier_refusal(req.iac_type)
+    if refused:
+        raise HTTPException(status_code=409, detail=refused)
+    if req.iac_type not in agent.get("supported_iac_types", []):
+        raise HTTPException(status_code=400, detail=f"IaC type '{req.iac_type}' not supported for {req.agent_id}.")
+    body = req.model_dump(mode="json")
+
+    def server() -> Dict[str, Any]:
+        _checked_request({"request": body})  # before any call uses the region or a parameter
+        return {_APPLICATION_FACT: _security_agent_application(req.aws_region)}
+
+    outcome = gate.gated_deploy(
+        request, role, idempotency_key, op="frontier", target=f"frontier-agents-{req.agent_id}",
+        request_body=body, label=req.deployment_name,
+        justification=f"Deploy Frontier Agent '{req.agent_id}' as '{req.deployment_name}'",
+        server_fields=server if req.agent_id == _SECURITY_AGENT else None,
+    )
+    if isinstance(outcome, Deployment):
+        return DeploymentResponse(**outcome.dict())
+    return outcome
+
+
+_SECURITY_AGENT = "aws-security"
+_APPLICATION_TYPE = "AWS::SecurityAgent::Application"
+_APPLICATION_FACT = "security_agent_application"
+_HOSTNAME = re.compile(r"(?=.{4,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9-]{2,63}", re.IGNORECASE)
+
+
+def _security_agent_application(region: str) -> Dict[str, str]:
+    """The account's Security Agent Application, `{"id", "domain"}`, both "" when absent.
+
+    It is a singleton per account, so a deploy either creates it or reuses it, and Cloud
+    Control is the only authority on which. Anything but a clear answer raises: guessing
+    would create a second one or bind the agent to a domain nobody approved."""
+    try:
+        cc = aws_clients.client("cloudcontrol", region)
+        found, page = [], {}
+        while True:
+            page = cc.list_resources(TypeName=_APPLICATION_TYPE,
+                                     **({"NextToken": page["NextToken"]} if page else {}))
+            found += [d["Identifier"] for d in page.get("ResourceDescriptions") or []]
+            if not page.get("NextToken"):
+                break
+        if not found:
+            return {"id": "", "domain": ""}
+        (identifier,) = found
+        detail = cc.get_resource(TypeName=_APPLICATION_TYPE, Identifier=identifier)
+        domain = json.loads(detail["ResourceDescription"]["Properties"])["Domain"]
+        if not identifier or not _HOSTNAME.fullmatch(domain):
+            raise ValueError("unusable application")
+        return {"id": identifier, "domain": domain}
+    except Exception as e:  # noqa: BLE001 - denied, timed out, ambiguous, malformed: all unknown
+        logger.warning("Security Agent Application state is unreadable: %s", type(e).__name__)
+        raise commands.RequiresNewApproval(
+            "the Security Agent Application state could not be read; nothing was written, "
+            "submit a new approval request once it is readable") from None
+
+
+def _execute_frontier(lease) -> Dict[str, Any]:
+    req = FrontierAgentDeployRequest(**deploy_inputs.approved_request("frontier", lease.payload))
+    deployment = _deploy_frontier_now(req, lease.requested_by,
+                                      (lease.payload.get("server") or {}).get(_APPLICATION_FACT))
+    return {"deployment_id": deployment.deployment_id, "execution_arn": deployment.execution_arn or "",
+            "_deployment": deployment}
+
+
+def _checked_request(payload: Dict[str, Any]) -> "tuple[Dict[str, Any], Dict[str, Any], str]":
+    """(registry entry, request, IaC directory), once the request is inside the contract: only
+    registry parameters, single-line text, none the IaC declares sensitive, a real region.
+    The values become command arguments and a tfvars file in the build, never shell text."""
+    agent = _find_agent(payload["request"]["agent_id"])
+    iac_dir = str(Path(settings.FRONTIER_AGENTS_PATH).parent / str(agent.get("iac_path") or "")
+                  / str(payload["request"].get("iac_type") or ""))
+    req = deploy_inputs.approved_request("frontier", payload, sensitive=deploy_inputs.declared_sensitive([iac_dir]))
+    deploy_inputs.check_text_parameters(
+        req.get("parameters") or {},
+        [p["name"] for k in ("parameters", "advanced_parameters") for p in agent.get(k) or []])
+    deploy_inputs.check_region(req["aws_region"])
+    return agent, req, iac_dir
+
+
+def _frontier_revision(payload: Dict[str, Any]) -> str:
+    from api.routes.deployments import bound_revision
+
+    agent, req, iac_dir = _checked_request(payload)
+    if req["agent_id"] == _SECURITY_AGENT:
+        approved = (payload.get("server") or {}).get(_APPLICATION_FACT)
+        if _security_agent_application(req["aws_region"]) != approved:
+            raise commands.RequiresNewApproval(
+                "the Security Agent Application changed after this request; nothing was written, "
+                "a new approval is required")
+    return bound_revision(payload, paths=[iac_dir], extra={"agent": agent})
+
+
+def _deploy_frontier_now(req: "FrontierAgentDeployRequest", created_by: str,
+                         application: Optional[Dict[str, str]] = None) -> Deployment:
     """Deploy a Frontier Agent into the control-plane AWS account.
 
     Packages the agent's IaC directory (aaas/frontier_agents/{id}/iac/{iac_type}/)
     to S3, creates a deployment record, and kicks off the shared Step Functions
-    pipeline with action=deploy.
+    pipeline with action=deploy. `application` is the approved Security Agent Application
+    fact (`_security_agent_application`), required for the agent that owns it.
     """
     agent = _find_agent(req.agent_id)
+    refused = build_boundary.frontier_refusal(req.iac_type)
+    if refused:
+        raise commands.DefinitiveFailure(refused["message"], status_code=409)
 
     supported = agent.get("supported_iac_types", [])
     if req.iac_type not in supported:
@@ -257,46 +367,15 @@ def deploy_frontier_agent(
             ),
         )
 
-    # Auto-inject Security Agent Application detection. AWS::SecurityAgent::Application
-    # is a singleton per AWS account, so we have to know whether one already exists
-    # before zipping the IaC. Query Cloud Control once; if an Application exists,
-    # we set create_application=false + existing_application_domain so the IaC reuses
-    # it. If none, we set create_application=true so the IaC bootstraps it.
+    deploy_admission.require((deploy_admission.ACTION_DEPLOY,))
     parameters = dict(req.parameters)
-    if req.agent_id == "aws-security":
-        try:
-            cc_client = aws_clients.client("cloudcontrol", req.aws_region)
-            resp = cc_client.list_resources(TypeName="AWS::SecurityAgent::Application")
-            descriptions = resp.get("ResourceDescriptions", [])
-            if descriptions:
-                # Reuse — fetch the existing Application's domain.
-                existing_id = descriptions[0]["Identifier"]
-                detail = cc_client.get_resource(
-                    TypeName="AWS::SecurityAgent::Application",
-                    Identifier=existing_id,
-                )
-                props = json.loads(detail["ResourceDescription"]["Properties"])
-                parameters["create_application"] = "false"
-                parameters["existing_application_domain"] = props.get("Domain", "")
-                # %r, not an f-string: both values come straight out of the Cloud
-                # Control response, and a CR/LF in either would let the record be
-                # split into a second, forged log line. repr() escapes them.
-                logger.info(
-                    "Reusing existing Security Agent Application %r (domain=%r)",
-                    existing_id,
-                    parameters["existing_application_domain"],
-                )
-            else:
-                # Bootstrap — first deploy in this account.
-                parameters["create_application"] = "true"
-                parameters["existing_application_domain"] = ""
-                logger.info("No existing Security Agent Application; bootstrapping a new one")
-        except Exception as e:
-            logger.warning(
-                "Could not auto-detect Security Agent Application; deferring to "
-                "user-supplied parameters: %r",
-                e,
-            )
+    if req.agent_id == _SECURITY_AGENT:
+        # Only the approved plan. There is no fallback to request parameters.
+        if application is None:
+            raise commands.DefinitiveFailure(
+                "requires_new_approval: this approval has no Security Agent Application plan", status_code=409)
+        parameters["create_application"] = "false" if application["id"] else "true"
+        parameters["existing_application_domain"] = application["domain"]
 
     # Create the deployment record up front so we can attach an execution ARN to it.
     template_id = f"frontier-agents-{req.agent_id}"
@@ -309,7 +388,7 @@ def deploy_frontier_agent(
         aws_region=req.aws_region,
         parameters=parameters,
     )
-    deployment = deploy_svc.create_deployment(deploy_req)
+    deployment = deploy_svc.create_deployment(deploy_req, created_by=created_by)
 
     # Zip the IaC folder and upload to the deployment bucket.
     try:
@@ -330,12 +409,7 @@ def deploy_frontier_agent(
                     zf.write(full, arc)
 
         s3_key = f"deployments/{deployment.deployment_id}/{req.agent_id}-{req.iac_type}.zip"
-        s3_client.put_object(
-            Bucket=deployment.s3_bucket,
-            Key=s3_key,
-            Body=buf.getvalue(),
-        )
-        deployment.s3_key = s3_key
+        record_bundle(deployment, upload_bundle(s3_client, deployment.s3_bucket, s3_key, buf.getvalue()))
         logger.info("Packaged %s to s3://%s/%s", iac_dir, deployment.s3_bucket, s3_key)
     except Exception:
         # The botocore text names the bucket and, on AccessDenied, the account id and
@@ -362,6 +436,7 @@ def deploy_frontier_agent(
             "aws_region": req.aws_region,
             "s3_bucket": deployment.s3_bucket,
             "s3_key": deployment.s3_key,
+            "s3_sha256": deployment.s3_sha256,
             "parameters": parameters,
             "action": "deploy",
         }
@@ -383,7 +458,7 @@ def deploy_frontier_agent(
             ),
         )
 
-    return DeploymentResponse(**deployment.dict())
+    return deployment
 
 
 # ─── Operator app federation ────────────────────────────────────────────────
@@ -429,6 +504,10 @@ def federate_operator_app(
     *.app.aws via a redirect, then routes to the operator app destination.
     """
     import urllib.parse
+
+    # The browser opens this value after sign-in, and it comes from a build's outputs.
+    if not safe_https_url(req.operator_app_url):
+        raise HTTPException(status_code=400, detail="operator_app_url must be a plain https URL")
 
     federation_role_arn = os.getenv("FRONTIER_AGENTS_FEDERATION_ROLE_ARN", "")
     if not federation_role_arn:
@@ -624,3 +703,6 @@ def federate_operator_app(
         expires_in_seconds=3600,
         audit=audit,
     )
+
+
+deploy_admission.register_op("frontier", _execute_frontier, _frontier_revision)

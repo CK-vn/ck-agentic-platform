@@ -23,6 +23,7 @@ import queue as queue_mod
 import threading
 import uuid
 from datetime import datetime, timezone
+from types import SimpleNamespace
 from typing import Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -53,6 +54,7 @@ from services.evaluation_runner import (
     recommend_optimizations,
 )
 from services.evaluation_service import get_store
+from services import output_ownership
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/evaluations", tags=["evaluations"])
@@ -168,6 +170,30 @@ def _map_deployment_item(i: dict) -> Optional[dict]:
     }
 
 
+def _as_record(i: dict) -> SimpleNamespace:
+    """The fields `services.output_ownership` reads, from a raw table item."""
+    return SimpleNamespace(**{k: i.get(k) for k in (
+        "template_id", "aws_region", "aws_account", "target_account_id", "status", "destroy_confirmed_at",
+        "s3_bucket")}, deployment_id=str(i.get("deployment_id") or i.get("id") or ""),
+        deployment_name=i.get("deployment_name") or "", parameters=i.get("parameters") or {},
+        outputs=i.get("outputs") or {})
+
+
+def _owned_app(item: dict, records: List[SimpleNamespace]) -> Optional[dict]:
+    """`_map_deployment_item`, without a runtime the build named but the record does not own."""
+    app = _map_deployment_item(item)
+    # The top-level fields come from the CLI registration, not from a build.
+    if not app or not app["runtimeArn"] or app["runtimeArn"] in (
+            item.get("agent_runtime_arn"), item.get("runtime_arn")):
+        return app
+    try:
+        output_ownership.Ownership(_as_record(item), lambda: records).runtime_arn(app["runtimeArn"])
+    except Exception as exc:  # not this deployment's, or unprovable
+        logger.warning("Deployment %s is offered without a runtime: %s", app["deploymentId"], exc)
+        return {**app, "runtimeArn": "", "isWebApp": True}
+    return app
+
+
 def _deployed_apps() -> List[dict]:
     """Successful AgentCore deployments from the deployments table.
 
@@ -205,7 +231,8 @@ def _deployed_apps() -> List[dict]:
             if not lek:
                 break
             kwargs["ExclusiveStartKey"] = lek
-        data = [d for d in (_map_deployment_item(i) for i in items) if d]
+        records = [_as_record(i) for i in items if i.get("sk") == "META"]
+        data = [d for d in (_owned_app(i, records) for i in items) if d]
         _inventory_cache.update(at=time_mod.monotonic(), data=data)
         return list(data)
     except ClientError as exc:

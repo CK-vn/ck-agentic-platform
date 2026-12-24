@@ -4,13 +4,18 @@ import boto3
 import json
 import logging
 import time
+from contextlib import nullcontext
 from typing import Dict, List, Optional
 
 from core.aws_paging import paginate_bounded
 from core import aws_clients
 from core import region_config
+from core.config import settings
 from models.deployment import Deployment
 from models.template import Template
+from secure import build_boundary
+from services import state_lock, teardown
+from services.deployment_service import DeploymentService
 from services.pipeline_inputs import PipelineInput
 from services.template_job_service import extract_job
 
@@ -36,7 +41,25 @@ class PipelineService:
         self.state_machine_arn = state_machine_arn
         self.region = region
 
-    def start_pipeline(self, deployment: Deployment, template: Template) -> str:
+    def _start(self, deployment: Deployment, action: str, name: str, sf_input: Dict,
+               lease: Optional[state_lock.Lease] = None) -> str:
+        svc = DeploymentService(table_name=settings.DEPLOYMENTS_TABLE_NAME, region=settings.AWS_REGION)
+        return state_lock.start(
+            self.sfn_client, svc, deployment, action=action, state_machine_arn=self.state_machine_arn,
+            name=name, sf_input=sf_input, lease=lease)["executionArn"]
+
+    def _check_dispatch(self, deployment: Deployment, template: Template, *, destroying: bool = False) -> None:
+        build_boundary.check_dispatch(deployment, template, settings.TEMPLATES_DIR)
+        if build_boundary.state_root(deployment.template_id):
+            return
+        svc = DeploymentService(table_name=settings.DEPLOYMENTS_TABLE_NAME, region=settings.AWS_REGION)
+        refused = build_boundary.peer_network_refusal(
+            deployment.template_id, teardown.all_records(svc), settings.BUILD_PEER_DEPLOYMENT_IDS, destroying=destroying)
+        if refused:
+            raise ValueError(refused["message"])
+
+    def start_pipeline(self, deployment: Deployment, template: Template,
+                       lease: Optional[state_lock.Lease] = None) -> str:
         """Start a Step Functions execution for a deployment.
 
         Extracts the onboarding job from the template metadata and builds
@@ -44,23 +67,19 @@ class PipelineService:
 
         Returns the execution ARN.
         """
-        onboarding_job = self._extract_job(template, "onboarding")
-        if not onboarding_job:
-            raise ValueError(
-                f"Template '{template.metadata.id}' has no onboarding job defined"
-            )
+        with lease.unless_started() if lease else nullcontext():
+            onboarding_job = self._extract_job(template, "onboarding")
+            if not onboarding_job:
+                raise ValueError(
+                    f"Template '{template.metadata.id}' has no onboarding job defined"
+                )
 
-        sf_input = self._build_execution_input(deployment, onboarding_job)
-        ts = int(time.time())
-        execution_name = f"deploy-{deployment.deployment_id}-{ts}"
+            self._check_dispatch(deployment, template)
+            sf_input = self._build_execution_input(deployment, onboarding_job)
+            ts = int(time.time())
+            execution_name = f"deploy-{deployment.deployment_id}-{ts}"
 
-        response = self.sfn_client.start_execution(
-            stateMachineArn=self.state_machine_arn,
-            name=execution_name,
-            input=json.dumps(sf_input),
-        )
-
-        execution_arn = response["executionArn"]
+        execution_arn = self._start(deployment, "deploy", execution_name, sf_input, lease)
         logger.info(
             f"Started pipeline execution {execution_arn} for "
             f"deployment {deployment.deployment_id}"
@@ -128,7 +147,8 @@ class PipelineService:
             "events_note": history.note,
         }
 
-    def start_destroy_pipeline(self, deployment: Deployment, template: Template) -> str:
+    def start_destroy_pipeline(self, deployment: Deployment, template: Template,
+                               lease: Optional[state_lock.Lease] = None) -> str:
         """Start the offboarding/destroy pipeline execution.
 
         Extracts the offboarding job from the template metadata and builds
@@ -136,23 +156,19 @@ class PipelineService:
 
         Returns the execution ARN.
         """
-        offboarding_job = self._extract_job(template, "offboarding")
-        if not offboarding_job:
-            raise ValueError(
-                f"Template '{template.metadata.id}' has no offboarding job defined"
-            )
+        with lease.unless_started() if lease else nullcontext():
+            offboarding_job = self._extract_job(template, "offboarding")
+            if not offboarding_job:
+                raise ValueError(
+                    f"Template '{template.metadata.id}' has no offboarding job defined"
+                )
 
-        sf_input = self._build_execution_input(deployment, offboarding_job, action="destroy")
-        ts = int(time.time())
-        execution_name = f"destroy-{deployment.deployment_id}-{ts}"
+            self._check_dispatch(deployment, template, destroying=True)
+            sf_input = self._build_execution_input(deployment, offboarding_job, action="destroy")
+            ts = int(time.time())
+            execution_name = f"destroy-{deployment.deployment_id}-{ts}"
 
-        response = self.sfn_client.start_execution(
-            stateMachineArn=self.state_machine_arn,
-            name=execution_name,
-            input=json.dumps(sf_input),
-        )
-
-        execution_arn = response["executionArn"]
+        execution_arn = self._start(deployment, "destroy", execution_name, sf_input, lease)
         logger.info(
             f"Started destroy pipeline execution {execution_arn} for "
             f"deployment {deployment.deployment_id}"
@@ -262,11 +278,15 @@ class PipelineService:
             "aws_region": deployment.aws_region,
             "s3_bucket": deployment.s3_bucket,
             "s3_key": deployment.s3_key,
+            "s3_sha256": deployment.s3_sha256 or "",
             "parameters": params,
             "target_account_id": deployment.target_account_id,
             "target_role_arn": deployment.target_role_arn,
             "job": job,
             "action": action,
+            # The build stops instead of creating everything again when this says resources
+            # exist and the state holds none.
+            "state_expected": "true" if action == "destroy" or build_boundary.was_deployed(deployment) else "",
         }
 
     @staticmethod

@@ -79,7 +79,16 @@ SEED = getattr(bootstrap, "_DEFAULTS", None)
 #: decision self-approves on a fresh deployment. Left alone here rather than guessed at:
 #: choosing a level and a mode for another module's resource type is a policy decision, and
 #: a wrong default that blocks a legitimate flow is worse than a named gap.
-UNSEEDED_KINDS = {"harness", "memory"}
+#:
+#: `integration` (Secure integration registry) is deliberately unseeded: a seed would have to
+#: choose a role and mode, and the only safe default needs no row at all, because an unmatched
+#: integration action is fail-closed `require_approval` (ADMIN). Nothing may seed `auto_approve`
+#: for it; see tests/test_secure_integration_policy_vocabulary.py.
+#:
+#: `llm_gateway_key` (gateway virtual keys) and `guardrail` (Secure Guardrail commands) are
+#: unseeded for the same reason: unmatched is fail-closed ADMIN approval, and nothing may seed
+#: `auto_approve` for them (tests/test_secure_key_lifecycle.py checks the round trip).
+UNSEEDED_KINDS = {"harness", "memory", "integration", "llm_gateway_key", "guardrail"}
 
 
 def _verdict(kind: str, action: str, rows):

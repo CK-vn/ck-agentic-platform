@@ -3,6 +3,12 @@ variable "name_prefix" {
   type        = string
 }
 
+variable "build_peer_deployment_ids" {
+  description = "Gateway and foundation deployments whose network the build policies close to other builds (keys of build_peer_networks). The backend starts no other build while one is missing."
+  type        = list(string)
+  default     = []
+}
+
 variable "cors_origins" {
   description = "List of allowed CORS origins"
   type        = list(string)
@@ -385,11 +391,13 @@ variable "cognito_user_pool_client_id" {
   type        = string
 }
 
-variable "fsi_app_signing_secret" {
-  description = "HMAC-SHA256 secret used to sign FSI Foundry SSO handoff tokens. Backend mints tokens with this secret after RS256-verifying Cognito id_tokens; each FSI app's CloudFront Function verifies the HMAC with the same secret."
-  type        = string
-  default     = ""
-  sensitive   = true
+variable "signing_secret_arns" {
+  description = "Secrets Manager ARNs of the keys that sign tokens for the edge gates: FSI apps, Langfuse and the LiteLLM console. One key each."
+  type = object({
+    fsi_app  = string
+    langfuse = string
+    litellm  = string
+  })
 }
 
 variable "evaluations_table_name" {

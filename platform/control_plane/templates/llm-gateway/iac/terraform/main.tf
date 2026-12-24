@@ -10,6 +10,12 @@ terraform {
 
 provider "aws" {
   region = var.aws_region
+
+  # On everything, networks included: the platform keeps other builds away from EC2 resources by
+  # this tag, because their ARNs hold no name.
+  default_tags {
+    tags = { Module = "llm-gateway" }
+  }
 }
 
 # -----------------------------------------------------------------------------
@@ -162,15 +168,20 @@ module "litellm" {
   private_subnet_ids = local.private_subnet_ids
   public_subnet_ids  = local.public_subnet_ids
 
-  master_key      = var.master_key
+  master_key            = var.master_key
+  master_key_secret_arn = var.master_key_secret_arn
+
   enabled_models  = var.enabled_models
   litellm_version = var.litellm_version
 
-  litellm_desired_count    = var.litellm_desired_count
+  litellm_desired_count   = var.litellm_desired_count
   postgres_instance_count = var.postgres_instance_count
 
-  attach_guardrail_id      = var.attach_guardrail_id
-  attach_guardrail_version = var.attach_guardrail_version
+  attach_guardrail_id         = var.attach_guardrail_id
+  attach_guardrail_version    = var.attach_guardrail_version
+  guardrail_binding_revision  = var.guardrail_binding_revision
+  guardrail_mode              = var.guardrail_mode
+  require_mandatory_guardrail = var.require_mandatory_guardrail
 
   langfuse_host                  = var.langfuse_host
   langfuse_public_key_secret_arn = var.langfuse_public_key_secret_arn

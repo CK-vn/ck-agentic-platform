@@ -11,6 +11,13 @@ else
   DEPLOY_NAME="market-surveillance"
 fi
 
+# Resource names and the Terraform state are fixed. Refuse an approved name that would
+# otherwise be deleted below without ever being applied.
+if [ "$DEPLOY_NAME" != "market-surveillance" ]; then
+  echo "ERROR: project_name is fixed to market-surveillance for this deployment; nothing was deployed." >&2
+  exit 1
+fi
+
 ENVIRONMENT="dev"
 echo "Deployment name: $DEPLOY_NAME"
 echo "Environment: $ENVIRONMENT"
@@ -124,9 +131,9 @@ echo ""
 # Parse the response: success if it contains "seeded" or "already_seeded".
 # Failure if it contains "errorMessage" (Lambda's convention for handled
 # exceptions).
-python3 - <<PY || { echo "ERROR: seeder returned failure — see response above."; exit 1; }
+python3 - "$SEED_RESPONSE" <<'PY' || { echo "ERROR: seeder returned failure — see response above."; exit 1; }
 import json, sys
-with open("$SEED_RESPONSE") as f:
+with open(sys.argv[1]) as f:
     body = json.load(f)
 if "errorMessage" in body:
     print(f"Seeder raised: {body.get('errorType')}: {body.get('errorMessage')}")

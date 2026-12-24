@@ -1,16 +1,19 @@
 /**
- * GroundingThresholdTuner — threshold authoring only.
+ * GroundingThresholdTuner: choose grounding and relevance thresholds, then test them.
  *
- * The two sliders are inputs to a guardrail's contextual-grounding configuration. They are
- * not measurements. Removed: eight invented example responses with invented grounding and
- * relevance scores, a hallucination label per example, and the pass/block counts,
- * precision, F1, "false positive" tags and tuning recommendation derived from them. Those
- * need real assessments with ground truth; until a source supplies them the effect panel
- * says not_configured.
+ * The sliders are settings, not measurements. Testing sends your own cases (a source, a
+ * question and a response) through Bedrock ApplyGuardrail with the right qualifiers, on a
+ * saved guardrail version or on a temporary guardrail built from these thresholds. What
+ * Bedrock returns is shown as returned; precision and recall appear only for a labeled
+ * dataset with provenance. There is no tuning recommendation: a threshold is a policy choice.
+ *
+ * Below the runner, a corpus can also be stored as a durable run on a SAVED guardrail version
+ * (Secure T09): it is queued, executed by a worker and read back from the server on refresh.
  */
 
 import { useState } from 'react';
-import { NotConfiguredPanel } from '../secure/SourceState';
+import GuardrailCaseRunner from './GuardrailCaseRunner';
+import ValidationRunPanel from './ValidationRunPanel';
 
 interface Props {
   initialGroundingThreshold?: number;
@@ -132,11 +135,16 @@ export default function GroundingThresholdTuner({
         ))}
       </div>
 
-      <NotConfiguredPanel
-        title="Threshold effect"
-        system="Guardrail assessments with ground truth (no source connected)"
-        reason="The effect of these thresholds (blocked and passed counts, error rates, recommendations) needs real assessments of your own responses with ground truth. None are connected, so nothing is estimated here."
+      <GuardrailCaseRunner
+        kind="grounding"
+        draftHint="Contextual grounding needs thresholds to test."
+        draft={() => ({
+          name: 'grounding-draft',
+          contextual_grounding: { enabled: true, grounding_threshold: groundingThreshold, relevance_threshold: relevanceThreshold },
+        })}
       />
+
+      <ValidationRunPanel caseKind="grounding" title="Stored grounding runs on a saved version" />
     </div>
   );
 }

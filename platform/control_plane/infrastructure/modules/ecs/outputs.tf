@@ -33,6 +33,11 @@ output "security_group_id" {
   value       = aws_security_group.ecs_tasks.id
 }
 
+output "security_group_ids" {
+  description = "Every security group of this module. No template build may join one."
+  value       = [aws_security_group.ecs_tasks.id, aws_security_group.alb.id, aws_security_group.key_cleanup.id]
+}
+
 output "alb_dns_name" {
   description = "ALB DNS name"
   value       = aws_lb.main.dns_name

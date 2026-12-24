@@ -43,6 +43,8 @@ from __future__ import annotations
 from typing import Any, Dict, List, Optional
 
 import pytest
+
+from secure_gate_fakes import route_gate
 from botocore.exceptions import ClientError
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -493,6 +495,8 @@ def _approval_item(model_id: str, status: str = "approved") -> Dict[str, Any]:
         "resource_id": model_id,
         "status": status,
         "created_at": "2026-10-01T00:00:00+00:00",
+        # A real queue row always names its requester; a row without one now fails closed.
+        "requested_by": "requester@example.com",
     }
 
 
@@ -599,6 +603,7 @@ def test_a_retirement_record_cannot_be_approved_through_the_queue(monkeypatch):
 
     table.get_item = _get_item
     table.update_item = lambda **kw: {"Attributes": {"status": "approved"}}
+    route_gate(monkeypatch, table)  # Secure T04: decisions go through secure.commands
 
     app = FastAPI()
     app.include_router(ar.router)
@@ -608,7 +613,7 @@ def test_a_retirement_record_cannot_be_approved_through_the_queue(monkeypatch):
         f"/approval-requests/{decision_id_for(_M_GONE)}/approve", json={"comment": "x"}
     )
     assert refused.status_code == 409
-    assert DECOMMISSION_STATUS in refused.json()["detail"]
+    assert DECOMMISSION_STATUS in str(refused.json()["detail"])
 
     allowed = client.post(
         f"/approval-requests/req-{_M_B}/approve", json={"comment": "x"}

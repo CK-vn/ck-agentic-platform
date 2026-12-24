@@ -18,8 +18,13 @@ set -uo pipefail
 export AWS_PAGER=""
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REGION="${AWS_REGION:-us-east-1}"
+REGION="${AWS_TARGET_REGION:-${AWS_REGION:-us-east-1}}"
 FRAMEWORK="langchain_langgraph"
+# The AVA pipeline passes the deployment's parameters in deploy.auto.tfvars.json. Read as data.
+if [ -f "$HERE/deploy.auto.tfvars.json" ]; then
+  FRAMEWORK=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1])).get("framework") or sys.argv[2])' \
+    "$HERE/deploy.auto.tfvars.json" "$FRAMEWORK") || { echo "ERROR: could not read deploy.auto.tfvars.json" >&2; exit 1; }
+fi
 UC_ID="kyc_governance_insights"
 ASSUME_YES=0
 INCLUDE_SHARED=0
@@ -37,7 +42,16 @@ while [[ $# -gt 0 ]]; do
     *) echo "Unknown arg: $1" >&2; exit 1 ;;
   esac
 done
-export AWS_DEFAULT_REGION="$REGION"
+# The CLI prefers AWS_REGION, which CodeBuild sets to its own region.
+export AWS_REGION="$REGION" AWS_DEFAULT_REGION="$REGION"
+# The Terraform state bucket and lock table live with the control plane.
+STATE_REGION="${CONTROL_PLANE_REGION:-$REGION}"
+# Part of the Terraform state key, so only the known names are usable. "strands" only exists
+# in deployments made before it was withdrawn.
+case "$FRAMEWORK" in
+  langchain_langgraph|strands) ;;
+  *) echo "ERROR: unsupported framework" >&2; exit 1 ;;
+esac
 
 # CI has no TTY, so the confirmation prompt below can never be answered there. Treat a
 # CodeBuild run as pre-confirmed: the Control Plane already asked the operator.
@@ -135,7 +149,7 @@ tf_init() {  # $1 = module dir, $2 = state key suffix (infra|runtime|ui)
     terraform init -input=false -reconfigure \
       -backend-config="bucket=${STATE_BUCKET}" \
       -backend-config="key=${STATE_PREFIX}/$2/terraform.tfstate" \
-      -backend-config="region=${REGION}" \
+      -backend-config="region=${STATE_REGION}" \
       ${LOCK_TABLE:+-backend-config="dynamodb_table=${LOCK_TABLE}"} >/dev/null
   else
     cat > zz_local_backend_override.tf <<'EOF'
@@ -275,6 +289,7 @@ if tf_init runtime runtime; then
     -var "image_tag=unused-for-destroy" \
     -var "governance_ssm_prefix=" -var "governance_mode=external" \
     -var "infra_state_bucket=${STATE_BUCKET}" \
+    -var "infra_state_region=${STATE_REGION}" \
     -var "infra_state_key=${STATE_PREFIX}/infra/terraform.tfstate" \
     || { echo "ERROR: runtime destroy failed" >&2; FAILED=1; }
 else

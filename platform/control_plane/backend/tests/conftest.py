@@ -5,7 +5,15 @@ tests, and parametrize ids that start with "/" are prefixed so the run can print
 own summary line. See each section below.
 """
 
+import os
+
+import pytest
 from hypothesis import HealthCheck, settings
+
+# With no listed gateway or foundation network the platform starts no template build at all
+# (secure.build_boundary). These are the ids the shared fixtures seed. Set before core.config reads
+# it; the tests of that rule set their own.
+os.environ.setdefault("BUILD_PEER_DEPLOYMENT_IDS", "fdn-1,gw-1,gw-2")
 
 
 # ---------------------------------------------------------------------------
@@ -201,3 +209,35 @@ def _reset_aws_client_cache():
     aws_clients.reset_client_cache()
     yield
     aws_clients.reset_client_cache()
+
+
+@pytest.fixture
+def lease_always_free(monkeypatch):
+    """For tests about something else whose deployment table is a stand-in that cannot do conditional
+    writes. The state lease itself is tested against moto in test_secure_state_lease.py."""
+    from unittest.mock import MagicMock
+
+    from services import state_lock
+
+    monkeypatch.setattr(state_lock, "check", lambda *a, **k: None)
+    monkeypatch.setattr(state_lock, "admit",
+                        lambda svc, d, **k: state_lock.Lease("test", "test", d.deployment_id, MagicMock()))
+
+
+@pytest.fixture
+def every_template_builds(monkeypatch):
+    """For tests about something else that use a made-up template, or one the platform no longer builds
+    but still ships for deployment by hand (test_secure_build_boundary.py has the refusals)."""
+    from secure import build_boundary
+
+    monkeypatch.setattr(build_boundary, "template_refusal", lambda *a, **k: None)
+
+
+@pytest.fixture
+def released_gateway_image(monkeypatch):
+    """For tests about something else that deploy the gateway: act as if an administrator had released its image.
+    The committed record names none, so a real gateway deploy is refused (test_secure_overlay_release.py)."""
+    from secure import guardrails, litellm_pin
+
+    released = litellm_pin.ReleasedOverlay("ck-secure-litellm-overlay", "v0-ck-test", "sha256:" + "1a" * 32)
+    monkeypatch.setattr(guardrails, "expected_image", lambda *a, **k: released)

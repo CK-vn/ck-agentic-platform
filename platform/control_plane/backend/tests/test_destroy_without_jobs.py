@@ -45,6 +45,20 @@ from models.deployment import (
 )
 from models.template import DeploymentPattern, Job, Template, TemplateMetadata
 
+pytestmark = pytest.mark.usefixtures("lease_always_free")  # stand-in deployment table
+
+
+@pytest.fixture(autouse=True)
+def _secure_gate_auto_approves(monkeypatch):
+    """Secure T04: deploy/destroy go through secure.commands. These tests are about what
+    happens AFTER the gate, so it is wired with the seeded auto-approve shape."""
+    from secure_gate_fakes import install_gate, policy
+
+    install_gate(monkeypatch, [
+        policy(mode="auto_approve", required_role="OPERATOR"),
+        policy(policy_id="p-app-delete", action_pattern="delete", mode="auto_approve", required_role="OPERATOR"),
+    ], principal="operator@example.com")
+
 # A server-minted deployment id has this shape; the route interpolates it into the 409.
 DEPLOYMENT_ID = "11111111-2222-3333-4444-555555555555"
 
@@ -348,7 +362,7 @@ def test_no_arn_or_account_id_reaches_the_409_body(key):
 # --- the 10 templates that DO declare jobs are unaffected -------------------------------
 
 
-def test_a_template_with_jobs_still_reaches_the_destroy_pipeline():
+def test_a_template_with_jobs_still_reaches_the_destroy_pipeline(every_template_builds):
     """The regression guard. The gate must not cost the 10 shipped templates that have an
     offboarding job their working destroy."""
     deployment = _deployment(status=DeploymentStatus.DEPLOYED, status_history=_history("deployed"))

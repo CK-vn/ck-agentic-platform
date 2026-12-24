@@ -1,8 +1,12 @@
-import { useState } from 'react';
+import { useEffect, useState, useRef } from 'react';
 import { useParams, useNavigate, useLocation, Link } from 'react-router-dom';
-import { deploymentsApi } from '../api/client';
+import { deploymentsApi, deployErrorMessage, getTemplate, submissionKey, type SubmissionKey, type DeployApprovalPending } from '../api/client';
+import ApprovalPendingNotice from './deployments/ApprovalPendingNotice';
+import DeployRefusalNotice from './deployments/DeployRefusalNotice';
+import type { Template } from '../types';
 import type { RefImplConfig } from './ReferenceImplementations';
 import LoadingSpinner from './LoadingSpinner';
+import { projectNameFor } from '../lib/projectName';
 
 export default function RefImplDeployCreate() {
   const { implId } = useParams<{ implId: string }>();
@@ -25,6 +29,20 @@ export default function RefImplDeployCreate() {
     }
     return defaults;
   });
+  // Secure T04: a 202 is a WAIT (notice), not an error. The server returns the key to
+  // resume with; each new submission here gets its own.
+  const [pending, setPending] = useState<DeployApprovalPending | null>(null);
+  // Same key for a retry of the same command, new key for a changed one (`submissionKey`).
+  const lastSubmission = useRef<SubmissionKey | null>(null);
+  // This page's catalog is a fixed list; whether the platform builds the template is the server's
+  // answer. If it cannot be read the form stays usable and the server still refuses on submit.
+  const [refusal, setRefusal] = useState<Template['deploy_refusal']>(null);
+  const templateId = impl?.id;
+  useEffect(() => {
+    let current = true;
+    if (templateId) getTemplate(templateId).then((t) => { if (current) setRefusal(t.deploy_refusal); }).catch(() => {});
+    return () => { current = false; };
+  }, [templateId]);
 
   if (!impl) {
     // If navigated directly without state, redirect back
@@ -44,7 +62,7 @@ export default function RefImplDeployCreate() {
     setDeploying(true);
     setError(null);
     try {
-      const result = await deploymentsApi.create({
+      const body = {
         deployment_name: deployName,
         template_id: impl.id,
         iac_type: iacType,
@@ -52,13 +70,24 @@ export default function RefImplDeployCreate() {
         aws_region: region,
         parameters: {
           ...parameters,
-          project_name: deployName.toLowerCase().replace(/[^a-z0-9-]/g, '-'),
+          project_name: projectNameFor(deployName, impl.parameters),
           aws_region: region,
         },
-      });
-      navigate(`/deployments/${result.deployment_id}`);
-    } catch (e: any) {
-      setError(e.message || 'Deployment failed');
+      };
+      const sk = submissionKey(lastSubmission.current, body);
+      lastSubmission.current = sk;
+      const outcome = await deploymentsApi.submit(body, sk.key);
+      if (outcome.kind === 'pending_approval') {
+        // Secret inputs leave page state now; the resume page asks for them again.
+        const drop = new Set((outcome.pending.write_only_fields || []).map((f) => f.replace(/^parameters\./, '')));
+        setParameters((prev) => Object.fromEntries(Object.entries(prev).filter(([k]) => !drop.has(k))));
+        lastSubmission.current = null; setPending(outcome.pending);
+        setDeploying(false);
+        return;
+      }
+      navigate(`/deployments/${outcome.deployment.deployment_id}`);
+    } catch (e: unknown) {
+      setError(deployErrorMessage(e, 'Deployment failed'));
       setDeploying(false);
     }
   };
@@ -122,6 +151,12 @@ export default function RefImplDeployCreate() {
             </div>
           </div>
         </div>
+      )}
+
+      {refusal && <div className="mb-6"><DeployRefusalNotice refusal={refusal} /></div>}
+
+      {pending && (
+        <div className="mb-6"><ApprovalPendingNotice pending={pending} /></div>
       )}
 
       {error && (
@@ -200,7 +235,7 @@ export default function RefImplDeployCreate() {
           </div>
         ))}
 
-        <button onClick={handleDeploy} disabled={deploying || !deployName}
+        <button onClick={handleDeploy} disabled={deploying || !deployName || !!refusal}
           className="w-full btn-primary py-3.5 text-base disabled:opacity-50 flex items-center justify-center gap-2">
           {deploying ? <><LoadingSpinner size="sm" /> Starting pipeline...</> : (
             <>

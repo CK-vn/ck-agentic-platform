@@ -1,25 +1,48 @@
 """S3 delivery service — packages and uploads templates to S3"""
 
 import boto3
+import hashlib
 import json
 import os
 import logging
 from pathlib import Path
 from typing import Dict, Any
 
-from services.substitution_service import SubstitutionService
 from services.zip_service import ZipService
 from core import aws_clients
 from core import region_config
+from secure.secrets import TEMPLATE_SECRET_INPUTS, find_raw_secret_parameters
 
 logger = logging.getLogger(__name__)
+
+
+class DeliveredKey(str):
+    """The S3 key of an uploaded bundle, carrying the SHA-256 of the bytes uploaded under it.
+
+    The digest is taken from memory, so nothing that can write the bucket can change what the
+    build is told to expect."""
+
+    sha256 = ""
+
+
+def upload_bundle(s3: Any, bucket: str, key: str, data: bytes) -> DeliveredKey:
+    """Upload one build archive. The ONLY way a bundle reaches the pipeline."""
+    s3.put_object(Bucket=bucket, Key=key, Body=data)
+    delivered = DeliveredKey(key)
+    delivered.sha256 = hashlib.sha256(data).hexdigest()
+    return delivered
+
+
+def record_bundle(deployment: Any, key: str) -> None:
+    """Point `deployment` at the bundle just uploaded. A key without a digest builds nothing."""
+    deployment.s3_key = str(key)
+    deployment.s3_sha256 = getattr(key, "sha256", "")
 
 
 class S3DeliveryService:
     def __init__(self, region: str | None = None):
         region = region or region_config.control_region()
         self.s3 = aws_clients.client("s3", region)
-        self.substitution = SubstitutionService()
         self.zipper = ZipService()
 
     def _read_template_files(self, template_path: str, iac_path: str) -> Dict[str, bytes]:
@@ -89,15 +112,31 @@ class S3DeliveryService:
         parameters: Dict[str, Any],
         s3_bucket: str,
     ) -> str:
-        """Package template with selected IaC and upload to S3. Returns s3_key."""
+        """Package template with selected IaC and upload to S3. Returns s3_key.
+
+        PARAMETERS ARE DATA. Template source goes into the archive byte for byte; the values
+        go only into `deploy.auto.tfvars.json`, which Terraform loads itself and every
+        deploy.sh reads as JSON. This used to replace `${NAME}` with the caller's text in
+        every file, scripts included, for any name the caller chose, so a value containing
+        `$(...)` or a quote ran in the build with the deploy role.
+        """
+        # New deployments reach here with references only (DeploymentService swaps them
+        # in). A raw value here is a legacy row being redeployed or destroyed; it is
+        # packaged unchanged so that teardown still works, and named (never valued) so
+        # the row shows up for the dry-run migration in secure/secrets.py.
+        legacy_raw = [
+            n for n in find_raw_secret_parameters(parameters)
+            if n in TEMPLATE_SECRET_INPUTS.get(template_id, {})
+        ]
+        if legacy_raw:
+            logger.warning(
+                "Deployment %s packages legacy raw secret parameters %s; migrate to *_secret_arn",
+                deployment_id, legacy_raw,
+            )
         # Read files
         files = self._read_template_files(template_path, iac_path)
 
-        # Substitute parameters (converts keys to uppercase for ${VAR} pattern)
-        upper_params = {k.upper(): str(v) for k, v in parameters.items()}
-        files = self.substitution.substitute_variables(files, upper_params)
-
-        # Generate terraform.auto.tfvars.json so CodeBuild passes params to Terraform
+        # The only channel for parameter values: see the docstring.
         files = self._generate_tfvars(files, parameters, iac_path)
 
         # Zip
@@ -105,6 +144,6 @@ class S3DeliveryService:
 
         # Upload
         s3_key = f"deployments/{deployment_id}/{template_id}.zip"
-        self.s3.put_object(Bucket=s3_bucket, Key=s3_key, Body=zip_bytes)
+        delivered = upload_bundle(self.s3, s3_bucket, s3_key, zip_bytes)
         logger.info(f"Uploaded to s3://{s3_bucket}/{s3_key}")
-        return s3_key
+        return delivered

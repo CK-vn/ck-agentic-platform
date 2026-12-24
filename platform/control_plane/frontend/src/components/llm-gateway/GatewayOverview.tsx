@@ -1,7 +1,8 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useState, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { llmGatewayApi, type GatewayInstance } from '../../api/llmGateway';
-import { deploymentsApi } from '../../api/client';
+import { deploymentsApi, deployErrorMessage, submissionKey, type SubmissionKey, type DeployApprovalPending } from '../../api/client';
+import ApprovalPendingNotice from '../deployments/ApprovalPendingNotice';
 
 interface Props {
   onSelect: (instance: GatewayInstance) => void;
@@ -40,10 +41,14 @@ export default function GatewayOverview({ onSelect }: Props) {
   const [masterKey, setMasterKey] = useState('');
   const [region, setRegion] = useState('us-east-1');
   const [guardrailId, setGuardrailId] = useState('');
+  const [guardrailVersion, setGuardrailVersion] = useState('');
   const [langfuseHost, setLangfuseHost] = useState('');
   const [models, setModels] = useState<string[]>(DEFAULT_MODELS);
   const [deploying, setDeploying] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [pending, setPending] = useState<DeployApprovalPending | null>(null);
+  // Same key for a retry of the same command, new key for a changed one (`submissionKey`).
+  const lastSubmission = useRef<SubmissionKey | null>(null);
 
   useEffect(() => {
     (async () => {
@@ -91,20 +96,29 @@ export default function GatewayOverview({ onSelect }: Props) {
       };
       if (guardrailId) {
         parameters.attach_guardrail_id = guardrailId;
-        parameters.attach_guardrail_version = 'DRAFT';
+        // A published numeric version only (Secure T07); the template refuses DRAFT.
+        parameters.attach_guardrail_version = guardrailVersion;
       }
       if (langfuseHost) parameters.langfuse_host = langfuseHost;
-
-      const created = await deploymentsApi.create({
+      const body = {
         deployment_name: 'llm-gateway',
         template_id: 'llm-gateway',
         iac_type: 'terraform',
         aws_region: region,
         parameters,
-      });
-      navigate(`/deployments/${created.deployment_id}`);
+      };
+      const sk = submissionKey(lastSubmission.current, body);
+      lastSubmission.current = sk;
+      const outcome = await deploymentsApi.submit(body, sk.key);
+      if (outcome.kind === 'pending_approval') {
+        // Secure T04: the master key was NOT stored with the request; clear it here too.
+        setMasterKey('');
+        lastSubmission.current = null; setPending(outcome.pending);
+        return;
+      }
+      navigate(`/deployments/${outcome.deployment.deployment_id}`);
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'Deployment failed');
+      setError(deployErrorMessage(e, 'Deployment failed'));
     } finally {
       setDeploying(false);
     }
@@ -188,6 +202,16 @@ export default function GatewayOverview({ onSelect }: Props) {
                     className="w-full px-3 py-2 border border-slate-200 rounded-lg text-sm font-mono"
                     placeholder="g-… (leave empty to skip)"
                   />
+                  {guardrailId && (
+                    <input
+                      value={guardrailVersion}
+                      onChange={(e) => setGuardrailVersion(e.target.value.replace(/[^0-9]/g, ''))}
+                      className="w-full px-3 py-2 border border-slate-200 rounded-lg text-sm font-mono mt-2"
+                      placeholder="Published version number (DRAFT is not allowed)"
+                      inputMode="numeric"
+                      aria-label="Guardrail version"
+                    />
+                  )}
                 </div>
 
                 <div>
@@ -225,6 +249,7 @@ export default function GatewayOverview({ onSelect }: Props) {
                   </div>
                 </div>
 
+                {pending && <ApprovalPendingNotice pending={pending} />}
                 {error && <p className="text-xs text-red-600">{error}</p>}
 
                 <div className="flex gap-2 pt-1">

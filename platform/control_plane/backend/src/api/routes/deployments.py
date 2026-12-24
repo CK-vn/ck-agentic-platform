@@ -1,10 +1,11 @@
 """Deployment CRUD API routes"""
 
-from fastapi import APIRouter, HTTPException, Query, Request, UploadFile, File as FastAPIFile, Header
+from fastapi import APIRouter, HTTPException, Query, Request, Response, UploadFile, File as FastAPIFile, Header
 from pydantic import BaseModel
-from typing import Optional, List, Dict, Any
+from typing import Callable, Optional, List, Dict, Any
 import asyncio
 import hashlib
+import re
 import logging
 import json
 import time
@@ -21,6 +22,7 @@ from botocore.exceptions import ClientError
 
 from datetime import datetime
 from models.deployment import (
+    Deployment,
     DeploymentCreate,
     DeploymentResponse,
     DeploymentStatus,
@@ -28,8 +30,9 @@ from models.deployment import (
     StatusHistoryEntry,
     classify_provisioning_evidence,
 )
-from services.deployment_service import DeploymentService
-from services.s3_delivery_service import S3DeliveryService
+from services.deployment_service import DeploymentService, _get_current_account
+from services import foundry_bundle, output_ownership, state_lock, teardown
+from services.s3_delivery_service import S3DeliveryService, record_bundle, upload_bundle
 from services.template_catalog import TemplateCatalog
 from services.pipeline_service import PipelineService
 from services.template_job_service import has_pipeline_jobs
@@ -40,6 +43,10 @@ from core.rbac import Role, audit_actor, require_role
 from core import aws_clients
 from core.security_utils import mask_aws_error
 from core.deployment_outputs import mask_outputs
+from core.safe_url import safe_https_url
+from secure import commands
+from secure import app_factory_gate, build_boundary, deploy_admission, deploy_inputs
+from secure import secrets as secure_secrets
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/deployments", tags=["deployments"])
@@ -293,11 +300,27 @@ def create_deployment(
     request: Request,
     x_user_email: Optional[str] = Header(default=None, alias="x-user-email"),
     _=RBACDepends(require_role(Role.OPERATOR)),
+    idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
 ):
+    """Gate, then deploy. Secure T04.
+
+    Read-only validation runs first. Then a durable intent (server-derived policy terms,
+    actor, request revision, idempotency key) is persisted through `secure.commands`
+    BEFORE any side effect: no bucket, Langfuse project, S3 archive or Step Functions
+    execution exists until the intent is approved and claimed exactly once.
+
+    * policy deny -> 403; policy unreadable/raising -> 503; nothing written.
+    * policy auto_approve (the seeded `application/deploy` default) -> intent recorded
+      `approved` by policy, executed immediately, 201 as before.
+    * approval required -> 202 with the approval request id; the deploy runs when the
+      final approving vote lands (POST /approval-requests/{id}/approve).
+    """
+    _refuse_app_factory(req.template_id)
     catalog = get_catalog()
     template = catalog.get_template(req.template_id)
     if not template:
         raise HTTPException(status_code=404, detail=f"Template not found: {req.template_id}")
+    _refuse_new_build(template, req)
 
     # Fail before creating a bucket or persisting user-supplied credentials when
     # the asynchronous infrastructure runner has not been configured.
@@ -311,35 +334,469 @@ def create_deployment(
     for param in template.metadata.parameters or []:
         if param.required and param.name not in req.parameters:
             raise HTTPException(status_code=400, detail=f"Required parameter missing: {param.name}")
+    unused = _other_project_name(template, req.parameters)
+    if unused:
+        raise HTTPException(status_code=400, detail=unused)
 
-    # Consult the Approval Policy engine BEFORE any state change so a
-    # `deny` verdict blocks the deploy cleanly and an `auto_approve`
-    # verdict creates an audit-only queue row. Failing this call is
-    # non-fatal — a broken policy engine shouldn't take down deploys
-    # (the resource_kind='application' + action='deploy' matches the
-    # `AVA Default: Application deploy auto-approves` seed).
+    # WHAT MAY CARRY A SECRET IS THE TEMPLATE'S CONTRACT (`deploy_inputs.template_inputs`),
+    # not a guess from this request. An input that is sensitive (declared so by the template,
+    # or by name or value) and has no Secrets Manager contract is refused HERE: it would end up
+    # in the approval row, the deployment row and the archive. A supported raw input
+    # (master_key, langfuse_admin_password) is split out and held in memory for this request
+    # only; the durable intent stores the field NAMES. Auto-approved: executed now with the
+    # in-memory values. Pending: after approval the requester resubmits the same request with
+    # the same Idempotency-Key.
+    schema = _template_contract(template)
+    body = req.model_dump(mode="json")
     try:
-        from services import approval_policy_engine as _policy
-        _deploy_verdict = _policy.evaluate(
-            kind="application",
-            resource_id=req.template_id,
-            action="deploy",
-        )
-        if _deploy_verdict.mode == _policy.MODE_DENY:
-            raise HTTPException(
-                status_code=403,
-                detail=(
-                    f"Approval Policy denies deploying '{req.template_id}': "
-                    f"{_deploy_verdict.reason or 'no reason given'}"
-                ),
-            )
-    except HTTPException:
-        raise
-    except Exception as e:
-        # Log and continue — deploy proceeds without a queue row rather
-        # than fail on a policy-engine outage.
-        logger.warning(f"Policy evaluate for deploy failed (continuing): {e}")
-        _deploy_verdict = None
+        deploy_inputs.check_request(schema, body)
+        request_body, secrets = deploy_inputs.split_raw(schema, body, _WRITE_ONLY)
+        deploy_inputs.staged_references(
+            req.template_id, req.parameters, owner=commands.actor_from_request(request, _).principal,
+            region=req.aws_region, account=_get_current_account)
+        payload = {"op": "create", "request": request_body, "write_only_fields": sorted(secrets)}
+        facts = _create_facts(template, schema, request_body)
+        if facts:
+            payload["server"] = facts
+        revision = _create_revision(payload)
+        holder = _deployment_holding_the_fixed_name(template, req.template_id, req.target_account_id)
+        # A replayed request reports its own run; only a new one is a second deployment.
+        if holder and not _is_replay(request, _, idempotency_key, req.template_id):
+            raise HTTPException(status_code=409, detail=_already_deployed(holder))
+        busy = state_lock.check(
+            get_deploy_svc(), template_id=req.template_id, deployment_id="", deployment_name=req.deployment_name,
+            parameters=req.parameters, region=req.aws_region, action="deploy") if has_pipeline_jobs(template) else None
+        if busy and not _is_replay(request, _, idempotency_key, req.template_id):
+            raise HTTPException(status_code=409, detail=busy)
+    except commands.CommandError as e:
+        raise _gate_http(e)
+    except secure_secrets.SecretInputError as e:
+        raise _input_refused(e)
+    except ValueError as e:  # a foundation dependency is not delivered: same 400 as before
+        raise HTTPException(status_code=400, detail=str(e))
+    intent = _submit(
+        request, _, idempotency_key, target=req.template_id, revision=revision, payload=payload,
+        label=req.deployment_name, justification=f"Deploy '{req.template_id}' as '{req.deployment_name}'",
+        scope_use_case_id=req.scope_use_case_id)
+    outcome = _run_intent(intent, transient=secrets)
+    if not isinstance(outcome, Deployment):
+        return outcome  # 202 pending: no deployment exists yet
+    return DeploymentResponse(**outcome.dict())
+
+
+# ─── Approval gate plumbing (Secure T04) ─────────────────────────────────────────────
+
+_DEPLOY_ACTION = "application:deploy"
+_DELETE_ACTION = "application:delete"
+
+#: Field names treated as write-only secrets wherever they appear in a request.
+_SECRET_NAME_RE = re.compile(
+    r"(secret|password|passwd|passphrase|master_?key|api_?key|access_?key|token|"
+    r"private_?key|credential|salt)",
+    re.IGNORECASE,
+)
+#: SUPPORTED REFERENCE FIELDS — the only parameters whose value may be persisted although
+#: the name mentions a secret: lane B's `<input>_secret_arn` alias for each declared
+#: TEMPLATE_SECRET_INPUTS entry, holding an ARN that passes B's `validate_reference`
+#: (Secrets Manager, ck-secure-input/). Anything else secret-looking stays write-only,
+#: including every raw field whatever its value. Whether the actor may USE the referenced
+#: secret is B's `verify_reference_scope` at execution, not this check.
+_WRITE_ONLY = "__write_only__"
+
+
+def _is_secret_reference(template_id: str, name: str, value: Any) -> bool:
+    if name not in {secure_secrets.reference_name(n) for n in secure_secrets.TEMPLATE_SECRET_INPUTS.get(template_id, {})}:
+        return False
+    try:
+        secure_secrets.validate_reference(value)
+        return True
+    except secure_secrets.SecretInputError:
+        return False
+
+
+def _legacy_raw_secrets(deployment, template) -> List[str]:
+    """Secret inputs a record from before the input contract still holds RAW (names)."""
+    return deploy_inputs.stored_secrets(template, deployment.parameters or {})
+
+
+def _fixed_project_name(template) -> Optional[str]:
+    """The project name of a template whose IaC takes no other one (a one-value enum).
+
+    It names every resource and the Terraform state, so there is one deployment per account."""
+    for p in template.metadata.parameters or []:
+        if p.name == "project_name" and p.enum and len(p.enum) == 1:
+            return str(p.enum[0])
+    return None
+
+
+def _other_project_name(template, parameters: Dict[str, Any]) -> Optional[str]:
+    """Why `parameters` names a project this template would not use, else None."""
+    fixed = _fixed_project_name(template)
+    if fixed is None or parameters.get("project_name", fixed) == fixed:
+        return None
+    return (f"project_name is fixed to '{fixed}' for this template: omit it or send that value. "
+            "Another name would not be applied to any resource.")
+
+
+def _deployment_holding_the_fixed_name(template, template_id: str, target_account_id: Optional[str]) -> Optional[str]:
+    """The record already using a fixed-name template's resources in that account, if any."""
+    if _fixed_project_name(template) is None:
+        return None
+    return next((d.deployment_id for d in teardown.all_records(get_deploy_svc())
+                 if d.template_id == template_id and (d.target_account_id or "") == (target_account_id or "")
+                 and teardown.status_of(d) != DeploymentStatus.DESTROYED.value), None)
+
+
+def _already_deployed(deployment_id: str) -> str:
+    return (f"Deployment {deployment_id} already uses this template's fixed resource names and state in "
+            "this account; redeploy it instead of creating a second one.")
+
+
+def _is_replay(request, role, idempotency_key: Optional[str], target: str) -> bool:
+    """Whether this principal already submitted this Idempotency-Key for `target`."""
+    actor = commands.actor_from_request(request, role)
+    try:
+        commands.get_intent(commands.intent_id_for(
+            actor.principal, _DEPLOY_ACTION, target, _idempotency_key(idempotency_key)))
+    except commands.NotFound:
+        return False
+    return True
+
+
+def _template_contract(template) -> "deploy_inputs.OpInputs":
+    """What the template accepts, read from its files now. Unreadable means no deploy."""
+    try:
+        return deploy_inputs.template_inputs(template)
+    except Exception as e:  # noqa: BLE001 - unparsable IaC may be hiding a sensitive input
+        logger.error("Template %s: inputs could not be read: %s", template.metadata.id, type(e).__name__)
+        raise HTTPException(status_code=503, detail="The template's inputs could not be read; nothing was written") from None
+
+
+def _require_released_gateway_image(template, parameters: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """Refuse a gateway deploy that has no released image before anybody approves it (review F6).
+    Terraform refuses it too; there is no fallback to an image tag or to a build. Destroy is not gated.
+
+    Returns {"gateway_image": ...}, the image an approval binds and shows; {} for other templates."""
+    if template.metadata.id != "llm-gateway":
+        return {}
+    from secure import guardrails, litellm_pin
+
+    try:
+        return {"gateway_image": guardrails.expected_image(template.path, (parameters or {}).get("litellm_version"))._asdict()}
+    except litellm_pin.PinError as e:
+        raise HTTPException(status_code=409, detail={"code": e.code, "message": str(e)}) from None
+    except OSError:
+        raise HTTPException(status_code=503, detail={"code": "runtime_overlay_missing", "message": "The gateway template's runtime files could not be read."}) from None
+
+
+def _create_facts(template, schema: "deploy_inputs.OpInputs", request: Dict[str, Any]) -> Dict[str, Any]:
+    """Server facts a create uses, read-only: foundation outputs and the secret behind each
+    Langfuse reference. They are approved with the request and the executor uses THIS copy.
+    Raises ValueError when a dependency is not delivered."""
+    facts: Dict[str, Any] = {}
+    if template.metadata.dependencies:
+        facts["dependency_outputs"] = deploy_inputs.safe_outputs(
+            get_deploy_svc().resolve_dependencies(template.metadata.dependencies), schema)
+    if template.metadata.id == "llm-gateway":
+        facts.update(_require_released_gateway_image(template, request.get("parameters")))
+        references = deploy_inputs.gateway_langfuse_references(
+            request.get("parameters") or {}, region=request["aws_region"], account=_get_current_account)
+        if references:
+            facts["references"] = references
+    return deploy_inputs.snapshot(facts)
+
+
+def _names_secret(value: Any) -> bool:
+    """True when any (nested) key in `value` names a secret."""
+    if isinstance(value, dict):
+        return any(_SECRET_NAME_RE.search(str(k)) or _names_secret(v) for k, v in value.items())
+    if isinstance(value, list):
+        return any(_names_secret(v) for v in value)
+    return False
+
+
+def _split_write_only(body: Dict[str, Any], template) -> "tuple[Dict[str, Any], Dict[str, Any]]":
+    """(request safe to persist, {dotted field: secret value}) for a deploy request.
+
+    Secret = a parameter the template marks `input_type: password`, or any field whose
+    name (or ANY nested key) looks like a credential. The single exemption is a supported
+    reference parameter holding a valid secret reference (see `_is_secret_reference`); nested
+    objects are never exempted, they are write-only whole. Redacted values are replaced
+    by a marker so the stored request shows that a write-only input exists without
+    carrying it.
+    """
+    password_params = {
+        p.name for p in ((template.metadata.parameters or []) if template is not None else [])
+        if str(getattr(p, "input_type", "") or "").lower() == "password"
+    }
+    template_id = template.metadata.id if template is not None else ""
+    safe = dict(body)
+    secrets: Dict[str, Any] = {}
+
+    params = dict(safe.get("parameters") or {})
+    for name, value in list(params.items()):
+        if value in (None, "") or (
+            name not in password_params and _is_secret_reference(template_id, name, value)
+        ):
+            continue
+        if name in password_params or _SECRET_NAME_RE.search(name) or _names_secret(value):
+            secrets[f"parameters.{name}"] = value
+            params[name] = _WRITE_ONLY
+    safe["parameters"] = params
+    for name, value in list(safe.items()):
+        if name == "parameters" or value in (None, ""):
+            continue
+        if _SECRET_NAME_RE.search(name) or _names_secret(value):
+            secrets[name] = value
+            safe[name] = _WRITE_ONLY
+    return safe, secrets
+
+
+def _merge_write_only(body: Dict[str, Any], transient: Dict[str, Any]) -> Dict[str, Any]:
+    out = dict(body)
+    out["parameters"] = dict(out.get("parameters") or {})
+    for field_name, value in transient.items():
+        if field_name.startswith("parameters."):
+            out["parameters"][field_name.split(".", 1)[1]] = value
+        else:
+            out[field_name] = value
+    return out
+
+
+def _gate_http(e: "commands.CommandError") -> HTTPException:
+    return HTTPException(status_code=e.status_code, detail=e.to_detail())
+
+
+def _refuse_app_factory(template_id: Optional[str]) -> None:
+    try:
+        app_factory_gate.refuse_template(template_id)
+    except commands.CommandError as e:
+        raise _gate_http(e) from None
+
+
+def _refuse_new_build(template, req: DeploymentCreate) -> None:
+    """Raises when the build pipeline may not build this (secure.build_boundary). A template
+    without pipeline jobs is only packaged, so nothing of it is built here."""
+    refused = has_pipeline_jobs(template) and (
+        build_boundary.template_refusal(req.template_id, req.iac_type)
+        or build_boundary.user_pool_refusal(req.template_id, req.parameters, settings.COGNITO_USER_POOL_ID)
+        or _network_refusal(req.template_id, req.parameters))
+    if refused:
+        raise HTTPException(status_code=409, detail=refused)
+
+
+def _network_refusal(template_id: str, parameters: Optional[Dict[str, Any]], *, destroying: bool = False,
+                     svc: Optional[DeploymentService] = None) -> Optional[Dict[str, Any]]:
+    """`svc`: the caller's own deployment service, so that it judges the records it works on."""
+    if build_boundary.state_root(template_id) and not (parameters or {}).get("existing_vpc_id"):
+        return None                                          # neither rule applies; do not read every record
+    records = teardown.all_records(svc or get_deploy_svc())
+    return (build_boundary.peer_network_refusal(template_id, records, settings.BUILD_PEER_DEPLOYMENT_IDS, destroying=destroying)
+            or build_boundary.shared_vpc_refusal(template_id, parameters, records, settings.CONTROL_PLANE_VPC_ID))
+
+
+def _refuse_existing_build(deployment, *, destroying: bool = False) -> None:
+    """The same for a redeploy or destroy. `cli.teardown_inventory` runs it over every record."""
+    refused = (build_boundary.record_refusal(deployment, settings.COGNITO_USER_POOL_ID)
+               or _network_refusal(deployment.template_id, deployment.parameters, destroying=destroying))
+    if refused:
+        logger.warning("Refusing a build for deployment %s: %s", deployment.deployment_id, refused["code"])
+        raise HTTPException(status_code=409, detail=refused)
+
+
+def _idempotency_key(header: Optional[str]) -> str:
+    """Caller's Idempotency-Key, else a fresh one (no dedupe: identical deploys stay legal)."""
+    return (header.strip() if isinstance(header, str) else "") or f"auto-{uuid.uuid4().hex}"
+
+
+def _template_content_digest(path: Any) -> str:
+    """sha256 over every file under the template directory (relative path + bytes).
+
+    Binds an approval to the executable template CONTENT, not its metadata version: a
+    template edited without a version bump is a different command. A missing directory
+    digests as "missing", which still changes when the directory reappears.
+    """
+    root = str(path or "")
+    if not root or not os.path.isdir(root):
+        return "missing"
+    h = hashlib.sha256()
+    # ponytail: full re-read per prepare/claim; templates are small source trees. Cache by
+    # (path, max mtime) if a large template makes this measurable.
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if d not in (".git", ".terraform", "node_modules", "__pycache__"))
+        for name in sorted(filenames):
+            full = os.path.join(dirpath, name)
+            h.update(os.path.relpath(full, root).encode() + b"\0")
+            with open(full, "rb") as fh:
+                h.update(hashlib.sha256(fh.read()).digest())
+    return h.hexdigest()
+
+
+def _create_revision(payload: Dict[str, Any]) -> str:
+    """Revision of a create: non-secret request + template content + execution config.
+
+    Execution config = the server settings the executor injects (control-plane VPC,
+    state machine). The input contract and the server facts are checked again against the
+    CURRENT template and platform: a row approved under an older contract, or for another
+    foundation, does not run.
+    """
+    template = get_catalog().get_template(payload["request"]["template_id"])
+    if not template:
+        raise commands.RevisionMismatch("template no longer exists in the catalog")
+    schema, request = _template_contract(template), payload["request"]
+    deploy_inputs.check_request(schema, request)
+    if not set(payload.get("write_only_fields") or ()) <= schema.raw:
+        raise secure_secrets.SecretInputError("this approval predates the input contract; request a new approval")
+    facts = _create_facts(template, schema, request)
+    if facts != (payload.get("server") or {}):
+        raise commands.RequiresNewApproval(
+            "the foundation or a referenced secret changed after this request; nothing was written, "
+            "a new approval is required")
+    return commands.revision_of({
+        "payload": payload,
+        "template": [template.metadata.id, getattr(template.metadata, "version", ""),
+                     _template_content_digest(getattr(template, "path", ""))],
+        "config": {"vpc": settings.CONTROL_PLANE_VPC_ID, "sfn": settings.STATE_MACHINE_ARN,
+                   "dependency_outputs": facts.get("dependency_outputs", {})},
+    })
+
+
+def _foundry_source_names(deployment: Deployment) -> "tuple[str, str]":
+    """(use case, pattern) a Foundry record is packaged from."""
+    return (deployment.template_id.replace("foundry-", "", 1),
+            (deployment.parameters or {}).get("DEPLOYMENT_PATTERN") or "agentcore")
+
+
+def _deployment_revision(payload: Dict[str, Any]) -> str:
+    """Revision of an EXISTING deployment, over everything redeploy/destroy consume.
+
+    The record state (status, bundle, execution, history) PLUS the inputs the executor
+    actually uses: the stored parameters and target fields it repackages and sends to
+    Step Functions (secret values redacted, see below), the CURRENT template file content
+    it re-delivers (standard templates; Foundry destroys build the SFN input from the
+    record), and the state machine. A template edited without a version bump therefore
+    needs a new approval.
+    """
+    deployment = get_deploy_svc().get_deployment(payload["deployment_id"])
+    if not deployment:
+        raise commands.RevisionMismatch("deployment no longer exists")
+    is_foundry = bool(deployment.template_id and deployment.template_id.startswith("foundry-"))
+    template = None if is_foundry else get_catalog().get_template(deployment.template_id)
+    # LEGACY RECORDS MAY HOLD RAW SECRETS in `parameters` (written before lane B's
+    # externalization). The revision is persisted on the intent, so secret values are
+    # redacted before hashing: the revision binds the non-secret inputs and WHICH secret
+    # fields exist, never a digest of a secret value. A secret rotated in place on the
+    # record therefore does not invalidate an approval; anything else does.
+    stored = _split_write_only({"parameters": deployment.parameters or {}}, template)[0]["parameters"]
+    if template is not None:
+        stored.update({n: _WRITE_ONLY for n in _legacy_raw_secrets(deployment, template)})
+    return commands.revision_of({
+        "op": payload["op"],
+        "deployment_id": deployment.deployment_id,
+        "template_id": deployment.template_id,
+        "status": getattr(deployment.status, "value", deployment.status),
+        "execution_arn": deployment.execution_arn,
+        "s3_key": deployment.s3_key,
+        "s3_bucket": deployment.s3_bucket,
+        "history": len(deployment.status_history or []),
+        # Hashed into the persisted revision, so secret VALUES are redacted above.
+        "inputs": {
+            "parameters": stored,
+            "iac_type": deployment.iac_type,
+            "framework_id": deployment.framework_id,
+            "aws_region": deployment.aws_region,
+            "target_account_id": deployment.target_account_id,
+            "target_role_arn": deployment.target_role_arn,
+        },
+        "template": [
+            _template_content_digest(path)
+            for path in (foundry_bundle.sources(*_foundry_source_names(deployment)) if is_foundry else ())
+        ] if template is None else [
+            template.metadata.id, getattr(template.metadata, "version", ""),
+            _template_content_digest(getattr(template, "path", "")),
+        ],
+        "config": {"sfn": settings.STATE_MACHINE_ARN},
+    })
+
+
+def _pending_response(intent: "commands.CommandIntent", status_code: int = 202, message: str = ""):
+    from fastapi.responses import JSONResponse
+
+    row = intent.row
+    write_only = commands.write_only_fields(row)
+    return JSONResponse(status_code=status_code, content={
+        "status": "pending_approval" if intent.status == commands.PENDING else "awaiting_write_only_inputs",
+        "approval_request_id": intent.intent_id,
+        "action": intent.action,
+        "target": intent.target,
+        "required_role": intent.required_role,
+        "quorum": intent.quorum,
+        "expires_at": intent.expires_at,
+        "policy_id": intent.policy_id,
+        "policy_name": row.get("policy_name", ""),
+        "governed": intent.governed,
+        # Names only. Resubmit the same request with this key after approval to supply them.
+        "write_only_fields": write_only,
+        "idempotency_key": intent.idempotency_key if write_only else None,
+        "message": message or (
+            "Approval required before this operation runs. Nothing has been provisioned."
+            + (" Secret inputs were NOT stored: after approval, resubmit the same request "
+               "with this Idempotency-Key." if write_only else "")
+        ),
+    })
+
+
+def _run_intent(intent: "commands.CommandIntent", transient: Optional[Dict[str, Any]] = None):
+    """Execute an approved intent once, report a pending one, replay a finished one.
+
+    Returns the 202 JSONResponse for a pending intent, else the `Deployment` the caller
+    must wrap in `DeploymentResponse` (the account-masking response model)."""
+    if intent.status == commands.PENDING:
+        return _pending_response(intent)
+    if intent.status == commands.APPROVED and intent.execution_state == commands.EXEC_NONE:
+        try:
+            result = commands.dispatch(intent.intent_id, transient=transient)
+        except commands.CommandError as e:  # incl. InputsRequired (409, names the fields)
+            raise _gate_http(e)
+        except commands.DefinitiveFailure as e:
+            raise HTTPException(status_code=e.status_code, detail=str(e))
+        return result["_deployment"]
+    if intent.execution_state == commands.EXEC_SUCCEEDED:
+        dep_id = (intent.row.get("execution_result") or {}).get("deployment_id")
+        deployment = get_deploy_svc().get_deployment(dep_id) if dep_id else None
+        if deployment:
+            return deployment
+    raise HTTPException(status_code=409, detail={
+        "code": "intent_not_executable",
+        "message": f"approval request is {intent.status} with execution {intent.execution_state}",
+        "approval_request_id": intent.intent_id,
+    })
+
+
+def _with_result(exc: BaseException, deployment_id: str) -> BaseException:
+    """Attach the deployment id so an ambiguous outcome can be reconciled later."""
+    exc.result = {"deployment_id": deployment_id}  # type: ignore[attr-defined]
+    return exc
+
+
+def _execute_create(lease: "commands.ExecutionLease") -> Dict[str, Any]:
+    # Secret values arrive only in-process (lease.transient), never from the stored row.
+    req = DeploymentCreate(**_merge_write_only(lease.payload["request"], lease.transient))
+    template = get_catalog().get_template(req.template_id)
+    if not template:
+        raise commands.DefinitiveFailure(f"Template not found: {req.template_id}")
+    try:
+        _refuse_new_build(template, req)
+    except HTTPException as e:
+        raise commands.DefinitiveFailure(e.detail["message"], status_code=409) from None
+    # Langfuse project, bucket, row, archive and pipeline below: claimed lease only (F1).
+    deploy_admission.require((deploy_admission.ACTION_DEPLOY,))
+    unused = _other_project_name(template, req.parameters)
+    if unused:
+        raise commands.DefinitiveFailure(unused, status_code=400)
+    holder = _deployment_holding_the_fixed_name(template, req.template_id, req.target_account_id)
+    if holder:  # approved while another request for the same names ran
+        raise commands.DefinitiveFailure(_already_deployed(holder), status_code=409)
 
     # Auto-inject control plane VPC for foundation stack
     if template.metadata.type == "foundation" and settings.CONTROL_PLANE_VPC_ID:
@@ -393,10 +850,9 @@ def create_deployment(
     #   - `project_name` never reaches the Step Functions input at all — PipelineInput emits
     #     a fixed key set that does not contain it;
     #   - the Secrets Manager id the old note named as the blocker does not in fact carry
-    #     the tag: `llm_gateway_provisioning` truncates the synthetic id to `[:8]`, which is
-    #     the head of the use-case name, and that path is gated on `template_id` starting
-    #     with "foundry-" while this rewrite only fires for `type == "foundation"`
-    #     (template id "foundation-stack"), so the two never meet.
+    #     the tag: `llm_gateway_provisioning` names a key by its deployment id, and that path
+    #     is gated on `template_id` starting with "foundry-" while this rewrite only fires
+    #     for `type == "foundation"` (template id "foundation-stack"), so the two never meet.
     # So changing generation affects NEW deployments only; existing records keep their
     # stored names and keep resolving. One consequence is worth knowing rather than
     # discovering: the first foundation deploy in an account that already ran one under the
@@ -458,14 +914,14 @@ def create_deployment(
                 mask_aws_error(str(e)),
             )
 
-    # Resolve foundation dependencies
+    # Foundation outputs: the APPROVED copy. Reading them again here could pick up another
+    # foundation than the one approved; `_create_revision` compared them after the claim.
     if template.metadata.dependencies:
-        svc_check = get_deploy_svc()
-        try:
-            dep_outputs = svc_check.resolve_dependencies(template.metadata.dependencies)
-            req.parameters.update(dep_outputs)
-        except ValueError as e:
-            raise HTTPException(status_code=400, detail=str(e))
+        dep_outputs = (lease.payload.get("server") or {}).get("dependency_outputs")
+        if dep_outputs is None:
+            raise commands.DefinitiveFailure(
+                "requires_new_approval: this approval has no foundation snapshot", status_code=409)
+        req.parameters.update(dep_outputs)
 
         # Provision per-use-case Langfuse project if foundation stack provides it
         langfuse_host = dep_outputs.get("langfuse_host")
@@ -490,7 +946,19 @@ def create_deployment(
                 req.parameters["LANGFUSE_SECRET_NAME"] = langfuse_secret
 
     svc = get_deploy_svc()
-    deployment = svc.create_deployment(req)
+    try:
+        # created_by is the VERIFIED REQUESTER bound to the intent, not the approver whose
+        # vote triggered the dispatch.
+        deployment = svc.create_deployment(req, created_by=lease.requested_by)
+    except Exception as e:
+        # Lane B's secure.secrets contract:
+        # * SecretInputError is raised while VALIDATING declared inputs, before any bucket
+        #   or Secrets Manager write -> definitive, sanitized 400 (`failed`).
+        # * SecretStoreError (or anything else) may follow a write -> propagates, so
+        #   dispatch records `unknown` and the intent is reconciled, never re-run.
+        if isinstance(e, secure_secrets.SecretInputError):
+            raise commands.DefinitiveFailure("Invalid secret input", status_code=400) from None
+        raise
 
     # Set cross-account fields from request
     if req.target_account_id:
@@ -511,10 +979,11 @@ def create_deployment(
             s3_bucket=deployment.s3_bucket,
         )
         deployment = svc.update_status(deployment.deployment_id, DeploymentStatus.PACKAGED, "Template packaged")
-        deployment = svc.update_status(deployment.deployment_id, DeploymentStatus.DELIVERED, "Delivered to S3", s3_key=s3_key)
+        deployment = svc.update_status(deployment.deployment_id, DeploymentStatus.DELIVERED, "Delivered to S3", s3_key=str(s3_key))
+        record_bundle(deployment, s3_key)
     except Exception:
         detail = _fail_deployment(svc, deployment.deployment_id, "Delivery failed")
-        raise HTTPException(status_code=500, detail=detail)
+        raise _with_result(HTTPException(status_code=500, detail=detail), deployment.deployment_id)
 
     # Start the deployment pipeline (Step Functions) — only for templates that
     # declare lifecycle jobs.
@@ -537,7 +1006,7 @@ def create_deployment(
             # The "never let a bookkeeping failure hide the real cause" nested try that used to
             # be here now lives in _fail_deployment, so all four failure sites get it.
             detail = _fail_deployment(svc, deployment.deployment_id, "Pipeline start failed")
-            raise HTTPException(status_code=500, detail=detail)
+            raise _with_result(HTTPException(status_code=500, detail=detail), deployment.deployment_id)
     else:
         logger.info(
             "Deployment %s: template '%s' declares no lifecycle jobs; "
@@ -546,57 +1015,132 @@ def create_deployment(
             req.template_id,
         )
 
-    # Create an Approval Queue row for the deploy (audit trail).
-    # * If policy said auto_approve → row starts APPROVED (no human
-    #   blocking). The Queue's Approved tab gains an entry.
-    # * If policy said require_approval → row starts pending (v2:
-    #   deploy would block until an operator flips it; today we still
-    #   let CodeBuild run because gating the pipeline mid-flight
-    #   requires the Step Functions to consult the queue, which is a
-    #   larger refactor). Flag: v2 gap.
-    if _deploy_verdict is not None:
-        try:
-            from services import agent_registry_client as _reg
-            # ONE DERIVATION. This compared the STRING LITERAL "auto_approve" rather than
-            # `policy.MODE_AUTO_APPROVE`, so renaming the constant would have silently
-            # matched nothing and landed every deploy `pending` with no error anywhere --
-            # a fourth spelling of one decision across seven routes. See
-            # `statuses_for_mode` in agent_registry_client.py for the whole story.
-            _, _initial = _reg.statuses_for_mode(_deploy_verdict.mode)
-            _reg.enqueue_approval(
-                # We don't have a registry record for the deploy — pass a
-                # synthetic dict so the queue row still carries useful
-                # display info. The registry_record_id stays empty; the
-                # queue's registry-status-flip hook will noop on it.
-                record={
-                    "recordId":    "",
-                    "recordArn":   "",
-                    "displayName": req.deployment_name,
-                    "name":        req.template_id,
-                },
-                kind="application",
-                requested_by=audit_actor(request, x_user_email),
-                justification=(
-                    f"Deploy '{req.template_id}' → deployment_id={deployment.deployment_id}"
-                ),
-                verdict=_deploy_verdict,
-                initial_status=_initial,
-                action="deploy",
-                # THE ONE `enqueue_approval` CALL SITE THAT HAS A USE CASE. `DeploymentCreate`
-                # already declares and validates `scope_use_case_id`, so the deploy decision
-                # can be attributed without asking the operator a second time. Read off the
-                # stored `deployment` rather than off `req`, so it is the value that was
-                # actually persisted (both go through the same coercion; reading the record
-                # means a future server-side default or correction travels here for free).
-                # The other seven call sites pass nothing, deliberately: a registry record is
-                # not a use case. Sparse at the far end - an unattributed deploy writes no
-                # attribute at all.
-                scope_use_case_id=deployment.scope_use_case_id,
-            )
-        except Exception as e:
-            logger.warning(f"Approval queue row for deploy {deployment.deployment_id} failed: {e}")
+    return {
+        "deployment_id": deployment.deployment_id,
+        "execution_arn": deployment.execution_arn or "",
+        "_deployment": deployment,
+    }
 
-    return DeploymentResponse(**deployment.dict())
+
+def gated_deploy(
+    request: Request,
+    role: Any,
+    idempotency_key: Optional[str],
+    *,
+    op: str,
+    target: str,
+    request_body: Dict[str, Any],
+    label: str,
+    justification: str,
+    scope_use_case_id: Optional[str] = None,
+    server_fields: Optional[Callable[[], Dict[str, Any]]] = None,
+    preflight: Optional[Callable[[], Optional[Dict[str, Any]]]] = None,
+):
+    """The one admission path for every deploy route (F1).
+
+    `secure.deploy_inputs` declares which secret inputs `op` has. Declared raw values are
+    write-only (names stored, values in memory only); declared references stay in the
+    approved request; any other secret-looking field refuses the request with nothing
+    written. Then this persists the `application:deploy` intent with `payload["op"] == op`
+    BEFORE any side effect, and runs it only through `commands.dispatch` -> the admitted executor
+    registered for `op` in `secure.deploy_admission`. Returns the pending 202 response or
+    the executed/replayed `Deployment`.
+
+    `server_fields` reads the server-derived facts the deploy will use (the pinned commit, the
+    foundation and gateway, the Security Agent Application), never client-supplied ones. They
+    become `payload["server"]`: approved, revision-bound, and the only copy the executor uses.
+
+    `preflight` returns a refusal for the current state of the platform; it is not asked about a replay."""
+    try:
+        deploy_inputs.check(op, request_body)
+    except secure_secrets.SecretInputError as e:
+        raise _input_refused(e)
+    secrets = {n: request_body[n] for n in deploy_inputs.SCHEMAS[op].raw if request_body.get(n) not in (None, "")}
+    body = {**request_body, **{n: _WRITE_ONLY for n in secrets}}
+    payload = {"op": op, "request": body, "write_only_fields": sorted(secrets)}
+    try:
+        if server_fields:
+            payload["server"] = deploy_inputs.snapshot(server_fields())
+        revision = deploy_admission.op_revision(payload)
+    except HTTPException:
+        raise
+    except commands.CommandError as e:
+        raise _gate_http(e)
+    except secure_secrets.SecretInputError as e:
+        raise _input_refused(e)
+    except Exception:  # noqa: BLE001 - the target could not be described: refuse, write nothing
+        raise HTTPException(status_code=503, detail="Deployment target could not be read; nothing was written")
+    key = _idempotency_key(idempotency_key)
+    refusal = preflight() if preflight else None
+    if refusal:
+        try:
+            replay = _is_replay(request, role, key, target)
+        except commands.CommandError as e:
+            raise _gate_http(e)
+        if not replay:
+            raise HTTPException(status_code=409, detail=refusal)
+    intent = _submit(request, role, key, target=target, revision=revision, payload=payload,
+                     label=label, justification=justification, scope_use_case_id=scope_use_case_id)
+    return _run_intent(intent, transient=secrets)
+
+
+def _submit(request, role, idempotency_key, *, target, revision, payload, label, justification,
+            scope_use_case_id) -> "commands.CommandIntent":
+    """Persist (or find again) the `application:deploy` intent of a checked request."""
+    try:
+        try:
+            return commands.prepare_command(
+                commands.actor_from_request(request, role), _DEPLOY_ACTION, target, revision,
+                _idempotency_key(idempotency_key), payload=payload, label=label, justification=justification,
+                scope_use_case_id=scope_use_case_id)
+        except commands.IdempotencyConflict as e:
+            return _resubmitted_intent(e, payload)
+    except commands.CommandError as e:
+        raise _gate_http(e)
+
+
+def _input_refused(e: "secure_secrets.SecretInputError") -> HTTPException:
+    """400 naming the refused fields (messages of `secure.deploy_inputs` carry no value)."""
+    return HTTPException(status_code=400, detail={"code": "unsupported_secret_input", "message": str(e)})
+
+
+def _resubmitted_intent(conflict: "commands.IdempotencyConflict", payload: Dict[str, Any]) -> "commands.CommandIntent":
+    """The caller's own intent when only SERVER facts changed since; else the conflict.
+
+    The key is scoped to this principal, action and target. The same request that already
+    ran is a retry: report that run (a deploy often changes the facts it was bound to).
+    The same request that has not run is no longer what was approved."""
+    stored = commands.get_intent(conflict.context["intent_id"])
+    was, now = commands.payload_of(stored.row), json.loads(json.dumps(payload, default=str))
+    if any(was.get(k) != now[k] for k in ("op", "request", "write_only_fields")):
+        raise conflict
+    if stored.execution_state == commands.EXEC_NONE:
+        raise commands.RequiresNewApproval(
+            "the deployment target changed since this request was submitted; "
+            "submit it again with a new Idempotency-Key for a new approval", intent_id=stored.intent_id)
+    return stored
+
+
+def execution_config() -> Dict[str, Any]:
+    """Server execution configuration an approved deploy runs with."""
+    return {"sfn": settings.STATE_MACHINE_ARN, "region": settings.AWS_REGION, "vpc": settings.CONTROL_PLANE_VPC_ID}
+
+
+def bound_revision(payload: Dict[str, Any], *, paths: Any = (), extra: Optional[Dict[str, Any]] = None) -> str:
+    """Revision of an alternative-route deploy (F1 review): the secret-free request PLUS
+    the current CONTENT of every source directory the executor packages or deploys
+    (`paths`, sha256 per file via `_template_content_digest`), the server execution
+    config and route-specific facts (`extra`, e.g. a pinned commit, foundation outputs,
+    a catalog entry). Recomputed at claim time: any change means a new approval and no
+    side effect."""
+    return commands.revision_of({
+        "payload": payload, "config": execution_config(),
+        "content": {str(p): _template_content_digest(p) for p in paths},
+        **(extra or {}),
+    })
+
+
+deploy_admission.register_op("create", _execute_create, _create_revision)
 
 
 @router.get("", response_model=List[DeploymentResponse])
@@ -618,6 +1162,78 @@ def list_deployments(
         if "ResourceNotFoundException" in type(e).__name__ or "ResourceNotFoundException" in str(e):
             return []
         raise
+
+
+#: Gated creates whose write-only inputs the requester re-types after approval. Each op
+#: names one deploy route; App Factory has no write-only inputs and is not resumable.
+RESUMABLE_OPS = ("create", "llm_gateway", "foundry", "foundry_git", "frontier")
+
+
+@router.get("/intents/{intent_id}")
+def get_deploy_intent_for_resume(
+    intent_id: str,
+    request: Request,
+    response: Response,
+    role=RBACDepends(require_role(Role.OPERATOR)),
+):
+    """What the REQUESTER needs to resume a gated create after approval. READ-ONLY.
+
+    Identity is checked BEFORE anything about the intent is returned: a caller who is
+    not the verified requester gets the same 404 as a missing id, so this cannot be used
+    to read another operator's request. Secret values are never here: the stored request
+    is already redacted, write-only fields are removed and listed by NAME, and the
+    command payload itself is not returned. Only `application:deploy` create intents
+    are resumable (redeploy/destroy run on the final approval with no inputs).
+    """
+    # Authenticated, per-requester metadata: never cached by a browser or intermediary,
+    # on success or refusal.
+    no_store = {"Cache-Control": "no-store", "Pragma": "no-cache"}
+    response.headers.update(no_store)
+    not_found = HTTPException(status_code=404, detail="No resumable deployment request with this id",
+                              headers=no_store)
+    try:
+        actor = commands.actor_from_request(request, role)
+        row = commands.get_intent(intent_id).row
+    except commands.NotFound:
+        raise not_found
+    except commands.CommandError as e:
+        raise HTTPException(status_code=e.status_code, detail=e.to_detail(), headers=no_store)
+    # A legacy row whose identities cannot be compared safely is refused BEFORE the owner
+    # comparison (which could otherwise match a case-folded subject). Code + message only.
+    try:
+        commands.require_comparable_identity(row)
+    except commands.RequiresNewApproval as e:
+        raise HTTPException(status_code=409, detail={"code": e.code, "message": e.message}, headers=no_store)
+    if commands.normalize_principal(row.get("requested_by")) != commands.normalize_principal(actor.principal):
+        raise not_found
+    payload = commands.payload_of(row)
+    if row.get("command_action") != _DEPLOY_ACTION or payload.get("op") not in RESUMABLE_OPS:
+        raise not_found
+    write_only = commands.write_only_fields(row)
+    req = dict(payload.get("request") or {})
+    req["parameters"] = {
+        k: v for k, v in (req.get("parameters") or {}).items() if v != _WRITE_ONLY
+    }
+    req = {k: v for k, v in req.items() if v != _WRITE_ONLY}
+    public = commands.public_row(row)
+    return {
+        "approval_request_id": intent_id,
+        "status": public.get("effective_status") or row.get("status"),
+        "execution_state": row.get("execution_state", commands.EXEC_NONE),
+        "effective_execution_state": public.get("effective_execution_state"),
+        "idempotency_key": row.get("idempotency_key"),
+        "write_only_fields": write_only,
+        "request": req,
+        "required_role": row.get("required_role"),
+        "quorum": int(row.get("quorum") or 1),
+        "approvals_count": int(row.get("approvals_count") or 0),
+        "expires_at": row.get("expires_at"),
+        "policy_name": row.get("policy_name", ""),
+        "deployment_id": (row.get("execution_result") or {}).get("deployment_id"),
+        # Server-owned route descriptor: the client resubmits to the route this op names
+        # (a fixed client table), never to a URL taken from data.
+        "route": payload.get("op"),
+    }
 
 
 @router.get("/templates/{template_id}/dependencies")
@@ -720,6 +1336,14 @@ def get_deployment_logs(deployment_id: str, _=RBACDepends(require_role(Role.VIEW
         raise HTTPException(status_code=500, detail=detail)
 
 
+def _owned_output(read: Callable[[], Any]) -> Any:
+    """A value `services.output_ownership` accepts, or 409: the build named someone else's."""
+    try:
+        return read()
+    except output_ownership.NotOwned as exc:
+        raise HTTPException(status_code=409, detail=exc.detail)
+
+
 @router.get("/{deployment_id}/runtime-logs")
 def get_runtime_logs(deployment_id: str, _=RBACDepends(require_role(Role.VIEWER))):
     """Tail AgentCore runtime APPLICATION_LOGS for a deployment.
@@ -734,7 +1358,7 @@ def get_runtime_logs(deployment_id: str, _=RBACDepends(require_role(Role.VIEWER)
         raise HTTPException(status_code=404, detail="Deployment not found")
 
     outputs = deployment.outputs or {}
-    log_group = outputs.get("agentcore_log_group_name", "").strip()
+    log_group = _owned_output(output_ownership.of(svc, deployment).log_group)
     if not log_group:
         raise HTTPException(
             status_code=404,
@@ -747,8 +1371,8 @@ def get_runtime_logs(deployment_id: str, _=RBACDepends(require_role(Role.VIEWER)
         return {
             "deployment_id": deployment_id,
             "log_group": log_group,
-            "fleet_dashboard_url": outputs.get("fleet_dashboard_url", ""),
-            "observability_console_url": outputs.get("agentcore_observability_console_url", ""),
+            "fleet_dashboard_url": safe_https_url(outputs.get("fleet_dashboard_url")),
+            "observability_console_url": safe_https_url(outputs.get("agentcore_observability_console_url")),
             "logs": logs,
         }
     except Exception:
@@ -756,8 +1380,39 @@ def get_runtime_logs(deployment_id: str, _=RBACDepends(require_role(Role.VIEWER)
         raise HTTPException(status_code=500, detail=detail)
 
 
+def _existing_facts(op: str, deployment: Deployment) -> Dict[str, Any]:
+    """What a redeploy or destroy acts on, for the approver. Approved with the request."""
+    template = None if teardown.is_foundry(deployment) else get_catalog().get_template(deployment.template_id)
+    named = {k: getattr(deployment, k) for k in (
+        "deployment_name", "template_id", "framework_id", "iac_type", "aws_region", "target_account_id", "target_role_arn")}
+    if teardown.is_foundry(deployment):
+        named["use_case_name"] = _foundry_source_names(deployment)[0]
+    facts: Dict[str, Any] = {"existing": {**{k: v for k, v in named.items() if v}, "status": teardown.status_of(deployment)}}
+    if op == "destroy":
+        facts["teardown"] = teardown.method(deployment, template)
+    elif template:
+        facts.update(_require_released_gateway_image(template, deployment.parameters))
+    return deploy_inputs.snapshot(facts)
+
+
+def _existing_revision(payload: Dict[str, Any]) -> str:
+    """`_deployment_revision` plus the facts the approver saw. They must still be true, and a
+    request from before they were recorded does not run."""
+    base = _deployment_revision(payload)
+    facts = _existing_facts(payload["op"], get_deploy_svc().get_deployment(payload["deployment_id"]))
+    if payload.get("server") != facts:
+        raise commands.RequiresNewApproval("the deployment or its gateway image is not the one this request describes; "
+                                           "nothing was written, a new approval is required")
+    return commands.revision_of({"deployment": base, "facts": facts})
+
+
 @router.post("/{deployment_id}/destroy", status_code=200)
-def destroy_deployment(deployment_id: str, _=RBACDepends(require_role(Role.OPERATOR))):
+def destroy_deployment(
+    deployment_id: str,
+    request: Request = None,
+    _=RBACDepends(require_role(Role.OPERATOR)),
+    idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
+):
     """Initiate the offboarding/destroy pipeline for a DEPLOYED or FAILED deployment.
 
     Returns 409 Conflict in two cases, both of which leave the record untouched:
@@ -767,7 +1422,41 @@ def destroy_deployment(deployment_id: str, _=RBACDepends(require_role(Role.OPERA
       body then distinguishes "infrastructure was provisioned and must be removed another
       way", "nothing was ever provisioned" and "the record cannot say which" — see
       `_no_destroy_path_refusal`.
+
+    Secure T04: after those read-only checks the destroy is an `application:delete`
+    command. The seeded policy requires approval, so this normally returns 202 and the
+    teardown runs when quorum is reached; nothing is repackaged or started before that.
     """
+    deployment = _destroy_preflight(deployment_id)
+    payload = {"op": "destroy", "deployment_id": deployment.deployment_id, "server": _existing_facts("destroy", deployment)}
+    outcome = _gate_existing(request, _, idempotency_key, _DELETE_ACTION, deployment, payload)
+    if not isinstance(outcome, Deployment):
+        return outcome
+    return DeploymentResponse(**outcome.dict())
+
+
+def _gate_existing(request, role, idempotency_key, action, deployment, payload):
+    try:
+        intent = commands.prepare_command(
+            commands.actor_from_request(request, role),
+            action,
+            deployment.template_id or "unknown",
+            _existing_revision(payload),
+            _idempotency_key(idempotency_key),
+            payload=payload,
+            label=deployment.deployment_name,
+            justification=f"{payload['op'].title()} deployment {deployment.deployment_id}",
+            # Off the STORED record, so a redeploy/destroy decision carries the
+            # attribution that was actually persisted.
+            scope_use_case_id=deployment.scope_use_case_id,
+        )
+    except commands.CommandError as e:
+        raise _gate_http(e)
+    return _run_intent(intent)
+
+
+def _destroy_preflight(deployment_id: str):
+    """Read-only checks shared by the gate and the executor. Raises HTTPException."""
     svc = get_deploy_svc()
     deployment = svc.get_deployment(deployment_id)
     if not deployment:
@@ -779,69 +1468,21 @@ def destroy_deployment(deployment_id: str, _=RBACDepends(require_role(Role.OPERA
             status_code=409,
             detail=f"Cannot destroy deployment in '{current_status.value}' status. Only DEPLOYED or FAILED deployments can be destroyed.",
         )
+    _require_destroyable(deployment, svc)
+    _refuse_existing_build(deployment, destroying=True)
+    refusal = state_lock.check_record(svc, deployment, "destroy")
+    if refusal:
+        raise HTTPException(status_code=409, detail=refusal)
+    return deployment
 
-    # Foundry use cases use a synthetic template_id (foundry-<use_case>) that
-    # doesn't resolve via the standard template catalog. Their deploys also
-    # build the SFN input by hand (see applications.py). Match that here so
-    # the UI Destroy button works for all 35 Foundry use cases — without this
-    # branch, destroy silently fails at catalog.get_template() below.
-    is_foundry = deployment.template_id and deployment.template_id.startswith("foundry-")
 
-    if is_foundry:
-        try:
-            import json
-            pipeline_svc = get_pipeline_svc()
-            use_case_name = deployment.template_id.replace("foundry-", "")
-            from services.pipeline_inputs import FoundryPipelineInput
-            sf_input = {
-                "deployment_id": deployment.deployment_id,
-                "template_id": deployment.template_id,
-                "deployment_name": deployment.deployment_name,
-                "iac_type": deployment.iac_type or "terraform",
-                "framework_id": deployment.framework_id,
-                "aws_region": deployment.aws_region,
-                "s3_bucket": deployment.s3_bucket,
-                "s3_key": deployment.s3_key,
-                "parameters": FoundryPipelineInput.from_dict(deployment.parameters or {}).to_sfn_parameters(),
-                "target_account_id": None,
-                "target_role_arn": None,
-                "action": "destroy",
-                "job": {
-                    "name": "offboarding",
-                    "incoming_event": f"{use_case_name}_offboarding_request",
-                    "outgoing_event": f"{use_case_name}_offboarding_success",
-                },
-            }
-            import time
-            execution_name = f"destroy-{deployment.deployment_id}-{int(time.time())}"
-            response = pipeline_svc.sfn_client.start_execution(
-                stateMachineArn=pipeline_svc.state_machine_arn,
-                name=execution_name,
-                input=json.dumps(sf_input),
-            )
-            deployment = svc.update_status(deployment.deployment_id, DeploymentStatus.DESTROYING, "Destroy pipeline started")
-            deployment.execution_arn = response["executionArn"]
-            svc.table.put_item(Item=svc._to_item(deployment))
-        except Exception:
-            # Same summary as the standard-template path below on purpose: the traceback in
-            # the log distinguishes which one ran, and the caller does not need to be told
-            # which internal branch handled their destroy.
-            detail = _fail_deployment(svc, deployment.deployment_id, "Destroy pipeline failed")
-            raise HTTPException(status_code=500, detail=detail)
-    else:
-        # Standard template — look up via catalog, repackage, then run the
-        # offboarding job via PipelineService.
-        catalog = get_catalog()
-        template = catalog.get_template(deployment.template_id)
+def _require_destroyable(deployment, svc) -> None:
+    """Whether the platform can tear this record down, whatever its status. Raises HTTPException.
+    Read-only: `cli.teardown_inventory` runs it over every record."""
+    if not (deployment.template_id and deployment.template_id.startswith("foundry-")):
+        template = get_catalog().get_template(deployment.template_id)
         if not template:
             raise HTTPException(status_code=404, detail=f"Template not found: {deployment.template_id}")
-
-        # No offboarding job means no destroy path at all. Checked HERE — before the
-        # repackage below, which overwrites the deployment's bundle in S3 — so the
-        # request fails cleanly instead of part-way through a teardown it cannot finish.
-        # 22 of the 32 shipped templates declare no jobs; see _no_destroy_path_refusal for
-        # why this refuses rather than mirroring create_deployment's skip-the-pipeline
-        # gate, and for the three outcomes it distinguishes.
         if not has_pipeline_jobs(template):
             verdict, detail = _no_destroy_path_refusal(deployment, template)
             logger.warning(
@@ -852,8 +1493,213 @@ def destroy_deployment(deployment_id: str, _=RBACDepends(require_role(Role.OPERA
                 verdict.value,
             )
             raise HTTPException(status_code=409, detail=detail)
+        refusal = teardown.template_refusal(deployment, template, _legacy_raw_secrets(deployment, template))
+    else:
+        refusal = teardown.foundry_refusal(deployment, teardown.all_records(svc))
+    if refusal:
+        logger.warning("Refusing destroy of deployment %s: %s", deployment.deployment_id, refusal["code"])
+        raise HTTPException(status_code=409, detail=refusal)
 
-        # Re-package template so destroy.sh is included in the zip
+
+def _execute_destroy(lease: "commands.ExecutionLease") -> Dict[str, Any]:
+    deployment_id = lease.payload["deployment_id"]
+    try:
+        _destroy_preflight(deployment_id)
+    except HTTPException as e:
+        raise commands.DefinitiveFailure(str(e.detail), status_code=e.status_code)
+    deployment = _destroy_now(deployment_id)
+    return {"deployment_id": deployment_id, "execution_arn": deployment.execution_arn or "", "_deployment": deployment}
+
+
+def _claim_state(svc, deployment: Deployment, action: str) -> "state_lock.Lease":
+    """The lease of one run, taken before anything the run shares is written."""
+    try:
+        return state_lock.admit(svc, deployment, action=action)
+    except state_lock.StateLockRefused as e:
+        raise commands.DefinitiveFailure(str(e.detail), status_code=409)
+
+
+def _destroy_now(deployment_id: str) -> Deployment:
+    """The teardown itself. Only reachable through a claimed `application:delete` lease,
+    after `_destroy_preflight` re-ran its read-only checks."""
+    deploy_admission.require((deploy_admission.ACTION_DELETE,), deployment_id=deployment_id)
+    svc = get_deploy_svc()
+    deployment = svc.get_deployment(deployment_id)
+    if not deployment:
+        raise HTTPException(status_code=404, detail="Deployment not found")
+
+    # Foundry use cases use a synthetic template_id (foundry-<use_case>) that
+    # doesn't resolve via the standard template catalog. Their deploys also
+    # build the SFN input by hand (see applications.py). Match that here so
+    # the UI Destroy button works for all 35 Foundry use cases — without this
+    # branch, destroy silently fails at catalog.get_template() below.
+    is_foundry = deployment.template_id and deployment.template_id.startswith("foundry-")
+
+    # Claimed before packaging: the archive key is the one a running execution reads.
+    lease = _claim_state(svc, deployment, "destroy")
+    with lease.unless_started():
+        # Package first, from the sources in this image. The archive left in S3 by an earlier
+        # request is never run, and a packaging failure changes nothing.
+        try:
+            s3_svc = get_s3_svc()
+            if is_foundry:
+                use_case_name, pattern_id = _foundry_source_names(deployment)
+                record_bundle(deployment, upload_bundle(
+                    s3_svc.s3, deployment.s3_bucket, f"deployments/{deployment.deployment_id}/{use_case_name}.zip",
+                    foundry_bundle.build(use_case_name, pattern_id)))
+            else:
+                # Template existence and the teardown support were checked in `_destroy_preflight`
+                # (before approval AND again before this teardown).
+                template = get_catalog().get_template(deployment.template_id)
+                pattern = template.get_deployment_pattern(deployment.iac_type)
+                record_bundle(deployment, s3_svc.deliver_template(
+                    template_path=template.path,
+                    template_id=deployment.template_id,
+                    deployment_id=deployment.deployment_id,
+                    iac_path=(pattern.path if pattern and pattern.path else "iac/terraform"),
+                    parameters=deployment.parameters,
+                    s3_bucket=deployment.s3_bucket,
+                ))
+        except Exception:
+            detail = _client_safe_error("Destroy packaging failed", deployment_id)
+            raise _with_result(HTTPException(status_code=500, detail=detail), deployment_id)
+
+    try:
+        pipeline_svc = get_pipeline_svc()
+        if is_foundry:
+            sf_input = {
+                "deployment_id": deployment.deployment_id,
+                "template_id": deployment.template_id,
+                "deployment_name": deployment.deployment_name,
+                "iac_type": deployment.iac_type or "terraform",
+                "framework_id": deployment.framework_id,
+                "aws_region": deployment.aws_region,
+                "s3_bucket": deployment.s3_bucket,
+                "s3_key": deployment.s3_key,
+                "s3_sha256": deployment.s3_sha256,
+                "parameters": teardown.build_parameters(deployment),
+                "target_account_id": None,
+                "target_role_arn": None,
+                "action": "destroy",
+                "job": {
+                    "name": "offboarding",
+                    "incoming_event": f"{use_case_name}_offboarding_request",
+                    "outgoing_event": f"{use_case_name}_offboarding_success",
+                },
+            }
+            execution_arn = state_lock.start(
+                pipeline_svc.sfn_client, svc, deployment, action="destroy",
+                state_machine_arn=pipeline_svc.state_machine_arn,
+                name=f"destroy-{deployment.deployment_id}-{int(time.time())}", sf_input=sf_input, lease=lease,
+            )["executionArn"]
+        else:
+            execution_arn = pipeline_svc.start_destroy_pipeline(deployment, template, lease=lease)
+        bundle = (deployment.s3_key, deployment.s3_sha256)
+        deployment = svc.update_status(deployment.deployment_id, DeploymentStatus.DESTROYING, "Destroy pipeline started")
+        deployment.execution_arn = execution_arn
+        deployment.s3_key, deployment.s3_sha256 = bundle
+        svc.table.put_item(Item=svc._to_item(deployment))
+    except Exception:
+        # The traceback in the log distinguishes the branches; the caller does not need to.
+        detail = _fail_deployment(svc, deployment.deployment_id, "Destroy pipeline failed")
+        raise HTTPException(status_code=500, detail=detail)
+
+    return deployment
+
+
+@router.post("/{deployment_id}/redeploy", status_code=200)
+def redeploy_deployment(
+    deployment_id: str,
+    request: Request = None,
+    _=RBACDepends(require_role(Role.OPERATOR)),
+    idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
+):
+    """Re-trigger the deployment pipeline for a DEPLOYED or FAILED deployment.
+
+    Secure T04: gated as `application:deploy` (op=redeploy) before repackaging."""
+    deployment, _template = _redeploy_preflight(deployment_id)
+    payload = {"op": "redeploy", "deployment_id": deployment.deployment_id, "server": _existing_facts("redeploy", deployment)}
+    outcome = _gate_existing(request, _, idempotency_key, _DEPLOY_ACTION, deployment, payload)
+    if not isinstance(outcome, Deployment):
+        return outcome
+    return DeploymentResponse(**outcome.dict())
+
+
+def _redeploy_preflight(deployment_id: str):
+    svc = get_deploy_svc()
+    deployment = svc.get_deployment(deployment_id)
+    if not deployment:
+        raise HTTPException(status_code=404, detail="Deployment not found")
+    _refuse_app_factory(deployment.template_id)
+
+    current_status = DeploymentStatus(deployment.status)
+    if current_status not in (DeploymentStatus.DEPLOYED, DeploymentStatus.FAILED):
+        raise HTTPException(
+            status_code=409,
+            detail=f"Cannot redeploy from '{current_status.value}' status. Only DEPLOYED or FAILED deployments can be redeployed.",
+        )
+
+    template = get_catalog().get_template(deployment.template_id)
+    if not template:
+        raise HTTPException(status_code=404, detail=f"Template not found: {deployment.template_id}")
+    _refuse_existing_build(deployment)
+    legacy = _legacy_raw_secrets(deployment, template)
+    if legacy:
+        # Redeploy re-packages the stored parameters: it would write a NEW plaintext
+        # archive of a raw secret. Refused until the record is migrated to references
+        # (secure.secrets.plan_legacy_secret_migration). Names only, never values.
+        raise HTTPException(status_code=409, detail={
+            "code": "legacy_raw_secret_migration_required",
+            "message": "This deployment stores raw secret inputs from before secret references; migrate it before redeploying.",
+            "fields": [deploy_inputs.label(n) for n in legacy],
+        })
+    unused = _other_project_name(template, deployment.parameters or {})
+    if unused:
+        # The build refuses it too. The stored value is corrected by an operator, not dropped here.
+        raise HTTPException(status_code=409, detail={
+            "code": "fixed_project_name_migration_required",
+            "message": f"{unused} See docs/secure-teardown-runbook.md before redeploying.",
+        })
+    refusal = state_lock.check_record(svc, deployment, "deploy")
+    if refusal:
+        raise HTTPException(status_code=409, detail=refusal)
+    return deployment, template
+
+
+def _execute_redeploy(lease: "commands.ExecutionLease") -> Dict[str, Any]:
+    deployment_id = lease.payload["deployment_id"]
+    try:
+        deployment, template = _redeploy_preflight(deployment_id)
+        _require_released_gateway_image(template, deployment.parameters)
+    except HTTPException as e:
+        raise commands.DefinitiveFailure(str(e.detail), status_code=e.status_code)
+    return redeploy_now(deployment, template)  # requires the claimed lease for this deployment
+
+
+def redeploy_now(deployment, template) -> Dict[str, Any]:
+    """Repackage `deployment` (with its CURRENT `parameters`) and start the pipeline.
+
+    Shared by the approved redeploy and the approved guardrail rollout
+    (secure.guardrails, `guardrail:deploy` op=rollout), so both go through one packaging and
+    pipeline path. Callers run their own approval and preflight first.
+
+    Admission (F1): repackaging and the pipeline start need a claimed lease that covers
+    THIS deployment: an application redeploy, or a guardrail rollout admitted through
+    `deploy_admission.rollout` for exactly this deployment id."""
+    deployment_id = deployment.deployment_id
+    deploy_admission.require(deploy_admission.REDEPLOY_ACTIONS, deployment_id=deployment_id)
+    if _legacy_raw_secrets(deployment, template):
+        # The guardrail rollout does not pass through `_redeploy_preflight`.
+        raise commands.DefinitiveFailure("legacy_raw_secret_migration_required", status_code=409)
+    try:
+        _refuse_existing_build(deployment)
+    except HTTPException as e:
+        raise commands.DefinitiveFailure(e.detail["message"], status_code=409) from None
+    svc = get_deploy_svc()
+
+    lease = _claim_state(svc, deployment, "deploy")
+    with lease.unless_started():
+        # Re-package template to S3
         try:
             s3_svc = get_s3_svc()
             pattern = template.get_deployment_pattern(deployment.iac_type)
@@ -865,109 +1711,39 @@ def destroy_deployment(deployment_id: str, _=RBACDepends(require_role(Role.OPERA
                 parameters=deployment.parameters,
                 s3_bucket=deployment.s3_bucket,
             )
-            deployment.s3_key = s3_key
-        except Exception as e:
-            logger.error(f"Destroy repackaging failed: {e}")
-
-        try:
-            pipeline_svc = get_pipeline_svc()
-            execution_arn = pipeline_svc.start_destroy_pipeline(deployment, template)
-            deployment = svc.update_status(deployment.deployment_id, DeploymentStatus.DESTROYING, "Destroy pipeline started")
-            deployment.execution_arn = execution_arn
-            svc.table.put_item(Item=svc._to_item(deployment))
+            record_bundle(deployment, s3_key)
         except Exception:
-            detail = _fail_deployment(svc, deployment.deployment_id, "Destroy pipeline failed")
-            raise HTTPException(status_code=500, detail=detail)
+            detail = _client_safe_error("Redeploy packaging failed", deployment_id)
+            raise _with_result(HTTPException(status_code=500, detail=detail), deployment_id)
 
-    # Best-effort: revoke the LLM Gateway virtual key + delete its Secrets
-    # Manager secret. Only applies to Foundry deployments where Round 2 of
-    # the gateway integration provisioned a per-deployment key. Failures
-    # here never block destroy — the IaC teardown is what matters.
-    if deployment.template_id and deployment.template_id.startswith("foundry-"):
-        try:
-            from services.llm_gateway_provisioning import LLMGatewayProvisioningService
-
-            use_case_name = deployment.template_id.replace("foundry-", "")
-            framework = (deployment.parameters or {}).get("FRAMEWORK") or deployment.framework_id or "strands"
-            # Mirror the synthetic id used at deploy time so we hit the
-            # same Secrets Manager name.
-            synthetic_deployment_id = f"{use_case_name}-{framework}-{deployment.deployment_name}"
-            gw_provisioner = LLMGatewayProvisioningService(
-                region=deployment.aws_region or settings.AWS_REGION,
-                deployments_table_name=settings.DEPLOYMENTS_TABLE_NAME,
+        # Reset status to PENDING then advance through pipeline
+        deployment.status = DeploymentStatus.PENDING
+        deployment.error_message = None
+        deployment.failed_stage = None
+        deployment.outputs = {}
+        deployment.status_history.append(
+            StatusHistoryEntry(
+                status=DeploymentStatus.PENDING.value,
+                timestamp=datetime.utcnow().isoformat(),
+                message="Redeployment initiated",
             )
-            gw_provisioner.revoke_virtual_key(
-                use_case_name=use_case_name,
-                framework=framework,
-                deployment_id=synthetic_deployment_id,
-            )
-        except Exception as exc:
-            logger.warning(f"LLM Gateway revoke failed (non-fatal): {exc}")
-
-    return DeploymentResponse(**deployment.dict())
-
-
-@router.post("/{deployment_id}/redeploy", status_code=200)
-def redeploy_deployment(deployment_id: str, _=RBACDepends(require_role(Role.OPERATOR))):
-    """Re-trigger the deployment pipeline for a DEPLOYED or FAILED deployment."""
-    svc = get_deploy_svc()
-    deployment = svc.get_deployment(deployment_id)
-    if not deployment:
-        raise HTTPException(status_code=404, detail="Deployment not found")
-
-    current_status = DeploymentStatus(deployment.status)
-    if current_status not in (DeploymentStatus.DEPLOYED, DeploymentStatus.FAILED):
-        raise HTTPException(
-            status_code=409,
-            detail=f"Cannot redeploy from '{current_status.value}' status. Only DEPLOYED or FAILED deployments can be redeployed.",
         )
-
-    catalog = get_catalog()
-    template = catalog.get_template(deployment.template_id)
-    if not template:
-        raise HTTPException(status_code=404, detail=f"Template not found: {deployment.template_id}")
-
-    # Re-package template to S3
-    try:
-        s3_svc = get_s3_svc()
-        pattern = template.get_deployment_pattern(deployment.iac_type)
-        s3_key = s3_svc.deliver_template(
-            template_path=template.path,
-            template_id=deployment.template_id,
-            deployment_id=deployment.deployment_id,
-            iac_path=(pattern.path if pattern and pattern.path else "iac/terraform"),
-            parameters=deployment.parameters,
-            s3_bucket=deployment.s3_bucket,
-        )
-        deployment.s3_key = s3_key
-    except Exception:
-        detail = _client_safe_error("Redeploy packaging failed", deployment_id)
-        raise HTTPException(status_code=500, detail=detail)
-
-    # Reset status to PENDING then advance through pipeline
-    deployment.status = DeploymentStatus.PENDING
-    deployment.error_message = None
-    deployment.failed_stage = None
-    deployment.outputs = {}
-    deployment.status_history.append(
-        StatusHistoryEntry(
-            status=DeploymentStatus.PENDING.value,
-            timestamp=datetime.utcnow().isoformat(),
-            message="Redeployment initiated",
-        )
-    )
-    svc.table.put_item(Item=svc._to_item(deployment))
+        svc.table.put_item(Item=svc._to_item(deployment))
 
     try:
         pipeline_svc = get_pipeline_svc()
-        execution_arn = pipeline_svc.start_pipeline(deployment, template)
+        execution_arn = pipeline_svc.start_pipeline(deployment, template, lease=lease)
         deployment.execution_arn = execution_arn
         svc.table.put_item(Item=svc._to_item(deployment))
     except Exception:
         detail = _client_safe_error("Redeploy pipeline start failed", deployment_id)
-        raise HTTPException(status_code=500, detail=detail)
+        raise _with_result(HTTPException(status_code=500, detail=detail), deployment_id)
 
-    return DeploymentResponse(**deployment.dict())
+    return {"deployment_id": deployment_id, "execution_arn": deployment.execution_arn or "", "_deployment": deployment}
+
+
+deploy_admission.register_op("redeploy", _execute_redeploy, _existing_revision)
+deploy_admission.register_delete(_execute_destroy, _existing_revision)
 
 
 class TestDeploymentRequest(BaseModel):
@@ -1065,6 +1841,7 @@ def test_deployment(deployment_id: str, req: TestDeploymentRequest, _=RBACDepend
     if not runtime_arn:
         raise HTTPException(status_code=400, detail="No runtime ARN found in deployment outputs. The deployment may not use AgentCore.")
 
+    _owned_output(lambda: output_ownership.of(svc, deployment).runtime_arn(runtime_arn))
     region = deployment.aws_region or settings.AWS_REGION
 
     _cleanup_stale_results()
@@ -1126,8 +1903,7 @@ async def upload_test_data(deployment_id: str, file: UploadFile = FastAPIFile(..
     if not deployment:
         raise HTTPException(status_code=404, detail="Deployment not found")
 
-    outputs = deployment.outputs or {}
-    bucket = outputs.get("s3_data_bucket") or outputs.get("s3_bucket") or deployment.s3_bucket
+    bucket, owner = await asyncio.to_thread(_owned_output, output_ownership.of(svc, deployment).data_bucket)
     if not bucket:
         raise HTTPException(status_code=400, detail="No S3 bucket found for this deployment.")
 
@@ -1138,7 +1914,7 @@ async def upload_test_data(deployment_id: str, file: UploadFile = FastAPIFile(..
 
         def _put() -> None:
             s3_client = aws_clients.client("s3", deployment.aws_region or settings.AWS_REGION)
-            s3_client.put_object(Bucket=bucket, Key=s3_key, Body=contents)
+            s3_client.put_object(Bucket=bucket, Key=s3_key, Body=contents, ExpectedBucketOwner=owner)
 
         await asyncio.to_thread(_put)
         logger.info(f"Uploaded test data to s3://{bucket}/{s3_key}")
@@ -1218,6 +1994,7 @@ def run_test_script(deployment_id: str, req: RunScriptRequest, _=RBACDepends(req
     region = deployment.aws_region or settings.AWS_REGION
     outputs = deployment.outputs or {}
     runtime_arn = outputs.get("agentcore_runtime_arn") or outputs.get("runtime_arn", "")
+    _owned_output(lambda: output_ownership.of(svc, deployment).runtime_arn(runtime_arn))
 
     from pathlib import Path
     fsi_root = Path(settings.FOUNDRY_USE_CASES_PATH).parent
@@ -1336,9 +2113,7 @@ def get_deployment_source_zip(
             detail="Source download is only available for App Factory deployments",
         )
 
-    outputs = deployment.outputs or {}
-    bucket = outputs.get("source_zip_bucket") or deployment.s3_bucket
-    key = outputs.get("source_zip_key")
+    bucket, key = _owned_output(output_ownership.of(svc, deployment).source_zip)
     if not key:
         raise HTTPException(
             status_code=404,

@@ -24,6 +24,7 @@ Two provenance facts a caller of this service needs and cannot infer:
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import time
@@ -449,6 +450,26 @@ class GovernAuditService:
         self._invalidate_caches()
         return e
 
+    def append_once(self, req: AuditEventCreate, *, event_id: str, ts: datetime, created_by: str) -> None:
+        """Persist one event under an identity the caller can repeat.
+
+        `ts` and `event_id` make the table key and the put is conditional, so publishers that
+        overlap or retry leave one record and never rewrite it. Raises unless the table holds
+        the event; until it does, the feed's buffer holds one copy."""
+        e = AuditEvent(**req.model_dump(exclude_none=False), id=event_id, ts=ts, created_by=created_by)
+        try:
+            self.table.put_item(Item=self._to_item(e), ConditionExpression="attribute_not_exists(pk)")
+        except Exception as exc:
+            if not (isinstance(exc, ClientError) and exc.response["Error"]["Code"] == "ConditionalCheckFailedException"):
+                self._mark_table_failed()
+                self._unbuffer(event_id)
+                self._buffer(e)
+                self._invalidate_caches()
+                raise
+        self._mark_table_ok()
+        self._unbuffer(event_id)
+        self._invalidate_caches()
+
     def _invalidate_caches(self) -> None:
         """Invalidate audit-related caches after a write operation.
 
@@ -520,6 +541,12 @@ class GovernAuditService:
         type(self)._mem.append(e)
         if len(type(self)._mem) > self._MEM_CAP:
             del type(self)._mem[: len(type(self)._mem) - self._MEM_CAP]
+
+    def _unbuffer(self, event_id: str) -> None:
+        """Drop the buffered copy of one event, in place: other requests append to this list."""
+        for stale in [x for x in type(self)._mem if x.id == event_id]:
+            with contextlib.suppress(ValueError):  # another thread dropped it first
+                type(self)._mem.remove(stale)
 
     def _from_buffer(self, event_id: str) -> Optional[AuditEvent]:
         """Look an event up in the in-memory buffer."""

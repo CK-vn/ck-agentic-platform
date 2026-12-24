@@ -111,19 +111,18 @@ UNDECLARED_WRITES = {
 #: flows have other owners, and `/identity-providers` in particular may warrant ADMIN rather
 #: than OPERATOR on identity-layer grounds. Re-deriving the verdict per endpoint is the work,
 #: not copying this one.
-VIEWER_MUTATING_WRITES_OUTSIDE_GOVERN = {
-    "/a2a",
-    "/custom-resources",
-    "/identity-providers",
-    "/mcp",
-    "/skills",
-}
+#: EMPTIED 2026-12-22 (Secure T04 / PR #10): the remaining five were decided per endpoint.
+#: Registry creates (`/a2a`, `/custom-resources`, `/mcp`, `/skills`) are OPERATOR, the level
+#: of their sibling DELETE; `/identity-providers` create/patch/delete are ADMIN, matching
+#: `secure.access` ("identity changes how people sign in").
+VIEWER_MUTATING_WRITES_OUTSIDE_GOVERN: set = set()
 
 #: Read-shaped POSTs outside Govern: a body-carrying query that writes nothing. VIEWER is
 #: correct on these, for the same reason it is correct on the four Govern ones below.
 READ_ONLY_POSTS_OUTSIDE_GOVERN = {
     "/a2a/fetch-card",                       # fetches and returns a remote agent card
     "/approval-policies/match",              # returns which policies match
+    "/approval-policies/preview",            # Secure T04: no-write gate verdict preview
     "/identity-providers/test-discovery",    # probes an OIDC discovery document
     "/policies/{policy_id}/evaluate",        # returns an allow/deny decision
 }
@@ -317,23 +316,18 @@ def test_the_viewer_create_debt_set_may_only_shrink():
     reviewer sees. Adding one fails here, which is the point: a new VIEWER-gated mutating
     create must be argued for, not excused.
     """
-    assert VIEWER_MUTATING_WRITES_OUTSIDE_GOVERN == {
-        "/a2a",
-        "/custom-resources",
-        "/identity-providers",
-        "/mcp",
-        "/skills",
-    }, (
+    assert VIEWER_MUTATING_WRITES_OUTSIDE_GOVERN == set(), (
         "the VIEWER-create debt set changed. It may only SHRINK, as a level is decided per "
         "endpoint. If you ADDED one, gate the endpoint instead — an exemption here silences "
         "every other test in this file for that path."
     )
     # Stated as a number as well as a set: a cardinality assertion is what makes a quiet
     # one-line growth impossible to miss in a failure message.
-    assert len(VIEWER_MUTATING_WRITES_OUTSIDE_GOVERN) == 5
+    assert len(VIEWER_MUTATING_WRITES_OUTSIDE_GOVERN) == 0
     # `/agents` was in this set until 2026-11-15 and is the worked example of it shrinking.
     # Pinned as a negative so the decision cannot be quietly undone by re-listing it.
-    assert "/agents" not in VIEWER_MUTATING_WRITES_OUTSIDE_GOVERN
+    for decided in ("/agents", "/a2a", "/custom-resources", "/identity-providers", "/mcp", "/skills"):
+        assert decided not in VIEWER_MUTATING_WRITES_OUTSIDE_GOVERN
 
 
 def test_a_create_draws_a_role_line_whenever_its_sibling_delete_does(endpoints):

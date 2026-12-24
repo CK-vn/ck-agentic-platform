@@ -11,12 +11,12 @@
 //
 // Template placeholders substituted at deploy time by Terraform's
 // templatefile() function:
-//   ${SIGNING_SECRET}, ${LOGIN_URL}
+//   SIGNING_SECRET, LOGIN_URL (as JSON strings: a value cannot leave its literal)
 
 import crypto from 'crypto';
 
-var SIGNING_SECRET = "${SIGNING_SECRET}";
-var LOGIN_URL = "${LOGIN_URL}";
+var SIGNING_SECRET = ${jsonencode(SIGNING_SECRET)};
+var LOGIN_URL = ${jsonencode(LOGIN_URL)};
 
 function unauthorized(reason) {
     return {

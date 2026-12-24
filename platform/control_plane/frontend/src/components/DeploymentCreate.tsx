@@ -1,13 +1,49 @@
-import { useState, useEffect } from 'react';
+import { Fragment, useState, useEffect } from 'react';
 import { useNavigate, useLocation } from 'react-router-dom';
 // `prioritizationApi` is the registry that MINTS `uc-` ids (backend prioritization.py:
 // `f"uc-{uuid.uuid4().hex[:10]}"`), so the picker's options can only ever be ids that
 // already exist and will survive the backend's `uc-<10 hex>` validator. Chosen over
 // `useCasePortfolioApi.portfolio`, which is the governed view but reads the AWS fleet and
 // is ~66s cold — far too slow for a control inside a deploy wizard.
-import { getTemplates, getTemplate, deploymentsApi, prioritizationApi, type UseCase } from '../api/client';
+import {
+  getTemplates, getTemplate, deploymentsApi, prioritizationApi, type UseCase,
+  submissionKey, type SubmissionKey, deployErrorMessage, type DeployApprovalPending, type DeployResumeInfo,
+} from '../api/client';
 import type { Template, DeploymentCreate as DeploymentCreateType } from '../types';
 import LoadingSpinner from './LoadingSpinner';
+import { projectNameFor } from '../lib/projectName';
+import ApprovalPendingNotice, { writeOnlyLabel } from './deployments/ApprovalPendingNotice';
+import DeployRefusalNotice from './deployments/DeployRefusalNotice';
+
+/**
+ * `form` with the write-only (secret) inputs REMOVED. Called on every 202: secret values
+ * must not survive in page state once the server has said "pending", and they are never
+ * written to any browser storage. Exported for the test suite (no jsdom here).
+ */
+export function withoutWriteOnly(form: DeploymentCreateType, fields: string[]): DeploymentCreateType {
+  const parameters = { ...(form.parameters || {}) };
+  const top: Record<string, unknown> = { ...form };
+  for (const f of fields) {
+    if (f.startsWith('parameters.')) delete parameters[f.slice('parameters.'.length)];
+    else delete top[f];
+  }
+  return { ...(top as unknown as DeploymentCreateType), parameters };
+}
+
+/**
+ * The exact resubmission body: the server's stored (secret-free) request plus the
+ * re-typed secret inputs. Nothing else may differ, or the server treats it as a new
+ * command (409) — which is why the resume view does not let other fields be edited.
+ */
+export function resumePayload(info: DeployResumeInfo, secrets: Record<string, string>): DeploymentCreateType {
+  const body: Record<string, unknown> = { ...info.request, parameters: { ...(info.request.parameters || {}) } };
+  for (const f of info.write_only_fields) {
+    const v = secrets[f] ?? '';
+    if (f.startsWith('parameters.')) (body.parameters as Record<string, unknown>)[f.slice('parameters.'.length)] = v;
+    else body[f] = v;
+  }
+  return body as unknown as DeploymentCreateType;
+}
 
 /**
  * The POST body for a deploy, with the scope anchor OMITTED when nothing was chosen.
@@ -63,6 +99,17 @@ export default function DeploymentCreate() {
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [successResult, setSuccessResult] = useState<{bucket: string, key: string} | null>(null);
+  // ── Approval gate (Secure T04) ────────────────────────────────────────────
+  // Idempotency-Key per COMMAND (see `submissionKey`), memory only: a retry of the same
+  // form replays; a changed form or "Deploy Another" is a new request.
+  const [submission, setSubmission] = useState<SubmissionKey | null>(null);
+  // `pending` is a WAIT, not a failure.
+  const [pending, setPending] = useState<DeployApprovalPending | null>(null);
+  // Resume (`?resume=<approval_request_id>`): the server's secret-free request, plus the
+  // secret inputs the requester re-types. `resumeSecrets` lives in memory only.
+  const [resumeInfo, setResumeInfo] = useState<DeployResumeInfo | null>(null);
+  const [resumeError, setResumeError] = useState<string | null>(null);
+  const [resumeSecrets, setResumeSecrets] = useState<Record<string, string>>({});
   const navigate = useNavigate();
 
   useEffect(() => { if (step >= 1) getTemplates().then(setTemplates); }, [step]);
@@ -93,6 +140,17 @@ export default function DeploymentCreate() {
   }, []);
 
   const location = useLocation();
+  const resumeId = new URLSearchParams(location.search).get('resume');
+  useEffect(() => {
+    if (!resumeId) return;
+    let closed = false;
+    setResumeError(null);
+    deploymentsApi.getResume(resumeId)
+      .then((info) => { if (!closed) { setResumeInfo(info); setResumeSecrets({}); setPending(null); } })
+      .catch((e) => { if (!closed) setResumeError(deployErrorMessage(e, 'This request cannot be resumed.')); });
+    return () => { closed = true; };
+  }, [resumeId]);
+
   const [pendingTemplateId, setPendingTemplateId] = useState<string | null>(null);
   useEffect(() => {
     const state = location.state as { templateId?: string } | null;
@@ -147,18 +205,124 @@ export default function DeploymentCreate() {
     try {
       // NOT `create(form)`. The scope anchor is spread in here and the key is omitted when
       // nothing was chosen — see `deploymentCreatePayload`.
-      const result = await deploymentsApi.create(deploymentCreatePayload(form, scopeUseCaseId));
+      const body = deploymentCreatePayload(form, scopeUseCaseId);
+      const next = submissionKey(submission, body);
+      setSubmission(next);
+      const key = next.key;
+      const outcome = await deploymentsApi.submit(body, key);
+      if (outcome.kind === 'pending_approval') {
+        // Secret inputs leave page state NOW (form and key fingerprint); resume re-asks
+        // for them and uses the server's key.
+        setSubmission(null);
+        setForm(withoutWriteOnly(form, outcome.pending.write_only_fields || []));
+        setPending(outcome.pending);
+        return;
+      }
+      const result = outcome.deployment;
       if (result.execution_arn) {
         navigate(`/deployments/${result.deployment_id}`);
         return;
       }
       setSuccessResult({ bucket: result.s3_bucket || '', key: result.s3_key || '' });
-    } catch (e: any) {
-      setError(e.message || 'Failed to create deployment');
+    } catch (e: unknown) {
+      setError(deployErrorMessage(e, 'Failed to create deployment'));
     } finally {
       setSubmitting(false);
     }
   };
+
+  const resubmit = async () => {
+    if (!resumeInfo) return;
+    setSubmitting(true);
+    setError(null);
+    try {
+      const outcome = await deploymentsApi.resubmit(resumeInfo.route, resumePayload(resumeInfo, resumeSecrets),
+        resumeInfo.idempotency_key);
+      setResumeSecrets({}); // whatever happened, the typed secrets are no longer needed here
+      if (outcome.kind === 'pending_approval') {
+        setPending(outcome.pending); // not approved yet: still waiting, nothing ran
+        return;
+      }
+      navigate(`/deployments/${outcome.deployment.deployment_id}`);
+    } catch (e: unknown) {
+      setResumeSecrets({});
+      setError(deployErrorMessage(e, 'Resubmission failed'));
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  if (pending) {
+    return (
+      <div className="min-h-[calc(100vh-4rem)] flex items-center justify-center">
+        <div className="max-w-2xl w-full mx-auto px-6">
+          <div className="card p-8 space-y-4">
+            <h2 className="text-2xl font-semibold text-slate-900">Approval required</h2>
+            <ApprovalPendingNotice pending={pending} />
+            <div className="flex gap-3">
+              <button onClick={() => navigate('/operate/approvals')} className="btn-primary">Open Approval Queue</button>
+              <button onClick={() => navigate('/deployments')} className="btn-secondary">View Deployments</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (resumeId) {
+    const fields = resumeInfo?.write_only_fields || [];
+    const missing = fields.some((f) => !(resumeSecrets[f] || '').trim());
+    const params = Object.entries(resumeInfo?.request.parameters || {});
+    return (
+      <div className="min-h-[calc(100vh-4rem)] flex items-center justify-center">
+        <div className="max-w-2xl w-full mx-auto px-6 py-10">
+          <div className="card p-8 space-y-4" data-testid="deployment-resume">
+            <h2 className="text-2xl font-semibold text-slate-900">Resume approved deployment</h2>
+            {resumeError && <div role="alert" className="rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">{resumeError}</div>}
+            {!resumeInfo && !resumeError && <LoadingSpinner />}
+            {resumeInfo && (
+              <>
+                <p className="text-sm text-slate-600">
+                  Request status: <strong>{resumeInfo.status}</strong> ({resumeInfo.approvals_count}/{resumeInfo.quorum} approvals,{' '}
+                  {resumeInfo.required_role}). These settings are the ones that were approved and cannot be changed here;
+                  a changed request needs a new approval.
+                </p>
+                <dl className="text-xs grid grid-cols-3 gap-x-3 gap-y-1 bg-slate-50 rounded-lg p-3">
+                  <dt className="text-slate-500">Template</dt><dd className="col-span-2 font-mono">{resumeInfo.request.template_id ?? (resumeInfo.request as { use_case_name?: string; agent_id?: string }).use_case_name ?? (resumeInfo.request as { agent_id?: string }).agent_id ?? resumeInfo.route}</dd>
+                  <dt className="text-slate-500">Name</dt><dd className="col-span-2 font-mono">{resumeInfo.request.deployment_name}</dd>
+                  <dt className="text-slate-500">Region</dt><dd className="col-span-2 font-mono">{resumeInfo.request.aws_region}</dd>
+                  {params.map(([k, v]) => (
+                    <Fragment key={k}><dt className="text-slate-500">{k}</dt><dd className="col-span-2 font-mono break-all">{typeof v === 'string' ? v : JSON.stringify(v)}</dd></Fragment>
+                  ))}
+                </dl>
+                {fields.length > 0 && (
+                  <div className="space-y-2">
+                    <div className="text-sm font-semibold text-slate-800">Re-enter secret inputs</div>
+                    <p className="text-xs text-slate-500">They were not stored with the request. They are sent once, now, and are not kept in this browser.</p>
+                    {fields.map((f) => (
+                      <div key={f}>
+                        <label className="label" htmlFor={`resume-${f}`}>{writeOnlyLabel(f)} *</label>
+                        <input id={`resume-${f}`} className="input-field" type="password" autoComplete="new-password"
+                          value={resumeSecrets[f] ?? ''}
+                          onChange={(e) => setResumeSecrets({ ...resumeSecrets, [f]: e.target.value })} />
+                      </div>
+                    ))}
+                  </div>
+                )}
+                {error && <div role="alert" className="rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">{error}</div>}
+                <div className="flex justify-between pt-2">
+                  <button onClick={() => navigate('/operate/approvals')} className="btn-secondary">Approval Queue</button>
+                  <button onClick={resubmit} className="btn-primary" disabled={submitting || missing}>
+                    {submitting ? 'Submitting…' : 'Resubmit approved request'}
+                  </button>
+                </div>
+              </>
+            )}
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   if (successResult) {
     return (
@@ -184,7 +348,7 @@ export default function DeploymentCreate() {
                     attribution onto the next one — silently crediting a second
                     initiative's deployment to the first one's use case.
                   */}
-                  <button onClick={() => { setSuccessResult(null); setStep(0); setSelectedTemplate(null); setScopeUseCaseId(''); setForm({deployment_name:'',template_id:'',iac_type:'',framework_id:'',aws_region:'',parameters:{}}); }} className="btn-secondary">Deploy Another</button>
+                  <button onClick={() => { setSuccessResult(null); setStep(0); setSubmission(null); setSelectedTemplate(null); setScopeUseCaseId(''); setForm({deployment_name:'',template_id:'',iac_type:'',framework_id:'',aws_region:'',parameters:{}}); }} className="btn-secondary">Deploy Another</button>
                 </div>
               </div>
             </div>
@@ -341,6 +505,7 @@ export default function DeploymentCreate() {
                         <div className="flex items-start justify-between">
                           <div className="flex-1">
                             <h3 className="text-base font-semibold mb-1 text-slate-900 group-hover:text-blue-700 transition-colors">{t.name}</h3>
+                            {t.deploy_refusal && <p className="text-xs font-medium text-amber-700 mb-1">Cannot be deployed from here</p>}
                             <p className="text-sm text-slate-500">{t.description?.slice(0, 120)}...</p>
                             <div className="mt-2.5 flex gap-1.5">
                               {t.tags?.slice(0, 4).map((tag) => (
@@ -366,7 +531,7 @@ export default function DeploymentCreate() {
                     <div>
                       <label className="label">Deployment Name *</label>
                       <input className="input-field" placeholder="my-agent-deployment"
-                        value={form.deployment_name} onChange={(e) => { const sanitized = e.target.value.toLowerCase().replace(/[^a-z0-9-]/g, '-'); setForm({ ...form, deployment_name: e.target.value, parameters: { ...form.parameters, project_name: sanitized } }); }} />
+                        value={form.deployment_name} onChange={(e) => setForm({ ...form, deployment_name: e.target.value, parameters: { ...form.parameters, project_name: projectNameFor(e.target.value, selectedTemplate.parameters) } })} />
                     </div>
 
                     <div>
@@ -550,9 +715,13 @@ export default function DeploymentCreate() {
                     ))}
                   </div>
 
+                  {selectedTemplate.deploy_refusal && (
+                    <div className="mt-6"><DeployRefusalNotice refusal={selectedTemplate.deploy_refusal} /></div>
+                  )}
+
                   <div className="flex justify-between mt-8 pt-6 border-t border-slate-100">
                     <button onClick={() => setStep(1)} className="btn-secondary">← Back</button>
-                    <button onClick={submit} className="btn-primary" disabled={!form.deployment_name || !form.aws_region || submitting}>
+                    <button onClick={submit} className="btn-primary" disabled={!form.deployment_name || !form.aws_region || submitting || !!selectedTemplate.deploy_refusal}>
                       Deploy
                       <svg className="w-4 h-4 ml-1.5" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.5} d="M13 7l5 5m0 0l-5 5m5-5H6" /></svg>
                     </button>

@@ -92,9 +92,15 @@
     {
       "name": "master_key",
       "type": "string",
-      "required": true,
+      "required": false,
       "input_type": "password",
-      "description": "LiteLLM admin master key. Stored in Secrets Manager — never echoed back."
+      "description": "Optional, write-only LiteLLM master key. Leave empty and the backend generates one in Secrets Manager; only master_key_secret_arn is kept. Do not combine with master_key_secret_arn."
+    },
+    {
+      "name": "master_key_secret_arn",
+      "type": "string",
+      "required": false,
+      "description": "Existing backend-created ck-secure-input/ secret reference for the master key. Leave empty when typing master_key."
     },
     {
       "name": "enabled_models",
@@ -113,8 +119,29 @@
       "name": "attach_guardrail_version",
       "type": "string",
       "required": false,
-      "default": "DRAFT",
-      "description": "Bedrock Guardrail version"
+      "default": "",
+      "description": "Published numeric Bedrock Guardrail version (DRAFT is not accepted for gateway traffic)"
+    },
+    {
+      "name": "guardrail_binding_revision",
+      "type": "number",
+      "required": false,
+      "default": 1,
+      "description": "CK Secure guardrail binding revision (cache partition and readiness check)"
+    },
+    {
+      "name": "guardrail_mode",
+      "type": "string",
+      "required": false,
+      "default": "enforce",
+      "description": "enforce, or observe (records would-block, does not enforce)"
+    },
+    {
+      "name": "require_mandatory_guardrail",
+      "type": "boolean",
+      "required": false,
+      "default": false,
+      "description": "Refuse to deploy without a mandatory guardrail"
     },
     {
       "name": "langfuse_host",
@@ -142,7 +169,7 @@
       "type": "string",
       "required": false,
       "default": "",
-      "description": "Existing VPC ID to reuse (leave empty to create new — Foundation Stack output recommended)"
+      "description": "Existing VPC ID to reuse (leave empty to create new). Not the VPC of this platform or of a Foundation Stack"
     },
     {
       "name": "cognito_user_pool_id",

@@ -78,17 +78,17 @@ echo "  3. Use existing memory resource"
 read -p "Choice [1]: " MEMORY_CHOICE
 MEMORY_CHOICE=${MEMORY_CHOICE:-1}
 
-MEMORY_FLAGS=""
+MEMORY_FLAGS=()
 
 if [ "$MEMORY_CHOICE" = "2" ]; then
-    MEMORY_FLAGS="--create-memory"
+    MEMORY_FLAGS=(--create-memory)
 elif [ "$MEMORY_CHOICE" = "3" ]; then
     read -p "Existing Memory ID: " EXISTING_MEMORY_ID
     if [ -z "$EXISTING_MEMORY_ID" ]; then
         echo "❌ Memory ID is required for option 3."
         exit 1
     fi
-    MEMORY_FLAGS="--existing-memory-id ${EXISTING_MEMORY_ID}"
+    MEMORY_FLAGS=(--existing-memory-id "${EXISTING_MEMORY_ID}")
 fi
 
 echo ""
@@ -152,18 +152,18 @@ if [ "$CONFIRM" != "y" ] && [ "$CONFIRM" != "Y" ]; then
 fi
 
 # --- Build deploy command ---
-CMD="python3 ${SCRIPT_DIR}/deploy.py --name ${AGENT_NAME} --model-id ${MODEL_ID} --region ${AWS_REGION} --session-table ${SESSION_TABLE}"
+CMD=(python3 "${SCRIPT_DIR}/deploy.py" --name "${AGENT_NAME}" --model-id "${MODEL_ID}" --region "${AWS_REGION}" --session-table "${SESSION_TABLE}")
 
 if [ -n "$ROLE_ARN" ]; then
-    CMD="$CMD --role-arn ${ROLE_ARN}"
+    CMD+=(--role-arn "${ROLE_ARN}")
 fi
 
-if [ -n "$MEMORY_FLAGS" ]; then
-    CMD="$CMD ${MEMORY_FLAGS}"
+if [ "${#MEMORY_FLAGS[@]}" -gt 0 ]; then
+    CMD+=("${MEMORY_FLAGS[@]}")
 fi
 
 if [ -n "$AWS_PROFILE_NAME" ]; then
-    CMD="$CMD --profile ${AWS_PROFILE_NAME}"
+    CMD+=(--profile "${AWS_PROFILE_NAME}")
     export AWS_PROFILE="${AWS_PROFILE_NAME}"
 fi
 
@@ -172,7 +172,7 @@ echo ""
 echo "🚀 Starting deployment..."
 echo ""
 
-eval $CMD
+"${CMD[@]}"
 
 echo ""
 echo "=========================================="

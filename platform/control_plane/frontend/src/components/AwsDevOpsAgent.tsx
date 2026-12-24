@@ -1,8 +1,9 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
-import { deploymentsApi, frontierAgentsApi, type FrontierAgentCatalogEntry, type FrontierAgentParameter } from '../api/client';
+import { deploymentsApi, frontierAgentsApi, submissionKey, type SubmissionKey, type DeployApprovalPending, type FrontierAgentCatalogEntry, type FrontierAgentParameter } from '../api/client';
 import type { Deployment } from '../types';
 import LoadingSpinner from './LoadingSpinner';
+import ApprovalPendingNotice from './deployments/ApprovalPendingNotice';
 import { openOperatorApp } from '../lib/operatorAppLauncher';
 
 const AGENT_ID = 'aws-devops';
@@ -35,6 +36,9 @@ export default function AwsDevOpsAgent() {
 
   const [deploying, setDeploying] = useState(false);
   const [deployError, setDeployError] = useState<string | null>(null);
+  // Secure F1: approval-gated deploy. One key per command; a 202 is a wait, not a failure.
+  const [deployPending, setDeployPending] = useState<DeployApprovalPending | null>(null);
+  const lastSubmission = useRef<SubmissionKey | null>(null);
 
   const [latestDeployment, setLatestDeployment] = useState<Deployment | null>(null);
 
@@ -85,14 +89,23 @@ export default function AwsDevOpsAgent() {
       for (const [k, v] of Object.entries(params)) {
         if (v !== '' && v !== undefined) cleanedParams[k] = v;
       }
-      const result = await frontierAgentsApi.deploy({
+      const body = {
         deployment_name: deployName,
         agent_id: AGENT_ID,
         iac_type: iacType,
         aws_region: region,
         parameters: cleanedParams,
-      });
-      navigate(`/deployments/${result.deployment_id}`);
+      };
+      const sk = submissionKey(lastSubmission.current, body);
+      lastSubmission.current = sk;
+      const outcome = await frontierAgentsApi.deploy(body, sk.key);
+      if (outcome.kind === 'pending_approval') {
+        lastSubmission.current = null; // the fingerprint may hold a secret parameter
+        setDeployPending(outcome.pending);
+        setDeploying(false);
+        return;
+      }
+      navigate(`/deployments/${outcome.deployment.deployment_id}`);
     } catch (e: any) {
       setDeployError(e?.message || 'Deployment failed');
       setDeploying(false);
@@ -145,6 +158,7 @@ export default function AwsDevOpsAgent() {
           </span>
         </div>
 
+        {deployPending && <div className="mb-4"><ApprovalPendingNotice pending={deployPending} /></div>}
         {deployError && (
           <div className="card bg-red-50/80 border-red-200/60 mb-6">
             <p className="text-red-700 text-sm">{deployError}</p>
@@ -197,6 +211,10 @@ export default function AwsDevOpsAgent() {
                 );
               })}
             </div>
+            <p className="mt-2 text-xs text-slate-500">
+              The platform deploys this agent with Terraform only. The CDK and CloudFormation versions create IAM roles in a way
+              its build pipeline cannot limit; an administrator can deploy them by hand.
+            </p>
           </div>
 
           <div>

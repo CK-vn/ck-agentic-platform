@@ -41,6 +41,13 @@ class Scopes(unittest.TestCase):
         self.assertIn("image", needed(CP + "backend/requirements.lock"))
         self.assertIn("infra", needed(CP + "backend/src/core/config.py"))
 
+    def test_a_template_the_pipeline_builds_is_checked_against_the_build_boundary(self):
+        for path in (CP + "templates/llm-gateway/iac/terraform/main.tf", CP + "aaas/frontier_agents/security/iac/terraform/main.tf",
+                     "applications/fsi_foundry/foundations/iac/shared/main.tf",
+                     "applications/reference_implementations/market-surveillance/deploy.sh"):
+            self.assertIn("infra", needed(path))
+        self.assertNotIn("infra", needed(CP + "templates/auth-cognito/template.json"))
+
     def test_ci_change_runs_everything(self):
         self.assertEqual(needed(".github/workflows/ci.yml"), set(ci_scope.SCOPES))
 

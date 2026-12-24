@@ -27,13 +27,13 @@ import GuardrailAlerting from '../components/guardrails/GuardrailAlerting';
 import GuardrailTestSuite from '../components/guardrails/GuardrailTestSuite';
 import GuardrailComplianceReports from '../components/guardrails/GuardrailComplianceReports';
 import GuardrailAuditTrail from '../components/guardrails/GuardrailAuditTrail';
-import GuardrailPlayground from '../components/guardrails/GuardrailPlayground';
 import GuardrailVersionHistory from '../components/guardrails/GuardrailVersionHistory';
 import GuardrailComparison from '../components/guardrails/GuardrailComparison';
 import GuardrailImportExport from '../components/guardrails/GuardrailImportExport';
 import AutomatedReasoningPanel from '../components/guardrails/AutomatedReasoningPanel';
 import DeniedTopicsBuilder from '../components/guardrails/DeniedTopicsBuilder';
 import GroundingThresholdTuner from '../components/guardrails/GroundingThresholdTuner';
+import { EvalMetricsView } from '../components/guardrails/GuardrailCaseRunner';
 import PolicyObservability from '../components/policies/PolicyObservability';
 import PolicyPlayground from '../components/policies/PolicyPlayground';
 import PolicyTools from '../components/policies/PolicyTools';
@@ -141,14 +141,8 @@ describe('rendered Secure routes carry no fabricated data', () => {
     ['GuardrailMetricsDashboard', GuardrailMetricsDashboard as ComponentType<object>],
     ['GuardrailRealtimeFeed', GuardrailRealtimeFeed as ComponentType<object>],
     ['GuardrailAlerting', GuardrailAlerting as ComponentType<object>],
-    ['GuardrailTestSuite', GuardrailTestSuite as ComponentType<object>],
     ['GuardrailComplianceReports', GuardrailComplianceReports as ComponentType<object>],
     ['GuardrailAuditTrail', GuardrailAuditTrail as ComponentType<object>],
-    ['GuardrailPlayground', GuardrailPlayground as ComponentType<object>],
-    ['GuardrailVersionHistory', GuardrailVersionHistory as ComponentType<object>],
-    ['GuardrailComparison', GuardrailComparison as ComponentType<object>],
-    ['GuardrailImportExport', GuardrailImportExport as ComponentType<object>],
-    ['AutomatedReasoningPanel', AutomatedReasoningPanel as ComponentType<object>],
     ['PolicyObservability', PolicyObservability as ComponentType<object>],
     ['PolicyPlayground', PolicyPlayground as ComponentType<object>],
     ['PolicyTools', PolicyTools as ComponentType<object>],
@@ -212,13 +206,18 @@ describe('rendered Secure routes carry no fabricated data', () => {
     });
   }
 
-  it('the Guardrails playground tab is not_configured, with no prompt box or verdict', () => {
+  it('the Guardrails playground tab mounts the real Playground and binding view, with no verdict before a call', () => {
+    // Secure T07: the playground is backed by POST /secure/guardrails/evaluate. Before a
+    // guardrail is picked and a call returns, no verdict and no binding state is rendered.
     const out = routed(Guardrails as ComponentType<object>, '/secure/guardrails/playground', { initialTab: 'playground' });
-    expect(out).toContain('data-source-state="not_configured"');
-    expect(out).not.toMatch(/<textarea/);
+    expect(out).toContain('data-testid="guardrail-playground"');
+    expect(out).toContain('data-testid="guardrail-assignment"');
+    expect(out).not.toContain('data-testid="playground-result"');
+    expect(out).not.toContain('data-testid="binding-state"');
+    for (const lit of INVENTED_LITERALS) expect(out).not.toContain(lit);
   });
 
-  it('GroundingThresholdTuner keeps usable threshold inputs but shows no scores, precision or recommendation', () => {
+  it('GroundingThresholdTuner keeps usable threshold inputs and shows no scores, rates or recommendation before a run', () => {
     const out = html(GroundingThresholdTuner as ComponentType<object>, {
       initialGroundingThreshold: 0.62,
       initialRelevanceThreshold: 0.41,
@@ -230,9 +229,10 @@ describe('rendered Secure routes carry no fabricated data', () => {
     expect(ranges[0]).toContain('value="62"');
     expect(ranges[1]).toContain('value="41"');
     for (const preset of ['Permissive', 'Balanced', 'Strict', 'Very Strict']) expect(out).toContain(`>${preset}</button>`);
-    // The effect panel is explicit about having no source.
-    expect(out).toContain('data-source-state="not_configured"');
-    expect(out).toContain('nothing is estimated here');
+    // The case runner is present but has produced nothing: no result, no metrics, no verdict.
+    expect(out).toContain('data-testid="case-runner"');
+    expect(out).not.toContain('data-testid="run-result"');
+    expect(out).not.toContain('data-testid="metrics');
     // No invented assessments or derived performance claims.
     for (const banned of ['Precision', 'F1', 'True Pos', 'False Pos', 'FALSE POSITIVE', 'HALLUCINATION', 'BLOCKED', 'PASSED',
       'Score Distribution', 'Recommendation', 'refund policy', 'Bitcoin', 'rates_table', 'Illustrative']) {
@@ -248,12 +248,100 @@ describe('rendered Secure routes carry no fabricated data', () => {
     expect(out).toContain('Grounding Tuner');
   });
 
-  it('DeniedTopicsBuilder drafts topics but offers no test button or verdict', () => {
+  it('DeniedTopicsBuilder drafts topics and offers a Bedrock case runner, but no verdict before a run', () => {
     const out = html(DeniedTopicsBuilder as ComponentType<object>);
-    expect(out).toContain('data-source-state="not_configured"');
-    expect(out).toContain('Nothing is measured or simulated');
+    expect(out).toContain('data-testid="case-runner"');
+    expect(out).toContain('Test against Bedrock');
+    // An unsaved draft needs a temporary AWS resource, so the first action asks for approval.
+    expect(out).toContain('needs approval');
+    expect(out).not.toMatch(/Send \d+ cases? to Bedrock/);
+    expect(out).not.toContain('data-testid="run-result"');
+    expect(out).not.toContain('data-testid="metrics');
     expect(out).not.toContain('Test Against Topics');
     expect(out).not.toMatch(/MATCHED|TRIGGERED|PASSED/);
+    // Nothing numeric is shown before a run.
+    expect(out).not.toMatch(/\d+(\.\d+)?\s*(ms|%)/);
+  });
+});
+
+describe('T09 validation panel', () => {
+  it('GuardrailTestSuite is the real stored-run panel: a form and no result, rate or fake state before a run', () => {
+    const out = html(GuardrailTestSuite as ComponentType<object>);
+    expect(out).toContain('data-testid="validation-run-panel"');
+    expect(out).not.toContain('Not configured');
+    expect(out).not.toContain('data-testid="run-detail"');
+    expect(out).not.toContain('data-testid="run-metrics');
+    expect(out).not.toMatch(/\d+(\.\d+)?\s*(ms|%)/);
+    for (const lit of INVENTED_LITERALS) expect(out).not.toContain(lit);
+    expect(out).toMatch(/<button[^>]*disabled[^>]*>Submit 1 case as a stored run/);  // nothing to submit yet
+    // Honest mode: guardrail-only is the default and says what it is not; no key field exists until the gateway mode is chosen.
+    expect(out).toContain('data-testid="run-mode"');
+    expect(out).toContain('Guardrail-only run: each case is one ApplyGuardrail call. No model is invoked and no key is used.');
+    expect(out).not.toContain('data-testid="gateway-fields"');
+    expect(out).not.toMatch(/type="password"/);
+  });
+});
+
+describe('T08 tool panels read real sources and invent nothing', () => {
+  const TOOLS: [string, ComponentType<object>][] = [
+    ['GuardrailVersionHistory', GuardrailVersionHistory as ComponentType<object>],
+    ['GuardrailComparison', GuardrailComparison as ComponentType<object>],
+    ['GuardrailImportExport', GuardrailImportExport as ComponentType<object>],
+    ['AutomatedReasoningPanel', AutomatedReasoningPanel as ComponentType<object>],
+  ];
+  for (const [name, C] of TOOLS) {
+    it(`${name} before any data: a prompt, no rows, no figures, no success`, () => {
+      const out = html(C);
+      for (const lit of INVENTED_LITERALS) expect(out).not.toContain(lit);
+      expect(out).not.toMatch(/\d+(\.\d+)?\s*(ms|%)/);
+      expect(out).not.toContain('data-source-state="live"');
+      expect(out).not.toContain('data-testid="import-done"');
+      expect(out).not.toContain('data-testid="version-snapshot"');
+      expect(out).not.toMatch(/<a [^>]*download|href="#"/i);
+    });
+  }
+
+  it('Import offers no apply before a successful validation, and no success is rendered', () => {
+    const out = html(GuardrailImportExport as ComponentType<object>);
+    expect(out).toMatch(/<button[^>]*disabled[^>]*>Submit for approval/);
+    expect(out).toMatch(/<button[^>]*disabled[^>]*>Validate/);
+    expect(out).not.toContain('data-testid="import-pending"');
+    expect(out).not.toContain('data-testid="import-report"');
+  });
+
+  it('Automated Reasoning shows no form until the capability probe has answered', () => {
+    const out = html(AutomatedReasoningPanel as ComponentType<object>);
+    expect(out).toContain('Checking whether Automated Reasoning can be used here');
+    expect(out).not.toContain('Policy name');
+    expect(out).not.toContain('Document text');
+  });
+
+  it('EvalMetricsView draws no rate without server-provided ground-truth metrics', () => {
+    for (const reason of ['no_labels', 'labels_without_provenance', 'incomplete_labels', 'case_errors']) {
+      const out = html(EvalMetricsView as ComponentType<object>, { metrics: null, reason });
+      expect(out).toContain('data-testid="metrics-withheld"');
+      expect(out.replace(/<[^>]*>/g, '')).not.toMatch(/\d/);
+      expect(out).not.toMatch(/(precision|recall)\s+(not|\d)/i);
+      expect(out).not.toContain('data-testid="metrics"');
+    }
+  });
+
+  it('EvalMetricsView shows a rate only with its dataset provenance, and undefined precision is not 0%', () => {
+    const labels = { origin: 'human_annotated', dataset_id: 'ds-1', dataset_version: '3' };
+    const full = html(EvalMetricsView as ComponentType<object>, {
+      metrics: { labeled_cases: 4, tp: 1, fp: 1, tn: 1, fn: 1, precision: 0.5, recall: 0.5, labels }, reason: null,
+    });
+    expect(full).toContain('data-testid="metrics"');
+    expect(full).toContain('ds-1');
+    expect(full).toContain('version 3');
+    expect(full).toContain('has not verified those labels');
+    expect(full).toContain('you declared');
+    expect(full).toContain('50.0%');
+    const undef = html(EvalMetricsView as ComponentType<object>, {
+      metrics: { labeled_cases: 2, tp: 0, fp: 0, tn: 1, fn: 1, precision: null, recall: 0, labels }, reason: null,
+    });
+    expect(undef).toContain('not defined');
+    expect(undef).toContain('Precision not defined');
   });
 });
 
@@ -299,11 +387,18 @@ describe('active import closure of /secure/guardrails* and /secure/policy*', () 
       if (/setInterval\s*\(/.test(code)) offenders.push(`${f}: setInterval`);
       if (/\bMOCK_[A-Z_]+/.test(code)) offenders.push(`${f}: MOCK_ fixture`);
       if (/new Promise\([^)]*setTimeout/.test(code)) offenders.push(`${f}: simulated latency`);
-      // P0-TEMPORARY: F/H must replace this identifier ban with provenance/ground-truth behavioral checks
-      // once real evaluation exists (see the route ledger). It must not block real metrics permanently.
-      // Assessment outputs that need ground truth: no scored examples, hallucination labels or derived precision/F1.
-      for (const id of ['groundingScore', 'relevanceScore', 'isHallucination', 'falsePositives', 'truePositives', 'falseNegatives', 'EXAMPLE_OUTPUTS', 'precision', 'f1']) {
+      // Scored fixtures and hallucination labels stay banned everywhere.
+      for (const id of ['groundingScore', 'relevanceScore', 'isHallucination', 'falsePositives', 'truePositives', 'falseNegatives', 'EXAMPLE_OUTPUTS']) {
         if (new RegExp(`\\b${id}\\b`).test(code)) offenders.push(`${f}: ${id}`);
+      }
+      // T08 replaced the blanket precision/f1 ban with a provenance rule: a rate may be read
+      // only in `EvalMetricsView` and, for stored runs (T09), `RunMetrics`. Both render a rate only
+      // from server metrics that carry dataset provenance (behavior pinned in the describes above and
+      // in secure-validation-runs.test.tsx).
+      if (!f.endsWith('/GuardrailCaseRunner.tsx') && !f.endsWith('/ValidationRunPanel.tsx')) {
+        for (const id of ['precision', 'recall', 'f1']) {
+          if (new RegExp(`\\b${id}\\b`).test(code)) offenders.push(`${f}: ${id} outside EvalMetricsView`);
+        }
       }
     }
     expect(offenders).toEqual([]);
@@ -320,8 +415,8 @@ describe('active import closure of /secure/guardrails* and /secure/policy*', () 
   });
 
   it('every mounted Secure panel that has no source is wired to SourceState', () => {
-    for (const name of ['GuardrailMetricsDashboard', 'GuardrailRealtimeFeed', 'GuardrailAlerting', 'GuardrailTestSuite',
-      'GuardrailComplianceReports', 'GuardrailAuditTrail', 'GuardrailPlayground', 'PolicyObservability', 'PolicyPlayground', 'PolicyTools']) {
+    for (const name of ['GuardrailMetricsDashboard', 'GuardrailRealtimeFeed', 'GuardrailAlerting',
+      'GuardrailComplianceReports', 'GuardrailAuditTrail', 'PolicyObservability', 'PolicyPlayground', 'PolicyTools']) {
       const hit = secureFiles.find(([f]) => f.endsWith(`/${name}.tsx`));
       expect(hit, `${name} must be in the closure`).toBeTruthy();
       expect(hit![1]).toContain('NotConfiguredPanel');
@@ -330,7 +425,8 @@ describe('active import closure of /secure/guardrails* and /secure/policy*', () 
 
   it('real surfaces are still mounted: My Guardrails CRUD, Coverage reads, Policy Audit', () => {
     const names = secureFiles.map(([f]) => f);
-    for (const keep of ['GuardrailTemplateList.tsx', 'GuardrailBuilder.tsx', 'GuardrailCoverageDashboard.tsx', 'PolicyAuditLog.tsx',
+    // GuardrailPlayground + GuardrailAssignmentView are real (Secure T07): POST /secure/guardrails/evaluate.
+    for (const keep of ['GuardrailTemplateList.tsx', 'GuardrailBuilder.tsx', 'GuardrailPlayground.tsx', 'GuardrailAssignmentView.tsx', 'GuardrailCoverageDashboard.tsx', 'PolicyAuditLog.tsx',
       'PolicyEngineList.tsx', 'PolicyListForEngine.tsx', 'PolicyCreateFlow.tsx']) {
       expect(names.some(n => n.endsWith(`/${keep}`)), keep).toBe(true);
     }

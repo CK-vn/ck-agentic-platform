@@ -223,7 +223,8 @@ jobs:
         run: |
           pip install --quiet cfn-lint==1.64.0 python-hcl2==8.3.0
           cfn-lint aws-backend/core.json aws-backend/service.json \
-            frontend-preview/cloudformation.json github-oidc/release-role.yaml
+            frontend-preview/cloudformation.json github-oidc/release-role.yaml \
+            litellm-overlay/repository.yaml
       - name: Check that the backend templates match their generator
         run: |
           python aws-backend/generate.py --site-url https://frontend.example.com
@@ -239,6 +240,22 @@ jobs:
             terraform -chdir="$root" validate -no-color
             echo "::endgroup::"
           done
+      # The policies as Terraform renders them, decided by an offline simulator; no AWS call.
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: platform/control_plane/infrastructure/tests/build_authority/package-lock.json
+      - name: Test what a template build may do
+        working-directory: platform/control_plane/infrastructure/tests/build_authority
+        env:
+          CK_VALIDATE_TEMPLATES: "1"
+          TF_PLUGIN_CACHE_DIR: ${{ runner.temp }}/terraform-plugins
+        run: |
+          mkdir -p "$TF_PLUGIN_CACHE_DIR"
+          npm ci --ignore-scripts --no-audit --no-fund
+          pip install --quiet pytest==7.4.4 pyyaml==6.0.5
+          python -m pytest -q
 
   required:
     name: CI required

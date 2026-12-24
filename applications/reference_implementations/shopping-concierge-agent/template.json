@@ -14,7 +14,7 @@
   "parameters": [
     {"name": "project_name", "type": "string", "description": "Project name", "required": true, "default": "shopping-agent"},
     {"name": "aws_region", "type": "string", "description": "AWS region", "required": false, "default": "us-east-1", "enum": ["us-east-1", "us-east-2", "us-west-2"]},
-    {"name": "serp_api_key", "type": "string", "description": "SERP API key for product search (optional)", "required": false, "default": "", "input_type": "password", "help_url": "https://serpapi.com/users/sign_up"}
+    {"name": "serp_api_key", "type": "string", "description": "SERP API key for product search (optional). Leave empty: the platform has no secure input for this key and refuses the deploy. Set it after deploying with scripts/set-api-keys.sh.", "required": false, "default": "", "input_type": "password", "help_url": "https://serpapi.com/users/sign_up"}
   ],
   "example_use_cases": [
     "Shopping assistant with product recommendations",

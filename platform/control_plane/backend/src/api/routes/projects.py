@@ -6,12 +6,8 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 from sqlalchemy.exc import IntegrityError
 from typing import Dict
-import json
 import logging
 
-from botocore.exceptions import ClientError
-
-from core import aws_clients
 from core.database import get_db
 from core.auth import get_current_user
 from schemas.project import ProjectCreate, ProjectResponse
@@ -71,7 +67,6 @@ def generate_project(
         langfuse_server = None
         langfuse_host = ""
         langfuse_public_key = ""
-        langfuse_secret_key = ""
 
         if project_data.langfuse_server_id:
             langfuse_server = db.query(LangfuseServer).filter(
@@ -87,32 +82,6 @@ def generate_project(
             langfuse_host = langfuse_server.endpoint
             langfuse_public_key = langfuse_server.public_key
 
-            # Fetch secret key from AWS Secrets Manager
-            if langfuse_server.secret_name:
-                try:
-                    sm_client = aws_clients.client(
-                        "secretsmanager",
-                        langfuse_server.region
-                    )
-                    secret_response = sm_client.get_secret_value(
-                        SecretId=langfuse_server.secret_name
-                    )
-                    secret_data = json.loads(secret_response["SecretString"])
-                    field = langfuse_server.secret_key_field or "langfuse_secret_key"
-                    langfuse_secret_key = secret_data.get(field, "")
-                    if not langfuse_secret_key:
-                        logger.warning(
-                            f"Field '{field}' not found in secret '{langfuse_server.secret_name}'"
-                        )
-                except ClientError as e:
-                    # Log only error code, not full exception (may contain secret context)
-                    error_code = e.response.get('Error', {}).get('Code', 'Unknown')
-                    logger.error(f"Failed to retrieve Langfuse secret key (code={error_code})")
-                    raise HTTPException(
-                        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                        detail=f"Failed to retrieve Langfuse secret key from Secrets Manager: {error_code}"
-                    )
-
         # 3. Select and load template
         from core.config import settings
         template_service = TemplateService(settings.TEMPLATES_DIR)
@@ -121,13 +90,13 @@ def generate_project(
 
         logger.info(f"Loaded template: {template_name} (IaC: {project_data.iac_type}) with {len(template_files)} files")
 
-        # 4. Prepare substitution variables
+        # 4. Prepare substitution variables. The Langfuse SECRET key is not one of them: a
+        # download is no place for it. A project reads it from `secret_name` at run time.
         variables = {
             "PROJECT_NAME": project_data.project_name,
             "AWS_REGION": project_data.aws_region,
             "LANGFUSE_HOST": langfuse_host,
             "LANGFUSE_PUBLIC_KEY": langfuse_public_key,
-            "LANGFUSE_SECRET_KEY": langfuse_secret_key,
             "TAGS": project_data.tags or {}
         }
 

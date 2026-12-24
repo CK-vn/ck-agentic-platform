@@ -1,29 +1,31 @@
 """FSI Foundry application deployment API routes"""
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Header, HTTPException, Request
 from pydantic import BaseModel, Field, field_validator
 from typing import Optional, Dict, Any, List
 import logging
-import os
-import io
-import zipfile
+import re
+import uuid
 from pathlib import Path
 import boto3
 
 from models.deployment import (
-    DeploymentCreate, DeploymentResponse, DeploymentStatus, normalize_scope_use_case_id,
+    Deployment, DeploymentCreate, DeploymentResponse, DeploymentStatus, normalize_scope_use_case_id,
 )
-from services.deployment_service import DeploymentService
+from services.deployment_service import DeploymentService, _get_current_account
 from services.pipeline_service import PipelineService
 from services.pipeline_inputs import FoundryPipelineInput
 from services.foundry_catalog import FoundryCatalog
-from services.s3_delivery_service import S3DeliveryService
+from services import foundry_bundle, gateway_key_cleanup, state_lock
+from services.pipeline_start import StartRefused, never_started
+from services.s3_delivery_service import S3DeliveryService, record_bundle, upload_bundle
 from services.langfuse_provisioning import LangfuseProvisioningService
-from services.llm_gateway_provisioning import LLMGatewayProvisioningService
+from services.llm_gateway_provisioning import KeyOwnershipError, LLMGatewayProvisioningService
 from core import aws_clients
 from core.config import settings
 from fastapi import Depends as RBACDepends
 from core.rbac import Role, require_role
+from secure import commands, deploy_admission, deploy_inputs
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/applications", tags=["applications"])
@@ -157,8 +159,145 @@ def list_foundry_use_cases(_=RBACDepends(require_role(Role.VIEWER))):
     ]
 
 
+def _check_use_case(req) -> None:
+    """Read-only request validation shared by the gate and the executor."""
+    catalog = get_foundry_catalog()
+    use_case = catalog.get_use_case(req.use_case_name)
+    if not use_case:
+        raise HTTPException(status_code=404, detail=f"Use case not found: {req.use_case_name}")
+    if req.framework not in use_case.supported_frameworks:
+        raise HTTPException(status_code=400, detail=f"Framework '{req.framework}' not supported. Valid: {use_case.supported_frameworks}")
+    if req.deployment_pattern not in use_case.supported_patterns:
+        raise HTTPException(status_code=400, detail=f"Pattern '{req.deployment_pattern}' not supported. Valid: {use_case.supported_patterns}")
+
+
+def _gate_foundry(op: str, req, request: Request, role, idempotency_key: Optional[str]):
+    """F1: Foundry deploys run ONLY as an approved `application:deploy` command. Nothing
+    (Langfuse project, gateway virtual key, bucket, row, archive, pipeline) happens here."""
+    from api.routes import deployments as gate
+
+    _check_use_case(req)
+    body = req.model_dump(mode="json")
+
+    def lease_refusal() -> Optional[Dict[str, Any]]:
+        return state_lock.check(
+            get_deploy_svc(), template_id=f"foundry-{req.use_case_name}", deployment_id="",
+            deployment_name=req.deployment_name, region=req.aws_region, action="deploy",
+            parameters={"USE_CASE_ID": req.use_case_name, "FRAMEWORK": req.framework})
+
+    def refusal() -> Optional[Dict[str, Any]]:
+        return gate._network_refusal(f"foundry-{req.use_case_name}", None, svc=get_deploy_svc()) or lease_refusal()
+
+    def server() -> Dict[str, Any]:
+        # Pin the approval to the commit the branch points at NOW, never the mutable branch,
+        # and to the foundation and gateway the platform has now.
+        commit = {"codecommit_commit": _resolve_commit(req.codecommit_repo, req.codecommit_branch)} if op == "foundry_git" else {}
+        return {**commit, "platform": _platform_facts(op, {"request": body})}
+
+    outcome = gate.gated_deploy(
+        request, role, idempotency_key, op=op, target=f"foundry-{req.use_case_name}",
+        request_body=body, label=req.deployment_name,
+        justification=f"Deploy Foundry use case '{req.use_case_name}' as '{req.deployment_name}'",
+        scope_use_case_id=req.scope_use_case_id, server_fields=server, preflight=refusal,
+    )
+    if isinstance(outcome, Deployment):
+        return DeploymentResponse(**outcome.dict())
+    return outcome
+
+
+def _refuse_unlisted_networks(use_case_name: str) -> None:
+    """Again when an approved request runs, before anything is created for it."""
+    from api.routes import deployments as gate
+
+    refused = gate._network_refusal(f"foundry-{use_case_name}", None, svc=get_deploy_svc())
+    if refused:
+        raise commands.DefinitiveFailure(refused["message"], status_code=409)
+
+
 @router.post("/foundry/deploy", status_code=201, response_model=DeploymentResponse)
-def deploy_foundry_use_case(req: FoundryDeployRequest, _=RBACDepends(require_role(Role.OPERATOR))):
+def deploy_foundry_use_case(
+    req: FoundryDeployRequest,
+    request: Request,
+    role=RBACDepends(require_role(Role.OPERATOR)),
+    idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
+):
+    """Gate, then deploy (202 while approval is pending). See `_deploy_foundry_now`."""
+    return _gate_foundry("foundry", req, request, role, idempotency_key)
+
+
+def _approved_platform(lease) -> Dict[str, Any]:
+    """The foundation, gateway and references this approval was given for."""
+    platform = (lease.payload.get("server") or {}).get("platform")
+    if not isinstance(platform, dict):
+        raise HTTPException(status_code=409, detail="requires_new_approval: this approval has no platform snapshot")
+    return platform
+
+
+def _key_service(req, gateway: Dict[str, str]) -> LLMGatewayProvisioningService:
+    return LLMGatewayProvisioningService(
+        region=req.aws_region, deployments_table_name=settings.DEPLOYMENTS_TABLE_NAME, approved_gateway=gateway)
+
+
+def _gateway_parameters(req, gateway: Optional[Dict[str, str]], deployment_id: str) -> Dict[str, str]:
+    """Mint the virtual key of deployment `deployment_id` on the APPROVED gateway.
+
+    No gateway in the approved plan: direct Bedrock, as approved. With one, a missing key
+    stops the deploy. Going on without it would run the agent on direct Bedrock, outside the
+    gateway's guardrails, budget and audit, which nobody approved."""
+    if not gateway:
+        return {}
+    try:
+        info = _key_service(req, gateway).provision_virtual_key(
+            use_case_name=req.use_case_name, framework=req.framework, deployment_id=deployment_id)
+    except KeyOwnershipError as e:
+        raise HTTPException(status_code=409, detail=f"The deploy was stopped: {e}. No key was changed.") from None
+    if not info or not info["virtual_key_secret_arn"]:
+        gateway_key_cleanup.abandon(deployment_id, "key_not_issued")
+        raise HTTPException(status_code=502, detail=(
+            "The approved LLM gateway did not issue a key. The deploy was stopped; it does not "
+            "fall back to direct Bedrock."))
+    logger.info("Provisioned LLM Gateway virtual key for %s: %s", req.use_case_name, info["virtual_key_secret_name"])
+    return {"LLM_GATEWAY_BASE_URL": info["gateway_endpoint"],
+            "LLM_GATEWAY_API_KEY_SECRET_ARN": info["virtual_key_secret_arn"]}
+
+
+def _create_with_key(req, deploy_req: DeploymentCreate, created_by: str, deployment_id: str) -> Deployment:
+    """Create the record the key was minted for. No pipeline can start without it."""
+    try:
+        return get_deploy_svc().create_deployment(deploy_req, created_by=created_by, deployment_id=deployment_id)
+    except BaseException:
+        gateway_key_cleanup.abandon(deployment_id, "record_not_created")
+        raise
+
+
+def _fail_before_pipeline(svc: DeploymentService, deployment_id: str, error: str, reason: str) -> None:
+    """The pipeline CERTAINLY never started: record the failure and give back the gateway key,
+    which nothing else would ever revoke."""
+    try:
+        svc.update_status(deployment_id, DeploymentStatus.FAILED, error_message=error)
+    finally:
+        gateway_key_cleanup.abandon(deployment_id, reason)
+
+
+def _start_failure(svc: DeploymentService, deployment_id: str, asked: bool, exc: Exception) -> HTTPException:
+    """The answer for a failed pipeline start. The key is given back only when it is certain that
+    nothing started. Otherwise the agent may be running with it, and the scheduled cleanup asks
+    Step Functions later."""
+    logger.error("Pipeline start failed: %s", exc)
+    if not asked or never_started(exc):
+        _fail_before_pipeline(svc, deployment_id, str(exc), "pipeline_not_started")
+    else:
+        svc.update_status(deployment_id, DeploymentStatus.FAILED, error_message=str(exc))
+    if isinstance(exc, StartRefused):
+        return HTTPException(status_code=409, detail=exc.detail)
+    return HTTPException(status_code=500, detail=f"Pipeline start failed: {exc}")
+
+
+def _deploy_foundry_now(req: FoundryDeployRequest, created_by: str, platform: Dict[str, Any]) -> Deployment:
+    """The deploy itself: only reachable from the admitted `application:deploy` executor.
+
+    `platform` is the approved snapshot (`_platform_facts`). The foundation and the gateway are
+    never read again here: a change after the last comparison cannot redirect this deploy."""
     catalog = get_foundry_catalog()
     use_case = catalog.get_use_case(req.use_case_name)
     if not use_case:
@@ -170,15 +309,13 @@ def deploy_foundry_use_case(req: FoundryDeployRequest, _=RBACDepends(require_rol
     if req.deployment_pattern not in use_case.supported_patterns:
         raise HTTPException(status_code=400, detail=f"Pattern '{req.deployment_pattern}' not supported. Valid: {use_case.supported_patterns}")
 
-    # Resolve foundation-stack outputs (langfuse_host, langfuse_secret_name, vpc_id, etc.)
-    svc = get_deploy_svc()
-    try:
-        foundation_outputs = svc.resolve_dependencies(["foundation-stack"])
-    except ValueError:
-        foundation_outputs = {}
+    # Approved foundation-stack outputs (langfuse_host, langfuse_secret_name, vpc_id, etc.)
+    foundation_outputs = platform["foundation"]
+    if not foundation_outputs:
         logger.warning("No active foundation-stack deployment found — Langfuse tracing will not be linked")
 
-    # Merge foundation outputs with request parameters (request params take precedence)
+    # Merge foundation outputs with request parameters (request params take precedence).
+    # The snapshot holds no secret-valued output (`deploy_inputs.safe_outputs`).
     merged_params = {
         **foundation_outputs,
         **req.parameters,
@@ -216,6 +353,10 @@ def deploy_foundry_use_case(req: FoundryDeployRequest, _=RBACDepends(require_rol
         merged_params.setdefault("ENABLE_TRACING", "true")
 
     # Provision per-use-case Langfuse project if foundation stack provides it
+    # Every write below (Langfuse project, gateway key, bucket, row, archive, pipeline)
+    # needs the claimed approval lease.
+    deploy_admission.require((deploy_admission.ACTION_DEPLOY,))
+
     langfuse_host = foundation_outputs.get("langfuse_host")
     langfuse_secret_name = foundation_outputs.get("langfuse_secret_name")
     if langfuse_host and langfuse_secret_name:
@@ -236,36 +377,10 @@ def deploy_foundry_use_case(req: FoundryDeployRequest, _=RBACDepends(require_rol
             merged_params["LANGFUSE_HOST"] = langfuse_host
             merged_params["LANGFUSE_SECRET_NAME"] = langfuse_secret_name
 
-    # Provision a per-deployment LLM Gateway virtual key if a gateway is
-    # deployed in this account. The agent's foundations layer reads the
-    # secret ARN at runtime and routes all model calls through the gateway
-    # instead of direct Bedrock. No-op if no gateway is deployed —
-    # use case keeps using direct Bedrock SDK.
-    try:
-        gw_provisioner = LLMGatewayProvisioningService(
-            region=req.aws_region,
-            deployments_table_name=settings.DEPLOYMENTS_TABLE_NAME,
-        )
-        # Deployment ID isn't created yet at this point, so we use a stable
-        # synthetic id derived from name+framework. The real deployment_id
-        # is used on destroy by re-deriving the same secret name.
-        synthetic_deployment_id = f"{req.use_case_name}-{req.framework}-{req.deployment_name}"
-        gw_info = gw_provisioner.provision_virtual_key(
-            use_case_name=req.use_case_name,
-            framework=req.framework,
-            deployment_id=synthetic_deployment_id,
-        )
-        if gw_info:
-            merged_params["LLM_GATEWAY_BASE_URL"] = gw_info["gateway_endpoint"]
-            merged_params["LLM_GATEWAY_API_KEY_SECRET_ARN"] = gw_info["virtual_key_secret_arn"]
-            logger.info(
-                f"Provisioned LLM Gateway virtual key for {req.use_case_name}: "
-                f"{gw_info['virtual_key_secret_name']}"
-            )
-    except Exception as e:
-        logger.warning(
-            f"LLM Gateway provisioning failed: {e}. Falling back to direct Bedrock."
-        )
+    # The agent's foundations layer reads the key's secret ARN at runtime and routes all model
+    # calls through the gateway.
+    deployment_id = str(uuid.uuid4())
+    merged_params.update(_gateway_parameters(req, platform["gateway"], deployment_id))
 
     # Create deployment using the existing deployment service
     deploy_req = DeploymentCreate(
@@ -282,72 +397,22 @@ def deploy_foundry_use_case(req: FoundryDeployRequest, _=RBACDepends(require_rol
     )
 
     svc = get_deploy_svc()
-    deployment = svc.create_deployment(deploy_req)
+    deployment = _create_with_key(req, deploy_req, created_by, deployment_id)
 
     # Package the use case IaC + app source to S3
     try:
-        import zipfile, io
         s3_client = aws_clients.client("s3", settings.AWS_REGION)
-
-        # IaC from the actual foundations directory (e.g., foundations/iac/agentcore/)
-        iac_dir = os.path.join(settings.FOUNDRY_IAC_PATH, req.deployment_pattern)
-        shared_dir = os.path.join(settings.FOUNDRY_IAC_PATH, "shared")
-
-        if not os.path.isdir(iac_dir):
-            raise FileNotFoundError(f"IaC directory not found: {iac_dir}")
-
-        def _add_dir_to_zip(zf, src_dir, arc_prefix):
-            for root, dirs, filenames in os.walk(src_dir):
-                dirs[:] = [d for d in dirs if not d.startswith(".") and d not in ("terraform.tfstate.d", "node_modules", "__pycache__")]
-                for fname in filenames:
-                    if fname.startswith(".") or fname.endswith(".tfstate") or fname.endswith(".tfstate.backup"):
-                        continue
-                    full = os.path.join(root, fname)
-                    arcname = os.path.join(arc_prefix, os.path.relpath(full, src_dir))
-                    zf.write(full, arcname)
-
-        buf = io.BytesIO()
-        with zipfile.ZipFile(buf, 'w', zipfile.ZIP_DEFLATED) as zf:
-            # IaC (pattern-specific: infra/, runtime/, etc.)
-            _add_dir_to_zip(zf, iac_dir, "")
-            # Shared Terraform module
-            if os.path.isdir(shared_dir):
-                _add_dir_to_zip(zf, shared_dir, "shared")
-            # Docker build context
-            if os.path.isdir(settings.FOUNDRY_DOCKER_PATH):
-                _add_dir_to_zip(zf, settings.FOUNDRY_DOCKER_PATH, "docker")
-            # Foundations source (for Docker image)
-            if os.path.isdir(settings.FOUNDRY_SRC_PATH):
-                _add_dir_to_zip(zf, settings.FOUNDRY_SRC_PATH, "app_src")
-            # Use case source (for Docker image)
-            uc_src = os.path.join(settings.FOUNDRY_USE_CASES_PATH, req.use_case_name, "src")
-            if os.path.isdir(uc_src):
-                _add_dir_to_zip(zf, uc_src, f"use_cases/{req.use_case_name}/src")
-            # Sample data (for Terraform s3_object uploads)
-            fsi_root = Path(settings.FOUNDRY_IAC_PATH).parent.parent
-            data_dir = fsi_root / "data" / "samples"
-            if data_dir.is_dir():
-                _add_dir_to_zip(zf, str(data_dir), "data/samples")
-
-            # UI source (per-use-case, only if ui/{use_case_name}/ exists)
-            ui_src = os.path.join(settings.FOUNDRY_UI_PATH, req.use_case_name)
-            if os.path.isdir(ui_src):
-                _add_dir_to_zip(zf, ui_src, f"ui/{req.use_case_name}")
-                # Also include UI terraform module
-                ui_iac = os.path.join(settings.FOUNDRY_IAC_PATH, req.deployment_pattern, "ui")
-                if os.path.isdir(ui_iac):
-                    _add_dir_to_zip(zf, ui_iac, "ui_iac")
-
         s3_key = f"deployments/{deployment.deployment_id}/{req.use_case_name}.zip"
-        s3_client.put_object(Bucket=deployment.s3_bucket, Key=s3_key, Body=buf.getvalue())
-        deployment.s3_key = s3_key
-        logger.info(f"Packaged {iac_dir} to s3://{deployment.s3_bucket}/{s3_key}")
+        record_bundle(deployment, upload_bundle(
+            s3_client, deployment.s3_bucket, s3_key, foundry_bundle.build(req.use_case_name, req.deployment_pattern)))
+        logger.info(f"Packaged {req.deployment_pattern} to s3://{deployment.s3_bucket}/{s3_key}")
     except Exception as e:
         logger.error(f"Foundry packaging failed: {e}")
-        svc.update_status(deployment.deployment_id, DeploymentStatus.FAILED, error_message=str(e))
+        _fail_before_pipeline(svc, deployment.deployment_id, str(e), "packaging_failed")
         raise HTTPException(status_code=500, detail=f"Packaging failed: {e}")
 
     # Start the pipeline
+    asked = False
     try:
         pipeline_svc = get_pipeline_svc()
         # Build SF input directly (foundry use cases don't have template.json jobs)
@@ -361,6 +426,7 @@ def deploy_foundry_use_case(req: FoundryDeployRequest, _=RBACDepends(require_rol
             "aws_region": req.aws_region,
             "s3_bucket": deployment.s3_bucket,
             "s3_key": deployment.s3_key,
+            "s3_sha256": deployment.s3_sha256,
             "parameters": FoundryPipelineInput.from_dict(deploy_req.parameters).to_sfn_parameters(),
             "target_account_id": None,
             "target_role_arn": None,
@@ -372,23 +438,50 @@ def deploy_foundry_use_case(req: FoundryDeployRequest, _=RBACDepends(require_rol
             },
         }
         execution_name = f"deploy-{deployment.deployment_id}"
-        response = pipeline_svc.sfn_client.start_execution(
-            stateMachineArn=pipeline_svc.state_machine_arn,
-            name=execution_name,
-            input=json.dumps(sf_input),
+        asked = True
+        response = state_lock.start(
+            pipeline_svc.sfn_client, svc, deployment, action="deploy",
+            state_machine_arn=pipeline_svc.state_machine_arn, name=execution_name, sf_input=sf_input,
         )
+        gateway_key_cleanup.pipeline_started(deployment.deployment_id)
         deployment.execution_arn = response["executionArn"]
         svc.table.put_item(Item=svc._to_item(deployment))
     except Exception as e:
-        logger.error(f"Pipeline start failed: {e}")
-        svc.update_status(deployment.deployment_id, DeploymentStatus.FAILED, error_message=str(e))
-        raise HTTPException(status_code=500, detail=f"Pipeline start failed: {e}")
+        raise _start_failure(svc, deployment.deployment_id, asked, e)
 
-    return DeploymentResponse(**deployment.dict())
+    return deployment
 
 
 @router.post("/foundry/deploy-from-git", status_code=201, response_model=DeploymentResponse)
-def deploy_foundry_from_git(req: FoundryDeployFromGitRequest, _=RBACDepends(require_role(Role.OPERATOR))):
+def deploy_foundry_from_git(
+    req: FoundryDeployFromGitRequest,
+    request: Request,
+    role=RBACDepends(require_role(Role.OPERATOR)),
+    idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
+):
+    """Gate, then deploy from CodeCommit (202 while approval is pending)."""
+    return _gate_foundry("foundry_git", req, request, role, idempotency_key)
+
+
+def _resolve_commit(repo: str, branch: str) -> str:
+    """The commit `branch` points at now (read-only). Raises HTTPException when unreadable."""
+    try:
+        cc = aws_clients.client("codecommit", settings.AWS_REGION)
+        commit = str(cc.get_branch(repositoryName=repo, branchName=branch)["branch"]["commitId"])
+    except Exception as e:  # noqa: BLE001 - an unresolvable branch cannot be pinned: refuse
+        raise HTTPException(status_code=503, detail=f"CodeCommit branch could not be resolved ({type(e).__name__})") from None
+    if not is_full_commit(commit):
+        raise HTTPException(status_code=503, detail="CodeCommit branch has no full commit id")
+    return commit
+
+
+def is_full_commit(value: object) -> bool:
+    """A full lowercase 40-hex SHA-1: the only form an approval may bind and CodeBuild builds."""
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{40}", value) is not None
+
+
+def _deploy_foundry_from_git_now(req: FoundryDeployFromGitRequest, created_by: str, platform: Dict[str, Any],
+                                 approved_commit: Optional[str] = None) -> Deployment:
     """Deploy an FSI Foundry use case from a pre-seeded CodeCommit repository.
 
     Skips S3 packaging entirely. CodeBuild clones from CodeCommit directly.
@@ -412,6 +505,10 @@ def deploy_foundry_from_git(req: FoundryDeployFromGitRequest, _=RBACDepends(requ
         raise HTTPException(status_code=404, detail=f"CodeCommit repo not found: {req.codecommit_repo}")
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"CodeCommit verification failed: {e}")
+    # The branch must still point at the APPROVED commit; otherwise nothing runs (no write
+    # has happened yet, so this is a definitive refusal).
+    if not is_full_commit(approved_commit) or _resolve_commit(req.codecommit_repo, req.codecommit_branch) != approved_commit:
+        raise HTTPException(status_code=409, detail="The branch moved since approval; request a new approval")
 
     git_params = {
         **req.parameters,
@@ -438,28 +535,9 @@ def deploy_foundry_from_git(req: FoundryDeployFromGitRequest, _=RBACDepends(requ
     # Provision a per-deployment LLM Gateway virtual key (Git path mirrors
     # the Quick Deploy path — both route through the gateway when one is
     # deployed in the same account; otherwise no-op).
-    try:
-        gw_provisioner = LLMGatewayProvisioningService(
-            region=req.aws_region,
-            deployments_table_name=settings.DEPLOYMENTS_TABLE_NAME,
-        )
-        synthetic_deployment_id = f"{req.use_case_name}-{req.framework}-{req.deployment_name}"
-        gw_info = gw_provisioner.provision_virtual_key(
-            use_case_name=req.use_case_name,
-            framework=req.framework,
-            deployment_id=synthetic_deployment_id,
-        )
-        if gw_info:
-            git_params["LLM_GATEWAY_BASE_URL"] = gw_info["gateway_endpoint"]
-            git_params["LLM_GATEWAY_API_KEY_SECRET_ARN"] = gw_info["virtual_key_secret_arn"]
-            logger.info(
-                f"Provisioned LLM Gateway virtual key for {req.use_case_name}: "
-                f"{gw_info['virtual_key_secret_name']}"
-            )
-    except Exception as e:
-        logger.warning(
-            f"LLM Gateway provisioning failed: {e}. Falling back to direct Bedrock."
-        )
+    deploy_admission.require((deploy_admission.ACTION_DEPLOY,))  # gateway key onward: claimed lease only
+    deployment_id = str(uuid.uuid4())
+    git_params.update(_gateway_parameters(req, platform["gateway"], deployment_id))
 
     deploy_req = DeploymentCreate(
         deployment_name=req.deployment_name,
@@ -473,8 +551,9 @@ def deploy_foundry_from_git(req: FoundryDeployFromGitRequest, _=RBACDepends(requ
     )
 
     svc = get_deploy_svc()
-    deployment = svc.create_deployment(deploy_req)
+    deployment = _create_with_key(req, deploy_req, created_by, deployment_id)
 
+    asked = False
     try:
         pipeline_svc = get_pipeline_svc()
         import json
@@ -487,6 +566,9 @@ def deploy_foundry_from_git(req: FoundryDeployFromGitRequest, _=RBACDepends(requ
             "aws_region": req.aws_region,
             "codecommit_repo": req.codecommit_repo,
             "codecommit_branch": req.codecommit_branch,
+            # The approved commit. CodeBuild fetches and checks out exactly this SHA and
+            # verifies HEAD before any build step; the branch is informational only.
+            "codecommit_commit": approved_commit,
             "parameters": FoundryPipelineInput.from_dict(deploy_req.parameters).to_sfn_parameters(),
             "target_account_id": None,
             "target_role_arn": None,
@@ -498,16 +580,95 @@ def deploy_foundry_from_git(req: FoundryDeployFromGitRequest, _=RBACDepends(requ
             },
         }
         execution_name = f"deploy-{deployment.deployment_id}"
-        response = pipeline_svc.sfn_client.start_execution(
-            stateMachineArn=pipeline_svc.state_machine_arn,
-            name=execution_name,
-            input=json.dumps(sf_input),
+        asked = True
+        response = state_lock.start(
+            pipeline_svc.sfn_client, svc, deployment, action="deploy",
+            state_machine_arn=pipeline_svc.state_machine_arn, name=execution_name, sf_input=sf_input,
         )
+        gateway_key_cleanup.pipeline_started(deployment.deployment_id)
         deployment.execution_arn = response["executionArn"]
         svc.table.put_item(Item=svc._to_item(deployment))
     except Exception as e:
-        logger.error(f"Pipeline start failed: {e}")
-        svc.update_status(deployment.deployment_id, DeploymentStatus.FAILED, error_message=str(e))
-        raise HTTPException(status_code=500, detail=f"Pipeline start failed: {e}")
+        raise _start_failure(svc, deployment.deployment_id, asked, e)
 
-    return DeploymentResponse(**deployment.dict())
+    return deployment
+
+
+def _foundry_executor(model, run):
+    def execute(lease) -> Dict[str, Any]:
+        # No write-only inputs: the approved request is the whole request.
+        req = model(**deploy_inputs.approved_request("foundry", lease.payload))
+        _refuse_unlisted_networks(req.use_case_name)
+        deployment = run(req, lease.requested_by, _approved_platform(lease))
+        return {"deployment_id": deployment.deployment_id, "execution_arn": deployment.execution_arn or "",
+                "_deployment": deployment}
+    return execute
+
+
+def _foundation_outputs() -> Dict[str, Any]:
+    try:
+        return deploy_inputs.safe_outputs(get_deploy_svc().resolve_dependencies(["foundation-stack"]))
+    except ValueError:
+        return {}
+
+
+def _platform_facts(op: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+    """What a Foundry request resolves to on this platform, read-only: foundation outputs,
+    where its model calls go, and the ARN behind every secret reference it carries. Raises
+    when a reference is out of scope or a fact cannot be read.
+
+    `model_access` states the routing in words an approval binds: "direct-bedrock" is only
+    ever recorded when no gateway exists (`read_active_gateway` raises on an unready one)."""
+    request = deploy_inputs.approved_request(
+        op, payload, sensitive=deploy_inputs.declared_sensitive([settings.FOUNDRY_IAC_PATH]))
+    deploy_inputs.refuse_routing(request.get("parameters") or {})
+    foundation = _foundation_outputs()
+    gateway = LLMGatewayProvisioningService(
+        region=request["aws_region"], deployments_table_name=settings.DEPLOYMENTS_TABLE_NAME,
+    ).read_active_gateway()
+    return deploy_inputs.snapshot({
+        "foundation": foundation, "gateway": gateway,
+        "model_access": "llm-gateway" if gateway else "direct-bedrock",
+        "references": deploy_inputs.foundry_references(request, foundation=foundation, account=_get_current_account)})
+
+
+def _unchanged_platform(op: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+    """The live platform facts, which must still be the ones in the approved payload."""
+    facts = _platform_facts(op, payload)
+    if facts != (payload.get("server") or {}).get("platform"):
+        raise commands.RequiresNewApproval(
+            "the foundation, the gateway or a referenced secret changed after this request; nothing "
+            "was written, a new approval is required")
+    return facts
+
+
+def _foundry_revision(payload: Dict[str, Any]) -> str:
+    """S3 deploy: request + packaged source contents + platform facts + server config."""
+    from api.routes.deployments import bound_revision
+
+    return bound_revision(payload, paths=foundry_bundle.sources(payload["request"]["use_case_name"],
+                                                       payload["request"].get("deployment_pattern") or "agentcore"),
+                          extra=_unchanged_platform("foundry", payload))
+
+
+def _foundry_git_revision(payload: Dict[str, Any]) -> str:
+    """Git deploy: request + the branch's CURRENT commit (must equal the approved one) +
+    server config. A moved branch is a different revision: a new approval is required."""
+    from api.routes.deployments import bound_revision
+
+    req = payload["request"]
+    current = _resolve_commit(req["codecommit_repo"], req.get("codecommit_branch") or "main")
+    return bound_revision(payload, extra={"commit": current, **_unchanged_platform("foundry_git", payload)})
+
+
+def _execute_foundry_git(lease) -> Dict[str, Any]:
+    req = FoundryDeployFromGitRequest(**deploy_inputs.approved_request("foundry_git", lease.payload))
+    commit = (lease.payload.get("server") or {}).get("codecommit_commit")
+    _refuse_unlisted_networks(req.use_case_name)
+    deployment = _deploy_foundry_from_git_now(req, lease.requested_by, _approved_platform(lease), approved_commit=commit)
+    return {"deployment_id": deployment.deployment_id, "execution_arn": deployment.execution_arn or "",
+            "_deployment": deployment}
+
+
+deploy_admission.register_op("foundry", _foundry_executor(FoundryDeployRequest, _deploy_foundry_now), _foundry_revision)
+deploy_admission.register_op("foundry_git", _execute_foundry_git, _foundry_git_revision)

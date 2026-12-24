@@ -1,7 +1,11 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { Link, useSearchParams, useNavigate } from 'react-router-dom';
-import { deploymentsApi } from '../api/client';
-import { openFsiApp, withAvaToken } from '../lib/fsiAppLink';
+import { deploymentsApi, deployErrorMessage, submissionKey, type SubmissionKey, type DeployApprovalPending } from '../api/client';
+import ApprovalPendingNotice from './deployments/ApprovalPendingNotice';
+import { openVendorAdminConsole } from '../lib/fsiAppLink';
+import { safeHttpsUrl } from '../lib/safeUrl';
+import { useCallerRole } from './govern/useCallerRole';
+import { ROLE } from './govern/rbacGate';
 import type { Deployment } from '../types';
 
 type TabId = 'langfuse';
@@ -14,13 +18,17 @@ export default function Observability() {
   const [foundationDeployment, setFoundationDeployment] = useState<Deployment | null>(null);
   const [loadingFoundation, setLoadingFoundation] = useState(true);
   const [serverReachable, setServerReachable] = useState<boolean | null>(null);
-  const [iframeError, setIframeError] = useState(false);
-  // Langfuse iframe src with AVA SSO handoff token appended. Null until minted
-  // (or when auth is disabled → falls back to the raw langfuse_host URL).
-  const [iframeUrl, setIframeUrl] = useState<string | null>(null);
+  // No embedded Langfuse: the embed ran on a shared init-admin session injected at the
+  // edge. An ADMIN opens Langfuse in a new tab and signs in personally.
+  const { roleLevel } = useCallerRole();
+  const isAdmin = roleLevel !== null && roleLevel >= ROLE.ADMIN;
+  const [consoleError, setConsoleError] = useState<string | null>(null);
   const [showDeployForm, setShowDeployForm] = useState(false);
   const [deploying, setDeploying] = useState(false);
   const [deployError, setDeployError] = useState('');
+  const [deployPending, setDeployPending] = useState<DeployApprovalPending | null>(null);
+  // Same key for a retry of the same command, new key for a changed one (`submissionKey`).
+  const lastSubmission = useRef<SubmissionKey | null>(null);
   const [deployForm, setDeployForm] = useState({ email: '', password: '', region: 'us-east-1' });
 
   useEffect(() => {
@@ -44,26 +52,17 @@ export default function Observability() {
     fetchFoundation();
   }, []);
 
-  // Mint an AVA SSO handoff token and append it to the Langfuse URL, so the
-  // Lambda@Edge on Langfuse's CloudFront accepts the iframe/page load. Falls
-  // back to the raw URL when auth isn't configured (dev) or minting fails.
-  useEffect(() => {
-    const host = foundationDeployment?.outputs?.langfuse_host;
-    if (!host) { setIframeUrl(null); return; }
-    let cancelled = false;
-    withAvaToken(host).then((url) => {
-      if (!cancelled) setIframeUrl(url ?? host);
-    }).catch(() => {
-      if (!cancelled) setIframeUrl(host);
-    });
-    return () => { cancelled = true; };
-  }, [foundationDeployment?.outputs?.langfuse_host]);
+  const openConsole = async () => {
+    setConsoleError(null);
+    const ok = await openVendorAdminConsole(foundationDeployment?.outputs?.langfuse_host, 'langfuse-admin');
+    if (!ok) setConsoleError('Could not open Langfuse. Admin role and SSO are required.');
+  };
 
   // Probe Langfuse URL: if unreachable, treat server as not deployed even if
   // the deployment record still exists (handles the case where ECS was torn
   // down but DDB record lingers).
   useEffect(() => {
-    const url = foundationDeployment?.outputs?.langfuse_host;
+    const url = safeHttpsUrl(foundationDeployment?.outputs?.langfuse_host);
     if (!url) { setServerReachable(null); return; }
     let cancelled = false;
     const probe = async () => {
@@ -175,58 +174,34 @@ export default function Observability() {
                         </div>
                       </div>
                     </div>
-                    <a
-                      href={foundationDeployment.outputs.langfuse_host}
-                      onClick={(e) => { e.preventDefault(); openFsiApp(foundationDeployment.outputs?.langfuse_host); }}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="inline-flex items-center gap-2 px-5 py-2.5 bg-violet-600 hover:bg-violet-700 text-white text-sm font-medium rounded-lg transition-colors flex-shrink-0"
-                    >
-                      Open in New Tab
-                      <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
-                        <path strokeLinecap="round" strokeLinejoin="round" d="M13.5 6H5.25A2.25 2.25 0 003 8.25v10.5A2.25 2.25 0 005.25 21h10.5A2.25 2.25 0 0018 18.75V10.5m-10.5 6L21 3m0 0h-5.25M21 3v5.25" />
-                      </svg>
-                    </a>
+                    {isAdmin && (
+                      <button
+                        type="button"
+                        onClick={openConsole}
+                        className="inline-flex items-center gap-2 px-5 py-2.5 bg-violet-600 hover:bg-violet-700 text-white text-sm font-medium rounded-lg transition-colors flex-shrink-0"
+                      >
+                        Open Langfuse
+                        <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
+                          <path strokeLinecap="round" strokeLinejoin="round" d="M13.5 6H5.25A2.25 2.25 0 003 8.25v10.5A2.25 2.25 0 005.25 21h10.5A2.25 2.25 0 0018 18.75V10.5m-10.5 6L21 3m0 0h-5.25M21 3v5.25" />
+                        </svg>
+                      </button>
+                    )}
                   </div>
                 </div>
 
-                {/* Embedded Langfuse Dashboard */}
-                {!iframeError ? (
-                  <div className="rounded-xl border border-violet-200 overflow-hidden bg-white" style={{ height: 'calc(100vh - 20rem)' }}>
-                    <iframe
-                      src={iframeUrl ?? foundationDeployment.outputs.langfuse_host}
-                      className="w-full h-full border-0"
-                      title="Langfuse Dashboard"
-                      onError={() => setIframeError(true)}
-                      onLoad={(e) => {
-                        // Detect X-Frame-Options block (iframe loads but shows blank/error)
-                        try {
-                          const iframe = e.target as HTMLIFrameElement;
-                          // If we can't access contentWindow, it's likely blocked
-                          if (iframe.contentWindow?.location.href === 'about:blank') {
-                            setIframeError(true);
-                          }
-                        } catch {
-                          // Cross-origin access denied means iframe loaded successfully
-                        }
-                      }}
-                    />
-                  </div>
-                ) : (
-                  <div className="card border-amber-200 bg-amber-50/30">
-                    <div className="flex items-start gap-3">
-                      <svg className="w-5 h-5 text-amber-600 flex-shrink-0 mt-0.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1.5}>
-                        <path strokeLinecap="round" strokeLinejoin="round" d="M12 9v3.75m9-.75a9 9 0 11-18 0 9 9 0 0118 0zm-9 3.75h.008v.008H12v-.008z" />
-                      </svg>
-                      <div>
-                        <p className="text-sm font-medium text-amber-900">Unable to embed Langfuse dashboard</p>
-                        <p className="text-sm text-amber-700/80 mt-1">
-                          The Langfuse server's security headers prevent embedding. Use the "Open in New Tab" button above to access the dashboard directly.
-                        </p>
-                      </div>
-                    </div>
-                  </div>
-                )}
+                <div className="card border-violet-200" data-testid="langfuse-connection-view">
+                  <h3 className="text-base font-semibold text-slate-900 mb-1">Traces and metrics</h3>
+                  <p className="text-sm text-slate-500">
+                    Not connected yet. Traces and metrics will appear here as CK screens backed by the Langfuse API.
+                    The shared Langfuse admin session that used to be embedded here has been removed.
+                  </p>
+                  <p className="text-sm text-slate-500 mt-2">
+                    {isAdmin
+                      ? 'Administrators can open Langfuse in a new tab and sign in there with their own account.'
+                      : 'Opening Langfuse requires the admin role and a personal sign-in.'}
+                  </p>
+                  {consoleError && <p className="text-xs text-red-600 mt-2">{consoleError}</p>}
+                </div>
               </>
             ) : (
               <div className="card border-slate-200 bg-slate-50/50">
@@ -239,7 +214,7 @@ export default function Observability() {
                   <div>
                     <h3 className="text-base font-semibold text-slate-900 mb-1">No Langfuse Server Detected</h3>
                     <p className="text-sm text-slate-500">
-                      Deploy Langfuse to get tracing, evaluation, and analytics for all your AI agents. Once deployed, the dashboard will appear here.
+                      Deploy Langfuse to get tracing, evaluation, and analytics for all your AI agents. Once deployed, its connection status will appear here.
                     </p>
                     {!showDeployForm ? (
                       <button
@@ -270,6 +245,7 @@ export default function Observability() {
                             <option value="ap-southeast-1">ap-southeast-1</option>
                           </select>
                         </div>
+                        {deployPending && <ApprovalPendingNotice pending={deployPending} />}
                         {deployError && <p className="text-xs text-red-600">{deployError}</p>}
                         <div className="flex gap-2 pt-1">
                           <button
@@ -278,7 +254,7 @@ export default function Observability() {
                               setDeploying(true);
                               setDeployError('');
                               try {
-                                const created = await deploymentsApi.create({
+                                const body = {
                                   deployment_name: 'langfuse',
                                   template_id: 'foundation-stack',
                                   iac_type: 'terraform',
@@ -290,11 +266,20 @@ export default function Observability() {
                                     environment: 'dev',
                                     aws_region: deployForm.region,
                                   },
-                                });
+                                };
+                                const sk = submissionKey(lastSubmission.current, body);
+                                lastSubmission.current = sk;
+                                const outcome = await deploymentsApi.submit(body, sk.key);
+                                if (outcome.kind === 'pending_approval') {
+                                  // Secure T04: the admin password was NOT stored; clear it here too.
+                                  setDeployForm((f) => ({ ...f, password: '' }));
+                                  lastSubmission.current = null; setDeployPending(outcome.pending);
+                                  return;
+                                }
                                 setShowDeployForm(false);
-                                navigate(`/deployments/${created.deployment_id}`);
-                              } catch (e: any) {
-                                setDeployError(e?.response?.data?.detail || e?.message || 'Deployment failed');
+                                navigate(`/deployments/${outcome.deployment.deployment_id}`);
+                              } catch (e: unknown) {
+                                setDeployError(deployErrorMessage(e, 'Deployment failed'));
                               } finally {
                                 setDeploying(false);
                               }

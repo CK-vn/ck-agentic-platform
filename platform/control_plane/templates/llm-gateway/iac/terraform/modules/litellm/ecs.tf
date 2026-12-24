@@ -39,6 +39,7 @@ resource "aws_iam_role_policy" "ecs_execution_secrets" {
       ]
       Resource = compact([
         aws_secretsmanager_secret.litellm.arn,
+        var.master_key_secret_arn,
         aws_ssm_parameter.config.arn,
         var.langfuse_public_key_secret_arn,
         var.langfuse_secret_key_secret_arn,
@@ -139,6 +140,15 @@ resource "aws_ecs_cluster_capacity_providers" "litellm" {
   }
 }
 
+locals {
+  # Mandatory guardrail (Secure T07): the startup check exits non-zero, before the proxy
+  # starts, when the rendered guardrail block is missing/invalid or the bound version cannot
+  # be applied; the health check additionally requires the proxy to have instantiated exactly
+  # the configured binding (runtime/ck_secure_guardrails.py --ready).
+  guardrail_startup = local.attach_gr ? "python3 /etc/litellm/ck_secure_guardrails.py --startup /etc/litellm/config.yaml && " : ""
+  guardrail_ready   = local.attach_gr ? "&& python3 /etc/litellm/ck_secure_guardrails.py --ready /etc/litellm/config.yaml " : ""
+}
+
 resource "aws_ecs_task_definition" "litellm" {
   family                   = "${var.name}-litellm"
   network_mode             = "awsvpc"
@@ -151,7 +161,7 @@ resource "aws_ecs_task_definition" "litellm" {
   container_definitions = jsonencode([
     {
       name      = "litellm"
-      image     = "${aws_ecr_repository.litellm.repository_url}:${var.litellm_version}"
+      image     = local.overlay_image
       essential = true
 
       portMappings = [{ containerPort = 4000, protocol = "tcp" }]
@@ -163,7 +173,7 @@ resource "aws_ecs_task_definition" "litellm" {
       # the litellm-database image, so no image rebuild is required.
       entryPoint = ["sh", "-c"]
       command = [
-        "mkdir -p /etc/litellm && python3 -c \"import boto3,os; v=boto3.client('ssm',region_name=os.environ['AWS_REGION_NAME']).get_parameter(Name=os.environ['LITELLM_CONFIG_PARAM'])['Parameter']['Value']; open('/etc/litellm/config.yaml','w').write(v)\" && exec litellm --config /etc/litellm/config.yaml --port 4000 --num_workers 2 --telemetry False"
+        "mkdir -p /etc/litellm && python3 -c \"import boto3,os; v=boto3.client('ssm',region_name=os.environ['AWS_REGION_NAME']).get_parameter(Name=os.environ['LITELLM_CONFIG_PARAM'])['Parameter']['Value']; open('/etc/litellm/config.yaml','w').write(v)\" && ${local.guardrail_startup}exec litellm --config /etc/litellm/config.yaml --port 4000 --num_workers 2 --telemetry False"
       ]
 
       logConfiguration = {
@@ -177,9 +187,10 @@ resource "aws_ecs_task_definition" "litellm" {
 
       environment = concat([
         { name = "PORT", value = "4000" },
-        { name = "DATABASE_URL", value = "postgresql://litellm:${random_password.postgres_password.result}@${aws_rds_cluster.postgres.endpoint}:5432/litellm" },
         { name = "REDIS_HOST", value = aws_elasticache_replication_group.redis.primary_endpoint_address },
         { name = "REDIS_PORT", value = "6379" },
+        # LiteLLM adds REDIS_SSL and REDIS_PASSWORD to every Redis client it makes (cache and router).
+        { name = "REDIS_SSL", value = "True" },
         { name = "LITELLM_CONFIG_PARAM", value = aws_ssm_parameter.config.name },
         { name = "AWS_REGION_NAME", value = data.aws_region.current.region },
         { name = "STORE_MODEL_IN_DB", value = "True" },
@@ -198,18 +209,23 @@ resource "aws_ecs_task_definition" "litellm" {
       ] : [])
 
       secrets = concat([
-        { name = "LITELLM_MASTER_KEY", valueFrom = "${aws_secretsmanager_secret.litellm.arn}:master_key::" },
+        { name = "LITELLM_MASTER_KEY", valueFrom = local.master_key_value_from },
         { name = "LITELLM_SALT_KEY", valueFrom = "${aws_secretsmanager_secret.litellm.arn}:salt::" },
+        { name = "DATABASE_URL", valueFrom = "${aws_secretsmanager_secret.litellm.arn}:database_url::" },
+        { name = "REDIS_PASSWORD", valueFrom = "${aws_secretsmanager_secret.litellm.arn}:redis_password::" },
         ], local.attach_lf ? [
-        { name = "LANGFUSE_PUBLIC_KEY", valueFrom = var.langfuse_public_key_secret_arn },
-        { name = "LANGFUSE_SECRET_KEY", valueFrom = var.langfuse_secret_key_secret_arn },
+        # The secrets are JSON ({"langfuse_public_key": ..., "langfuse_secret_key": ...}, the
+        # shape the Secure registry reads). Select the field: a bare ARN would inject the
+        # whole JSON document as the key.
+        { name = "LANGFUSE_PUBLIC_KEY", valueFrom = "${var.langfuse_public_key_secret_arn}:langfuse_public_key::" },
+        { name = "LANGFUSE_SECRET_KEY", valueFrom = "${var.langfuse_secret_key_secret_arn}:langfuse_secret_key::" },
       ] : [])
 
       # The litellm-database image is wolfi-based and does not ship curl, so a
       # `curl` health check fails and ECS marks every task UNHEALTHY and cycles
       # it forever. Use python3 (present in the image) to probe liveliness.
       healthCheck = {
-        command     = ["CMD-SHELL", "python3 -c \"import urllib.request; urllib.request.urlopen('http://localhost:4000/health/liveliness', timeout=3)\" || exit 1"]
+        command     = ["CMD-SHELL", "python3 -c \"import urllib.request; urllib.request.urlopen('http://localhost:4000/health/liveliness', timeout=3)\" ${local.guardrail_ready}|| exit 1"]
         interval    = 30
         timeout     = 5
         retries     = 3
@@ -222,7 +238,8 @@ resource "aws_ecs_task_definition" "litellm" {
     cpu_architecture = "X86_64"
   }
 
-  depends_on = [null_resource.push_image]
+  # The secret's version too: a task that starts before it has its new fields cannot start at all.
+  depends_on = [null_resource.released_image, aws_secretsmanager_secret_version.litellm]
   tags       = merge(local.common_tags, { Name = "${local.tag_name} Task" })
 }
 
