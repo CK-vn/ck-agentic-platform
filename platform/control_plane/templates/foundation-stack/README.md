@@ -288,10 +288,9 @@ inferred from the manifest or the central doc.
 6. **`aws_rds_cluster_parameter_group.postgres` is created but never attached.**
    `aws_rds_cluster.postgres` sets no `db_cluster_parameter_group_name`, so the group is
    an orphan and any parameter added to it is unreachable.
-7. **`aws_security_group.redis_client_sg` holds no workload.** It exists only to be
-   named in the server SG's ingress rule; ECS tasks run in `aws_security_group.ecs_tasks`
-   and reach the cache through a separate rule that admits port 6379 from the whole VPC
-   CIDR.
+7. **`aws_security_group.redis_client_sg` is unused.** The cache admits the ECS tasks' group
+   only. The group stays for one release because an existing foundation's server group rule
+   still names it, and Terraform would delete it before changing that rule.
 8. **`local.azs` slices three AZs and is never used.** The subnets in the root module are
    `count = 2` over the first two AZ names.
 9. **The Langfuse container health check is commented out** (`ecs.tf:462-468`). The live

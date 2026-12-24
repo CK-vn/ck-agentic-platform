@@ -102,6 +102,69 @@ def test_a_gateway_shows_no_secret_and_opens_its_services_to_its_tasks(tmp_path,
         assert {name for name, _ in found} <= {"signing-key-value"}, found
 
 
+# What redis.tf refers to outside itself. No provisioner: applying a state must run no command.
+UPGRADE_STUBS = """
+variable "name" { default = "fdn" }
+variable "vpc_id" { default = "vpc-1" }
+variable "private_subnet_ids" { default = ["subnet-1", "subnet-2"] }
+variable "cache_node_type" { default = "cache.t4g.small" }
+data "aws_vpc" "vpc" { id = var.vpc_id }
+resource "null_resource" "service_linked_roles" {}
+resource "random_password" "redis_password" { length = 64 }
+resource "aws_security_group" "ecs_tasks" {
+  name   = "tasks"
+  vpc_id = var.vpc_id
+}
+"""
+UPGRADE = """
+mock_provider "aws" {
+  mock_data "aws_vpc" {
+    defaults = { cidr_block = "10.0.0.0/16" }
+  }
+}
+mock_provider "random" {
+  mock_resource "random_password" {
+    defaults = { result = "modelledcachepasswordmodelledcachepassword" }
+  }
+}
+mock_provider "null" {}
+
+run "released_before" {
+  command   = apply
+  state_key = "foundation"
+  module {
+    source = "./before"
+  }
+}
+
+run "this_release" {
+  command   = plan
+  state_key = "foundation"
+}
+"""
+
+
+def test_the_first_redeploy_of_an_existing_foundation_deletes_no_security_group(tmp_path, offline):  # noqa: F811
+    """A group another group's rule still names cannot be deleted, and Terraform deletes it first."""
+    for directory, redis in ((tmp_path, LANGFUSE / "redis.tf"), (tmp_path / "before", HERE / "upgrade/foundation_redis_before.tf")):
+        directory.mkdir(exist_ok=True)
+        shutil.copy(redis, directory / "redis.tf")
+        (directory / "stubs.tf").write_text(UPGRADE_STUBS)
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests/upgrade.tftest.hcl").write_text(UPGRADE)
+
+    (plan,) = planned(tmp_path, offline, runs=1)
+
+    changes = {c["address"]: c["change"] for c in plan["resource_changes"] if c["mode"] == "managed"}
+    assert {address: c["actions"] for address, c in changes.items() if "delete" in c["actions"]} == {}
+    server, unused = changes["aws_security_group.redis_server_sg"], changes["aws_security_group.redis_client_sg"]
+    assert server["actions"] == ["update"] and unused["actions"] == ["no-op"]
+    # The old group stays in the account, but the cache no longer admits it.
+    (rule,) = server["after"]["ingress"]
+    assert rule["security_groups"] == [changes["aws_security_group.ecs_tasks"]["after"]["id"]]
+    assert rule["cidr_blocks"] in (None, [])
+
+
 @pytest.mark.parametrize("template, module", [("foundation-stack", "foundation-stack"), ("llm-gateway", "llm-gateway")])
 def test_everything_a_platform_template_makes_carries_the_tag_the_guard_looks_for(template, module):
     """The guard's condition is `aws:ResourceTag/Module`. A default tag also covers a VPC or a route table."""

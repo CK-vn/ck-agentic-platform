@@ -1,3 +1,23 @@
+# Unused since the cache admits the tasks only. It stays for one release: an existing foundation's
+# redis_server_sg rule still names it, and Terraform would delete it before changing that rule, which
+# AWS refuses. Remove it in a later release, once every foundation has been redeployed.
+resource "aws_security_group" "redis_client_sg" {
+  name        = "${var.name}-redis-client-sg"
+  description = "Security group for redis client"
+  vpc_id      = var.vpc_id
+
+  # Allow all outbound traffic
+  egress {
+    from_port   = 0
+    to_port     = 0
+    protocol    = "-1"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+
+  tags = {
+    Name = "redis-client-sg"
+  }
+}
 
 # Security Group for the Valkey/Redis cluster itself
 resource "aws_security_group" "redis_server_sg" {
