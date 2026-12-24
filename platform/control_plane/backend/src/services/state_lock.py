@@ -23,7 +23,9 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from botocore.exceptions import ClientError
 
+from core.config import settings
 from models.deployment import Deployment, DeploymentStatus
+from secure import build_boundary
 from services import teardown
 from services.pipeline_start import StartRefused, never_started
 
@@ -228,7 +230,20 @@ def release(table: Any, key: str, token: str) -> bool:
 
 def start(sfn_client: Any, svc: Any, deployment: Deployment, *, action: str, state_machine_arn: str, name: str,
           sf_input: Dict[str, Any], lease: Optional[Lease] = None) -> Dict[str, Any]:
-    """The only way to start the deployment pipeline. `lease`: one `admit` already returned."""
+    """The only way to start the deployment pipeline. `lease`: one `admit` already returned.
+
+    Every start passes here, so no caller can put the shared build next to a gateway or
+    foundation whose network is not listed (`secure.build_boundary`)."""
+    try:
+        refused = None if build_boundary.state_root(deployment.template_id) else build_boundary.peer_network_refusal(
+            deployment.template_id, teardown.all_records(svc), settings.BUILD_PEER_DEPLOYMENT_IDS,
+            destroying=action == "destroy")
+        if refused:
+            raise StateLockRefused(refused)
+    except Exception:
+        if lease:
+            release(lease.table, lease.key, lease.token)
+        raise
     lease = lease or admit(svc, deployment, action=action)
     try:
         payload = json.dumps({**sf_input, "state_lock_key": lease.key, "state_lock_token": lease.token})

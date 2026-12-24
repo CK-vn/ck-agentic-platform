@@ -185,6 +185,9 @@ def _gate_foundry(op: str, req, request: Request, role, idempotency_key: Optiona
             deployment_name=req.deployment_name, region=req.aws_region, action="deploy",
             parameters={"USE_CASE_ID": req.use_case_name, "FRAMEWORK": req.framework})
 
+    def refusal() -> Optional[Dict[str, Any]]:
+        return gate._network_refusal(f"foundry-{req.use_case_name}", None) or lease_refusal()
+
     def server() -> Dict[str, Any]:
         # Pin the approval to the commit the branch points at NOW, never the mutable branch,
         # and to the foundation and gateway the platform has now.
@@ -195,11 +198,20 @@ def _gate_foundry(op: str, req, request: Request, role, idempotency_key: Optiona
         request, role, idempotency_key, op=op, target=f"foundry-{req.use_case_name}",
         request_body=body, label=req.deployment_name,
         justification=f"Deploy Foundry use case '{req.use_case_name}' as '{req.deployment_name}'",
-        scope_use_case_id=req.scope_use_case_id, server_fields=server, preflight=lease_refusal,
+        scope_use_case_id=req.scope_use_case_id, server_fields=server, preflight=refusal,
     )
     if isinstance(outcome, Deployment):
         return DeploymentResponse(**outcome.dict())
     return outcome
+
+
+def _refuse_unlisted_networks(use_case_name: str) -> None:
+    """Again when an approved request runs, before anything is created for it."""
+    from api.routes import deployments as gate
+
+    refused = gate._network_refusal(f"foundry-{use_case_name}", None)
+    if refused:
+        raise commands.DefinitiveFailure(refused["message"], status_code=409)
 
 
 @router.post("/foundry/deploy", status_code=201, response_model=DeploymentResponse)
@@ -344,6 +356,7 @@ def _deploy_foundry_now(req: FoundryDeployRequest, created_by: str, platform: Di
     # Every write below (Langfuse project, gateway key, bucket, row, archive, pipeline)
     # needs the claimed approval lease.
     deploy_admission.require((deploy_admission.ACTION_DEPLOY,))
+    _refuse_unlisted_networks(req.use_case_name)
 
     langfuse_host = foundation_outputs.get("langfuse_host")
     langfuse_secret_name = foundation_outputs.get("langfuse_secret_name")
@@ -524,6 +537,7 @@ def _deploy_foundry_from_git_now(req: FoundryDeployFromGitRequest, created_by: s
     # the Quick Deploy path — both route through the gateway when one is
     # deployed in the same account; otherwise no-op).
     deploy_admission.require((deploy_admission.ACTION_DEPLOY,))  # gateway key onward: claimed lease only
+    _refuse_unlisted_networks(req.use_case_name)
     deployment_id = str(uuid.uuid4())
     git_params.update(_gateway_parameters(req, platform["gateway"], deployment_id))
 

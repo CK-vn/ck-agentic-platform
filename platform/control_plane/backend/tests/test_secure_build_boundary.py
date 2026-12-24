@@ -24,7 +24,8 @@ from secure_gate_fakes import policy
 from services.template_catalog import TemplateCatalog
 from services.template_job_service import has_pipeline_jobs
 from test_secure_destroy_teardown import (  # noqa: F401
-    ALICE, approve_last, archive, assert_refused, destroy, destroyed_stages, execution, seed_record, state, world)
+    ALICE, approve_last, archive, assert_refused, auto_approve, destroy, destroyed_stages, execution, require_approval,
+    seed_record, state, world)
 
 HASH = "a" * 64
 CONTROL_POOL = "us-east-1_Control01"
@@ -367,6 +368,97 @@ def test_dispatch_checks_the_peers_once_more(world, catalog, listed, start):  # 
     assert world.sfn.inputs == []
     listed("peer-0, peer-1")
     getattr(service, start)(sales, catalog.get_template("sales-recommend"))
+    assert len(world.sfn.inputs) == 1
+
+
+# --- the Foundry routes and every other start obey the same rule ---------------------------------
+
+FOUNDRY_OPS = ["foundry", "foundry_git"]
+UNLISTED = ["", " , ", "peer-0", "peer-10", "fdn-1,gw-1,peer"]  # empty, or listed only in part
+
+
+def _new_peer(world):  # noqa: F811
+    """A foundation whose first build failed: live, not listed, and not one the platform routes to."""
+    _peer(world, template_id="foundation-stack", status="failed")
+
+
+def _only(monkeypatch, ids):
+    """Replaces what conftest lists for the whole suite."""
+    monkeypatch.setattr(settings, "BUILD_PEER_DEPLOYMENT_IDS", ids)
+
+
+@pytest.mark.parametrize("listed_ids", UNLISTED)
+@pytest.mark.parametrize("approval", [require_approval, auto_approve])
+@pytest.mark.parametrize("op", FOUNDRY_OPS)
+def test_a_foundry_route_refuses_an_unlisted_peer_before_approval(world, monkeypatch, op, approval, listed_ids):  # noqa: F811
+    _only(monkeypatch, listed_ids)
+    _new_peer(world)
+    approval(world)
+    r = world.post(op)
+    assert_refused(world, r, "peer_networks_not_listed")
+    assert "peer-1" in r.json()["detail"]["deployment_ids"]
+    assert world.posts == [] and world.sfn.inputs == []
+
+
+@pytest.mark.parametrize("op", FOUNDRY_OPS)
+def test_a_foundry_route_builds_when_every_live_peer_is_listed(world, monkeypatch, op):  # noqa: F811
+    _only(monkeypatch, "fdn-1,gw-1,peer-1")
+    _new_peer(world)
+    auto_approve(world)
+    assert world.post(op).status_code == 201
+    assert len(world.sfn.inputs) == 1
+
+
+@pytest.mark.parametrize("op", FOUNDRY_OPS)
+def test_a_retry_of_a_build_that_ran_is_answered_after_a_new_peer_appeared(world, monkeypatch, op):  # noqa: F811
+    _only(monkeypatch, "fdn-1,gw-1")
+    auto_approve(world)
+    first = world.post(op)
+    assert first.status_code == 201, first.text
+    _new_peer(world)
+    again = world.post(op)
+    assert again.status_code == 201 and again.json()["deployment_id"] == first.json()["deployment_id"]
+    assert len(world.sfn.inputs) == 1
+
+
+@pytest.mark.parametrize("op", FOUNDRY_OPS)
+def test_an_approval_given_before_a_peer_appeared_builds_nothing(world, monkeypatch, op):  # noqa: F811
+    _only(monkeypatch, "fdn-1,gw-1")
+    assert world.post(op).status_code == 202
+    _new_peer(world)
+    world.ops.clear()
+    assert approve_last(world).status_code != 200
+    (row,) = world.approval_rows()
+    assert row["execution_state"] == "failed" and "peer-1" in row["execution_detail"], row
+    assert world.sfn.inputs == [] and world.posts == []
+    assert [i["deployment_id"] for i in world.deployed_rows()] == ["peer-1"]
+
+
+@pytest.mark.parametrize("claimed_first", [False, True])
+@pytest.mark.parametrize("action", ["deploy", "destroy"])
+def test_no_start_of_a_shared_build_passes_an_unlisted_peer(world, monkeypatch, action, claimed_first):  # noqa: F811
+    from services import state_lock
+    from services.deployment_service import DeploymentService
+
+    _only(monkeypatch, "fdn-1,gw-1")
+    seed_record(world, "app-1", "foundry-kyc_banking", {"USE_CASE_ID": "kyc_banking", "FRAMEWORK": FRAMEWORK},
+                status="failed")
+    _new_peer(world)
+    svc = DeploymentService("deployments", REGION)
+    deployment = svc.get_deployment("app-1")
+
+    def start():
+        lease = state_lock.admit(svc, deployment, action=action) if claimed_first else None
+        state_lock.start(world.sfn, svc, deployment, action=action, state_machine_arn=settings.STATE_MACHINE_ARN,
+                         name="n", sf_input={}, lease=lease)
+
+    with pytest.raises(state_lock.StateLockRefused) as refused:
+        start()
+    assert refused.value.detail["code"] == "peer_networks_not_listed"
+    assert world.sfn.inputs == []
+    assert [i for i in world.deployments.scan()["Items"] if i["sk"] == "LOCK" and i.get("holder_token")] == []
+    _only(monkeypatch, "fdn-1,gw-1,peer-1")
+    start()
     assert len(world.sfn.inputs) == 1
 
 
