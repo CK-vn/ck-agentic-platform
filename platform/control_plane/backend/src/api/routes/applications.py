@@ -5,9 +5,6 @@ from pydantic import BaseModel, Field, field_validator
 from typing import Optional, Dict, Any, List
 import logging
 import re
-import os
-import io
-import zipfile
 from pathlib import Path
 import boto3
 
@@ -18,7 +15,8 @@ from services.deployment_service import DeploymentService, _get_current_account
 from services.pipeline_service import PipelineService
 from services.pipeline_inputs import FoundryPipelineInput
 from services.foundry_catalog import FoundryCatalog
-from services.s3_delivery_service import S3DeliveryService
+from services import foundry_bundle
+from services.s3_delivery_service import S3DeliveryService, record_bundle, upload_bundle
 from services.langfuse_provisioning import LangfuseProvisioningService
 from services.llm_gateway_provisioning import LLMGatewayProvisioningService
 from core import aws_clients
@@ -347,62 +345,11 @@ def _deploy_foundry_now(req: FoundryDeployRequest, created_by: str, platform: Di
 
     # Package the use case IaC + app source to S3
     try:
-        import zipfile, io
         s3_client = aws_clients.client("s3", settings.AWS_REGION)
-
-        # IaC from the actual foundations directory (e.g., foundations/iac/agentcore/)
-        iac_dir = os.path.join(settings.FOUNDRY_IAC_PATH, req.deployment_pattern)
-        shared_dir = os.path.join(settings.FOUNDRY_IAC_PATH, "shared")
-
-        if not os.path.isdir(iac_dir):
-            raise FileNotFoundError(f"IaC directory not found: {iac_dir}")
-
-        def _add_dir_to_zip(zf, src_dir, arc_prefix):
-            for root, dirs, filenames in os.walk(src_dir):
-                dirs[:] = [d for d in dirs if not d.startswith(".") and d not in ("terraform.tfstate.d", "node_modules", "__pycache__")]
-                for fname in filenames:
-                    if fname.startswith(".") or fname.endswith(".tfstate") or fname.endswith(".tfstate.backup"):
-                        continue
-                    full = os.path.join(root, fname)
-                    arcname = os.path.join(arc_prefix, os.path.relpath(full, src_dir))
-                    zf.write(full, arcname)
-
-        buf = io.BytesIO()
-        with zipfile.ZipFile(buf, 'w', zipfile.ZIP_DEFLATED) as zf:
-            # IaC (pattern-specific: infra/, runtime/, etc.)
-            _add_dir_to_zip(zf, iac_dir, "")
-            # Shared Terraform module
-            if os.path.isdir(shared_dir):
-                _add_dir_to_zip(zf, shared_dir, "shared")
-            # Docker build context
-            if os.path.isdir(settings.FOUNDRY_DOCKER_PATH):
-                _add_dir_to_zip(zf, settings.FOUNDRY_DOCKER_PATH, "docker")
-            # Foundations source (for Docker image)
-            if os.path.isdir(settings.FOUNDRY_SRC_PATH):
-                _add_dir_to_zip(zf, settings.FOUNDRY_SRC_PATH, "app_src")
-            # Use case source (for Docker image)
-            uc_src = os.path.join(settings.FOUNDRY_USE_CASES_PATH, req.use_case_name, "src")
-            if os.path.isdir(uc_src):
-                _add_dir_to_zip(zf, uc_src, f"use_cases/{req.use_case_name}/src")
-            # Sample data (for Terraform s3_object uploads)
-            fsi_root = Path(settings.FOUNDRY_IAC_PATH).parent.parent
-            data_dir = fsi_root / "data" / "samples"
-            if data_dir.is_dir():
-                _add_dir_to_zip(zf, str(data_dir), "data/samples")
-
-            # UI source (per-use-case, only if ui/{use_case_name}/ exists)
-            ui_src = os.path.join(settings.FOUNDRY_UI_PATH, req.use_case_name)
-            if os.path.isdir(ui_src):
-                _add_dir_to_zip(zf, ui_src, f"ui/{req.use_case_name}")
-                # Also include UI terraform module
-                ui_iac = os.path.join(settings.FOUNDRY_IAC_PATH, req.deployment_pattern, "ui")
-                if os.path.isdir(ui_iac):
-                    _add_dir_to_zip(zf, ui_iac, "ui_iac")
-
         s3_key = f"deployments/{deployment.deployment_id}/{req.use_case_name}.zip"
-        s3_client.put_object(Bucket=deployment.s3_bucket, Key=s3_key, Body=buf.getvalue())
-        deployment.s3_key = s3_key
-        logger.info(f"Packaged {iac_dir} to s3://{deployment.s3_bucket}/{s3_key}")
+        record_bundle(deployment, upload_bundle(
+            s3_client, deployment.s3_bucket, s3_key, foundry_bundle.build(req.use_case_name, req.deployment_pattern)))
+        logger.info(f"Packaged {req.deployment_pattern} to s3://{deployment.s3_bucket}/{s3_key}")
     except Exception as e:
         logger.error(f"Foundry packaging failed: {e}")
         svc.update_status(deployment.deployment_id, DeploymentStatus.FAILED, error_message=str(e))
@@ -422,6 +369,7 @@ def _deploy_foundry_now(req: FoundryDeployRequest, created_by: str, platform: Di
             "aws_region": req.aws_region,
             "s3_bucket": deployment.s3_bucket,
             "s3_key": deployment.s3_key,
+            "s3_sha256": deployment.s3_sha256,
             "parameters": FoundryPipelineInput.from_dict(deploy_req.parameters).to_sfn_parameters(),
             "target_account_id": None,
             "target_role_arn": None,
@@ -604,15 +552,6 @@ def _foundry_executor(model, run):
     return execute
 
 
-def _foundry_package_sources(req: Dict[str, Any]) -> list:
-    """Every source directory `_deploy_foundry_now` packages (keep in step with it)."""
-    uc, pattern = req["use_case_name"], req.get("deployment_pattern") or "agentcore"
-    iac = settings.FOUNDRY_IAC_PATH
-    return [os.path.join(iac, pattern), os.path.join(iac, "shared"), settings.FOUNDRY_DOCKER_PATH, settings.FOUNDRY_SRC_PATH,
-            os.path.join(settings.FOUNDRY_USE_CASES_PATH, uc, "src"), str(Path(iac).parent.parent / "data" / "samples"),
-            os.path.join(settings.FOUNDRY_UI_PATH, uc), os.path.join(iac, pattern, "ui")]
-
-
 def _foundation_outputs() -> Dict[str, Any]:
     try:
         return deploy_inputs.safe_outputs(get_deploy_svc().resolve_dependencies(["foundation-stack"]))
@@ -651,7 +590,8 @@ def _foundry_revision(payload: Dict[str, Any]) -> str:
     """S3 deploy: request + packaged source contents + platform facts + server config."""
     from api.routes.deployments import bound_revision
 
-    return bound_revision(payload, paths=_foundry_package_sources(payload["request"]),
+    return bound_revision(payload, paths=foundry_bundle.sources(payload["request"]["use_case_name"],
+                                                       payload["request"].get("deployment_pattern") or "agentcore"),
                           extra=_unchanged_platform("foundry", payload))
 
 

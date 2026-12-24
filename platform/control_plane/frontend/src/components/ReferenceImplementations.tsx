@@ -23,7 +23,7 @@ export interface RefImplConfig {
   agents: string[];
   frameworks: { id: string; name: string }[];
   deployment_patterns: { id: string; name: string; description: string }[];
-  parameters: { name: string; type: string; description: string; required: boolean; default?: string; input_type?: string; help_url?: string }[];
+  parameters: { name: string; type: string; description: string; required: boolean; default?: string; input_type?: string; help_url?: string; enum?: string[] }[];
   tags: string[];
   prerequisites?: RefImplPrerequisite[];
   hidden?: boolean;
@@ -56,7 +56,9 @@ const IMPLEMENTATIONS: RefImplConfig[] = [
     agents: ['Coordinator', 'Data Discovery', 'Enrichment', 'Rule Evaluation'],
     frameworks: [{ id: 'strands', name: 'Strands Agents SDK' }],
     deployment_patterns: [{ id: 'terraform', name: 'Terraform', description: 'Multi-module Terraform deployment (Foundations + App Infrastructure)' }],
-    parameters: [],
+    parameters: [
+      { name: 'project_name', type: 'string', description: 'Fixed: one deployment per account', required: false, default: 'market-surveillance', enum: ['market-surveillance'] },
+    ],
     tags: ['surveillance', 'capital-markets', 'compliance', 'fixed-income', 'agentcore'],
     prerequisites: [
       {

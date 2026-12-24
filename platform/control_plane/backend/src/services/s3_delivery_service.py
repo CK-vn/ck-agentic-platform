@@ -1,6 +1,7 @@
 """S3 delivery service — packages and uploads templates to S3"""
 
 import boto3
+import hashlib
 import json
 import os
 import logging
@@ -13,6 +14,29 @@ from core import region_config
 from secure.secrets import TEMPLATE_SECRET_INPUTS, find_raw_secret_parameters
 
 logger = logging.getLogger(__name__)
+
+
+class DeliveredKey(str):
+    """The S3 key of an uploaded bundle, carrying the SHA-256 of the bytes uploaded under it.
+
+    The digest is taken from memory, so nothing that can write the bucket can change what the
+    build is told to expect."""
+
+    sha256 = ""
+
+
+def upload_bundle(s3: Any, bucket: str, key: str, data: bytes) -> DeliveredKey:
+    """Upload one build archive. The ONLY way a bundle reaches the pipeline."""
+    s3.put_object(Bucket=bucket, Key=key, Body=data)
+    delivered = DeliveredKey(key)
+    delivered.sha256 = hashlib.sha256(data).hexdigest()
+    return delivered
+
+
+def record_bundle(deployment: Any, key: str) -> None:
+    """Point `deployment` at the bundle just uploaded. A key without a digest builds nothing."""
+    deployment.s3_key = str(key)
+    deployment.s3_sha256 = getattr(key, "sha256", "")
 
 
 class S3DeliveryService:
@@ -120,6 +144,6 @@ class S3DeliveryService:
 
         # Upload
         s3_key = f"deployments/{deployment_id}/{template_id}.zip"
-        self.s3.put_object(Bucket=s3_bucket, Key=s3_key, Body=zip_bytes)
+        delivered = upload_bundle(self.s3, s3_bucket, s3_key, zip_bytes)
         logger.info(f"Uploaded to s3://{s3_bucket}/{s3_key}")
-        return s3_key
+        return delivered

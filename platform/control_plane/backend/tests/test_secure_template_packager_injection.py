@@ -55,12 +55,17 @@ def job(tmp_path):
     return Job(tmp_path / "job")
 
 
+#: Takes only its own name as project_name (template.json declares a one-value enum).
+FIXED_NAME = "market-surveillance"
+
+
 def _deploy(world, template_id, params=None, **over):
     """(archive bytes, execution input) of an accepted deployment."""
     extra = {"langfuse_admin_email": "ops@example.com", "langfuse_admin_password": ADMIN_PASSWORD} if template_id == "foundation-stack" else {}
     extra |= {p.name: REGION if "region" in p.name else "x1" for p in deployments.get_catalog().get_template(template_id).metadata.parameters or []
               if p.required and p.name not in extra}
-    r = world.post("create", {"project_name": "p1", **extra, **(params or {})}, template_id=template_id, **over)
+    name = {} if template_id == FIXED_NAME else {"project_name": "p1"}
+    r = world.post("create", {**name, **extra, **(params or {})}, template_id=template_id, **over)
     assert r.status_code == 201, r.text
     # A template without pipeline jobs is packaged and delivered to S3, and starts nothing.
     data, sent = world.archives[-1], world.sfn.inputs[-1] if world.sfn.inputs else {}
@@ -110,7 +115,7 @@ def test_the_archive_is_the_template_source_plus_a_data_file(world, template_id)
     root, schema = Path(template.path), deploy_inputs.template_inputs(template)
     names = {m.decode().lower() for p in root.rglob("*") if p.is_file() for m in PLACEHOLDER.findall(p.read_bytes())}
     # Left out: values the API refuses here or, for the foundation stack's name, replaces itself.
-    left_out = {"aws_region", "framework"} | ({"project_name"} if template_id == "foundation-stack" else set())
+    left_out = {"aws_region", "framework"} | ({"project_name"} if template_id in ("foundation-stack", FIXED_NAME) else set())
     params = {}
     for i, name in enumerate(sorted(names | {"home", "account_id", "script_dir", "project_name"})):
         normal = name.replace("_", "")
@@ -148,7 +153,9 @@ READS = {"secure-agentcore-app": "admin_email", "kyc-governance-insights": "gove
 
 
 @pytest.mark.parametrize("action", ["deploy", "destroy"])
-@pytest.mark.parametrize("template_id", SCRIPTED)
+# The fixed-name template accepts no other project_name and one deployment per account; its
+# script's handling of a hostile stored value is in test_secure_destroy_teardown.
+@pytest.mark.parametrize("template_id", [t for t in SCRIPTED if t != FIXED_NAME])
 def test_the_real_scripts_never_execute_a_value(world, tmp_path, template_id, action):
     field = READS.get(template_id, "project_name")
     archives = [_deploy(world, template_id, {"project_name": value, field: value}, deployment_name=value.replace("\n", " "),

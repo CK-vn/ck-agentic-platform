@@ -25,6 +25,7 @@ from models.deployment import Deployment, DeploymentCreate, DeploymentResponse, 
 from secure import commands, deploy_admission
 from services.deployment_service import DeploymentService
 from services.pipeline_service import PipelineService
+from services.s3_delivery_service import record_bundle, upload_bundle
 from services.pipeline_inputs import AppFactoryPipelineInput
 
 logger = logging.getLogger(__name__)
@@ -634,8 +635,7 @@ def _deploy_submission_now(submission_id: str, created_by: str) -> Deployment:
                 _add_dir_to_zip(zf, str(fsi_data), "data")
 
         s3_key = f"deployments/{deployment.deployment_id}/{use_case_name}.zip"
-        s3_client.put_object(Bucket=deployment.s3_bucket, Key=s3_key, Body=buf.getvalue())
-        deployment.s3_key = s3_key
+        record_bundle(deployment, upload_bundle(s3_client, deployment.s3_bucket, s3_key, buf.getvalue()))
         logger.info(f"Packaged app-factory bundle to s3://{deployment.s3_bucket}/{s3_key}")
     except Exception as e:
         logger.error(f"App Factory packaging failed: {e}")
@@ -654,6 +654,7 @@ def _deploy_submission_now(submission_id: str, created_by: str) -> Deployment:
             "aws_region": settings.AWS_REGION,
             "s3_bucket": deployment.s3_bucket,
             "s3_key": deployment.s3_key,
+            "s3_sha256": deployment.s3_sha256,
             "parameters": AppFactoryPipelineInput.from_dict(deploy_req.parameters).to_sfn_parameters(),
             "target_account_id": None,
             "target_role_arn": None,

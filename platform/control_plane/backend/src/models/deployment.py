@@ -309,6 +309,8 @@ class Deployment(BaseModel):
     aws_region: Optional[str] = Field(default_factory=lambda: _DEFAULT_REGION)
     s3_bucket: Optional[str] = "unknown"
     s3_key: Optional[str] = None
+    # SHA-256 of the bundle last uploaded to `s3_key`; the build refuses any other bytes.
+    s3_sha256: Optional[str] = None
     parameters: Dict[str, Any] = Field(default_factory=dict)
     status: DeploymentStatus = DeploymentStatus.PENDING
     status_history: List[StatusHistoryEntry] = Field(default_factory=list)

@@ -4,6 +4,7 @@ import { deploymentsApi, deployErrorMessage, submissionKey, type SubmissionKey, 
 import ApprovalPendingNotice from './deployments/ApprovalPendingNotice';
 import type { RefImplConfig } from './ReferenceImplementations';
 import LoadingSpinner from './LoadingSpinner';
+import { projectNameFor } from '../lib/projectName';
 
 export default function RefImplDeployCreate() {
   const { implId } = useParams<{ implId: string }>();
@@ -58,7 +59,7 @@ export default function RefImplDeployCreate() {
         aws_region: region,
         parameters: {
           ...parameters,
-          project_name: deployName.toLowerCase().replace(/[^a-z0-9-]/g, '-'),
+          project_name: projectNameFor(deployName, impl.parameters),
           aws_region: region,
         },
       };

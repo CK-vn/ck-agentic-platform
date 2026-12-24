@@ -11,6 +11,13 @@ else
   DEPLOY_NAME="market-surveillance"
 fi
 
+# Resource names and the Terraform state are fixed. Refuse an approved name that would
+# otherwise be deleted below without ever being applied.
+if [ "$DEPLOY_NAME" != "market-surveillance" ]; then
+  echo "ERROR: project_name is fixed to market-surveillance for this deployment; nothing was deployed." >&2
+  exit 1
+fi
+
 ENVIRONMENT="dev"
 echo "Deployment name: $DEPLOY_NAME"
 echo "Environment: $ENVIRONMENT"

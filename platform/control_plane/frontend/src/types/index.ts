@@ -123,6 +123,7 @@ export interface Template {
     required: boolean;
     description: string;
     default?: string;
+    enum?: string[];
   }[];
   pattern_description?: string;
   learn_more?: { title: string; url: string }[];

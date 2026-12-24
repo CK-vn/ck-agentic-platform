@@ -336,6 +336,7 @@ resource "aws_sfn_state_machine" "deployment" {
             { Name = "AWS_TARGET_REGION", "Value.$" = "$.aws_region", Type = "PLAINTEXT" },
             { Name = "ARCHIVE_BUCKET", "Value.$" = "$.s3_bucket", Type = "PLAINTEXT" },
             { Name = "ARCHIVE_KEY", "Value.$" = "$.s3_key", Type = "PLAINTEXT" },
+            { Name = "ARCHIVE_SHA256", "Value.$" = "$.s3_sha256", Type = "PLAINTEXT" },
             { Name = "STATE_BUCKET", Value = var.state_backend_bucket_name, Type = "PLAINTEXT" },
             { Name = "DEPLOYMENTS_TABLE", Value = var.deployments_table_name, Type = "PLAINTEXT" },
             { Name = "ACTION", "Value.$" = "$.action", Type = "PLAINTEXT" },

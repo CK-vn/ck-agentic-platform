@@ -406,7 +406,7 @@ resource "aws_sfn_state_machine" "deployment" {
       NormalizeBuildInput = {
         Type = "Pass"
         Parameters = {
-          "result.$" = "States.JsonMerge(States.StringToJson('{\"s3_bucket\":\"\",\"s3_key\":\"\",\"codecommit_repo\":\"\",\"codecommit_branch\":\"\",\"codecommit_commit\":\"\"}'), $, false)"
+          "result.$" = "States.JsonMerge(States.StringToJson('{\"s3_bucket\":\"\",\"s3_key\":\"\",\"codecommit_repo\":\"\",\"codecommit_branch\":\"\",\"codecommit_commit\":\"\",\"s3_sha256\":\"\"}'), $, false)"
         }
         OutputPath = "$.result"
         Next       = "InvokeCodeBuild"
@@ -426,6 +426,8 @@ resource "aws_sfn_state_machine" "deployment" {
             { Name = "STATE_BUCKET", Value = var.state_backend_bucket_name, Type = "PLAINTEXT" },
             { Name = "ARCHIVE_BUCKET", "Value.$" = "$.s3_bucket", Type = "PLAINTEXT" },
             { Name = "ARCHIVE_KEY", "Value.$" = "$.s3_key", Type = "PLAINTEXT" },
+            # SHA-256 of the bundle the server packaged. The buildspec refuses any other bytes.
+            { Name = "ARCHIVE_SHA256", "Value.$" = "$.s3_sha256", Type = "PLAINTEXT" },
             { Name = "CODECOMMIT_REPO", "Value.$" = "$.codecommit_repo", Type = "PLAINTEXT" },
             { Name = "CODECOMMIT_BRANCH", "Value.$" = "$.codecommit_branch", Type = "PLAINTEXT" },
             # The approved immutable commit. The buildspec builds exactly this SHA and

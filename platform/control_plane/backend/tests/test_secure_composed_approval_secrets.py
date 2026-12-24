@@ -250,14 +250,15 @@ def test_legacy_raw_record_cannot_be_redeployed(world):
     world.aws.s3.put_object.assert_not_called()
 
 
-def test_legacy_raw_record_destroy_reuses_its_bundle_and_archives_nothing_new(world):
+def test_legacy_raw_record_destroy_is_refused_for_inspection(world):
+    """Its bundle predates approval binding and repackaging would archive the raw value
+    again, so neither runs: the record is migrated or torn down by hand."""
     d = _legacy_record(world)
-    resp = deployments.destroy_deployment(d.deployment_id, fake_request(REQUESTER), Role.OPERATOR, "idem-legacy-d")
-    assert resp.status_code == 202
-    rid = next(iter(world.gate.table.rows))
-    assert RAW not in json.dumps(world.gate.table.rows, default=str)
-    r = _approve(rid)
-    assert r.status_code == 200, r.text
-    assert world.sfn.start_destroy_pipeline.call_count == 1
-    world.aws.s3.put_object.assert_not_called()  # no NEW plaintext archive
-    assert world.sfn.start_destroy_pipeline.call_args.args[0].s3_key == "bundles/old.zip"
+    with pytest.raises(HTTPException) as ei:
+        deployments.destroy_deployment(d.deployment_id, fake_request(REQUESTER), Role.OPERATOR, "idem-legacy-d")
+    assert ei.value.status_code == 409
+    assert ei.value.detail["code"] == "destroy_manual_teardown_required"
+    assert ei.value.detail["fields"] == ["master_key"] and RAW not in json.dumps(ei.value.detail)
+    assert world.gate.table.rows == {}
+    world.aws.s3.put_object.assert_not_called()
+    world.sfn.start_destroy_pipeline.assert_not_called()

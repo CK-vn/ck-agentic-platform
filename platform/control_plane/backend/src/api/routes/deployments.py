@@ -31,7 +31,8 @@ from models.deployment import (
     classify_provisioning_evidence,
 )
 from services.deployment_service import DeploymentService, _get_current_account
-from services.s3_delivery_service import S3DeliveryService
+from services import foundry_bundle, teardown
+from services.s3_delivery_service import S3DeliveryService, record_bundle, upload_bundle
 from services.template_catalog import TemplateCatalog
 from services.pipeline_service import PipelineService
 from services.template_job_service import has_pipeline_jobs
@@ -330,6 +331,9 @@ def create_deployment(
     for param in template.metadata.parameters or []:
         if param.required and param.name not in req.parameters:
             raise HTTPException(status_code=400, detail=f"Required parameter missing: {param.name}")
+    unused = _other_project_name(template, req.parameters)
+    if unused:
+        raise HTTPException(status_code=400, detail=unused)
 
     # WHAT MAY CARRY A SECRET IS THE TEMPLATE'S CONTRACT (`deploy_inputs.template_inputs`),
     # not a guess from this request. An input that is sensitive (declared so by the template,
@@ -352,6 +356,10 @@ def create_deployment(
         if facts:
             payload["server"] = facts
         revision = _create_revision(payload)
+        holder = _deployment_holding_the_fixed_name(template, req.template_id, req.target_account_id)
+        # A replayed request reports its own run; only a new one is a second deployment.
+        if holder and not _is_replay(request, _, idempotency_key, req.template_id):
+            raise HTTPException(status_code=409, detail=_already_deployed(holder))
     except commands.CommandError as e:
         raise _gate_http(e)
     except secure_secrets.SecretInputError as e:
@@ -401,6 +409,50 @@ def _is_secret_reference(template_id: str, name: str, value: Any) -> bool:
 def _legacy_raw_secrets(deployment, template) -> List[str]:
     """Secret inputs a record from before the input contract still holds RAW (names)."""
     return deploy_inputs.stored_secrets(template, deployment.parameters or {})
+
+
+def _fixed_project_name(template) -> Optional[str]:
+    """The project name of a template whose IaC takes no other one (a one-value enum).
+
+    It names every resource and the Terraform state, so there is one deployment per account."""
+    for p in template.metadata.parameters or []:
+        if p.name == "project_name" and p.enum and len(p.enum) == 1:
+            return str(p.enum[0])
+    return None
+
+
+def _other_project_name(template, parameters: Dict[str, Any]) -> Optional[str]:
+    """Why `parameters` names a project this template would not use, else None."""
+    fixed = _fixed_project_name(template)
+    if fixed is None or parameters.get("project_name", fixed) == fixed:
+        return None
+    return (f"project_name is fixed to '{fixed}' for this template: omit it or send that value. "
+            "Another name would not be applied to any resource.")
+
+
+def _deployment_holding_the_fixed_name(template, template_id: str, target_account_id: Optional[str]) -> Optional[str]:
+    """The record already using a fixed-name template's resources in that account, if any."""
+    if _fixed_project_name(template) is None:
+        return None
+    return next((d.deployment_id for d in teardown.all_records(get_deploy_svc())
+                 if d.template_id == template_id and (d.target_account_id or "") == (target_account_id or "")
+                 and teardown.status_of(d) != DeploymentStatus.DESTROYED.value), None)
+
+
+def _already_deployed(deployment_id: str) -> str:
+    return (f"Deployment {deployment_id} already uses this template's fixed resource names and state in "
+            "this account; redeploy it instead of creating a second one.")
+
+
+def _is_replay(request, role, idempotency_key: Optional[str], target: str) -> bool:
+    """Whether this principal already submitted this Idempotency-Key for `target`."""
+    actor = commands.actor_from_request(request, role)
+    try:
+        commands.get_intent(commands.intent_id_for(
+            actor.principal, _DEPLOY_ACTION, target, _idempotency_key(idempotency_key)))
+    except commands.NotFound:
+        return False
+    return True
 
 
 def _template_contract(template) -> "deploy_inputs.OpInputs":
@@ -546,6 +598,12 @@ def _create_revision(payload: Dict[str, Any]) -> str:
     })
 
 
+def _foundry_source_names(deployment: Deployment) -> "tuple[str, str]":
+    """(use case, pattern) a Foundry record is packaged from."""
+    return (deployment.template_id.replace("foundry-", "", 1),
+            (deployment.parameters or {}).get("DEPLOYMENT_PATTERN") or "agentcore")
+
+
 def _deployment_revision(payload: Dict[str, Any]) -> str:
     """Revision of an EXISTING deployment, over everything redeploy/destroy consume.
 
@@ -587,7 +645,10 @@ def _deployment_revision(payload: Dict[str, Any]) -> str:
             "target_account_id": deployment.target_account_id,
             "target_role_arn": deployment.target_role_arn,
         },
-        "template": None if template is None else [
+        "template": [
+            _template_content_digest(path)
+            for path in (foundry_bundle.sources(*_foundry_source_names(deployment)) if is_foundry else ())
+        ] if template is None else [
             template.metadata.id, getattr(template.metadata, "version", ""),
             _template_content_digest(getattr(template, "path", "")),
         ],
@@ -663,6 +724,12 @@ def _execute_create(lease: "commands.ExecutionLease") -> Dict[str, Any]:
         raise commands.DefinitiveFailure(f"Template not found: {req.template_id}")
     # Langfuse project, bucket, row, archive and pipeline below: claimed lease only (F1).
     deploy_admission.require((deploy_admission.ACTION_DEPLOY,))
+    unused = _other_project_name(template, req.parameters)
+    if unused:
+        raise commands.DefinitiveFailure(unused, status_code=400)
+    holder = _deployment_holding_the_fixed_name(template, req.template_id, req.target_account_id)
+    if holder:  # approved while another request for the same names ran
+        raise commands.DefinitiveFailure(_already_deployed(holder), status_code=409)
 
     # Auto-inject control plane VPC for foundation stack
     if template.metadata.type == "foundation" and settings.CONTROL_PLANE_VPC_ID:
@@ -846,7 +913,8 @@ def _execute_create(lease: "commands.ExecutionLease") -> Dict[str, Any]:
             s3_bucket=deployment.s3_bucket,
         )
         deployment = svc.update_status(deployment.deployment_id, DeploymentStatus.PACKAGED, "Template packaged")
-        deployment = svc.update_status(deployment.deployment_id, DeploymentStatus.DELIVERED, "Delivered to S3", s3_key=s3_key)
+        deployment = svc.update_status(deployment.deployment_id, DeploymentStatus.DELIVERED, "Delivered to S3", s3_key=str(s3_key))
+        record_bundle(deployment, s3_key)
     except Exception:
         detail = _fail_deployment(svc, deployment.deployment_id, "Delivery failed")
         raise _with_result(HTTPException(status_code=500, detail=detail), deployment.deployment_id)
@@ -1155,6 +1223,7 @@ def get_deployment_status(deployment_id: str, _=RBACDepends(require_role(Role.VI
     deployment = svc.get_deployment(deployment_id)
     if not deployment:
         raise HTTPException(status_code=404, detail="Deployment not found")
+    _revoke_key_after_teardown(deployment)
 
     return {
         "deployment_id": deployment.deployment_id,
@@ -1288,6 +1357,13 @@ def _destroy_preflight(deployment_id: str):
             status_code=409,
             detail=f"Cannot destroy deployment in '{current_status.value}' status. Only DEPLOYED or FAILED deployments can be destroyed.",
         )
+    _require_destroyable(deployment, svc)
+    return deployment
+
+
+def _require_destroyable(deployment, svc) -> None:
+    """Whether the platform can tear this record down, whatever its status. Raises HTTPException.
+    Read-only: `cli.teardown_inventory` runs it over every record."""
     if not (deployment.template_id and deployment.template_id.startswith("foundry-")):
         template = get_catalog().get_template(deployment.template_id)
         if not template:
@@ -1302,7 +1378,12 @@ def _destroy_preflight(deployment_id: str):
                 verdict.value,
             )
             raise HTTPException(status_code=409, detail=detail)
-    return deployment
+        refusal = teardown.template_refusal(deployment, template, _legacy_raw_secrets(deployment, template))
+    else:
+        refusal = teardown.foundry_refusal(deployment, teardown.all_records(svc))
+    if refusal:
+        logger.warning("Refusing destroy of deployment %s: %s", deployment.deployment_id, refusal["code"])
+        raise HTTPException(status_code=409, detail=refusal)
 
 
 def _execute_destroy(lease: "commands.ExecutionLease") -> Dict[str, Any]:
@@ -1331,12 +1412,35 @@ def _destroy_now(deployment_id: str) -> Deployment:
     # branch, destroy silently fails at catalog.get_template() below.
     is_foundry = deployment.template_id and deployment.template_id.startswith("foundry-")
 
-    if is_foundry:
-        try:
-            import json
-            pipeline_svc = get_pipeline_svc()
-            use_case_name = deployment.template_id.replace("foundry-", "")
-            from services.pipeline_inputs import FoundryPipelineInput
+    # Package first, from the sources in this image. The archive left in S3 by an earlier
+    # request is never run, and a packaging failure changes nothing.
+    try:
+        s3_svc = get_s3_svc()
+        if is_foundry:
+            use_case_name, pattern_id = _foundry_source_names(deployment)
+            record_bundle(deployment, upload_bundle(
+                s3_svc.s3, deployment.s3_bucket, f"deployments/{deployment.deployment_id}/{use_case_name}.zip",
+                foundry_bundle.build(use_case_name, pattern_id)))
+        else:
+            # Template existence and the teardown support were checked in `_destroy_preflight`
+            # (before approval AND again before this teardown).
+            template = get_catalog().get_template(deployment.template_id)
+            pattern = template.get_deployment_pattern(deployment.iac_type)
+            record_bundle(deployment, s3_svc.deliver_template(
+                template_path=template.path,
+                template_id=deployment.template_id,
+                deployment_id=deployment.deployment_id,
+                iac_path=(pattern.path if pattern and pattern.path else "iac/terraform"),
+                parameters=deployment.parameters,
+                s3_bucket=deployment.s3_bucket,
+            ))
+    except Exception:
+        detail = _client_safe_error("Destroy packaging failed", deployment_id)
+        raise _with_result(HTTPException(status_code=500, detail=detail), deployment_id)
+
+    try:
+        pipeline_svc = get_pipeline_svc()
+        if is_foundry:
             sf_input = {
                 "deployment_id": deployment.deployment_id,
                 "template_id": deployment.template_id,
@@ -1346,7 +1450,8 @@ def _destroy_now(deployment_id: str) -> Deployment:
                 "aws_region": deployment.aws_region,
                 "s3_bucket": deployment.s3_bucket,
                 "s3_key": deployment.s3_key,
-                "parameters": FoundryPipelineInput.from_dict(deployment.parameters or {}).to_sfn_parameters(),
+                "s3_sha256": deployment.s3_sha256,
+                "parameters": teardown.build_parameters(deployment),
                 "target_account_id": None,
                 "target_role_arn": None,
                 "action": "destroy",
@@ -1356,92 +1461,65 @@ def _destroy_now(deployment_id: str) -> Deployment:
                     "outgoing_event": f"{use_case_name}_offboarding_success",
                 },
             }
-            import time
-            execution_name = f"destroy-{deployment.deployment_id}-{int(time.time())}"
-            response = pipeline_svc.sfn_client.start_execution(
+            execution_arn = pipeline_svc.sfn_client.start_execution(
                 stateMachineArn=pipeline_svc.state_machine_arn,
-                name=execution_name,
+                name=f"destroy-{deployment.deployment_id}-{int(time.time())}",
                 input=json.dumps(sf_input),
-            )
-            deployment = svc.update_status(deployment.deployment_id, DeploymentStatus.DESTROYING, "Destroy pipeline started")
-            deployment.execution_arn = response["executionArn"]
-            svc.table.put_item(Item=svc._to_item(deployment))
-        except Exception:
-            # Same summary as the standard-template path below on purpose: the traceback in
-            # the log distinguishes which one ran, and the caller does not need to be told
-            # which internal branch handled their destroy.
-            detail = _fail_deployment(svc, deployment.deployment_id, "Destroy pipeline failed")
-            raise HTTPException(status_code=500, detail=detail)
-    else:
-        # Standard template — look up via catalog, repackage, then run the
-        # offboarding job via PipelineService.
-        # Template existence and the no-offboarding-job refusal were checked in
-        # `_destroy_preflight` (before approval AND again before this teardown), i.e.
-        # before the repackage below, which overwrites the deployment's bundle in S3.
-        template = get_catalog().get_template(deployment.template_id)
-
-        # Re-package template so destroy.sh is included in the zip — EXCEPT for a legacy
-        # record that still holds raw secret inputs: re-packaging would write a NEW
-        # plaintext archive. Its teardown runs from the bundle already delivered at
-        # `deployment.s3_key` (same fallback as a failed repackage below).
-        legacy = _legacy_raw_secrets(deployment, template)
-        if legacy:
-            logger.warning(
-                "Destroy of %s reuses its existing bundle: legacy raw secret inputs %s are not re-archived",
-                deployment.deployment_id, [deploy_inputs.label(n) for n in legacy],
-            )
+            )["executionArn"]
         else:
-            try:
-                s3_svc = get_s3_svc()
-                pattern = template.get_deployment_pattern(deployment.iac_type)
-                s3_key = s3_svc.deliver_template(
-                    template_path=template.path,
-                    template_id=deployment.template_id,
-                    deployment_id=deployment.deployment_id,
-                    iac_path=(pattern.path if pattern and pattern.path else "iac/terraform"),
-                    parameters=deployment.parameters,
-                    s3_bucket=deployment.s3_bucket,
-                )
-                deployment.s3_key = s3_key
-            except Exception as e:
-                logger.error(f"Destroy repackaging failed: {e}")
-
-        try:
-            pipeline_svc = get_pipeline_svc()
             execution_arn = pipeline_svc.start_destroy_pipeline(deployment, template)
-            deployment = svc.update_status(deployment.deployment_id, DeploymentStatus.DESTROYING, "Destroy pipeline started")
-            deployment.execution_arn = execution_arn
-            svc.table.put_item(Item=svc._to_item(deployment))
-        except Exception:
-            detail = _fail_deployment(svc, deployment.deployment_id, "Destroy pipeline failed")
-            raise HTTPException(status_code=500, detail=detail)
-
-    # Best-effort: revoke the LLM Gateway virtual key + delete its Secrets
-    # Manager secret. Only applies to Foundry deployments where Round 2 of
-    # the gateway integration provisioned a per-deployment key. Failures
-    # here never block destroy — the IaC teardown is what matters.
-    if deployment.template_id and deployment.template_id.startswith("foundry-"):
-        try:
-            from services.llm_gateway_provisioning import LLMGatewayProvisioningService
-
-            use_case_name = deployment.template_id.replace("foundry-", "")
-            framework = (deployment.parameters or {}).get("FRAMEWORK") or deployment.framework_id or "strands"
-            # Mirror the synthetic id used at deploy time so we hit the
-            # same Secrets Manager name.
-            synthetic_deployment_id = f"{use_case_name}-{framework}-{deployment.deployment_name}"
-            gw_provisioner = LLMGatewayProvisioningService(
-                region=deployment.aws_region or settings.AWS_REGION,
-                deployments_table_name=settings.DEPLOYMENTS_TABLE_NAME,
-            )
-            gw_provisioner.revoke_virtual_key(
-                use_case_name=use_case_name,
-                framework=framework,
-                deployment_id=synthetic_deployment_id,
-            )
-        except Exception as exc:
-            logger.warning(f"LLM Gateway revoke failed (non-fatal): {exc}")
+        bundle = (deployment.s3_key, deployment.s3_sha256)
+        deployment = svc.update_status(deployment.deployment_id, DeploymentStatus.DESTROYING, "Destroy pipeline started")
+        deployment.execution_arn = execution_arn
+        deployment.s3_key, deployment.s3_sha256 = bundle
+        svc.table.put_item(Item=svc._to_item(deployment))
+    except Exception:
+        # The traceback in the log distinguishes the branches; the caller does not need to.
+        detail = _fail_deployment(svc, deployment.deployment_id, "Destroy pipeline failed")
+        raise HTTPException(status_code=500, detail=detail)
 
     return deployment
+
+
+def _revoke_key_after_teardown(deployment: Deployment) -> None:
+    """Revoke the LLM Gateway virtual key of a Foundry deployment that is confirmed destroyed.
+
+    Only the state machine writes `destroyed`, and only after a teardown build succeeded, so
+    this runs on reads of the record and never when a destroy merely starts. Idempotent: once
+    the secret is gone there is nothing to do. A secret another live deployment derives the
+    same name for is left alone. Best effort, like the revocation itself."""
+    if teardown.status_of(deployment) != DeploymentStatus.DESTROYED.value or not teardown.is_foundry(deployment):
+        return
+    try:
+        from services.llm_gateway_provisioning import LLMGatewayProvisioningService, virtual_key_secret_name
+
+        def key_args(record: Deployment) -> Dict[str, str]:
+            use_case = record.template_id.replace("foundry-", "", 1)
+            return {"use_case_name": use_case,
+                    "framework": (record.parameters or {}).get("FRAMEWORK") or record.framework_id or "strands",
+                    # The synthetic id used at deploy time, so the same Secrets Manager name.
+                    "deployment_id": f"{use_case}-{(record.parameters or {}).get('FRAMEWORK') or record.framework_id or 'strands'}"
+                                     f"-{record.deployment_name}"}
+
+        args = key_args(deployment)
+        name = virtual_key_secret_name(args["use_case_name"], args["framework"], args["deployment_id"])
+        region = deployment.aws_region or settings.AWS_REGION
+        try:
+            if aws_clients.client("secretsmanager", region).describe_secret(SecretId=name).get("DeletedDate"):
+                return
+        except ClientError as exc:
+            if exc.response["Error"]["Code"] == "ResourceNotFoundException":
+                return
+            raise
+        for other in teardown.all_records(get_deploy_svc()):
+            if (other.deployment_id != deployment.deployment_id and teardown.is_foundry(other)
+                    and teardown.status_of(other) != DeploymentStatus.DESTROYED.value
+                    and virtual_key_secret_name(**key_args(other)) == name):
+                logger.warning("Gateway key of %s kept: deployment %s uses it", deployment.deployment_id, other.deployment_id)
+                return
+        LLMGatewayProvisioningService(region=region, deployments_table_name=settings.DEPLOYMENTS_TABLE_NAME).revoke_virtual_key(**args)
+    except Exception as exc:
+        logger.warning(f"LLM Gateway revoke failed (non-fatal): {exc}")
 
 
 @router.post("/{deployment_id}/redeploy", status_code=200)
@@ -1488,6 +1566,13 @@ def _redeploy_preflight(deployment_id: str):
             "message": "This deployment stores raw secret inputs from before secret references; migrate it before redeploying.",
             "fields": [deploy_inputs.label(n) for n in legacy],
         })
+    unused = _other_project_name(template, deployment.parameters or {})
+    if unused:
+        # The build refuses it too. The stored value is corrected by an operator, not dropped here.
+        raise HTTPException(status_code=409, detail={
+            "code": "fixed_project_name_migration_required",
+            "message": f"{unused} See docs/secure-teardown-runbook.md before redeploying.",
+        })
     return deployment, template
 
 
@@ -1529,7 +1614,7 @@ def redeploy_now(deployment, template) -> Dict[str, Any]:
             parameters=deployment.parameters,
             s3_bucket=deployment.s3_bucket,
         )
-        deployment.s3_key = s3_key
+        record_bundle(deployment, s3_key)
     except Exception:
         detail = _client_safe_error("Redeploy packaging failed", deployment_id)
         raise _with_result(HTTPException(status_code=500, detail=detail), deployment_id)
@@ -1907,6 +1992,7 @@ def get_deployment(deployment_id: str, _=RBACDepends(require_role(Role.VIEWER)))
     deployment = svc.get_deployment(deployment_id)
     if not deployment:
         raise HTTPException(status_code=404, detail="Deployment not found")
+    _revoke_key_after_teardown(deployment)
     return DeploymentResponse(**deployment.dict())
 
 
