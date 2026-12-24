@@ -344,6 +344,7 @@ def _requests(world):
 
 def _use_template(monkeypatch, template):
     from api.routes import deployments
+    from core.config import settings
     from services.template_catalog import TemplateCatalog
 
     root = template.parent / "templates"
@@ -351,6 +352,7 @@ def _use_template(monkeypatch, template):
     shutil.move(template, root / "llm-gateway")
     catalog = TemplateCatalog(templates_dir=str(root))
     monkeypatch.setattr(deployments, "get_catalog", lambda: catalog)
+    monkeypatch.setattr(settings, "TEMPLATES_DIR", str(root))              # the platform's own templates
 
 
 @pytest.mark.parametrize("op", ["create", "llm_gateway", "redeploy"])

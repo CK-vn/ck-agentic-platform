@@ -8,6 +8,8 @@ from typing import List, Optional, Dict, Any
 import logging
 
 from models.template import Template, TemplateMetadata
+from secure import build_boundary
+from services.template_job_service import has_pipeline_jobs
 from services.template_validator import TemplateValidator
 
 logger = logging.getLogger(__name__)
@@ -114,7 +116,9 @@ class TemplateCatalog:
                 metadata_dict = json.load(f)
 
             metadata = TemplateMetadata(**metadata_dict)
-            return Template(metadata=metadata, path=str(template_path))
+            template = Template(metadata=metadata, path=str(template_path))
+            metadata.deploy_refusal = build_boundary.template_refusal(metadata.id) if has_pipeline_jobs(template) else None
+            return template
         except Exception as e:
             logger.error(f"Failed to parse template metadata: {e}")
             return None

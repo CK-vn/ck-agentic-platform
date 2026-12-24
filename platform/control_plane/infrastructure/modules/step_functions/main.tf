@@ -163,7 +163,7 @@ resource "aws_iam_role_policy" "step_functions_codebuild" {
           "codebuild:BatchGetBuilds",
           "codebuild:StopBuild"
         ]
-        Resource = var.codebuild_project_arn
+        Resource = [for p in local.projects : p.arn]
       }
     ]
   })
@@ -202,6 +202,7 @@ resource "aws_iam_role_policy" "step_functions_state_backend" {
         Effect = "Allow"
         Action = [
           "s3:GetObject",
+          "s3:GetObjectVersion",
           "s3:PutObject",
           "s3:ListBucket"
         ]
@@ -218,6 +219,18 @@ resource "aws_iam_role_policy" "step_functions_state_backend" {
 # Step Functions State Machine - Enhanced CI/CD Pipeline
 # ============================================================================
 
+locals {
+  # Without `build_projects` every build goes to the one project given, as before.
+  projects = var.build_projects != null ? var.build_projects : { shared = { name = var.codebuild_project_name, arn = var.codebuild_project_arn } }
+
+  # Templates whose build may do more than a catalog template may. They run in their own project
+  # with their own role (modules/build_authority), and only from a bundle the server packaged.
+  isolated_builds = { for k, t in { gateway = "llm-gateway", foundation = "foundation-stack" } : k => t if contains(keys(local.projects), k) }
+
+  # Where a build writes its outputs. No other build may write under gateway/ or foundation/.
+  output_prefixes = { shared = "", gateway = "gateway/", foundation = "foundation/" }
+}
+
 resource "aws_sfn_state_machine" "deployment" {
   name     = "${var.name_prefix}-deployment"
   role_arn = aws_iam_role.step_functions.arn
@@ -225,7 +238,7 @@ resource "aws_sfn_state_machine" "deployment" {
   definition = jsonencode({
     Comment = "CI/CD Deployment Pipeline Orchestration"
     StartAt = "CheckLease"
-    States = {
+    States = merge({
       # Stage 1: ValidateInput
       # The backend claims a lease on what a run works on (services/state_lock.py) before it
       # starts the run. A run without that lease does nothing and writes nothing, and every
@@ -490,17 +503,52 @@ resource "aws_sfn_state_machine" "deployment" {
       NormalizeBuildInput = {
         Type = "Pass"
         Parameters = {
-          "result.$" = "States.JsonMerge(States.StringToJson('{\"s3_bucket\":\"\",\"s3_key\":\"\",\"codecommit_repo\":\"\",\"codecommit_branch\":\"\",\"codecommit_commit\":\"\",\"s3_sha256\":\"\"}'), $, false)"
+          "result.$" = "States.JsonMerge(States.StringToJson('{\"s3_bucket\":\"\",\"s3_key\":\"\",\"codecommit_repo\":\"\",\"codecommit_branch\":\"\",\"codecommit_commit\":\"\",\"s3_sha256\":\"\",\"state_expected\":\"\"}'), $, false)"
         }
         OutputPath = "$.result"
-        Next       = "InvokeCodeBuild"
+        Next       = "SelectBuild"
+      }
+
+      # Which project, and so which role, runs this template. The template id was looked up in the
+      # catalog above; the buildspec checks it again before it runs a tool.
+      SelectBuild = {
+        Type = "Choice"
+        Choices = concat(
+          [for build, template in local.isolated_builds : {
+            And = [
+              { Variable = "$.template_id", StringEquals = template },
+              { Variable = "$.codecommit_repo", StringEquals = "" },
+              { Not = { Variable = "$.s3_sha256", StringEquals = "" } },
+            ]
+            Next = "Use${title(build)}Build"
+          }],
+          [for build, template in local.isolated_builds : {
+            Variable     = "$.template_id"
+            StringEquals = template
+            Next         = "RefuseBuildSource"
+          }],
+          # Always false. A Choice needs at least one rule when no build is isolated.
+          length(local.isolated_builds) > 0 ? [] : [{ Variable = "$.template_id", StringEquals = "", Next = "RefuseBuildSource" }],
+        )
+        Default = "UseSharedBuild"
+      }
+
+      RefuseBuildSource = {
+        Type = "Pass"
+        Parameters = {
+          "failed_stage" = "StartBuild"
+          "error"        = { "Cause" = "This template is built only from the bundle the platform packaged. No build was started." }
+          "release"      = true # no build exists, so whoever holds the deployment may let go of it
+        }
+        ResultPath = "$.failureInfo"
+        Next       = "RecordFailureWrite"
       }
 
       InvokeCodeBuild = {
         Type     = "Task"
         Resource = "arn:aws:states:::codebuild:startBuild"
         Parameters = {
-          ProjectName = var.codebuild_project_name
+          "ProjectName.$" = "$.build.project"
           EnvironmentVariablesOverride = [
             { Name = "DEPLOYMENT_ID", "Value.$" = "$.deployment_id", Type = "PLAINTEXT" },
             { Name = "TEMPLATE_ID", "Value.$" = "$.template_id", Type = "PLAINTEXT" },
@@ -533,6 +581,9 @@ resource "aws_sfn_state_machine" "deployment" {
             { Name = "CREATE_FLEET_DASHBOARD", "Value.$" = "$.parameters.CREATE_FLEET_DASHBOARD", Type = "PLAINTEXT" },
             { Name = "LLM_GATEWAY_BASE_URL", "Value.$" = "$.parameters.LLM_GATEWAY_BASE_URL", Type = "PLAINTEXT" },
             { Name = "LLM_GATEWAY_API_KEY_SECRET_ARN", "Value.$" = "$.parameters.LLM_GATEWAY_API_KEY_SECRET_ARN", Type = "PLAINTEXT" },
+            # "true" when the platform knows this deployment exists: no build may then start from
+            # an empty state and create it a second time.
+            { Name = "STATE_EXPECTED", "Value.$" = "$.state_expected", Type = "PLAINTEXT" },
             { Name = "ACTION", "Value.$" = "$.action", Type = "PLAINTEXT" }
           ]
         }
@@ -740,7 +791,7 @@ resource "aws_sfn_state_machine" "deployment" {
           }
         }
         ResultPath = null
-        Next       = "ReadOutputArtifact"
+        Next       = "FindOutputs"
         Catch = [
           {
             ErrorEquals = ["States.ALL"]
@@ -750,15 +801,38 @@ resource "aws_sfn_state_machine" "deployment" {
         ]
       }
 
+      # The build cannot write the deployments table. It uploads its outputs and exports the
+      # version id it wrote, and this role stores them on this deployment's record and no other.
+      FindOutputs = {
+        Type = "Choice"
+        Choices = [
+          {
+            Variable     = "$.action"
+            StringEquals = "destroy"
+            Next         = "RecordSuccess"
+          },
+          {
+            And = [
+              { Variable = "$.buildStatus.Builds[0].ExportedEnvironmentVariables[0].Value", IsPresent = true },
+              { Not = { Variable = "$.buildStatus.Builds[0].ExportedEnvironmentVariables[0].Value", StringEquals = "" } },
+            ]
+            Next = "ReadOutputArtifact"
+          }
+        ]
+        Default = "RecordFailureCaptureOutputs"
+      }
+
       ReadOutputArtifact = {
         Type     = "Task"
         Resource = "arn:aws:states:::aws-sdk:s3:getObject"
         Parameters = {
-          Bucket  = var.state_backend_bucket_name
-          "Key.$" = "States.Format('{}/outputs.json', $.deployment_id)"
+          Bucket        = var.state_backend_bucket_name
+          "Key.$"       = "States.Format('{}{}/outputs.ddb.json', $.build.output_prefix, $.deployment_id)"
+          "VersionId.$" = "$.buildStatus.Builds[0].ExportedEnvironmentVariables[0].Value"
         }
-        ResultPath = "$.outputArtifact"
-        Next       = "RecordSuccess"
+        ResultSelector = { "Body.$" = "$.Body" }
+        ResultPath     = "$.outputArtifact"
+        Next           = "StoreBuildOutputs"
         Retry = [
           {
             ErrorEquals     = ["States.TaskFailed"]
@@ -767,6 +841,32 @@ resource "aws_sfn_state_machine" "deployment" {
             BackoffRate     = 2.0
           }
         ]
+        Catch = [
+          {
+            ErrorEquals = ["States.ALL"]
+            ResultPath  = "$.error"
+            Next        = "RecordFailureCaptureOutputs"
+          }
+        ]
+      }
+
+      # The file holds DynamoDB attribute values and can only become the value of `outputs`.
+      StoreBuildOutputs = {
+        Type     = "Task"
+        Resource = "arn:aws:states:::dynamodb:updateItem"
+        Parameters = {
+          TableName = var.deployments_table_name
+          Key = {
+            pk = { "S.$" = "States.Format('DEPLOY#{}', $.deployment_id)" }
+            sk = { S = "META" }
+          }
+          UpdateExpression = "SET outputs = :o"
+          ExpressionAttributeValues = {
+            ":o" = { "M.$" = "States.StringToJson($.outputArtifact.Body)" }
+          }
+        }
+        ResultPath = null
+        Next       = "RecordSuccess"
         Catch = [
           {
             ErrorEquals = ["States.ALL"]
@@ -978,7 +1078,14 @@ resource "aws_sfn_state_machine" "deployment" {
         Cause = "Deployment pipeline failed"
         Error = "DeploymentPipelineError"
       }
-    }
+      }, {
+      for build, project in local.projects : "Use${title(build)}Build" => {
+        Type       = "Pass"
+        Result     = { project = project.name, output_prefix = local.output_prefixes[build] }
+        ResultPath = "$.build"
+        Next       = "InvokeCodeBuild"
+      }
+    })
   })
 
   logging_configuration {

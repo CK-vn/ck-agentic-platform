@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import subprocess
 import zipfile
 
 import boto3
@@ -295,6 +296,7 @@ def test_a_bundle_without_a_teardown_fails_and_runs_nothing(tmp_path, iac_type, 
 def test_single_directory_terraform_is_destroyed_not_applied(tmp_path):
     data = archive({"iac/terraform/main.tf": "# t\n"})
     job = Job(tmp_path / "job")
+    state(job, "terraform", ("aws_s3_bucket", "b", {}))
     p = job.run(data, execution(data, template_id="t1"))
     assert p.returncode == 0, p.stderr
     assert destroyed_stages(job) == ["terraform"]
@@ -519,30 +521,32 @@ def test_market_surveillance_script_refuses_an_approved_value_it_cannot_use(tmp_
 # --- a teardown script must not swallow the failures it reports on ------------------------
 
 
-@pytest.mark.parametrize("failure", ["fail-cdk", "fail-wait"])
-def test_shopping_concierge_teardown_fails_when_a_stack_will_not_delete(tmp_path, failure):
+def shopping_concierge_teardown(job):
+    """The script as an administrator runs it by hand: the pipeline no longer builds this template."""
     from core.config import settings
 
     script = open(f"{settings.REFERENCE_IMPLEMENTATIONS_DIR}/shopping-concierge-agent/destroy.sh").read()
     files = {"destroy.sh": script, "amplify/x": "", "infrastructure/frontend-stack/x": "",
              "infrastructure/agent-stack/x": "", "infrastructure/mcp-servers/x": "",
              "deploy.auto.tfvars.json": json.dumps({"project_name": "p1", "aws_region": REGION})}
-    data = archive(files)
+    for name, text in files.items():
+        (job.work / name).parent.mkdir(parents=True, exist_ok=True)
+        (job.work / name).write_text(job.private(text))
+    return subprocess.run(["bash", "destroy.sh"], cwd=job.work, capture_output=True, text=True, timeout=60,
+                          env=job.env(DEPLOYMENT_ID="d-1", DEPLOYMENT_NAME="n", AWS_TARGET_REGION=REGION))
+
+
+@pytest.mark.parametrize("failure", ["fail-cdk", "fail-wait"])
+def test_shopping_concierge_teardown_fails_when_a_stack_will_not_delete(tmp_path, failure):
     job = Job(tmp_path / "job")
     (job.root / failure).touch()
-    p = job.run(data, execution(data, iac_type="cdk", template_id="shopping-concierge-agent"))
-    assert_failed_closed(job, p)
+    assert shopping_concierge_teardown(job).returncode != 0
+    assert job.calls("npx", "cdk", "destroy")                      # it got as far as deleting
 
 
 def test_shopping_concierge_teardown_succeeds_when_every_stack_deletes(tmp_path):
-    from core.config import settings
-
-    script = open(f"{settings.REFERENCE_IMPLEMENTATIONS_DIR}/shopping-concierge-agent/destroy.sh").read()
-    data = archive({"destroy.sh": script, "amplify/x": "", "infrastructure/frontend-stack/x": "",
-                    "infrastructure/agent-stack/x": "", "infrastructure/mcp-servers/x": "",
-                    "deploy.auto.tfvars.json": json.dumps({"project_name": "p1", "aws_region": REGION})})
     job = Job(tmp_path / "job")
-    p = job.run(data, execution(data, iac_type="cdk", template_id="shopping-concierge-agent"))
+    p = shopping_concierge_teardown(job)
     assert p.returncode == 0, p.stdout + p.stderr
     assert job.calls("aws", "cloudformation", "wait", "stack-delete-complete")
 

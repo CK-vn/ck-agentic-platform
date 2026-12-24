@@ -1,0 +1,11 @@
+{
+  "name": "build-authority-policy-tests",
+  "private": true,
+  "description": "Offline IAM simulator for the build authority tests. A test tool only: it is not part of any image or deployment.",
+  "type": "module",
+  "dependencies": {
+    "@cloud-copilot/iam-data": "0.22.202612231",
+    "@cloud-copilot/iam-simulate": "0.1.173",
+    "asl-validator": "4.0.0"
+  }
+}

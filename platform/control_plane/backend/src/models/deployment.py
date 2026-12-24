@@ -311,6 +311,9 @@ class Deployment(BaseModel):
     s3_key: Optional[str] = None
     # SHA-256 of the bundle last uploaded to `s3_key`; the build refuses any other bytes.
     s3_sha256: Optional[str] = None
+    # Where the Terraform state is when the template has a build of its own ("gateway" or
+    # "foundation", secure.build_boundary). Set at creation or by the migration tool, else unset.
+    state_root: Optional[str] = None
     # Written by the earlier revoke-on-read, which no longer exists (the key's own GWKEY row holds
     # cleanup state). Declared so that saving an old record does not drop them. Never read.
     gateway_key_claimed_at: Optional[str] = None

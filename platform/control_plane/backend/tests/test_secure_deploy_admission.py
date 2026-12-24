@@ -25,7 +25,8 @@ from core import aws_clients, rbac
 from core.rbac import Role
 from secure import commands, deploy_admission
 
-pytestmark = pytest.mark.usefixtures("released_gateway_image", "lease_always_free")  # stand-in deployment table
+pytestmark = pytest.mark.usefixtures("released_gateway_image", "lease_always_free",  # stand-in deployment table
+                                     "every_template_builds")
 
 REQUESTER = "alice@example.com"
 APPROVER = "bob@example.com"
@@ -295,7 +296,7 @@ def _existing_dep():
     from models.deployment import Deployment, DeploymentStatus
 
     return Deployment(deployment_id="gw-1", deployment_name="gw", template_id="llm-gateway", status=DeploymentStatus.DEPLOYED,
-                      s3_bucket="b")
+                      s3_bucket="b", state_root="gateway")
 
 
 def _template():

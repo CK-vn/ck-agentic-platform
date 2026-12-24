@@ -4,6 +4,7 @@ Runs the REAL `build` command of `modules/frontier_agents_pipeline/buildspec.yml
 to end cases feed it what the real route put into Step Functions, mapped to environment
 variables the way the state machine does, on the archive the route uploaded. Only the
 tools (`terraform`, `cdk`, `npm`, `aws`) are stubs: they record their exact argv.
+The build is Terraform only; CDK and CloudFormation are refused before approval and in the build.
 """
 
 from __future__ import annotations
@@ -59,17 +60,22 @@ class Build:
             stub = root / "bin" / tool
             # NUL-separated argv, one record per line-feed-terminated marker.
             stub.write_text('#!/bin/sh\n{ printf "%s\\0" "' + tool + '" "$@"; printf "\\1"; } >> "$CALLS"\n'
-                            '[ "$1" = sts ] && echo 123456789012\nexit 0\n')
+                            '[ "$1" = sts ] && echo 123456789012\n[ "$2" = put-object ] && echo v-1\n'
+                            '[ "$1" = output ] && echo "{}"\nexit 0\n')
             stub.chmod(0o755)
 
-    def run(self, parameters, iac_type="cdk", action="deploy", **env):
+    def run(self, parameters, iac_type="terraform", action="deploy", **env):
+        (identity,) = [c for c in SPEC["phases"]["pre_build"]["commands"] if ">>> build-identity" in c]
         (command,) = [c for c in SPEC["phases"]["build"]["commands"] if "PARAMETERS_JSON" in c]
+        command = f"{identity}\n{command}"
         proc = subprocess.run(
             [shutil.which(SPEC.get("env", {}).get("shell", "sh")), "-c", command.replace("/tmp/", f"{self.root}/")],
             cwd=self.work, capture_output=True, text=True, timeout=60,
             env={"PATH": f"{self.root}/bin:{os.environ['PATH']}", "CALLS": str(self.log), "HOME": str(self.root),
                  "IAC_TYPE": iac_type, "ACTION": action, "AGENT_ID": "aws-security", "DEPLOYMENT_ID": "dep-1",
-                 "AWS_TARGET_REGION": REGION, "STATE_BUCKET": "state", "LOCK_TABLE": "lock",
+                 "AWS_TARGET_REGION": REGION, "STATE_BUCKET": "state", "LOCK_TABLE": "lock", "ARCHIVE_SHA256": "0" * 64,
+                 "BUILD_IAM_PATH": "/ck-build/frontier/",
+                 "BUILD_PERMISSIONS_BOUNDARY": "arn:aws:iam::123456789012:policy/cp-build-frontier-boundary",
                  "PARAMETERS_JSON": parameters if isinstance(parameters, str) else json.dumps(parameters), **env})
         assert not list(self.root.rglob("*SENTINEL*")), "a parameter value was executed"
         return proc
@@ -86,13 +92,7 @@ class Build:
 
 @pytest.fixture
 def build(tmp_path):
-    b = Build(tmp_path)
-    (b.work / "template.yaml").write_text("Resources: {}\n")
-    return b
-
-
-def _context(argv):
-    return [argv[i + 1] for i, a in enumerate(argv) if a == "-c"]
+    return Build(tmp_path)
 
 
 def test_no_shell_evaluation_is_left():
@@ -103,38 +103,22 @@ def test_no_shell_evaluation_is_left():
 
 
 @pytest.mark.parametrize("value", HOSTILE)
-@pytest.mark.parametrize("action", ["deploy", "destroy"])
-def test_cdk_receives_each_value_as_one_argument(build, value, action):
-    proc = build.run({"agent_space_name": value, "agent_space_description": value, "create_application": "false",
-                      "existing_application_domain": DOMAIN}, action=action)
+@pytest.mark.parametrize("action, verb", [("deploy", "apply"), ("destroy", "destroy")])
+def test_terraform_receives_each_value_as_data(build, value, action, verb):
+    proc = build.run({"agent_space_name": value}, action=action)
     assert proc.returncode == 0, proc.stderr
-    argv = build.call("cdk", action)
-    assert sorted(_context(argv)) == sorted([
-        f"agentSpaceName={value}", f"agentSpaceDescription={value}", "createApplication=false",
-        f"existingApplicationDomain={DOMAIN}", f"awsRegion={REGION}"])
-    fixed = {"deploy": ["cdk", "deploy", "--all", "--require-approval", "never", "--outputs-file", f"{build.root}/cdk-outputs.json"],
-             "destroy": ["cdk", "destroy", "--all", "--force", "--require-approval", "never"]}[action]
-    assert sorted(argv) == sorted(fixed + [x for c in _context(argv) for x in ("-c", c)])
-
-
-@pytest.mark.parametrize("value", HOSTILE)
-def test_cloudformation_receives_each_value_as_one_argument(build, value):
-    proc = build.run({"agent_space_name": value, "name_postfix": "a1"}, iac_type="cloudformation")
-    assert proc.returncode == 0, proc.stderr
-    argv = build.call("aws", "cloudformation", "deploy")
-    i = argv.index("--parameter-overrides")
-    assert sorted(argv[i + 1:]) == sorted([f"AgentSpaceName={value}", "NamePostfix=a1"])
-    assert argv[argv.index("--template-file") + 1] == f"{build.work}/template.yaml"
-
-
-@pytest.mark.parametrize("value", HOSTILE)
-def test_terraform_receives_each_value_as_data(build, value):
-    assert build.run({"agent_space_name": value}, iac_type="terraform").returncode == 0
     assert json.loads((build.work / "terraform.auto.tfvars.json").read_text()) == {"agent_space_name": value}
-    assert build.call("terraform", "apply") == ["terraform", "apply", "-auto-approve", "-input=false"]
+    assert build.call("terraform", verb) == ["terraform", verb, "-auto-approve", "-input=false"]
 
 
-@pytest.mark.parametrize("iac_type", ["terraform", "cdk", "cloudformation"])
+@pytest.mark.parametrize("action", ["deploy", "destroy"])
+@pytest.mark.parametrize("iac_type", ["cdk", "cloudformation", "sam", "bash", ""])
+def test_only_terraform_is_built_or_torn_down(build, iac_type, action):
+    proc = build.run({"agent_space_name": "x"}, iac_type=iac_type, action=action)
+    assert proc.returncode != 0 and "IAC_TYPE" in proc.stderr
+    assert build.calls() == []
+
+
 @pytest.mark.parametrize("parameters, env", [
     ({"agent_space_name": "a\ntouch SENTINEL"}, {}),
     ({"agent_space_name": "a\r\nb"}, {}),
@@ -152,15 +136,14 @@ def test_terraform_receives_each_value_as_data(build, value):
     ({}, {"AGENT_ID": "../other"}),
     ({}, {"DEPLOYMENT_ID": 'x","S":"y'}),
 ])
-def test_input_outside_the_contract_stops_the_build_before_any_tool_runs(build, parameters, env, iac_type):
-    assert build.run(parameters, iac_type=iac_type, **env).returncode != 0
+def test_input_outside_the_contract_stops_the_build_before_any_tool_runs(build, parameters, env):
+    assert build.run(parameters, **env).returncode != 0
     assert build.calls() == []
 
 
-@pytest.mark.parametrize("iac_type, tool", [("terraform", "terraform"), ("cdk", "cdk"), ("cloudformation", "aws")])
-def test_a_failing_tool_fails_the_build(build, iac_type, tool):
-    (build.root / "bin" / tool).write_text("#!/bin/sh\nexit 3\n")
-    assert build.run({"agent_space_name": "x"}, iac_type=iac_type).returncode != 0
+def test_a_failing_tool_fails_the_build(build):
+    (build.root / "bin" / "terraform").write_text("#!/bin/sh\nexit 3\n")
+    assert build.run({"agent_space_name": "x"}).returncode == 3
 
 
 # --- from the real route to the real buildspec --------------------------------------------------
@@ -188,10 +171,9 @@ def test_the_state_machine_mapping_used_here_is_the_real_one():
 
 
 @pytest.mark.parametrize("value", HOSTILE)
-@pytest.mark.parametrize("iac_type", ["terraform", "cdk", "cloudformation"])
-def test_an_approved_deploy_with_hostile_text_runs_no_command(world, tmp_path, iac_type, value):
+def test_an_approved_deploy_with_hostile_text_runs_no_command(world, tmp_path, value):
     params = {"agent_space_name": "Space", "agent_space_description": value}
-    r = world.post("frontier", params, agent_id="aws-security", iac_type=iac_type)
+    r = world.post("frontier", params, agent_id="aws-security", iac_type="terraform")
     assert r.status_code == 202, r.text
     assert world.approve().status_code == 200
     (sfn,) = world.sfn.inputs
@@ -201,12 +183,7 @@ def test_an_approved_deploy_with_hostile_text_runs_no_command(world, tmp_path, i
     proc = b.run(sfn["parameters"], **{k: sfn[v] for k, v in SFN_ENV.items() if k not in ("IAC_TYPE", "ACTION")},
                  iac_type=sfn["iac_type"], action=sfn["action"])
     assert proc.returncode == 0, proc.stderr
-    if iac_type == "cdk":
-        assert f"agentSpaceDescription={value}" in b.call("cdk", "deploy")
-    elif iac_type == "cloudformation":
-        assert f"AgentSpaceDescription={value}" in b.call("aws", "cloudformation", "deploy")
-    else:
-        assert json.loads((b.work / "terraform.auto.tfvars.json").read_text())["agent_space_description"] == value
+    assert json.loads((b.work / "terraform.auto.tfvars.json").read_text())["agent_space_description"] == value
 
 
 @pytest.mark.parametrize("over", [
@@ -225,13 +202,10 @@ def test_unsupported_frontier_input_is_refused_before_any_write(world, over):
     assert world.writes() == []
 
 
-def test_a_cloudformation_noecho_parameter_is_refused_and_the_cdk_one_is_passed(world, tmp_path):
-    """The CloudFormation template marks ExternalId NoEcho; no secure input exists for it."""
-    params = {"agent_space_name": "Space", "external_id": "ext-1"}
-    r = world.post("frontier", params, agent_id="aws-security", iac_type="cloudformation")
-    assert r.status_code == 400 and "external_id" in r.text and world.writes() == []
-    assert world.post("frontier", params, agent_id="aws-security", iac_type="cdk").status_code == 202
-    assert world.approve().status_code == 200
-    b = Build(tmp_path)
-    assert b.run(world.sfn.inputs[0]["parameters"]).returncode == 0
-    assert "externalId=ext-1" in b.call("cdk", "deploy")
+@pytest.mark.parametrize("agent_id", ["aws-security", "aws-devops"])
+@pytest.mark.parametrize("iac_type", ["cdk", "cloudformation"])
+def test_cdk_and_cloudformation_are_refused_before_approval(world, agent_id, iac_type):
+    r = world.post("frontier", {"agent_space_name": "Space"}, agent_id=agent_id, iac_type=iac_type)
+    assert r.status_code == 409 and r.json()["detail"]["code"] == "build_not_supported", r.text
+    assert "Terraform" in r.json()["detail"]["message"]
+    assert world.approval_rows() == [] and world.writes() == []

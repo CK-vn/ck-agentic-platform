@@ -30,7 +30,7 @@ from services.govern_control_audit_service import GovernControlAuditService
 from core.safe_fetch import SafeFetchError, is_allowlistable_refusal
 from core.security_utils import mask_arn, mask_aws_error
 from models.deployment import Deployment, DeploymentCreate, DeploymentResponse, DeploymentStatus
-from secure import commands, deploy_admission, deploy_inputs
+from secure import build_boundary, commands, deploy_admission, deploy_inputs
 from services.deployment_service import DeploymentService
 from services.pipeline_service import PipelineService
 from services.s3_delivery_service import record_bundle, upload_bundle
@@ -227,6 +227,9 @@ def deploy_frontier_agent(
     from api.routes import deployments as gate
 
     agent = _find_agent(req.agent_id)
+    refused = build_boundary.frontier_refusal(req.iac_type)
+    if refused:
+        raise HTTPException(status_code=409, detail=refused)
     if req.iac_type not in agent.get("supported_iac_types", []):
         raise HTTPException(status_code=400, detail=f"IaC type '{req.iac_type}' not supported for {req.agent_id}.")
     body = req.model_dump(mode="json")
@@ -328,6 +331,9 @@ def _deploy_frontier_now(req: "FrontierAgentDeployRequest", created_by: str,
     fact (`_security_agent_application`), required for the agent that owns it.
     """
     agent = _find_agent(req.agent_id)
+    refused = build_boundary.frontier_refusal(req.iac_type)
+    if refused:
+        raise commands.DefinitiveFailure(refused["message"], status_code=409)
 
     supported = agent.get("supported_iac_types", [])
     if req.iac_type not in supported:

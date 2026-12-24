@@ -17,6 +17,29 @@ variable "frontend_url" {
     error_message = "frontend_url must be an HTTPS origin."
   }
 }
+# What the CloudFormation stack does not export and no name protects. Give every value that exists:
+# the rollout checklist is in docs/secure-build-boundary.md.
+variable "protected_identifiers" {
+  description = "Control-plane resources whose ARN holds only an identifier: API Gateway API and VPC link ids, CloudFront distribution ARNs, AgentCore ARNs, DNS names, and any other exact ARN."
+  type = object({
+    api_gateway_ids              = list(string)
+    vpc_link_ids                 = list(string)
+    cloudfront_distribution_arns = list(string)
+    agentcore_arns               = list(string)
+    dns_names                    = list(string)
+    other_arns                   = list(string)
+  })
+}
+variable "build_gateway_distribution_arns" {
+  description = "CloudFront distributions of deployed LLM gateways."
+  type        = list(string)
+  default     = []
+}
+variable "build_legacy_iam_arns" {
+  description = "Exact roles, policies and instance profiles of deployments made before builds had a boundary. Builds may only delete them."
+  type        = list(string)
+  default     = []
+}
 data "aws_caller_identity" "current" {}
 data "aws_cloudformation_stack" "core" { name = "ck-agentic-platform-backend-core" }
 data "aws_ecs_task_definition" "backend" { task_definition = "ck-agentic-platform" }
@@ -43,8 +66,11 @@ module "codebuild" {
   compute_type                  = "BUILD_GENERAL1_MEDIUM"
   project_archives_bucket_arn   = local.archive_arn
   state_backend_bucket_arn      = module.state_backend.bucket_arn
-  deployment_metadata_table_arn = "${local.table_prefix}-deployment-metadata"
-  deployments_table_arn         = "${local.table_prefix}-deployments"
+  account_id                    = local.account
+  control                       = merge(var.protected_identifiers, { cognito_user_pool_arns = ["arn:aws:cognito-idp:us-east-1:${local.account}:userpool/${local.outputs.UserPoolId}"], vpc_ids = [local.outputs.VpcId] })
+  extra_protected_name_prefixes = []
+  gateway_distribution_arns     = var.build_gateway_distribution_arns
+  legacy_iam_arns               = var.build_legacy_iam_arns
   lock_table_arn                = module.state_backend.lock_table_arn
   fsi_app_signing_secret_arn    = local.outputs.SigningSecretArn
   ava_ui_login_url              = "${trimsuffix(var.frontend_url, "/")}/"
@@ -67,8 +93,7 @@ module "pipeline" {
   ecs_subnet_ids                 = split(",", local.outputs.PublicSubnets)
   ecs_security_group_id          = local.outputs.TaskSecurityGroup
   enable_pipeline                = true
-  codebuild_project_arn          = module.codebuild.project_arn
-  codebuild_project_name         = module.codebuild.project_name
+  build_projects                 = module.codebuild.projects
   eventbridge_bus_arn            = module.events.event_bus_arn
   eventbridge_bus_name           = module.events.event_bus_name
   state_backend_bucket_arn       = module.state_backend.bucket_arn

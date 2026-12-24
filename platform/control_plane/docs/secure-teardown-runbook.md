@@ -8,12 +8,12 @@ operator to run deliberately; the platform and its pipeline run none of them.
 
 | Deployment | What the build runs |
 | --- | --- |
-| Template with a `destroy.sh` (merchant-onboarding, sales-recommend, secure-agentcore-app, shopping-concierge-agent) | that script, from a freshly packaged bundle |
-| kyc-governance-insights, agent-safety, agentcore-in-a-box, ai-eval-platform | nothing: their `destroy.sh` is refused before approval (section 3) |
+| Any of eight reference implementations (agent-safety, agentcore-in-a-box, ai-eval-platform, case-management, kyc-governance-insights, merchant-onboarding, secure-agentcore-app, shopping-concierge-agent) and any CDK, CloudFormation or SAM template | nothing: refused before approval (section 3; secure-build-boundary.md, section 3) |
+| Other template with a `destroy.sh` (sales-recommend) | that script, from a freshly packaged bundle |
 | Single-directory Terraform template | `terraform destroy` |
 | FSI Foundry (`ui_iac`, `runtime`, `infra`) | `terraform destroy` in reverse order: UI, runtime, infrastructure |
 | App Factory | nothing: the API answers 404 `Template not found` (section 3) |
-| Anything else (`deploy.sh` only, CDK or CloudFormation without `destroy.sh`, no pipeline jobs) | nothing: refused before approval |
+| Anything else (`deploy.sh` only, no pipeline jobs) | nothing: refused before approval |
 
 A destroy never runs deploy code. The pipeline writes `destroyed`, with `destroy_confirmed_at`,
 only after the teardown build succeeds. That means the build exited successfully, not that the
@@ -71,6 +71,9 @@ deploy script for a destroy. Before rollout, reconcile each of them:
 | `destroy_manual_teardown_required` | no recorded bundle, a Git-built Foundry app, no state owner, or a teardown script the platform must not run | section 3 |
 | `destroy_shared_state` | other live records use the same Terraform state | section 4 |
 | `destroy_identifiers_invalid` | a stored region, IaC type or build value is one the build refuses | section 5 |
+| `build_not_supported` | the build pipeline may not run this template: it creates roles through CDK, CloudFormation or its own scripts | section 3 |
+| `state_migration_required` | a gateway or foundation whose Terraform state is still at the old location | secure-build-boundary.md, section 5, then the normal destroy |
+| `control_user_pool_not_allowed` | the gateway or foundation has a client in this platform's own user pool | secure-build-boundary.md, section 3 |
 | `no_destroy_path` | the template runs no pipeline job | remove whatever the delivered bundle was used to create |
 | `template_not_found` | the record's template is not in the catalog (App Factory records, removed templates) | section 3 |
 
@@ -97,8 +100,12 @@ deploy script for a destroy. Before rollout, reconcile each of them:
    - ai-eval-platform: `scripts/destroy.sh` from the template, with `PROJECT` and `REGION` set
      as the deployment used them; it asks for a typed confirmation.
    - App Factory: the Terraform state is `foundry/<use case>/<framework>/{ui,runtime,infra}`.
+   - case-management, merchant-onboarding, secure-agentcore-app and shopping-concierge-agent are
+     not destroyed by the platform either: run their own `destroy.sh`, `cleanup.sh` or README
+     steps with your own administrator session, then check the account.
    - Terraform templates: `terraform init` against the deployment's backend key
-     (`deployments/<deployment_id>/terraform.tfstate`, or
+     (`deployments/<deployment_id>/terraform.tfstate`, `gateway/<deployment_id>/terraform.tfstate`,
+     `foundation/<deployment_id>/terraform.tfstate`, or
      `foundry/<use case>/<framework>/{ui,runtime,infra}/terraform.tfstate`), then
      `terraform plan -destroy`, read the plan, then `terraform destroy` in the order UI,
      runtime, infrastructure.
@@ -229,6 +236,7 @@ Nothing here has been applied to a live account. In order:
    | Deployment build commands | `infrastructure/modules/codebuild/buildspec.yml` |
    | Deployment state machine (passes `ARCHIVE_SHA256`, holds and releases the state lease) | `infrastructure/modules/step_functions/main.tf` |
    | Frontier build commands and state machine | `infrastructure/modules/frontier_agents_pipeline/` |
+   | Build roles and boundaries, all callers of the modules above | `infrastructure/modules/build_authority/`, `infrastructure/main.tf`, `infrastructure/aws-backend/pipeline/main.tf` |
    | Gateway key cleanup: schedule, task and its role | `infrastructure/modules/ecs/key_cleanup.tf` |
 
    The build refuses an S3 archive without a matching `ARCHIVE_SHA256`, so an old backend with
@@ -241,7 +249,8 @@ Nothing here has been applied to a live account. In order:
    the new backend takes requests.
 3. IAM. In `infrastructure/modules/ecs` the backend task role already has the Secrets Manager
    actions that per-deployment keys use (`CreateSecret`, `TagResource`, `DescribeSecret`,
-   `GetSecretValue`, `DeleteSecret`), and the CodeBuild role already has `ecr:*`.
+   `GetSecretValue`, `DeleteSecret`). The build roles changed completely; their own rollout is
+   secure-build-boundary.md, section 6, and has to be done with this one.
    `infrastructure/aws-backend/service.json` and `infrastructure/environments/dev` grant none of
    those actions for `llm-gateway-foundry-*` secrets (they did not before this change either), so
    no key is issued from there, and they have no cleanup. Whoever adds the grants must add the
@@ -259,8 +268,7 @@ Nothing here has been applied to a live account. In order:
    applied in another region than requested.
 6. Approvals still pending from before the rollout were requested without these checks; read
    the inventory before approving them, or reject them and request again.
-
-6. Check the cleanup task. Without the state machine from step 2 nothing writes
+7. Check the cleanup task. Without the state machine from step 2 nothing writes
    `destroy_confirmed_at`, and no key of a destroyed deployment is ever revoked. After the first
    scheduled run, `/ecs/<name prefix>-key-cleanup` must hold a line with `"ok": true`. An
    `AccessDenied` there means the role's conditions, which were tested only against a model of
@@ -276,21 +284,21 @@ A successful teardown is not a complete one:
   account-wide X-Ray resource policy and the shared dashboard.
 - sales-recommend reports `destroyed` without a sweep when its state holds no project name (a
   deploy that failed before recording one, or state that was never written). Check the account.
-- secure-agentcore-app deletes its template and code staging buckets best-effort; they are
-  shared per account and region, and a failure to delete them is ignored.
-- shopping-concierge-agent takes its region from `parameters.aws_region` (default `us-east-1`),
-  for deploy and destroy alike, not from the record's region.
-- kyc-governance-insights, agent-safety, agentcore-in-a-box, ai-eval-platform,
-  market-surveillance, case-management, App Factory and Git-built Foundry apps have no platform
-  teardown at all (section 3).
+- shopping-concierge-agent, secure-agentcore-app, merchant-onboarding, kyc-governance-insights,
+  agent-safety, agentcore-in-a-box, ai-eval-platform, case-management, any CDK, CloudFormation or
+  SAM template, market-surveillance, App Factory and Git-built Foundry apps have no platform
+  teardown (section 3). The first eight and the CDK, CloudFormation and SAM templates have no
+  platform deploy or redeploy either.
+- When those are removed by hand: secure-agentcore-app's own script deletes its template and code
+  staging buckets best-effort, and they are shared per account and region; shopping-concierge-agent
+  takes its region from `parameters.aws_region` (default `us-east-1`), not from the record's region.
 
 Access and ownership:
 
-- The CodeBuild role is broad: besides writing the deployment buckets it has `s3:*`,
-  `states:*`, `codebuild:*`, `dynamodb:*` and IAM write on `*`. A build, or anyone with that
-  role, can rewrite the S3-hosted buildspec that checks the archive digest, start an execution
-  with its own digest, or change a state lease. The digest and the lease protect against the
-  platform's own requests, not against that role.
+- The build roles can no longer write rows of the deployments table, the deployment buckets or the
+  buildspec, or start executions, so a build cannot change an approval, a record, a state lease or
+  the digest check. That is checked against a policy simulator only; there is no live IAM proof.
+  secure-build-boundary.md has what the roles can still do.
 - The state lease covers runs the platform starts. A `terraform` or script run by hand, or a
   build started directly in CodeBuild, takes none.
 - A deployment whose pipeline ran and failed keeps its gateway key until it is destroyed.

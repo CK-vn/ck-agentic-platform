@@ -7,7 +7,7 @@
       "description": "Amazon's managed DevOps Agent — monitors infrastructure and deployments, investigates incidents, and recommends remediations across single or multiple AWS accounts.",
       "status": "Available",
       "iac_path": "frontier_agents/devops/iac",
-      "supported_iac_types": ["terraform", "cdk", "cloudformation"],
+      "supported_iac_types": ["terraform"],
       "coming_soon_iac_types": [],
       "parameters": [
         {
@@ -62,7 +62,7 @@
       "description": "Amazon's managed Security Agent — proactive application security across the development lifecycle. Provisions an Agent Space and three service-scoped IAM roles (Application, Penetration Test Service, Actor) for design review, code review, and on-demand pentesting.",
       "status": "Available",
       "iac_path": "frontier_agents/security/iac",
-      "supported_iac_types": ["terraform", "cdk", "cloudformation"],
+      "supported_iac_types": ["terraform"],
       "coming_soon_iac_types": [],
       "parameters": [
         {

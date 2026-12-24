@@ -27,7 +27,7 @@ from secure import deploy_inputs
 from services.template_catalog import TemplateCatalog
 from services.zip_service import ZipService
 
-pytestmark = pytest.mark.usefixtures("released_gateway_image")
+pytestmark = pytest.mark.usefixtures("released_gateway_image", "every_template_builds")
 
 TFVARS = "deploy.auto.tfvars.json"
 REFERENCE = REPO / "applications" / "reference_implementations"
@@ -243,26 +243,14 @@ def test_an_unknown_kyc_framework_is_refused(world, job, framework, action):
 # --- the executor's own IaC branches ----------------------------------------------------------
 
 
-@pytest.mark.parametrize("value", [v for v in HOSTILE + LEGITIMATE if len(v) <= 100])
-def test_the_deployment_name_is_one_argument(world, monkeypatch, tmp_path, job, value):
-    _catalog(monkeypatch, tmp_path, {"cdk.json": "{}"})
-    data, sent = _deploy(world, "t1", deployment_name=value, iac_type="cdk")
-    assert job.run(data, sent).returncode == 0, job.proc.stderr
-    (argv,) = job.calls("cdk", "deploy")
-    assert argv == ["cdk", "deploy", "--all", "--require-approval", "never", "--context",
-                    f"deploymentId={sent['deployment_id']}", "--context", f"projectName={value}",
-                    "--outputs-file", f"{job.root}/cdk_outputs.json"]
-
-
-@pytest.mark.parametrize("value", [v for v in HOSTILE + LEGITIMATE if len(v) <= 100])
-def test_the_cloudformation_project_name_is_one_argument(world, monkeypatch, tmp_path, job, value):
-    _catalog(monkeypatch, tmp_path, {"template.yaml": "Resources: {}\n"})
-    data, sent = _deploy(world, "t1", deployment_name=value, iac_type="cloudformation")
-    assert job.run(data, sent).returncode == 0, job.proc.stderr
-    (argv,) = job.calls("aws", "cloudformation", "deploy")
-    i = argv.index("--parameter-overrides")
-    assert argv[i + 1:i + 4] == [f"ProjectName={value}", "--region", REGION]
-    assert re.fullmatch(r"[A-Za-z0-9-]{1,128}", argv[argv.index("--stack-name") + 1])
+@pytest.mark.parametrize("iac_type, source", [("cdk", "cdk.json"), ("cloudformation", "template.yaml"), ("sam", "template.yaml")])
+@pytest.mark.parametrize("action", ["deploy", "destroy"])
+@pytest.mark.parametrize("script", [{}, {"deploy.sh": "aws s3 ls\n", "destroy.sh": "aws s3 ls\n"}])
+def test_the_build_refuses_what_creates_roles_through_cloudformation(world, monkeypatch, tmp_path, job, iac_type, source, action, script):
+    _catalog(monkeypatch, tmp_path, {source: "{}", **script})
+    data, sent = _deploy(world, "t1", iac_type=iac_type)
+    assert job.run(data, {**sent, "action": action}).returncode != 0
+    assert "not built by this pipeline" in job.proc.stderr and job.calls() == []
 
 
 def _tfvars(directory: Path) -> dict:

@@ -88,6 +88,7 @@ def released_gateway_catalog(monkeypatch, tmp_path):
     """The catalog as it is after an administrator released an image: a real record in the template, not a
     patched-out admission check."""
     from api.routes import deployments
+    from core.config import settings
     from services.template_catalog import TemplateCatalog
 
     root = tmp_path / "catalog" / "llm-gateway"
@@ -97,6 +98,7 @@ def released_gateway_catalog(monkeypatch, tmp_path):
 
     def release():
         monkeypatch.setattr(deployments, "get_catalog", lambda: catalog)
+        monkeypatch.setattr(settings, "TEMPLATES_DIR", str(root.parent))   # the platform's own templates
 
     return release
 
@@ -109,7 +111,9 @@ def test_a_gateway_needs_a_release_runs_only_the_approved_one_and_can_always_be_
         world, released_gateway_catalog, monkeypatch, tmp_path):
     from api.routes import deployments
 
-    committed = deployments.get_catalog
+    from core.config import settings
+
+    committed, committed_dir = deployments.get_catalog, settings.TEMPLATES_DIR
     world.policies.policies = [policy(sla_hours=4)]
     refused = gateway_create(world, "idem-gw-0001")
     assert refused.status_code == 409 and refused.json()["detail"]["code"] == "overlay_not_released", refused.text
@@ -137,6 +141,7 @@ def test_a_gateway_needs_a_release_runs_only_the_approved_one_and_can_always_be_
 
     # The release is withdrawn again: destroying what is already deployed still works.
     monkeypatch.setattr(deployments, "get_catalog", committed)
+    monkeypatch.setattr(settings, "TEMPLATES_DIR", committed_dir)
     did = world.deployed_rows()[0]["deployment_id"]
     set_status(world, did, "deployed")
     assert destroy(world, did).status_code == 202

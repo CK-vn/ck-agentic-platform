@@ -3,6 +3,35 @@ variable "name_prefix" {
   type        = string
 }
 
+variable "account_id" {
+  description = "Account the builds run in."
+  type        = string
+}
+
+variable "control" {
+  description = "Control-plane resources whose ARN does not carry name_prefix. See modules/build_authority."
+  type        = any
+  default     = {}
+}
+
+variable "extra_protected_name_prefixes" {
+  description = "Further name prefixes no build may touch. See modules/build_authority."
+  type        = list(string)
+  default     = ["ck-agentic-platform"]
+}
+
+variable "gateway_distribution_arns" {
+  description = "CloudFront distributions of deployed LLM gateways, which the shared build may not change."
+  type        = list(string)
+  default     = []
+}
+
+variable "legacy_iam_arns" {
+  description = "Exact roles, policies and instance profiles of deployments made before builds had a boundary. Builds may only delete them."
+  type        = list(string)
+  default     = []
+}
+
 variable "environment" {
   description = "Environment name"
   type        = string
@@ -26,16 +55,6 @@ variable "project_archives_bucket_arn" {
 
 variable "state_backend_bucket_arn" {
   description = "S3 bucket ARN for Terraform state backend (read/write)"
-  type        = string
-}
-
-variable "deployment_metadata_table_arn" {
-  description = "DynamoDB table ARN for deployment metadata"
-  type        = string
-}
-
-variable "deployments_table_arn" {
-  description = "DynamoDB table ARN for deployments"
   type        = string
 }
 

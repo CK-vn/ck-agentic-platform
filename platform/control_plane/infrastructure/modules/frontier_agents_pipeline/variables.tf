@@ -44,6 +44,30 @@ variable "lock_table_arn" {
   type        = string
 }
 
+variable "control" {
+  description = "Control-plane resources whose ARN does not carry name_prefix. See modules/build_authority."
+  type        = any
+  default     = {}
+}
+
+variable "extra_protected_name_prefixes" {
+  description = "Further name prefixes no build may touch. See modules/build_authority."
+  type        = list(string)
+  default     = ["ck-agentic-platform"]
+}
+
+variable "gateway_distribution_arns" {
+  description = "CloudFront distributions of deployed LLM gateways, which the shared build may not change."
+  type        = list(string)
+  default     = []
+}
+
+variable "legacy_iam_arns" {
+  description = "Exact roles, policies and instance profiles of deployments made before builds had a boundary. Builds may only delete them."
+  type        = list(string)
+  default     = []
+}
+
 variable "tags" {
   description = "Common tags."
   type        = map(string)

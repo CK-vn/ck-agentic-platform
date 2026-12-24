@@ -44,7 +44,7 @@ from core import aws_clients
 from core.security_utils import mask_aws_error
 from core.deployment_outputs import mask_outputs
 from secure import commands
-from secure import app_factory_gate, deploy_admission, deploy_inputs
+from secure import app_factory_gate, build_boundary, deploy_admission, deploy_inputs
 from secure import secrets as secure_secrets
 
 logger = logging.getLogger(__name__)
@@ -319,6 +319,7 @@ def create_deployment(
     template = catalog.get_template(req.template_id)
     if not template:
         raise HTTPException(status_code=404, detail=f"Template not found: {req.template_id}")
+    _refuse_new_build(template, req)
 
     # Fail before creating a bucket or persisting user-supplied credentials when
     # the asynchronous infrastructure runner has not been configured.
@@ -572,6 +573,24 @@ def _refuse_app_factory(template_id: Optional[str]) -> None:
         raise _gate_http(e) from None
 
 
+def _refuse_new_build(template, req: DeploymentCreate) -> None:
+    """Raises when the build pipeline may not build this (secure.build_boundary). A template
+    without pipeline jobs is only packaged, so nothing of it is built here."""
+    refused = has_pipeline_jobs(template) and (
+        build_boundary.template_refusal(req.template_id, req.iac_type)
+        or build_boundary.user_pool_refusal(req.template_id, req.parameters, settings.COGNITO_USER_POOL_ID))
+    if refused:
+        raise HTTPException(status_code=409, detail=refused)
+
+
+def _refuse_existing_build(deployment) -> None:
+    """The same for a redeploy or destroy. `cli.teardown_inventory` runs it over every record."""
+    refused = build_boundary.record_refusal(deployment, settings.COGNITO_USER_POOL_ID)
+    if refused:
+        logger.warning("Refusing a build for deployment %s: %s", deployment.deployment_id, refused["code"])
+        raise HTTPException(status_code=409, detail=refused)
+
+
 def _idempotency_key(header: Optional[str]) -> str:
     """Caller's Idempotency-Key, else a fresh one (no dedupe: identical deploys stay legal)."""
     return (header.strip() if isinstance(header, str) else "") or f"auto-{uuid.uuid4().hex}"
@@ -753,6 +772,10 @@ def _execute_create(lease: "commands.ExecutionLease") -> Dict[str, Any]:
     template = get_catalog().get_template(req.template_id)
     if not template:
         raise commands.DefinitiveFailure(f"Template not found: {req.template_id}")
+    try:
+        _refuse_new_build(template, req)
+    except HTTPException as e:
+        raise commands.DefinitiveFailure(e.detail["message"], status_code=409) from None
     # Langfuse project, bucket, row, archive and pipeline below: claimed lease only (F1).
     deploy_admission.require((deploy_admission.ACTION_DEPLOY,))
     unused = _other_project_name(template, req.parameters)
@@ -1425,6 +1448,7 @@ def _destroy_preflight(deployment_id: str):
             detail=f"Cannot destroy deployment in '{current_status.value}' status. Only DEPLOYED or FAILED deployments can be destroyed.",
         )
     _require_destroyable(deployment, svc)
+    _refuse_existing_build(deployment)
     refusal = state_lock.check_record(svc, deployment, "destroy")
     if refusal:
         raise HTTPException(status_code=409, detail=refusal)
@@ -1597,6 +1621,7 @@ def _redeploy_preflight(deployment_id: str):
     template = get_catalog().get_template(deployment.template_id)
     if not template:
         raise HTTPException(status_code=404, detail=f"Template not found: {deployment.template_id}")
+    _refuse_existing_build(deployment)
     legacy = _legacy_raw_secrets(deployment, template)
     if legacy:
         # Redeploy re-packages the stored parameters: it would write a NEW plaintext
@@ -1645,6 +1670,10 @@ def redeploy_now(deployment, template) -> Dict[str, Any]:
     if _legacy_raw_secrets(deployment, template):
         # The guardrail rollout does not pass through `_redeploy_preflight`.
         raise commands.DefinitiveFailure("legacy_raw_secret_migration_required", status_code=409)
+    try:
+        _refuse_existing_build(deployment)
+    except HTTPException as e:
+        raise commands.DefinitiveFailure(e.detail["message"], status_code=409) from None
     svc = get_deploy_svc()
 
     lease = _claim_state(svc, deployment, "deploy")

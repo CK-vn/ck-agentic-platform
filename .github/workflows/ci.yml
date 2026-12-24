@@ -240,6 +240,22 @@ jobs:
             terraform -chdir="$root" validate -no-color
             echo "::endgroup::"
           done
+      # The policies as Terraform renders them, decided by an offline simulator; no AWS call.
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: platform/control_plane/infrastructure/tests/build_authority/package-lock.json
+      - name: Test what a template build may do
+        working-directory: platform/control_plane/infrastructure/tests/build_authority
+        env:
+          CK_VALIDATE_TEMPLATES: "1"
+          TF_PLUGIN_CACHE_DIR: ${{ runner.temp }}/terraform-plugins
+        run: |
+          mkdir -p "$TF_PLUGIN_CACHE_DIR"
+          npm ci --ignore-scripts --no-audit --no-fund
+          pip install --quiet pytest==7.4.4 pyyaml==6.0.5
+          python -m pytest -q
 
   required:
     name: CI required

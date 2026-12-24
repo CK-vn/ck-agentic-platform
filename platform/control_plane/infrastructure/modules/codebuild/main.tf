@@ -1,32 +1,68 @@
 # ============================================================================
-# CloudWatch Log Group for CodeBuild
+# Three builds, three authorities (review finding N8)
 # ============================================================================
+# Template code runs with the project's service role, so each project's role is what its
+# templates may do. `modules/build_authority` writes the policies; docs/secure-build-boundary.md
+# explains them.
+#
+#   shared      catalog and customer templates: untrusted code
+#   gateway     only the platform's llm-gateway bundle
+#   foundation  only the platform's foundation-stack bundle; it reads the staged Langfuse
+#               password and the Docker Hub credentials, which no other template may
+#
+# The state machine picks the project from the template id, and the buildspec checks it again.
+
+locals {
+  builds = {
+    shared     = { project = "${var.name_prefix}-deployment", role = "${var.name_prefix}-codebuild-role", template_id = "" }
+    gateway    = { project = "${var.name_prefix}-gateway-deployment", role = "${var.name_prefix}-gateway-codebuild-role", template_id = "llm-gateway" }
+    foundation = { project = "${var.name_prefix}-foundation-deployment", role = "${var.name_prefix}-foundation-codebuild-role", template_id = "foundation-stack" }
+  }
+}
+
+moved {
+  from = aws_cloudwatch_log_group.codebuild
+  to   = aws_cloudwatch_log_group.codebuild["shared"]
+}
+
+moved {
+  from = aws_iam_role.codebuild
+  to   = aws_iam_role.codebuild["shared"]
+}
+
+moved {
+  from = aws_codebuild_project.deployment
+  to   = aws_codebuild_project.deployment["shared"]
+}
 
 resource "aws_cloudwatch_log_group" "codebuild" {
-  name              = "/aws/codebuild/${var.name_prefix}-deployment"
+  for_each = local.builds
+
+  name              = "/aws/codebuild/${each.value.project}"
   retention_in_days = 14
 
   tags = merge(var.tags, {
-    Name = "${var.name_prefix}-codebuild-logs"
+    Name = "${each.value.project}-logs"
   })
 }
 
-# ============================================================================
-# IAM Role for CodeBuild
-# ============================================================================
-
 resource "aws_iam_role" "codebuild" {
-  name = "${var.name_prefix}-codebuild-role"
+  for_each = local.builds
 
+  name = each.value.role
+
+  # Only this account's CodeBuild, and only for this role's own project.
   assume_role_policy = jsonencode({
     Version = "2012-10-17"
     Statement = [
       {
-        Effect = "Allow"
-        Principal = {
-          Service = "codebuild.amazonaws.com"
+        Effect    = "Allow"
+        Principal = { Service = "codebuild.amazonaws.com" }
+        Action    = "sts:AssumeRole"
+        Condition = {
+          StringEquals = { "aws:SourceAccount" = var.account_id }
+          ArnLike      = { "aws:SourceArn" = "arn:aws:codebuild:*:${var.account_id}:project/${each.value.project}" }
         }
-        Action = "sts:AssumeRole"
       }
     ]
   })
@@ -34,301 +70,24 @@ resource "aws_iam_role" "codebuild" {
   tags = var.tags
 }
 
-# Policy for CloudWatch Logs
-resource "aws_iam_role_policy" "codebuild_logs" {
-  name = "cloudwatch-logs"
-  role = aws_iam_role.codebuild.id
+module "authority" {
+  source   = "../build_authority"
+  for_each = local.builds
 
-  policy = jsonencode({
-    Version = "2012-10-17"
-    Statement = [
-      {
-        Effect = "Allow"
-        Action = [
-          "logs:CreateLogGroup",
-          "logs:CreateLogStream",
-          "logs:PutLogEvents"
-        ]
-        Resource = [
-          aws_cloudwatch_log_group.codebuild.arn,
-          "${aws_cloudwatch_log_group.codebuild.arn}:*"
-        ]
-      }
-    ]
-  })
-}
-
-# Policy for S3 access (archives read + state backend read/write + deployment buckets)
-resource "aws_iam_role_policy" "codebuild_s3" {
-  name = "s3-access"
-  role = aws_iam_role.codebuild.id
-
-  policy = jsonencode({
-    Version = "2012-10-17"
-    Statement = [
-      {
-        Effect = "Allow"
-        Action = [
-          "s3:GetObject",
-          "s3:PutObject",
-          "s3:GetBucketLocation"
-        ]
-        Resource = [
-          var.project_archives_bucket_arn,
-          "${var.project_archives_bucket_arn}/*",
-          "arn:aws:s3:::fsi-*",
-          "arn:aws:s3:::fsi-*/*"
-        ]
-      },
-      {
-        Effect = "Allow"
-        Action = [
-          "s3:GetObject",
-          "s3:PutObject",
-          "s3:DeleteObject",
-          "s3:ListBucket",
-          "s3:GetBucketLocation"
-        ]
-        Resource = [
-          var.state_backend_bucket_arn,
-          "${var.state_backend_bucket_arn}/*"
-        ]
-      }
-    ]
-  })
-}
-
-# Policy for DynamoDB access (deployment status + state locking)
-resource "aws_iam_role_policy" "codebuild_dynamodb" {
-  name = "dynamodb-access"
-  role = aws_iam_role.codebuild.id
-
-  policy = jsonencode({
-    Version = "2012-10-17"
-    Statement = [
-      {
-        Effect = "Allow"
-        Action = [
-          "dynamodb:GetItem",
-          "dynamodb:PutItem",
-          "dynamodb:UpdateItem",
-          "dynamodb:DeleteItem"
-        ]
-        Resource = [
-          var.deployment_metadata_table_arn,
-          var.deployments_table_arn,
-          var.lock_table_arn
-        ]
-      }
-    ]
-  })
-}
-
-# Policy for STS AssumeRole (cross-account deployments)
-resource "aws_iam_role_policy" "codebuild_sts" {
-  name = "sts-assume-role"
-  role = aws_iam_role.codebuild.id
-
-  policy = jsonencode({
-    Version = "2012-10-17"
-    Statement = [
-      {
-        Effect = "Allow"
-        Action = "sts:AssumeRole"
-        Resource = [
-          "arn:aws:iam::*:role/fsi-deployment-*",
-          "arn:aws:iam::*:role/cdk-*"
-        ]
-      }
-    ]
-  })
-}
-
-# Policy for CloudFormation (stack operations)
-resource "aws_iam_role_policy" "codebuild_cloudformation" {
-  name = "cloudformation-access"
-  role = aws_iam_role.codebuild.id
-
-  policy = jsonencode({
-    Version = "2012-10-17"
-    Statement = [
-      {
-        Effect = "Allow"
-        Action = [
-          "cloudformation:CreateStack",
-          "cloudformation:UpdateStack",
-          "cloudformation:DeleteStack",
-          "cloudformation:DescribeStacks",
-          "cloudformation:DescribeStackEvents",
-          "cloudformation:GetTemplate",
-          "cloudformation:ListStackResources",
-          "cloudformation:CreateChangeSet",
-          "cloudformation:DescribeChangeSet",
-          "cloudformation:ExecuteChangeSet",
-          "cloudformation:DeleteChangeSet",
-          "cloudformation:ListStacks",
-          "cloudformation:GetTemplateSummary",
-          # Deploy scripts inspect exports to decide whether a shared resource is
-          # already owned by another stack (adopt) or must be created. Without this,
-          # the lookup fails and a script that swallows the error will try to create
-          # a duplicate of a fixed-name resource.
-          "cloudformation:ListExports",
-          "cloudformation:ListImports"
-        ]
-        Resource = "*"
-      },
-      {
-        Effect   = "Allow"
-        Action   = "cloudformation:GetTemplate"
-        Resource = "*"
-      }
-    ]
-  })
-}
-
-# Policy for IaC resource provisioning (Bedrock, ECR, IAM, Lambda, etc.)
-resource "aws_iam_role_policy" "codebuild_iac_provisioning" {
-  name = "iac-provisioning"
-  role = aws_iam_role.codebuild.id
-
-  policy = jsonencode({
-    Version = "2012-10-17"
-    Statement = [
-      {
-        Effect = "Allow"
-        Action = [
-          "bedrock:*",
-          "bedrock-agentcore:*",
-          # OpenSearch Serverless — for reference implementations that
-          # self-provision a Bedrock Knowledge Base vector store (collection +
-          # encryption/network/data-access policies + aoss:APIAccessAll for
-          # Terraform's data-plane vector-index creation).
-          "aoss:*",
-          # CodeBuild — reference implementations that create their own build
-          # pipelines (e.g. sales-recommend's repo->profile wiki-generator).
-          "codebuild:*",
-          # EventBridge Scheduler — distinct service from events:* (EventBridge
-          # Rules); needed for aws_scheduler_schedule.
-          "scheduler:*",
-          "ecr:*",
-          "ecs:*",
-          "ec2:*",
-          "elasticloadbalancing:*",
-          "lambda:*",
-          "iam:CreateRole",
-          "iam:DeleteRole",
-          "iam:AttachRolePolicy",
-          "iam:DetachRolePolicy",
-          "iam:PutRolePolicy",
-          "iam:DeleteRolePolicy",
-          "iam:GetRole",
-          "iam:GetRolePolicy",
-          "iam:ListRolePolicies",
-          "iam:ListAttachedRolePolicies",
-          "iam:PassRole",
-          "iam:CreatePolicy",
-          "iam:DeletePolicy",
-          "iam:GetPolicy",
-          "iam:GetPolicyVersion",
-          "iam:ListPolicyVersions",
-          "iam:CreatePolicyVersion",
-          "iam:DeletePolicyVersion",
-          "iam:CreateInstanceProfile",
-          "iam:DeleteInstanceProfile",
-          "iam:AddRoleToInstanceProfile",
-          "iam:RemoveRoleFromInstanceProfile",
-          "iam:GetInstanceProfile",
-          "iam:TagInstanceProfile",
-          "iam:UntagInstanceProfile",
-          "iam:TagRole",
-          "iam:UntagRole",
-          "iam:TagPolicy",
-          "iam:UntagPolicy",
-          "iam:ListInstanceProfilesForRole",
-          "iam:CreateServiceLinkedRole",
-          "s3:*",
-          "dynamodb:*",
-          "logs:*",
-          "states:*",
-          "events:*",
-          "sqs:*",
-          "sns:*",
-          "ssm:GetParameter",
-          "ssm:GetParameters",
-          "ssm:GetParametersByPath",
-          "ssm:PutParameter",
-          "ssm:DeleteParameter",
-          "ssm:DeleteParameters",
-          "ssm:DescribeParameters",
-          "ssm:AddTagsToResource",
-          "ssm:RemoveTagsFromResource",
-          "ssm:ListTagsForResource",
-          # Port-forwarding to RDS via bastion (market-surveillance seed step).
-          # StartSession on AWS-StartPortForwardingSessionToRemoteHost requires
-          # these three actions; without them, deploy.sh silently skips seeding.
-          "ssm:StartSession",
-          "ssm:TerminateSession",
-          "ssm:DescribeSessions",
-          "sts:GetCallerIdentity",
-          "cognito-idp:*",
-          "cognito-identity:*",
-          "appsync:*",
-          "amplify:*",
-          "cloudfront:*",
-          "apigateway:*",
-          "execute-api:*",
-          "acm:*",
-          "route53:*",
-          "wafv2:*",
-          "secretsmanager:*",
-          "kms:*",
-          # Amazon Verified Permissions — the KYC Governance reference implementation
-          # creates an AVP policy store, puts the Cedar schema, and loads its
-          # policies-as-data from *.cedar files at deploy time.
-          "verifiedpermissions:*",
-          "elasticache:*",
-          "rds:*",
-          "rds-db:*",
-          "rds-data:*",
-          "elasticfilesystem:*",
-          "servicediscovery:*",
-          "xray:*",
-          "autoscaling:*",
-          "cloudwatch:*",
-          "application-signals:*",
-          "cloudtrail:*"
-        ]
-        Resource = "*"
-      }
-    ]
-  })
-}
-
-# Policy for CodeCommit access (read-only for pulling source code)
-resource "aws_iam_role_policy" "codebuild_codecommit" {
-  name = "codecommit-access"
-  role = aws_iam_role.codebuild.id
-
-  policy = jsonencode({
-    Version = "2012-10-17"
-    Statement = [
-      {
-        Effect = "Allow"
-        Action = [
-          "codecommit:GetBranch",
-          "codecommit:GetCommit",
-          "codecommit:GetRepository",
-          "codecommit:ListBranches",
-          "codecommit:ListRepositories",
-          "codecommit:GitPull",
-          "codecommit:GetUploadArchiveStatus",
-          "codecommit:UploadArchive",
-          "codecommit:CancelUploadArchive"
-        ]
-        Resource = "*"
-      }
-    ]
-  })
+  authority                     = each.key
+  name_prefix                   = var.name_prefix
+  account_id                    = var.account_id
+  role_name                     = aws_iam_role.codebuild[each.key].name
+  log_group_arn                 = "arn:aws:logs:${data.aws_region.current.name}:${var.account_id}:log-group:/aws/codebuild/${each.value.project}"
+  buildspec_object_arn          = "arn:aws:s3:::${local.buildspec_bucket}/${local.buildspec_key}"
+  project_archives_bucket_arn   = var.project_archives_bucket_arn
+  state_backend_bucket_arn      = var.state_backend_bucket_arn
+  lock_table_arn                = var.lock_table_arn
+  control                       = var.control
+  extra_protected_name_prefixes = var.extra_protected_name_prefixes
+  gateway_distribution_arns     = var.gateway_distribution_arns
+  legacy_iam_arns               = var.legacy_iam_arns
+  tags                          = var.tags
 }
 
 # ============================================================================
@@ -338,11 +97,16 @@ resource "aws_iam_role_policy" "codebuild_codecommit" {
 # 25,600 bytes by the UpdateProject API. Sourcing from S3 raises the ceiling
 # to 1 MB. Terraform re-uploads on any content change (via filemd5), and
 # CodeBuild reads the current object version at build start — no manual
-# sync needed. IAM: the codebuild role already has `s3:*` via
-# codebuild_iac_provisioning, so no additional policy is required.
+# sync needed. This object is what checks the approved digest, so no build may write it:
+# the build roles are denied by their own policy and again by the bucket policy below.
+
+locals {
+  buildspec_bucket = "${var.name_prefix}-buildspec"
+  buildspec_key    = "deployment.yml"
+}
 
 resource "aws_s3_bucket" "buildspec" {
-  bucket        = "${var.name_prefix}-buildspec"
+  bucket        = local.buildspec_bucket
   force_destroy = true
   tags          = var.tags
 }
@@ -362,9 +126,37 @@ resource "aws_s3_bucket_public_access_block" "buildspec" {
   restrict_public_buckets = true
 }
 
+resource "aws_s3_bucket_policy" "buildspec" {
+  bucket = aws_s3_bucket.buildspec.id
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        # Reading is left alone: CodeBuild fetches the buildspec with these roles.
+        Sid       = "NoBuildWritesTheBuildspec"
+        Effect    = "Deny"
+        Principal = "*"
+        NotAction = ["s3:GetObject", "s3:GetObjectVersion", "s3:GetBucketLocation"]
+        Resource  = ["arn:aws:s3:::${local.buildspec_bucket}", "arn:aws:s3:::${local.buildspec_bucket}/*"]
+        Condition = {
+          ArnLike = {
+            "aws:PrincipalArn" = concat(
+              [for b in local.builds : "arn:aws:iam::${var.account_id}:role/${b.role}"],
+              ["arn:aws:iam::${var.account_id}:role/ck-build/*"],
+            )
+          }
+        }
+      }
+    ]
+  })
+
+  depends_on = [aws_s3_bucket_public_access_block.buildspec]
+}
+
 resource "aws_s3_object" "buildspec" {
   bucket       = aws_s3_bucket.buildspec.id
-  key          = "deployment.yml"
+  key          = local.buildspec_key
   content      = file("${path.module}/buildspec.yml")
   content_type = "application/x-yaml"
   etag         = filemd5("${path.module}/buildspec.yml")
@@ -375,9 +167,11 @@ resource "aws_s3_object" "buildspec" {
 # ============================================================================
 
 resource "aws_codebuild_project" "deployment" {
-  name                   = "${var.name_prefix}-deployment"
-  description            = "Executes IaC commands for AVA deployments"
-  service_role           = aws_iam_role.codebuild.arn
+  for_each = local.builds
+
+  name                   = each.value.project
+  description            = each.value.template_id == "" ? "Executes IaC commands for AVA deployments" : "Deploys the platform's ${each.value.template_id} bundle and nothing else"
+  service_role           = aws_iam_role.codebuild[each.key].arn
   build_timeout          = 60
   concurrent_build_limit = 10
 
@@ -390,7 +184,29 @@ resource "aws_codebuild_project" "deployment" {
     image                       = "aws/codebuild/amazonlinux2-aarch64-standard:3.0"
     type                        = "ARM_CONTAINER"
     image_pull_credentials_type = "CODEBUILD"
-    privileged_mode             = true
+    privileged_mode             = each.key != "gateway" # it builds no image
+
+    # What the buildspec checks the request against. The state machine does not override these,
+    # and nobody else may start this project.
+    environment_variable {
+      name  = "BUILD_AUTHORITY"
+      value = each.key
+    }
+
+    environment_variable {
+      name  = "BUILD_TEMPLATE_ID"
+      value = each.value.template_id
+    }
+
+    environment_variable {
+      name  = "BUILD_IAM_PATH"
+      value = module.authority[each.key].iam_path
+    }
+
+    environment_variable {
+      name  = "BUILD_PERMISSIONS_BOUNDARY"
+      value = module.authority[each.key].permissions_boundary_arn
+    }
 
     environment_variable {
       name  = "CONTROL_PLANE_REGION"
@@ -413,11 +229,15 @@ resource "aws_codebuild_project" "deployment" {
     }
 
     # FSI Foundry SSO — buildspec forwards these into ui_iac/deploy.auto.tfvars.
-    # Empty values keep JWT auth disabled for backward compatibility.
-    environment_variable {
-      name  = "AVA_FSI_APP_SIGNING_SECRET"
-      value = var.fsi_app_signing_secret_arn != "" ? var.fsi_app_signing_secret_arn : var.fsi_app_signing_secret
-      type  = var.fsi_app_signing_secret_arn != "" ? "SECRETS_MANAGER" : "PLAINTEXT"
+    # Empty values keep JWT auth disabled for backward compatibility. The Langfuse edge
+    # function of the foundation uses it too; the gateway has no use for it.
+    dynamic "environment_variable" {
+      for_each = each.key == "gateway" ? [] : [1]
+      content {
+        name  = "AVA_FSI_APP_SIGNING_SECRET"
+        value = var.fsi_app_signing_secret_arn != "" ? var.fsi_app_signing_secret_arn : var.fsi_app_signing_secret
+        type  = var.fsi_app_signing_secret_arn != "" ? "SECRETS_MANAGER" : "PLAINTEXT"
+      }
     }
 
     environment_variable {
@@ -434,13 +254,17 @@ resource "aws_codebuild_project" "deployment" {
 
   logs_config {
     cloudwatch_logs {
-      group_name = aws_cloudwatch_log_group.codebuild.name
+      group_name = aws_cloudwatch_log_group.codebuild[each.key].name
       status     = "ENABLED"
     }
   }
 
   tags = merge(var.tags, {
-    Name = "${var.name_prefix}-deployment"
+    Name = each.value.project
   })
+
+  # A build must never start with a role that has rights and no guard.
+  depends_on = [module.authority]
 }
+
 data "aws_region" "current" {}

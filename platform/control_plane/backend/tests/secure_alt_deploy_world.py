@@ -176,9 +176,10 @@ class World:
                                 Tags=[{"Key": k, "Value": v} for k, v in (tags or {}).items()])["ARN"]
 
     def seed_deployment(self, template_id, outputs, deployment_id, created_at="2026-12-01T00:00:00"):
+        from secure import build_boundary
         from services.deployment_service import DeploymentService
 
-        d = Deployment(deployment_id=deployment_id, deployment_name=template_id, template_id=template_id,
+        d = Deployment(deployment_id=deployment_id, state_root=build_boundary.state_root(template_id), deployment_name=template_id, template_id=template_id,
                        status=DeploymentStatus.DEPLOYED, s3_bucket="b", aws_region=REGION, outputs=outputs,
                        created_at=created_at)
         self.deployments.put_item(Item=DeploymentService("deployments", REGION)._to_item(d))

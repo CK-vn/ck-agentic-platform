@@ -362,7 +362,7 @@ def test_no_arn_or_account_id_reaches_the_409_body(key):
 # --- the 10 templates that DO declare jobs are unaffected -------------------------------
 
 
-def test_a_template_with_jobs_still_reaches_the_destroy_pipeline():
+def test_a_template_with_jobs_still_reaches_the_destroy_pipeline(every_template_builds):
     """The regression guard. The gate must not cost the 10 shipped templates that have an
     offboarding job their working destroy."""
     deployment = _deployment(status=DeploymentStatus.DEPLOYED, status_history=_history("deployed"))

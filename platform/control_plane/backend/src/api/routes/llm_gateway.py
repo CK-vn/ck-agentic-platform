@@ -405,11 +405,16 @@ def deploy(
     same Idempotency-Key."""
     from api.routes import deployments as gate
     from models.deployment import Deployment
+    from secure import build_boundary
 
     if req.attach_guardrail_id and not re.fullmatch(r"[1-9][0-9]{0,7}", req.attach_guardrail_version or ""):
         raise HTTPException(status_code=400, detail="attach_guardrail_version must be a published numeric version; DRAFT is never bound to gateway traffic")
     if req.master_key_secret_arn:
         _check_master_key_reference(req, request, role)
+    refused = build_boundary.user_pool_refusal(
+        "llm-gateway", {"cognito_user_pool_id": req.cognito_user_pool_id}, settings.COGNITO_USER_POOL_ID)
+    if refused:
+        raise HTTPException(status_code=409, detail=refused)
     template = gate.get_catalog().get_template("llm-gateway")
     # A missing template is reported by the revision, as before.
     image = gate._require_released_gateway_image(template, {"litellm_version": req.litellm_version}) if template else {}

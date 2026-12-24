@@ -228,6 +228,10 @@ export default function AwsSecurityAgent() {
                 );
               })}
             </div>
+            <p className="mt-2 text-xs text-slate-500">
+              The platform deploys this agent with Terraform only. The CDK and CloudFormation versions create IAM roles in a way
+              its build pipeline cannot limit; an administrator can deploy them by hand.
+            </p>
           </div>
 
           <div>
