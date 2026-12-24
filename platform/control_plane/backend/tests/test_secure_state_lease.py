@@ -484,6 +484,31 @@ def test_the_state_migration_tool_and_the_pipeline_exclude_each_other(world, rel
     assert lease(world, key) is None
 
 
+@pytest.mark.parametrize("now_held_by", [None, "someone-else"], ids=["released", "taken"])
+def test_the_lease_is_checked_again_right_before_the_build_starts(world, now_held_by):
+    """ConfirmLease ran long ago for a stale or redriven execution: an operator may have released
+    the lease, or another run may hold it, by the time this one is about to start CodeBuild."""
+    a, sent = started(world)
+    run = Execution(sent).run(until="NormalizeBuildInput")
+    assert "ConfirmLease" in run.visited
+    if now_held_by:
+        hold(world, token=now_held_by)
+    else:
+        world.finish()
+
+    run.run()
+
+    assert run.builds == 0 and run.status == "FAILED"
+    assert lease(world) == now_held_by and record(world, a)["status"] == "failed"
+
+
+def test_nothing_stands_between_the_last_lease_check_and_the_build(world):
+    _, sent = started(world)
+    run = Execution(sent).run()
+
+    assert run.visited[run.visited.index("InvokeCodeBuild") - 1] == "RecheckLease"
+
+
 def test_a_repeated_completion_changes_nothing(world):
     a, _ = deployed(world)
     run = Execution(destroying(world, a)).run(until="ReleaseLease")

@@ -27,6 +27,7 @@ from core import aws_clients
 from core import region_config
 from core.config import settings
 from core.rbac import Role, authenticated_principal, require_role
+from core.safe_url import safe_https_url
 from secure.secrets import REDACTED, SecretInputError, redact_secret_values
 
 if TYPE_CHECKING:  # annotations only; core.safe_fetch is imported where it is used
@@ -348,8 +349,8 @@ def _list_instances_internal() -> List[GatewayInstance]:
             out.append(GatewayInstance(
                 id=item.get("deployment_id", item.get("id", "unknown")),
                 name=item.get("project_name", "llm-gateway"),
-                endpoint=str(outputs.get("gateway_endpoint", "")),
-                admin_ui_url=str(outputs.get("admin_ui_url", "")),
+                endpoint=safe_https_url(outputs.get("gateway_endpoint")),
+                admin_ui_url=safe_https_url(outputs.get("admin_ui_url")),
                 status=str(item.get("status", "UNKNOWN")),
                 region=str(item.get("region", _aws_region())),
                 environment=str(params.get("environment", "dev")),

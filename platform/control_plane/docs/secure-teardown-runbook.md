@@ -55,7 +55,8 @@ deploy script for a destroy. Before rollout, reconcile each of them:
    object and what it holds (`terraform state pull`), AgentCore runtimes, and buckets.
 3. If something is still there, remove it by hand (section 3), after checking that no other
    record owns it (section 4).
-4. Note the result in the ticket. The record is not edited; it stays `destroyed_unverified`.
+4. Note the result in the ticket, then confirm the record (section 3, "Confirming that the
+   resources are gone"). Until then it stays `destroyed_unverified`; do not edit it by hand.
 
 ## 2. Refusal codes
 
@@ -112,9 +113,53 @@ deploy script for a destroy. Before rollout, reconcile each of them:
 4. Revoke the deployment's LLM Gateway key if it had one (`LLM_GATEWAY_API_KEY_SECRET_ARN`), as
    described in llm-gateway-key-ownership.md. The platform revokes keys only after a teardown it
    ran itself.
-5. Verify in the account that the resources are gone. The platform has no "mark destroyed"
-   action; keep the record and note the ticket. A market-surveillance record therefore still
-   holds the account's one slot: redeploy that record instead of creating another.
+5. Verify in the account that the resources are gone, then confirm the record (below).
+
+### Confirming that the resources are gone
+
+A record that is not confirmed destroyed keeps blocking its resources (`state_in_use`), and its
+gateway key stays valid. This is the way out after a manual teardown, after a first build that
+failed without creating anything, and after a run whose final write failed. Never change a
+record's status by hand.
+
+From `backend/src`, with the backend's environment and an operator's own AWS session:
+
+```bash
+python -m cli.confirm_destroyed <deployment_id> --lock-table <name prefix>-tf-lock      # report only
+python -m cli.confirm_destroyed <deployment_id> --lock-table <name prefix>-tf-lock \
+  --reason "<ticket and what was checked>" --checked-no-resources                     # confirm
+```
+
+It takes the state lease, so no run can start meanwhile, and reads every place the build could
+have kept Terraform state. Only when each is empty or was never written does it mark the record
+`destroyed` with `destroy_confirmed_at`, in one conditional write, between two audit events. The
+gateway key cleanup then revokes the key. It cannot see resources made outside Terraform: that is
+what `--checked-no-resources` states, in your name.
+
+**Read `last_nonempty` in the report-only run first.** For each empty or deleted state it shows the
+newest earlier version that held resources: its version id, time and resource types. After a real
+destroy that is expected. A build can also write an empty state over one that still describes live
+resources, so check in the account that those types are gone before you confirm.
+
+For a gateway or foundation whose state was moved (section 8, step 9): the old location then holds
+only a delete marker, which this command refuses. Run `migrate_state purge` for that record first.
+Purge only after the state at the new location has been checked, because it is permanent.
+
+After removing resources by hand, let Terraform record it (`terraform destroy`, or
+`terraform state rm` for what is gone). Never delete a state object: a deleted or missing state
+of something that was deployed is refused.
+
+| It refuses when | Then |
+| --- | --- |
+| a state still holds resources | remove them (step 3), so that the state is empty |
+| an execution or a build is running, or a lease is held | wait, or reconcile it (section 4) |
+| Terraform's lock is held, or a checksum row does not match the state | find out which run left it; repair the state by hand |
+| anything else is under a state prefix, or a state object was deleted | look at it and its versions first |
+| a state, the source bundle, the commit or the execution history cannot be read | restore access; a Git-built app older than the execution history (90 days) cannot be confirmed |
+| the build ran its own `deploy.sh`, or the template is App Factory, a frontier agent, another template it does not know, or in another account | the platform does not know where its state is; keep the record and the ticket |
+
+Templates it can check: FSI Foundry (also Git-built) without its own scripts, `llm-gateway`,
+`foundation-stack`, `sales-recommend` and `market-surveillance`.
 
 If an archive must be read to learn what was created, download it into a new empty
 directory, list it (`unzip -l`) and read the files. **Do not execute anything from it**:
@@ -165,11 +210,18 @@ python -m cli.state_locks release <state>          # only when the run is provab
 | `unknown` | the outcome cannot be established | refused without `--checked-nothing-running` |
 | `offline` | held by a procedure outside the pipeline, such as a state migration | never; that procedure releases it |
 
+A lease with `holder_action = recovery` belongs to `cli.confirm_destroyed` and is left over only
+when that command was killed. It is `unknown`: release it once you know it is not running.
+
 Use `--checked-nothing-running` only after looking in CodeBuild and in the resources' own
 services that no build **and no cloud operation it began** (a CloudFormation update, an ECS
 deployment) is still in progress. Releasing changes no record and no resource; look at the
-record's status and the account, then redeploy or destroy. Never redrive or restart an old
-execution: without its lease it stops and builds nothing.
+record's status and the account, then redeploy or destroy.
+
+**Never redrive an old execution; start a new request.** The state machine checks the lease when
+a run begins and again right before the build, so a stale run without its lease builds nothing.
+A redrive of an execution that stopped inside the build step itself resumes after both checks and
+would build with no lease.
 
 An offline procedure that writes a Terraform state (moving it, importing resources) must hold
 the lease for it: `services.state_lock.claim(table, key, deployment_id=..., action="migration")`,
@@ -229,8 +281,20 @@ Nothing here has been applied to a live account, and this document does not appr
 This is the whole order, for the teardown, state lease, key cleanup and build boundary changes together.
 The build boundary steps are detailed in [secure-build-boundary.md](secure-build-boundary.md), sections 5 and 6.
 
-1. Before the release, let in-flight executions finish and run the inventory (step 1).
-2. Release these **together**, as one change:
+1. Before the release, let in-flight executions finish and run the inventory (step 1). Run
+   `python -m cli.migrate_state list` (reads only) and put the printed ids into
+   `build_isolated_deployment_ids` (`isolated_deployment_ids` for the CloudFormation-based stack), to be
+   applied **with** step 3: from then on no build can read or write the old state of those deployments.
+   The policy holds at most 15; with more, do them in groups and purge each group first. Note the time at
+   which every build had it and none was running. Step 9 needs it as `--protected-since`.
+2. Protect what the new build roles must not reach, **before the roles exist** (secure-build-boundary.md,
+   section 6, steps 2, 3 and 5). List the other privileged names in the account in
+   `build_extra_protected_name_prefixes`, fill `protected_identifiers` for the CloudFormation-based stack,
+   and put the exact ARNs of the roles of existing deployments into `build_legacy_iam_arns`. Run
+   `terraform plan` with these values and read it: the shared project and role must show as moved, not as
+   destroyed and created, and the protected names must be in the boundary. Do not apply a plan without them.
+3. Release these **together**, as one change. With the CloudFormation-based stack, update the **core
+   stack before the service stack and the pipeline**: they need its two new signing secrets.
 
    | Part | Source |
    |---|---|
@@ -240,6 +304,7 @@ The build boundary steps are detailed in [secure-build-boundary.md](secure-build
    | Frontier build commands and state machine | `infrastructure/modules/frontier_agents_pipeline/` |
    | Build roles and boundaries, all callers of the modules above | `infrastructure/modules/build_authority/`, `infrastructure/main.tf`, `infrastructure/aws-backend/pipeline/main.tf` |
    | Gateway key cleanup: schedule, task and its role | `infrastructure/modules/ecs/key_cleanup.tf` |
+   | Success hook (checks runtime ownership, and needs `dynamodb:Scan` for it) | `infrastructure/modules/deployment_success_hook/` |
 
    The build refuses an S3 archive without a matching `ARCHIVE_SHA256`, so an old backend with
    the new build, or the new backend with an old state machine, fails every archive build
@@ -249,7 +314,7 @@ The build boundary steps are detailed in [secure-build-boundary.md](secure-build
    An execution started before the rollout holds no lease, and nothing stops a new run on the
    same state while it is still going. **Wait until no old execution or build is running** before
    the new backend takes requests.
-3. IAM. In `infrastructure/modules/ecs` the backend task role already has the Secrets Manager
+4. IAM. In `infrastructure/modules/ecs` the backend task role already has the Secrets Manager
    actions that per-deployment keys use (`CreateSecret`, `TagResource`, `DescribeSecret`,
    `GetSecretValue`, `DeleteSecret`). The build roles changed completely; their own rollout is
    secure-build-boundary.md, section 6, and has to be done with this one.
@@ -259,34 +324,59 @@ The build boundary steps are detailed in [secure-build-boundary.md](secure-build
    cleanup schedule and its role too, or keys of destroyed deployments stay valid.
    The identity that applies `infrastructure/` needs to create IAM roles, an EventBridge Scheduler
    schedule, an ECS task definition, a security group, a log group and CloudWatch alarms.
-4. To deploy or redeploy a gateway, an administrator also has to release its image first:
+5. To deploy or redeploy a gateway, an administrator also has to release its image first:
    the release repository stack, the release script, then the reviewed
    `litellm-overlay-release.json` (see "Releasing the gateway image" in
    `templates/llm-gateway/README.md`). Until then those requests return 409. Running
    gateways and destroy are not affected.
-5. Reconcile every `destroyed_unverified` row (section 1), and check kyc-governance-insights
+6. Reconcile every `destroyed_unverified` row (section 1), and check kyc-governance-insights
    records whose `aws_region` differs from the control plane's region: their resources are
    probably in the control plane's region. A kyc deploy now stops when the existing state was
    applied in another region than requested.
-6. Approvals still pending from before the rollout were requested without these checks; read
+7. Approvals still pending from before the rollout were requested without these checks; read
    the inventory before approving them, or reject them and request again.
-7. Check the cleanup task. Without the state machine from step 2 nothing writes
+8. Check the cleanup task. Without the state machine from step 3 nothing writes
    `destroy_confirmed_at`, and no key of a destroyed deployment is ever revoked. After the first
    scheduled run, `/ecs/<name prefix>-key-cleanup` must hold a line with `"ok": true`. An
    `AccessDenied` there means the role's conditions, which were tested only against a model of
    IAM, need a correction: do not widen the role to get past it. The `-key-cleanup-stopped` alarm is on until the
    first sweep. Add an action to both alarms. Then destroy a throwaway Foundry deployment and check that its
    history says the key was revoked.
-8. Build roles. List the other privileged names in the account in `build_extra_protected_name_prefixes`,
-   fill `protected_identifiers` for the CloudFormation-based stack, and put the exact ARNs of the roles of
-   existing deployments into `build_legacy_iam_arns` (secure-build-boundary.md, section 6, steps 2, 3, 5).
-   The plan must show the shared project and role as moved, not destroyed and created.
-9. State. Only after step 2, with nothing running: move the state of each existing gateway and foundation
-   with `python -m cli.migrate_state` (secure-build-boundary.md, section 5). Until then redeploy and destroy
-   of that record answer `state_migration_required`. The tool holds the deployment's state lease while it
-   works; a move that stops halfway keeps it, and `cli.state_locks` will not release it. Do not remove that
-   row before the state is verified by hand.
-10. After each gateway deployment, add its distribution to `build_gateway_distribution_arns`.
+9. State. Only after step 3, with nothing running: move the state of each existing gateway and foundation
+   (secure-build-boundary.md, section 5). Until then redeploy and destroy of that record answer
+   `state_migration_required`. Do not trust the old state: every shared build could write it.
+   From `backend/src`, with `W="--state-bucket <prefix>-tf-state --lock-table <prefix>-tf-lock"`:
+
+   ```bash
+   python -m cli.migrate_state inspect <deployment_id> $W     # every version, newest first; reads only
+   python -m cli.migrate_state plan <deployment_id> $W --plan <deployment_id>.json \
+     --protected-since <time> --version-id <version>          # reads only; prints a digest
+   python -m cli.migrate_state apply <deployment_id>.json --reviewed <digest>
+   ```
+
+   There is no default version: a person picks the one that fits the deployment's own history. An
+   accepted plan is **not** proof of ownership, so a second person checks every listed claim in the
+   account before `apply`. The tool holds the deployment's state lease while it works; a move that stops
+   halfway keeps it, and `cli.state_locks` will not release it. Do not remove that row before the state is
+   verified by hand.
+
+   Then redeploy, as soon as possible: until a foundation or gateway is redeployed its console sign-in
+   from the platform does not work. Read the plan in the build log. After the redeploy has **succeeded**,
+   delete the old copies with `python -m cli.migrate_state purge <deployment_id>.json --reviewed <digest>`.
+   They hold the gateway's secrets; if untrusted templates ran before step 3, rotate those secrets. The
+   rollout is not finished while an old copy is left.
+10. After each gateway or foundation deployment, add its distribution to
+    `build_gateway_distribution_arns` or `build_foundation_distribution_arns`. Before a
+    market-surveillance deployment is redeployed or destroyed, add its guardrail to
+    `build_shared_guardrail_arns`, or the build stops there.
+11. **Before any shared (untrusted) template is built again**, for every gateway and foundation that
+    existed before the rollout. Until this is done, do not approve shared template deploys.
+    - Redeploy it, so that its networks carry the tag the build boundary protects. An older
+      deployment's network is untagged.
+    - Rotate every password and key that its moved state holds, the database passwords included. An
+      accepted state can carry a value somebody else chose, and Terraform keeps it.
+    - Rotate every secret that an old task definition revision holds. Those revisions stay readable
+      after the redeploy.
 
 Leases that stay held after a lost, stopped or timed-out run are reconciled by a person (section 4).
 Records of templates the platform no longer builds are removed by hand (section 3).
@@ -298,9 +388,9 @@ None of these has been done:
 - An independent review of the exact commit, and an image built from that commit.
 - The checks with the build role in secure-build-boundary.md, section 7, in a real account. The policies were
   only simulated; no AWS call has validated the state machine or any IAM condition.
-- A released gateway image (step 4), if the canary includes a gateway.
+- A released gateway image (step 5), if the canary includes a gateway.
 - A throwaway account or name prefix with nothing else in it. Then deploy, redeploy and destroy each
-  supported template once, and do the key revocation check of step 7.
+  supported template once, and do the key revocation check of step 8.
 
 ## 9. Known limits
 
@@ -330,5 +420,12 @@ Access and ownership:
 - A deployment whose pipeline ran and failed keeps its gateway key until it is destroyed.
 - The gateway key of a record marked `destroyed` by an earlier release is not revoked
   automatically: that status did not prove a teardown (llm-gateway-key-ownership.md).
+- Outputs are written by the build. The backend reads logs, invokes, tags, repoints and uploads only
+  where the value belongs to that deployment (`services/output_ownership.py`): the runtime is in the
+  record's account and region, the log group is that runtime's, a data bucket is a Foundry one, a source
+  archive is under `deployments/<id>/`, and no other deployment names the same resource. Anything else
+  answers `output_not_owned`. When two records name one resource, **both** are refused until one is
+  confirmed destroyed: correct the record that should not name it. The check knows only what records
+  name; it cannot tell that a resource no record names belongs to someone else.
 - Market surveillance now has one fixed project name. A record made under another name
   refuses redeploy and needs a manual move.

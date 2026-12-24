@@ -75,6 +75,11 @@ blocks, because none of those yields a reliable static key extraction. Keys from
 producers that the frontend or backend reads by name are classified explicitly below; the
 rest fall to the UNCLASSIFIED default, which masks them exactly as DISPLAY would.
 
+LINKS
+-----
+A build writes this map, so a link in it is untrusted. A key in `LINK_OUTPUT_KEYS` whose
+value is not a plain https URL is published as "" (`core.safe_url`).
+
 WHAT IS DELIBERATELY NOT MASKED ANYWHERE
 ----------------------------------------
 The INTERNAL `Deployment.outputs` record. Nine backend readers take real values off it and
@@ -96,6 +101,7 @@ import re
 from enum import Enum
 from typing import Any, Dict, Mapping
 
+from core.safe_url import safe_https_url
 from core.security_utils import mask_account_id, mask_arn, mask_arn_in_text
 
 # ---------------------------------------------------------------------------------------
@@ -175,6 +181,16 @@ ADDRESSING_OUTPUT_KEYS = frozenset({
     # Gates the Download Source button (DeploymentDetail.tsx) and is the S3 Key the
     # presign is built from. An S3 object key under a deployment prefix; no account id.
     "source_zip_key",
+})
+
+#: Keys a client opens or follows as a link. A build writes `outputs`, so a value here is
+#: published only if it is a plain https URL; anything else becomes "" at the response
+#: boundary (the key stays, the stored record is untouched).
+LINK_OUTPUT_KEYS = frozenset({
+    "ui_url", "app_url", "AmplifyUrl", "dashboard_url", "cloudfront_url", "frontend_url", "FrontendUrl",
+    "frontendurl", "operator_app_url", "operatorappurl", "OperatorAppUrl", "langfuse_host",
+    "gateway_endpoint", "admin_ui_url", "gateway_url", "fleet_dashboard_url",
+    "agentcore_observability_console_url",
 })
 
 # ---------------------------------------------------------------------------------------
@@ -359,6 +375,8 @@ def mask_output_value(key: str, value: Any) -> str:
         `************` has no digits, so a second DISPLAY pass is a no-op.
     """
     text = value if isinstance(value, str) else str(value)
+    if key in LINK_OUTPUT_KEYS:
+        text = safe_https_url(text)
     cls = classify_output_key(key)
 
     if cls is OutputKeyClass.ADDRESSING:

@@ -66,7 +66,7 @@ export const EXPIRY_UNPARSEABLE_NOTE =
 
 export default function ProjectResult({ project, onReset }: Props) {
   const handleDownload = () => {
-    window.open(project.s3_url, '_blank');
+    window.open(project.s3_url, '_blank', 'noopener,noreferrer');
   };
 
   const formatDate = (dateString: string) => {

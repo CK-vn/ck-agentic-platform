@@ -511,6 +511,42 @@
    ],
    "Type": "Task"
   },
+  "RecheckLease": {
+   "Catch": [
+    {
+     "ErrorEquals": [
+      "States.ALL"
+     ],
+     "Next": "RecordFailureBeforeBuild",
+     "ResultPath": "$.error"
+    }
+   ],
+   "Next": "InvokeCodeBuild",
+   "Parameters": {
+    "ConditionExpression": "holder_token = :token",
+    "ExpressionAttributeValues": {
+     ":execution": {
+      "S.$": "$$.Execution.Id"
+     },
+     ":token": {
+      "S.$": "$.state_lock_token"
+     }
+    },
+    "Key": {
+     "pk": {
+      "S.$": "States.Format('STATE#{}', $.state_lock_key)"
+     },
+     "sk": {
+      "S": "LOCK"
+     }
+    },
+    "TableName": "ava-cp-dev-223333-deployments",
+    "UpdateExpression": "SET holder_execution_arn = :execution"
+   },
+   "Resource": "arn:aws:states:::dynamodb:updateItem",
+   "ResultPath": null,
+   "Type": "Task"
+  },
   "RecordFailureBeforeBuild": {
    "Next": "RecordFailureWrite",
    "Parameters": {
@@ -1272,7 +1308,7 @@
    "Type": "Task"
   },
   "UseFoundationBuild": {
-   "Next": "InvokeCodeBuild",
+   "Next": "RecheckLease",
    "Result": {
     "output_prefix": "foundation/",
     "project": "ava-cp-dev-223333-foundation-deployment"
@@ -1281,7 +1317,7 @@
    "Type": "Pass"
   },
   "UseGatewayBuild": {
-   "Next": "InvokeCodeBuild",
+   "Next": "RecheckLease",
    "Result": {
     "output_prefix": "gateway/",
     "project": "ava-cp-dev-223333-gateway-deployment"
@@ -1290,7 +1326,7 @@
    "Type": "Pass"
   },
   "UseSharedBuild": {
-   "Next": "InvokeCodeBuild",
+   "Next": "RecheckLease",
    "Result": {
     "output_prefix": "",
     "project": "ava-cp-dev-223333-deployment"

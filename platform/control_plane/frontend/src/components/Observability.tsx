@@ -3,6 +3,7 @@ import { Link, useSearchParams, useNavigate } from 'react-router-dom';
 import { deploymentsApi, deployErrorMessage, submissionKey, type SubmissionKey, type DeployApprovalPending } from '../api/client';
 import ApprovalPendingNotice from './deployments/ApprovalPendingNotice';
 import { openVendorAdminConsole } from '../lib/fsiAppLink';
+import { safeHttpsUrl } from '../lib/safeUrl';
 import { useCallerRole } from './govern/useCallerRole';
 import { ROLE } from './govern/rbacGate';
 import type { Deployment } from '../types';
@@ -61,7 +62,7 @@ export default function Observability() {
   // the deployment record still exists (handles the case where ECS was torn
   // down but DDB record lingers).
   useEffect(() => {
-    const url = foundationDeployment?.outputs?.langfuse_host;
+    const url = safeHttpsUrl(foundationDeployment?.outputs?.langfuse_host);
     if (!url) { setServerReachable(null); return; }
     let cancelled = false;
     const probe = async () => {

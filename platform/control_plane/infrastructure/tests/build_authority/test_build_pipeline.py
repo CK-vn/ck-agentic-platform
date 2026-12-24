@@ -135,8 +135,10 @@ GIT = {"codecommit_repo": "somebody-elses", "codecommit_branch": "main", "codeco
     ("", f"{PREFIX}-deployment", ""),
 ])
 def test_the_template_decides_the_project_and_the_output_place(template, project, prefix):
-    task, data = follow(definition("step_functions")["States"], "NormalizeBuildInput", {"template_id": template, **BUNDLE})
-    assert task == "InvokeCodeBuild"
+    states = definition("step_functions")["States"]
+    task, data = follow(states, "NormalizeBuildInput", {"template_id": template, **BUNDLE})
+    # The lease is read once more, and then the build starts.
+    assert (task, states[task]["Next"]) == ("RecheckLease", "InvokeCodeBuild")
     assert data["build"] == {"project": project, "output_prefix": prefix}
 
 
