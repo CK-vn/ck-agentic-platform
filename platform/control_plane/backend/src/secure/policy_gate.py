@@ -35,6 +35,8 @@ from typing import Any, Callable, Dict, Optional
 
 from botocore.exceptions import BotoCoreError, ClientError
 
+from models.govern_audit import AuditCategory, AuditEvent
+
 from . import audit, commands
 
 logger = logging.getLogger(__name__)
@@ -47,6 +49,7 @@ OPS = {"create": ACTION_CREATE, "update": ACTION_UPDATE, "delete": ACTION_DELETE
 MIN_ROLE = "ADMIN"
 MIN_QUORUM = 1
 
+SOURCE = "ck-approval-policy"
 REQUESTED = "secure.approval_policy.command.requested"
 STARTED = "secure.approval_policy.command.started"
 SUCCEEDED = "secure.approval_policy.command.succeeded"
@@ -177,13 +180,25 @@ def submit(actor: Any, op: str, policy_id: str, before: Optional[Dict[str, Any]]
         _withdraw(actor, intent.intent_id, "policy gate minimum not met")
         raise
     try:
-        audit.record(REQUESTED, actor=commands.normalize_principal(getattr(actor, "principal", "")),
-                     intent_id=intent.intent_id, action=action, target=policy_id,
-                     details={"revision": intent.revision, "status": intent.status, "op": op})
+        record(REQUESTED, actor=commands.normalize_principal(getattr(actor, "principal", "")),
+               intent_id=intent.intent_id, action=action, target=policy_id,
+               details={"revision": intent.revision, "status": intent.status, "op": op})
     except audit.AuditUnavailable as exc:
         _withdraw(actor, intent.intent_id, "audit unavailable")
         raise commands.StoreUnavailable(f"the request could not be audited ({exc.code}); nothing was written") from None
     return intent
+
+
+def record(event_type: str, *, actor: str, intent_id: str, action: str, target: str,
+           details: Optional[Dict[str, Any]] = None) -> AuditEvent:
+    """Durably append one approval-policy command event. Raises AuditUnavailable instead of buffering.
+
+    There is no `is_test` input: a policy change is always production. The category is CONFIG,
+    not APPROVAL, because SR 26-2 and graduation count APPROVAL events as recorded human
+    decisions, which a requested or failed policy change is not."""
+    req = audit.command_event(event_type, source=SOURCE, category=AuditCategory.CONFIG, actor=actor,
+                              intent_id=intent_id, action=action, target=target, details=details)
+    return audit.append_strict(req, created_by=actor or "unknown")
 
 
 def _withdraw(actor: Any, intent_id: str, why: str) -> None:
@@ -194,8 +209,8 @@ def _withdraw(actor: Any, intent_id: str, why: str) -> None:
 
 
 def _audit(event: str, lease: "commands.ExecutionLease", details: Dict[str, Any]) -> None:
-    audit.record(event, actor=lease.requested_by, intent_id=lease.intent_id, action=lease.action,
-                 target=lease.target, details={"revision": lease.revision, "lease_id": lease.lease_id, **details})
+    record(event, actor=lease.requested_by, intent_id=lease.intent_id, action=lease.action,
+           target=lease.target, details={"revision": lease.revision, "lease_id": lease.lease_id, **details})
 
 
 def _execute(lease: "commands.ExecutionLease") -> Dict[str, Any]:

@@ -19,32 +19,12 @@ from datetime import datetime, timezone
 
 import pytest
 
+from secure_gate_fakes import DdbTable
 from secure_guardrail_fakes import FakeBedrock, FakeRuntime, FakeSts, FakeTable
 from secure_guardrail_world import RICH
 from services.govern_audit_service import GovernAuditService
 
 from core import aws_clients
-
-
-class DdbTable:
-    """The audit table. `down=True` makes put_item fail like an unreachable DynamoDB."""
-
-    def __init__(self) -> None:
-        self.items, self.down = [], False
-
-    def put_item(self, Item, **kw):  # noqa: N803
-        if self.down:
-            raise RuntimeError("ResourceNotFoundException")
-        self.items.append(Item)
-        return {}
-
-    def contexts(self, action_suffix: str = ""):
-        out = []
-        for it in self.items:
-            body = json.loads(it["data"])
-            if body["action"].endswith(action_suffix):
-                out.append(json.loads(body["decision_context"]))
-        return out
 
 
 @pytest.fixture
@@ -73,31 +53,56 @@ def test_registry_wrapper_takes_is_test_and_defaults_to_production(ddb):
         audit.record(audit.REQUESTED, actor="a", intent_id="i-3", action="x:verify", target="t", is_test="yes")
 
 
-def _gateway_key_audit(**kw):
-    from api.routes import llm_gateway
+WRAPPERS = {
+    "secure.audit": "ck-integration-registry",
+    "secure.guardrail_audit": "ck-guardrail-tools",
+    "gateway_key": "ck-llm-gateway",
+    "secure.policy_gate": "ck-approval-policy",
+}
+#: Wrappers whose callers choose the traffic class. The others record production changes only.
+TAKES_IS_TEST = ("secure.audit", "secure.guardrail_audit")
 
-    kw.pop("is_test", None)
-    return llm_gateway._key_audit(llm_gateway.KEY_REQUESTED, **kw)
 
-
-@pytest.mark.parametrize("wrapper,source", [
-    ("secure.audit", "ck-integration-registry"),
-    ("secure.guardrail_audit", "ck-guardrail-tools"),
-    ("gateway_key", "ck-llm-gateway"),
-])
-def test_details_cannot_override_the_immutable_context(ddb, wrapper, source):
+def _record(wrapper, **kw):
+    """Call the production wrapper exactly as given: no argument is added or dropped."""
     import importlib
 
-    forged = {"source": "forged", "intent_id": "forged", "command": "forged", "target": "forged", "is_test": True, "n": 1}
-    kw = dict(actor="a@example.com", intent_id="i-1", action="guardrail:update", target="t-1", details=forged)
     if wrapper == "gateway_key":
-        _gateway_key_audit(**kw)
-    else:
-        mod = importlib.import_module(wrapper)
-        mod.record(mod.REQUESTED, is_test=False, **kw)
+        from api.routes import llm_gateway
+
+        return llm_gateway._key_audit(llm_gateway.KEY_REQUESTED, **kw)
+    mod = importlib.import_module(wrapper)
+    return mod.record(mod.REQUESTED, **kw)
+
+
+CALL = dict(actor="a@example.com", intent_id="i-1", action="guardrail:update", target="t-1")
+
+
+@pytest.mark.parametrize("wrapper,source", list(WRAPPERS.items()))
+def test_details_cannot_override_the_immutable_context(ddb, wrapper, source):
+    forged = {"source": "forged", "intent_id": "forged", "command": "forged", "target": "forged", "is_test": "forged", "n": 1}
+    _record(wrapper, details=forged, **CALL)
     (ctx,) = ddb.contexts()
-    assert (ctx["source"], ctx["intent_id"], ctx["command"], ctx["target"], ctx["is_test"]) == (source, "i-1", "guardrail:update", "t-1", False)
+    assert (ctx["source"], ctx["intent_id"], ctx["command"], ctx["target"]) == (source, "i-1", "guardrail:update", "t-1")
+    assert ctx["is_test"] is False
     assert ctx["n"] == 1  # other details are kept
+
+
+@pytest.mark.parametrize("value", ["false", "true", "", 0, 1, None])
+@pytest.mark.parametrize("wrapper", list(WRAPPERS))
+def test_no_wrapper_records_a_non_bool_is_test(ddb, wrapper, value):
+    """Refused, never coerced: `bool("false")` is True and would file production as test."""
+    with pytest.raises(TypeError):
+        _record(wrapper, details={}, is_test=value, **CALL)
+    assert ddb.items == []
+
+
+@pytest.mark.parametrize("value", [True, False])
+@pytest.mark.parametrize("wrapper", TAKES_IS_TEST)
+def test_a_real_bool_is_stored_unchanged(ddb, wrapper, value):
+    _record(wrapper, details={}, is_test=value, **CALL)
+    (ctx,) = ddb.contexts()
+    assert ctx["is_test"] is value
 
 
 # ---------------------------------------------------------------------------- T07 evaluation

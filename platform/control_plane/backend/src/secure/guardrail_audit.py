@@ -35,7 +35,7 @@ def record(event_type: str, *, actor: str, intent_id: str, action: str, target: 
            details: Optional[Dict[str, Any]] = None, severity: AuditSeverity = AuditSeverity.MEDIUM) -> AuditEvent:
     """Durably append one guardrail command event. Raises AuditUnavailable instead of buffering."""
     req = audit.command_event(event_type, source=SOURCE, category=AuditCategory.GUARDRAIL, actor=actor, intent_id=intent_id,
-                              action=action, target=target, is_test=bool(is_test), details=details, severity=severity)
+                              action=action, target=target, is_test=is_test, details=details, severity=severity)
     return audit.append_strict(req, created_by=actor or "unknown")
 
 
