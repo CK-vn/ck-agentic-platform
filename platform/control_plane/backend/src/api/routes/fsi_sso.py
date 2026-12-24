@@ -5,7 +5,7 @@ their old reach (VIEWER+, per-app ACLs live inside the app; existing FSI edges i
 `aud`). Secure vendor admin consoles (LiteLLM, Langfuse) accept ONLY their own audience,
 which is minted for ADMIN actors with a verified identity. That token only opens the
 edge gate in front of the vendor's own login page; no shared admin session is created
-anywhere in this flow.
+anywhere in this flow. Each audience is signed with its own key (core/edge_signing.py).
 """
 
 import base64
@@ -19,7 +19,7 @@ from typing import Optional
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel
 
-from core.config import settings
+from core import edge_signing
 from core.rbac import Role, _decode_jwt, _extract_role
 from secure.access import authorize_secure_command, principal_from_request
 
@@ -30,9 +30,9 @@ router = APIRouter(prefix="/fsi", tags=["fsi-sso"])
 TOKEN_TTL_SECONDS = 3600
 
 #: Audience of a generic FSI Foundry app handoff.
-FSI_APP_AUDIENCE = "fsi-app"
+FSI_APP_AUDIENCE = edge_signing.FSI_APP
 #: Secure vendor admin console audiences. Each edge accepts exactly its own.
-VENDOR_ADMIN_AUDIENCES = frozenset({"litellm-admin", "langfuse-admin"})
+VENDOR_ADMIN_AUDIENCES = frozenset({edge_signing.LITELLM, edge_signing.LANGFUSE})
 
 
 class SignAppTokenRequest(BaseModel):
@@ -58,7 +58,7 @@ def _mint_handoff_token(sub: str, email: str, audience: str = FSI_APP_AUDIENCE) 
     payload_b64 = _b64u(json.dumps(payload, separators=(",", ":")).encode())
     signing_input = f"{header_b64}.{payload_b64}".encode()
     sig = hmac.new(
-        settings.FSI_APP_SIGNING_SECRET.encode(),
+        edge_signing.signing_key(audience).encode(),
         signing_input,
         hashlib.sha256,
     ).digest()
@@ -75,19 +75,19 @@ async def sign_app_token(request: Request, body: Optional[SignAppTokenRequest] =
     token that the FSI app's edge will verify. Any authenticated user
     (VIEWER+) may request a token; per-app ACLs live inside the FSI app.
     """
-    if not settings.FSI_APP_SIGNING_SECRET:
+    audience = (body.audience if body else None) or FSI_APP_AUDIENCE
+    if audience != FSI_APP_AUDIENCE and audience not in VENDOR_ADMIN_AUDIENCES:
+        raise HTTPException(status_code=400, detail="Unknown handoff audience")
+    if not edge_signing.signing_key(audience):
         raise HTTPException(
             status_code=503,
-            detail="FSI SSO not configured (FSI_APP_SIGNING_SECRET is empty)",
+            detail=f"Sign-in for '{audience}' is not configured: it needs a signing key of its own",
         )
 
-    audience = (body.audience if body else None) or FSI_APP_AUDIENCE
     if audience in VENDOR_ADMIN_AUDIENCES:
         actor = authorize_secure_command(principal_from_request(request), "vendor_admin.handoff", audience)
         token, exp = _mint_handoff_token(actor.sub, actor.email or "unknown@ava", audience)
         return SignAppTokenResponse(token=token, expires_at=exp)
-    if audience != FSI_APP_AUDIENCE:
-        raise HTTPException(status_code=400, detail="Unknown handoff audience")
 
     role = _extract_role(request)
     if role < Role.VIEWER:

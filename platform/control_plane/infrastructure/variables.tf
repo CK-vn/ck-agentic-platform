@@ -360,8 +360,37 @@ variable "build_extra_protected_name_prefixes" {
   default     = ["ck-agentic-platform"]
 }
 
+variable "build_peer_networks" {
+  description = "Network of every deployed LLM gateway and foundation, by deployment id. No other build puts anything into it. Add each one after its deployment: until then the platform starts no build of a catalog or customer template. Commands: docs/secure-build-boundary.md, section 6."
+  type = map(object({
+    authority          = string
+    vpc_id             = string
+    subnet_ids         = list(string)
+    security_group_ids = list(string)
+  }))
+  default = {}
+}
+
 variable "build_gateway_distribution_arns" {
   description = "CloudFront distributions of deployed LLM gateways. Add each one after its deployment: their ARNs carry no name."
+  type        = list(string)
+  default     = []
+}
+
+variable "build_foundation_distribution_arns" {
+  description = "CloudFront distributions of deployed foundations (Langfuse). Add each one after its deployment, like the gateways'."
+  type        = list(string)
+  default     = []
+}
+
+variable "build_isolated_deployment_ids" {
+  description = "Gateway and foundation deployments whose state was, or still is, at the old location. `python -m cli.migrate_state list` prints them. Fill this in BEFORE any state is moved: until then a shared build can replace that state."
+  type        = list(string)
+  default     = []
+}
+
+variable "build_shared_guardrail_arns" {
+  description = "Bedrock guardrails made by market-surveillance deployments. The shared build may change or delete these and no other, so list one before its redeploy or destroy."
   type        = list(string)
   default     = []
 }

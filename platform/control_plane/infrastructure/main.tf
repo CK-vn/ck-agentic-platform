@@ -255,9 +255,14 @@ module "ecs" {
   cognito_user_pool_id        = module.cognito.user_pool_id
   cognito_user_pool_client_id = module.cognito.user_pool_client_id
 
-  # FSI Foundry SSO signing secret — backend HMAC-signs handoff tokens
-  # after RS256-verifying Cognito id_tokens. See random_password below.
-  fsi_app_signing_secret = random_password.fsi_app_signing_secret.result
+  build_peer_deployment_ids = keys(var.build_peer_networks)
+
+  # The backend signs handoff tokens after RS256-verifying Cognito id_tokens. See edge_signing.tf.
+  signing_secret_arns = {
+    fsi_app  = aws_secretsmanager_secret_version.edge_signing["fsi-app"].secret_id
+    langfuse = aws_secretsmanager_secret_version.edge_signing["langfuse-admin"].secret_id
+    litellm  = aws_secretsmanager_secret_version.edge_signing["litellm-admin"].secret_id
+  }
 
   tags = var.tags
 }
@@ -354,6 +359,16 @@ module "step_functions" {
 # CodeBuild Module (CI/CD Pipeline)
 # ============================================================================
 
+# Every subnet of a VPC the operator brought, also those not used here.
+data "aws_subnets" "control" {
+  count = local.use_existing_vpc ? 1 : 0
+
+  filter {
+    name   = "vpc-id"
+    values = [local.vpc_id]
+  }
+}
+
 locals {
   # Control-plane resources whose ARN holds only an identifier. Everything else is protected by
   # its name, which starts with name_prefix.
@@ -365,6 +380,9 @@ locals {
     agentcore_arns               = compact([module.agentcore_policy.gateway_arn, module.agent_registry.registry_arn])
     dns_names                    = var.domain_name != "" ? [var.domain_name, "${var.api_prefix}.${var.domain_name}"] : []
     vpc_ids                      = [local.vpc_id]
+    subnet_ids                   = local.use_existing_vpc ? data.aws_subnets.control[0].ids : concat(local.public_subnet_ids, local.private_subnet_ids)
+    security_group_ids           = concat(module.ecs.security_group_ids, module.networking[*].vpc_endpoints_security_group_id)
+    other_arns                   = [module.cloudfront.origin_access_control_arn]
   }
 }
 
@@ -388,34 +406,25 @@ module "codebuild" {
   account_id                    = data.aws_caller_identity.current.account_id
   control                       = local.build_protected
   extra_protected_name_prefixes = var.build_extra_protected_name_prefixes
+  peer_networks                 = var.build_peer_networks
   gateway_distribution_arns     = var.build_gateway_distribution_arns
+  foundation_distribution_arns  = var.build_foundation_distribution_arns
+  isolated_deployment_ids       = var.build_isolated_deployment_ids
+  own_guardrail_arns            = var.build_shared_guardrail_arns
   legacy_iam_arns               = var.build_legacy_iam_arns
 
   # Agent registry (publish targets for generated agents)
   agent_registry_arn = module.agent_registry.registry_arn
 
-  # FSI Foundry SSO — the shared HMAC secret + AVA login URL are forwarded
-  # into per-use-case ui_iac. Real Cognito RS256 verification happens in
-  # the AVA backend before it mints handoff tokens signed with this secret.
-  fsi_app_signing_secret = random_password.fsi_app_signing_secret.result
-  ava_ui_login_url       = module.cloudfront.frontend_url
+  # The key of the edge gate each build deploys, and only that one. See edge_signing.tf.
+  signing_secrets = {
+    shared     = aws_secretsmanager_secret.edge_signing["fsi-app"].name
+    gateway    = aws_secretsmanager_secret.edge_signing["litellm-admin"].name
+    foundation = aws_secretsmanager_secret.edge_signing["langfuse-admin"].name
+  }
+  ava_ui_login_url = module.cloudfront.frontend_url
 
   tags = var.tags
-}
-
-# =============================================================================
-# FSI Foundry SSO — shared HMAC signing secret
-# =============================================================================
-# Random string minted once by CP terraform. Two consumers:
-#   1) AVA backend (via ECS env var) uses it to HMAC-sign short-lived handoff
-#      tokens, AFTER verifying the caller's Cognito id_token (real RS256).
-#   2) Each FSI app's CloudFront Function uses it to HMAC-verify the same
-#      token at the edge (natively supported by CF Functions crypto module).
-# Rotation: taint this resource + terraform apply + redeploy all FSI apps.
-
-resource "random_password" "fsi_app_signing_secret" {
-  length  = 64
-  special = false
 }
 
 # ============================================================================
@@ -469,7 +478,10 @@ module "frontier_agents_pipeline" {
 
   control                       = local.build_protected
   extra_protected_name_prefixes = var.build_extra_protected_name_prefixes
+  peer_networks                 = var.build_peer_networks
   gateway_distribution_arns     = var.build_gateway_distribution_arns
+  foundation_distribution_arns  = var.build_foundation_distribution_arns
+  isolated_deployment_ids       = var.build_isolated_deployment_ids
   legacy_iam_arns               = var.build_legacy_iam_arns
 
   tags = var.tags

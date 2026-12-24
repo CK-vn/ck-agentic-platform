@@ -412,7 +412,8 @@ def deploy(
     if req.master_key_secret_arn:
         _check_master_key_reference(req, request, role)
     refused = build_boundary.user_pool_refusal(
-        "llm-gateway", {"cognito_user_pool_id": req.cognito_user_pool_id}, settings.COGNITO_USER_POOL_ID)
+        "llm-gateway", {"cognito_user_pool_id": req.cognito_user_pool_id}, settings.COGNITO_USER_POOL_ID
+    ) or (req.existing_vpc_id and gate._network_refusal("llm-gateway", {"existing_vpc_id": req.existing_vpc_id}))
     if refused:
         raise HTTPException(status_code=409, detail=refused)
     template = gate.get_catalog().get_template("llm-gateway")

@@ -29,6 +29,12 @@
     "SigningSecretArn": {
       "Type": "String"
     },
+    "LangfuseSigningSecretArn": {
+      "Type": "String"
+    },
+    "LitellmSigningSecretArn": {
+      "Type": "String"
+    },
     "ArtifactsBucket": {
       "Type": "String"
     },
@@ -44,6 +50,12 @@
     "DeploymentStateMachineArn": {
       "Type": "String",
       "Default": ""
+    },
+    "BuildPeerDeploymentIds": {
+      "Type": "String",
+      "Default": "",
+      "AllowedPattern": "^[A-Za-z0-9,-]*$",
+      "Description": "Output build_peer_deployment_ids of pipeline/. The API starts no catalog or customer build while a live gateway or foundation is missing here"
     },
     "SecureGovernedRegions": {
       "Type": "CommaDelimitedList",
@@ -272,6 +284,12 @@
                     },
                     {
                       "Ref": "SigningSecretArn"
+                    },
+                    {
+                      "Ref": "LangfuseSigningSecretArn"
+                    },
+                    {
+                      "Ref": "LitellmSigningSecretArn"
                     }
                   ]
                 }
@@ -1915,6 +1933,12 @@
                 "Value": ""
               },
               {
+                "Name": "BUILD_PEER_DEPLOYMENT_IDS",
+                "Value": {
+                  "Ref": "BuildPeerDeploymentIds"
+                }
+              },
+              {
                 "Name": "SECURE_JOBS_BUCKET",
                 "Value": {
                   "Ref": "ArtifactsBucket"
@@ -1980,6 +2004,18 @@
                 "Name": "FSI_APP_SIGNING_SECRET",
                 "ValueFrom": {
                   "Ref": "SigningSecretArn"
+                }
+              },
+              {
+                "Name": "LANGFUSE_EDGE_SIGNING_SECRET",
+                "ValueFrom": {
+                  "Ref": "LangfuseSigningSecretArn"
+                }
+              },
+              {
+                "Name": "LITELLM_EDGE_SIGNING_SECRET",
+                "ValueFrom": {
+                  "Ref": "LitellmSigningSecretArn"
                 }
               }
             ],

@@ -74,11 +74,11 @@ variable "tags" {
 # =============================================================================
 # CodeBuild exports these as TF_VAR_fsi_app_signing_secret and
 # TF_VAR_ava_ui_login_url at the top of the terraform stage, sourced from
-# CP's random_password.fsi_app_signing_secret + module.cloudfront.frontend_url.
+# the platform's signing key for this console alone (edge_signing.tf) + module.cloudfront.frontend_url.
 # See platform/control_plane/infrastructure/modules/codebuild/buildspec.yml.
 
 variable "fsi_app_signing_secret" {
-  description = "Shared HMAC secret with AVA backend. Empty disables SSO gating on Langfuse."
+  description = "Key with which the AVA backend signs tokens for the Langfuse console, and no other. Empty disables SSO gating on Langfuse."
   type        = string
   default     = ""
   sensitive   = true

@@ -69,6 +69,8 @@ variable "control" {
     agentcore_arns               = optional(list(string), [])
     dns_names                    = optional(list(string), [])
     vpc_ids                      = optional(list(string), [])
+    subnet_ids                   = optional(list(string), [])
+    security_group_ids           = optional(list(string), [])
     other_arns                   = optional(list(string), [])
     release_repository           = optional(string, "ck-secure-litellm-overlay")
   })
@@ -86,6 +88,26 @@ variable "extra_protected_name_prefixes" {
   }
 }
 
+variable "peer_networks" {
+  description = "Network of every deployed LLM gateway and foundation, by deployment id. Other builds put nothing into it. A foundation in the control plane's VPC is listed too, with that VPC and those subnets. While this is empty, the shared build puts nothing into any network."
+  type = map(object({
+    authority          = string
+    vpc_id             = string
+    subnet_ids         = list(string)
+    security_group_ids = list(string)
+  }))
+  default = {}
+
+  validation {
+    condition = alltrue([for n in values(var.peer_networks) :
+      contains(["gateway", "foundation"], n.authority) && can(regex("^vpc-[0-9a-z]+$", n.vpc_id)) &&
+      length(n.subnet_ids) > 0 && alltrue([for id in n.subnet_ids : can(regex("^subnet-[0-9a-z]+$", id))]) &&
+      length(n.security_group_ids) > 0 && alltrue([for id in n.security_group_ids : can(regex("^sg-[0-9a-z]+$", id))])
+    ])
+    error_message = "Every peer network needs the authority gateway or foundation, its VPC id, and all its subnet and security group ids. An empty list would protect nothing."
+  }
+}
+
 variable "gateway_distribution_arns" {
   description = "CloudFront distributions of deployed LLM gateways. CloudFront ARNs carry no name, so an administrator lists them after each gateway deployment."
   type        = list(string)
@@ -95,6 +117,45 @@ variable "gateway_distribution_arns" {
     condition     = alltrue([for a in var.gateway_distribution_arns : can(regex("^arn:aws:cloudfront::[0-9]{12}:distribution/[A-Z0-9]+$", a))])
     error_message = "gateway_distribution_arns must be exact CloudFront distribution ARNs."
   }
+}
+
+variable "foundation_distribution_arns" {
+  description = "CloudFront distributions of deployed foundations (Langfuse), listed like gateway_distribution_arns."
+  type        = list(string)
+  default     = []
+
+  validation {
+    condition     = alltrue([for a in var.foundation_distribution_arns : can(regex("^arn:aws:cloudfront::[0-9]{12}:distribution/[A-Z0-9]+$", a))])
+    error_message = "foundation_distribution_arns must be exact CloudFront distribution ARNs."
+  }
+}
+
+variable "isolated_deployment_ids" {
+  description = "Gateway and foundation deployments made before they had a build of their own. Their state, checksum row and outputs at the old location are closed to every build. `python -m cli.migrate_state list` prints them. An entry may go once its old copies are purged."
+  type        = list(string)
+  default     = []
+
+  validation {
+    condition     = length(var.isolated_deployment_ids) <= 15 && alltrue([for i in var.isolated_deployment_ids : can(regex("^[A-Za-z0-9][A-Za-z0-9-]{4,63}$", i))])
+    error_message = "At most 15 literal deployment ids: more would not fit the IAM policy size limit."
+  }
+}
+
+variable "own_guardrail_arns" {
+  description = "Bedrock guardrails that templates of the shared build made. It may change and delete these and no other: a guardrail's ARN says nothing about whose it is."
+  type        = list(string)
+  default     = []
+
+  validation {
+    condition     = alltrue([for a in var.own_guardrail_arns : can(regex("^arn:aws:bedrock:[a-z0-9-]+:[0-9]{12}:guardrail/[a-z0-9]+$", a))])
+    error_message = "own_guardrail_arns must be exact guardrail ARNs."
+  }
+}
+
+variable "signing_secret_arn" {
+  description = "This build's edge signing key, when its name does not follow ck-edge-signing/<name_prefix>/<audience>."
+  type        = string
+  default     = ""
 }
 
 variable "legacy_iam_arns" {

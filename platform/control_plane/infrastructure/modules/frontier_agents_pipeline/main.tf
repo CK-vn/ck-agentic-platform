@@ -64,7 +64,10 @@ module "authority" {
   lock_table_arn                = var.lock_table_arn
   control                       = var.control
   extra_protected_name_prefixes = var.extra_protected_name_prefixes
+  peer_networks                 = var.peer_networks
   gateway_distribution_arns     = var.gateway_distribution_arns
+  foundation_distribution_arns  = var.foundation_distribution_arns
+  isolated_deployment_ids       = var.isolated_deployment_ids
   legacy_iam_arns               = var.legacy_iam_arns
   tags                          = var.tags
 }

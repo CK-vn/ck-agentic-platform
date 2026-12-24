@@ -578,14 +578,24 @@ def _refuse_new_build(template, req: DeploymentCreate) -> None:
     without pipeline jobs is only packaged, so nothing of it is built here."""
     refused = has_pipeline_jobs(template) and (
         build_boundary.template_refusal(req.template_id, req.iac_type)
-        or build_boundary.user_pool_refusal(req.template_id, req.parameters, settings.COGNITO_USER_POOL_ID))
+        or build_boundary.user_pool_refusal(req.template_id, req.parameters, settings.COGNITO_USER_POOL_ID)
+        or _network_refusal(req.template_id, req.parameters))
     if refused:
         raise HTTPException(status_code=409, detail=refused)
 
 
-def _refuse_existing_build(deployment) -> None:
+def _network_refusal(template_id: str, parameters: Optional[Dict[str, Any]], *, destroying: bool = False) -> Optional[Dict[str, Any]]:
+    if build_boundary.state_root(template_id) and not (parameters or {}).get("existing_vpc_id"):
+        return None                                          # neither rule applies; do not read every record
+    records = teardown.all_records(get_deploy_svc())
+    return (build_boundary.peer_network_refusal(template_id, records, settings.BUILD_PEER_DEPLOYMENT_IDS, destroying=destroying)
+            or build_boundary.shared_vpc_refusal(template_id, parameters, records, settings.CONTROL_PLANE_VPC_ID))
+
+
+def _refuse_existing_build(deployment, *, destroying: bool = False) -> None:
     """The same for a redeploy or destroy. `cli.teardown_inventory` runs it over every record."""
-    refused = build_boundary.record_refusal(deployment, settings.COGNITO_USER_POOL_ID)
+    refused = (build_boundary.record_refusal(deployment, settings.COGNITO_USER_POOL_ID)
+               or _network_refusal(deployment.template_id, deployment.parameters, destroying=destroying))
     if refused:
         logger.warning("Refusing a build for deployment %s: %s", deployment.deployment_id, refused["code"])
         raise HTTPException(status_code=409, detail=refused)
@@ -1448,7 +1458,7 @@ def _destroy_preflight(deployment_id: str):
             detail=f"Cannot destroy deployment in '{current_status.value}' status. Only DEPLOYED or FAILED deployments can be destroyed.",
         )
     _require_destroyable(deployment, svc)
-    _refuse_existing_build(deployment)
+    _refuse_existing_build(deployment, destroying=True)
     refusal = state_lock.check_record(svc, deployment, "destroy")
     if refusal:
         raise HTTPException(status_code=409, detail=refusal)

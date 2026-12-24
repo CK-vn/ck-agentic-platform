@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Iterable, Optional
 
 DOC = "docs/secure-build-boundary.md"
 
@@ -89,6 +89,49 @@ def record_refusal(deployment: Any, control_pool: Optional[str]) -> Optional[Dic
             f"the old location. An administrator must move it first ({DOC}). Nothing was changed.",
             deployment_id=deployment.deployment_id)
     return None
+
+
+def peer_network_refusal(template_id: Any, records: Iterable[Any], listed: str, *, destroying: bool = False) -> Optional[Dict[str, Any]]:
+    """For the shared build, which runs catalog and customer templates. IAM can keep it out of a
+    gateway's or foundation's network only when that network is listed in its policies
+    (`build_peer_networks`), so one unlisted deployment stops every such build.
+
+    `records`: every deployment record. With an empty list the policies let this build place
+    nothing in any network, so a teardown may still run when there is nothing to protect."""
+    if state_root(template_id):
+        return None
+    ids = {i.strip() for i in (listed or "").split(",") if i.strip()}
+    missing = sorted(r.deployment_id for r in records if state_root(r.template_id)
+                     and getattr(r.status, "value", r.status) != "destroyed" and r.deployment_id not in ids)
+    if not missing and (ids or destroying):
+        return None
+    what = (f"the network of {', '.join(missing[:5])}{' and others' if len(missing) > 5 else ''} is not"
+            if missing else "no gateway or foundation network is")
+    return _refusal(
+        "peer_networks_not_listed",
+        f"The platform starts no build of '{template_id}' yet: {what} closed to such builds. An administrator lists "
+        f"it in build_peer_networks and applies that first ({DOC}). Nothing was changed.",
+        deployment_ids=missing)
+
+
+def shared_vpc_refusal(template_id: Any, parameters: Optional[Dict[str, Any]], records: Iterable[Any], control_vpc: Optional[str]) -> Optional[Dict[str, Any]]:
+    """A gateway needs a VPC of its own: its build is kept out of the control plane's network and
+    the foundation's, so it would stop halfway there."""
+    vpc = str((parameters or {}).get("existing_vpc_id") or "").strip()
+    if state_root(template_id) != "gateway" or not vpc:
+        return None
+    taken = {str(control_vpc or "").strip()}
+    for r in records:
+        if state_root(r.template_id) == "foundation" and getattr(r.status, "value", r.status) != "destroyed":
+            taken |= {str(source.get(key) or "").strip() for source, key in (
+                (r.parameters or {}, "existing_vpc_id"), (r.outputs or {}, "vpc_id"))}
+    if vpc not in taken:
+        return None
+    return _refusal(
+        "gateway_needs_its_own_vpc",
+        "The gateway cannot be in the VPC of this platform or of a foundation: its build may not change anything there. "
+        f"Leave existing_vpc_id empty or use another VPC ({DOC}). Nothing was changed.",
+        fields=["existing_vpc_id"])
 
 
 def was_deployed(deployment: Any) -> bool:

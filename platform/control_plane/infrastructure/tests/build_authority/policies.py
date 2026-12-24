@@ -63,6 +63,6 @@ def build_decides(authority: str, cases: list, variables: str = "{}") -> list:
 ADMIN = {"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Action": "*", "Resource": "*"}]}
 
 
-def created_role_decides(authority: str, cases: list) -> list:
+def created_role_decides(authority: str, cases: list, variables: str = "{}") -> list:
     """What a role made by the build may do, when the template gave it full administrator rights."""
-    return decide(cases, identity=[ADMIN], boundary=rendered()[authority]["boundary"])
+    return decide(cases, identity=[ADMIN], boundary=rendered(variables)[authority]["boundary"])

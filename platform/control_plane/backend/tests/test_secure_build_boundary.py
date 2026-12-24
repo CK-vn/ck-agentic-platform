@@ -179,8 +179,9 @@ def test_a_record_whose_state_was_not_moved_is_refused(world, released_gateway_i
 
 def test_a_new_deployment_records_where_its_state_is(world, released_gateway_image):  # noqa: F811
     world.policies.policies = [policy(mode="auto_approve")]
-    for template_id, expected, params in (("llm-gateway", "gateway", {"project_name": "x"}),
-                                          ("market-surveillance", None, {})):
+    # The gateway last: once it is there and not listed, no catalog template is built.
+    for template_id, expected, params in (("market-surveillance", None, {}),
+                                          ("llm-gateway", "gateway", {"project_name": "x"})):
         r = world.post("create", params, template_id=template_id, key=f"idem-{template_id}")
         assert r.status_code == 201, r.text
         (row,) = [d for d in world.deployed_rows() if d["template_id"] == template_id]
@@ -262,6 +263,113 @@ def test_the_build_is_told_when_resources_should_exist(world, catalog, history, 
     assert world.sfn.inputs[0]["state_expected"] == expected
 
 
+# --- no shared build while a peer's network is not closed to it (M4) --------------------------------
+
+
+@pytest.fixture
+def listed(monkeypatch):
+    """The world these tests share already has fdn-1 and gw-1, which are always listed here."""
+    return lambda ids: monkeypatch.setattr(settings, "BUILD_PEER_DEPLOYMENT_IDS", f"fdn-1,gw-1,{ids}")
+
+
+def _peer(world, deployment_id="peer-1", template_id="llm-gateway", **over):  # noqa: F811
+    seed_record(world, deployment_id, template_id, {"project_name": "p"}, state_root=build_boundary.state_root(template_id), **over)
+
+
+@pytest.mark.parametrize("ids", ["", " , ", "peer-2", "peer", "peer-10"])
+@pytest.mark.parametrize("status", ["pending", "deploying", "deployed", "failed", "destroying"])
+def test_a_catalog_build_waits_until_every_live_peer_is_listed(world, listed, ids, status):  # noqa: F811
+    listed(ids)
+    _peer(world, status=status)
+    r = world.post("create", {}, template_id="sales-recommend")
+    assert_refused(world, r, "peer_networks_not_listed")
+    assert r.json()["detail"]["deployment_ids"] == ["peer-1"]
+
+
+def test_a_foundation_counts_and_a_destroyed_peer_does_not(world, listed):  # noqa: F811
+    listed("peer-1")
+    _peer(world, "gone", status="destroyed")
+    assert world.post("create", {}, template_id="sales-recommend").status_code == 202
+    _peer(world, "fdn-2", "foundation-stack")
+    r = world.post("create", {}, template_id="sales-recommend", key="idem-second-0001")
+    assert r.status_code == 409 and r.json()["detail"]["deployment_ids"] == ["fdn-2"]
+
+
+@pytest.mark.parametrize("template_id", ["sales-recommend", "market-surveillance", "foundry-kyc_banking"])
+def test_with_an_empty_list_nothing_shared_is_built_and_a_teardown_needs_no_unlisted_peer(template_id):
+    check = build_boundary.peer_network_refusal
+    assert check(template_id, [], "")["code"] == "peer_networks_not_listed"
+    assert check(template_id, [], "", destroying=True) is None
+    assert check(template_id, [_gateway()], "", destroying=True)["deployment_ids"] == ["gw-9"]
+    assert check(template_id, [_gateway()], "x, gw-9") is None
+    assert check(template_id, [_gateway()], "x, gw-9", destroying=True) is None
+
+
+@pytest.mark.parametrize("template_id", ["llm-gateway", "foundation-stack"])
+def test_the_peers_themselves_can_always_be_built(template_id):
+    assert build_boundary.peer_network_refusal(template_id, [_gateway()], "") is None
+
+
+@pytest.mark.parametrize("vpc, refused", [("vpc-control", True), ("vpc-own", True), ("vpc-reused", True), (" vpc-own ", True),
+                                          ("vpc-gone", False), ("vpc-new", False), ("", False), (None, False)])
+def test_a_gateway_gets_no_vpc_that_iam_closes_to_its_build(world, monkeypatch, released_gateway_image, vpc, refused):  # noqa: F811
+    monkeypatch.setattr(settings, "CONTROL_PLANE_VPC_ID", "vpc-control")
+    _peer(world, "fdn-own", "foundation-stack", outputs={"vpc_id": "vpc-own"})
+    _peer(world, "fdn-gone", "foundation-stack", outputs={"vpc_id": "vpc-gone"}, status="destroyed")
+    seed_record(world, "fdn-reused", "foundation-stack", {"existing_vpc_id": "vpc-reused"}, state_root="foundation")
+    r = world.post("create", {"project_name": "x", "existing_vpc_id": vpc}, template_id="llm-gateway")
+    assert (r.status_code == 409) is refused, r.text
+    seed_record(world, "gw-there", "llm-gateway", {"project_name": "x", "existing_vpc_id": vpc}, state_root="gateway")
+    if refused:
+        assert_refused(world, r, "gateway_needs_its_own_vpc")
+        assert_refused(world, redeploy(world, "gw-there"), "gateway_needs_its_own_vpc")
+        assert_refused(world, destroy(world, "gw-there"), "gateway_needs_its_own_vpc")
+
+
+def test_the_gateway_page_refuses_such_a_vpc_too(world, monkeypatch, released_gateway_image):  # noqa: F811
+    monkeypatch.setattr(settings, "CONTROL_PLANE_VPC_ID", "vpc-control")
+    assert_refused(world, world.post("llm_gateway", existing_vpc_id="vpc-control"), "gateway_needs_its_own_vpc")
+
+
+def test_an_existing_catalog_deployment_waits_too_and_the_inventory_says_so(world, listed):  # noqa: F811
+    from cli import teardown_inventory
+
+    listed("peer-0")
+    _peer(world)
+    seed_record(world, "sales-1", "sales-recommend")
+    assert_refused(world, redeploy(world, "sales-1"), "peer_networks_not_listed")
+    assert_refused(world, destroy(world, "sales-1"), "peer_networks_not_listed")
+    rows = {r["deployment_id"]: r for r in teardown_inventory.inventory()}
+    assert rows["sales-1"]["destroy"] == "peer_networks_not_listed" and rows["sales-1"]["deployment_ids"] == ["peer-1"]
+    assert rows["peer-1"]["destroy"] == "supported"
+
+
+def test_a_peer_made_while_a_build_waited_for_approval_stops_it(world, listed):  # noqa: F811
+    listed("peer-0")
+    assert world.post("create", {}, template_id="sales-recommend").status_code == 202
+    _peer(world)
+    assert approve_last(world).status_code != 200
+    (row,) = world.approval_rows()
+    assert row["execution_state"] == "failed" and "peer-1" in row["execution_detail"], row
+    assert world.sfn.inputs == []
+
+
+@pytest.mark.parametrize("start", ["start_pipeline", "start_destroy_pipeline"])
+def test_dispatch_checks_the_peers_once_more(world, catalog, listed, start):  # noqa: F811
+    from services.pipeline_service import PipelineService
+
+    listed("peer-0")
+    _peer(world)
+    service = PipelineService(settings.STATE_MACHINE_ARN, REGION)
+    sales = _gateway(deployment_id="sales-1", template_id="sales-recommend", state_root=None)
+    with pytest.raises(ValueError, match="peer-1"):
+        getattr(service, start)(sales, catalog.get_template("sales-recommend"))
+    assert world.sfn.inputs == []
+    listed("peer-0, peer-1")
+    getattr(service, start)(sales, catalog.get_template("sales-recommend"))
+    assert len(world.sfn.inputs) == 1
+
+
 # --- the build refuses on its own ----------------------------------------------------------------
 
 TF = {"iac/terraform/main.tf": 'resource "aws_iam_role" "task" {\n  name = "t"\n}\n'}
@@ -320,8 +428,39 @@ def test_a_state_still_at_the_old_location_stops_the_build(tmp_path, template_id
     # The stub answers 1 object for the listing when this file exists.
     job, p = build(tmp_path, template_id, action, before=lambda j: (j.root / "orphan-ui.json").write_text("{}"))
     assert_nothing_ran(job, p, "still at its old location")
-    (listing,) = job.calls("aws", "s3api", "list-objects-v2")
-    assert listing[listing.index("--prefix") + 1] == "deployments/d-1/terraform.tfstate"
+    listed = [c[c.index("--prefix") + 1] for c in job.calls("aws", "s3api", "list-objects-v2")]
+    assert listed == [f"{'gateway' if template_id == 'llm-gateway' else 'foundation'}/d-1/terraform.tfstate", "deployments/d-1/terraform.tfstate"]
+
+
+@pytest.mark.parametrize("template_id", ["llm-gateway", "foundation-stack"])
+def test_an_object_planted_at_the_old_location_does_not_stop_a_build_with_its_own_state(tmp_path, template_id):
+    """Every template of the shared build could write there (review finding B1)."""
+    def planted(job):
+        (job.root / "orphan-ui.json").write_text("{}")
+        (job.root / "own-state").touch()
+        state(job, "terraform", ("aws_ecs_cluster", "litellm", {}))
+
+    job, p = build(tmp_path, template_id, sent={"state_expected": "true"}, before=planted)
+    assert p.returncode == 0 and job.calls("terraform", "apply"), p.stderr
+    assert not any("deployments/d-1" in a for c in job.calls("terraform", "init") for a in c)
+
+
+@pytest.mark.parametrize("template_id, key", [("llm-gateway", "key-of-gateway"), ("foundation-stack", "key-of-foundation"), ("sales-recommend", "key-of-the-apps")])
+def test_a_template_gets_the_key_of_its_own_gate_in_the_environment_only(tmp_path, template_id, key):
+    job, p = build(tmp_path, template_id)
+    assert p.returncode == 0 and (job.root / "edge-key").read_text() == key
+    assert key not in job.log.read_text() + p.stdout + p.stderr
+
+
+@pytest.mark.parametrize("template_id", ["llm-gateway", "foundation-stack"])
+def test_a_console_is_not_deployed_without_a_key_and_can_still_be_removed(tmp_path, template_id):
+    # Not even with the apps' key at hand, which every shared build has.
+    without = {"AVA_EDGE_SIGNING_SECRET": "", "AVA_FSI_APP_SIGNING_SECRET": "key-of-the-apps"}
+    job, p = build(tmp_path / "a", template_id, **without)
+    assert_nothing_ran(job, p, "no signing key for its edge gate")
+    has_state = lambda j: state(j, "terraform", ("aws_ecs_cluster", "litellm", {}))  # noqa: E731
+    job, p = build(tmp_path / "b", template_id, action="destroy", sent={"state_expected": "true"}, before=has_state, **without)
+    assert p.returncode == 0 and destroyed_stages(job) == ["terraform"], p.stderr
 
 
 def test_a_state_listing_that_fails_stops_the_build(tmp_path):

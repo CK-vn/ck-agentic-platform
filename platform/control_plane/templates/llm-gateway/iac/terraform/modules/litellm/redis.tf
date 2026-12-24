@@ -4,10 +4,11 @@ resource "aws_security_group" "redis" {
   vpc_id      = var.vpc_id
 
   ingress {
-    from_port   = 6379
-    to_port     = 6379
-    protocol    = "tcp"
-    cidr_blocks = [data.aws_vpc.vpc.cidr_block]
+    from_port = 6379
+    to_port   = 6379
+    protocol  = "tcp"
+    # Only the service's own tasks. The VPC may hold other workloads.
+    security_groups = [aws_security_group.ecs_tasks.id]
   }
 
   egress {
@@ -42,7 +43,11 @@ resource "aws_elasticache_replication_group" "redis" {
   snapshot_retention_limit   = 3
   auto_minor_version_upgrade = false
   transit_encryption_enabled = true
-  transit_encryption_mode    = "preferred"
+  transit_encryption_mode    = "required"
+  # SET: the token is the only way in. The provider's default (ROTATE) would leave a live group that
+  # had no token open to clients without one. docs/secure-build-boundary.md has the steps for one.
+  auth_token                 = random_password.redis_password.result
+  auth_token_update_strategy = "SET"
 
   tags = merge(local.common_tags, { Name = "${local.tag_name} Cache" })
 }

@@ -138,7 +138,7 @@ seven; the remaining five are set out-of-band (see the notes).
 | `cognito_user_pool_id` | no | `""` | Enables the optional Cognito OIDC client. **Not functional as wired — see "Declared but not wired".** |
 | `cognito_region` | no | `""` | Falls back to `aws_region` when empty. |
 | `tags` | no | `{}` | Merged into the networking resources only. The Langfuse module applies its own `Name` tags and does not receive this map. |
-| `fsi_app_signing_secret` | no | `""` | Shared HMAC secret with the AVA backend. Empty disables the SSO gate. Exported by CodeBuild as `TF_VAR_fsi_app_signing_secret`. |
+| `fsi_app_signing_secret` | no | `""` | Key the AVA backend signs Langfuse console tokens with, separate from every other console and app. Empty disables the SSO gate; the platform's own build refuses that. Exported by CodeBuild as `TF_VAR_fsi_app_signing_secret`. |
 | `ava_ui_login_url` | no | `""` | Where the gate redirects unauthenticated browsers. Exported by CodeBuild as `TF_VAR_ava_ui_login_url`. |
 
 **`project_name` is rewritten server-side.** For any `type == "foundation"` template the

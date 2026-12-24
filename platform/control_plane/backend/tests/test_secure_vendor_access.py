@@ -21,11 +21,13 @@ from fastapi import HTTPException
 from starlette.requests import Request
 
 from api.routes import fsi_sso
+from core.config import settings
 from core.rbac import Role
 from secure import access
 from secure.access import AuthorizedActor, authorize_secure_command
 
-SIGNING = "test-signing-secret-not-real"
+KEYS = {"fsi-app": "key-of-the-apps", "langfuse-admin": "key-of-langfuse", "litellm-admin": "key-of-litellm"}
+SETTINGS = {"fsi-app": "FSI_APP_SIGNING_SECRET", "langfuse-admin": "LANGFUSE_EDGE_SIGNING_SECRET", "litellm-admin": "LITELLM_EDGE_SIGNING_SECRET"}
 
 
 def _req(email: str | None = None, bearer: str | None = None) -> Request:
@@ -38,20 +40,25 @@ def _req(email: str | None = None, bearer: str | None = None) -> Request:
 
 
 def _payload(token: str) -> dict:
+    """The claims, after checking that the audience's own key signed them and no other did."""
     h, p, sig = token.split(".")
-    pad = "=" * (-len(p) % 4)
-    expected = base64.urlsafe_b64encode(
-        hmac.new(SIGNING.encode(), f"{h}.{p}".encode(), hashlib.sha256).digest()
-    ).rstrip(b"=").decode()
-    assert sig == expected, "handoff signature does not verify"
-    return json.loads(base64.urlsafe_b64decode(p + pad))
+    payload = json.loads(base64.urlsafe_b64decode(p + "=" * (-len(p) % 4)))
+    signed_with = [a for a, key in KEYS.items() if sig == base64.urlsafe_b64encode(
+        hmac.new(key.encode(), f"{h}.{p}".encode(), hashlib.sha256).digest()).rstrip(b"=").decode()]
+    assert signed_with == [payload["aud"]]
+    return payload
 
 
 @pytest.fixture
-def dev_auth(monkeypatch):
-    monkeypatch.setattr(fsi_sso.settings, "FSI_APP_SIGNING_SECRET", SIGNING, raising=False)
-    monkeypatch.setattr(fsi_sso.settings, "USE_DEV_AUTH", True, raising=False)
-    monkeypatch.setattr(fsi_sso.settings, "ENVIRONMENT", "development", raising=False)
+def keys(monkeypatch):
+    for audience, key in KEYS.items():
+        monkeypatch.setattr(settings, SETTINGS[audience], key)
+
+
+@pytest.fixture
+def dev_auth(monkeypatch, keys):
+    monkeypatch.setattr(settings, "USE_DEV_AUTH", True, raising=False)
+    monkeypatch.setattr(settings, "ENVIRONMENT", "development", raising=False)
 
 
 def _sign(request, audience=None):
@@ -98,10 +105,9 @@ def test_unknown_audience_is_refused(dev_auth):
     assert excinfo.value.status_code == 400
 
 
-def test_production_vendor_handoff_needs_a_verified_identity(monkeypatch):
+def test_production_vendor_handoff_needs_a_verified_identity(monkeypatch, keys):
     """Outside dev auth the actor must come from a verified JWT, never a header."""
-    monkeypatch.setattr(fsi_sso.settings, "FSI_APP_SIGNING_SECRET", SIGNING, raising=False)
-    monkeypatch.setattr(fsi_sso.settings, "USE_DEV_AUTH", False, raising=False)
+    monkeypatch.setattr(settings, "USE_DEV_AUTH", False, raising=False)
     monkeypatch.setattr(access, "_extract_role", lambda r: Role.ADMIN)
 
     def bad_jwt(_t):
@@ -115,6 +121,32 @@ def test_production_vendor_handoff_needs_a_verified_identity(monkeypatch):
     monkeypatch.setattr(access, "_decode_jwt", lambda _t: {"sub": "u-1", "email": "a@example.com"})
     payload = _payload(_sign(_req(bearer="good"), "litellm-admin").token)
     assert payload["sub"] == "u-1" and payload["email"] == "a@example.com"
+
+
+# --- one key per console (review finding L6) ----------------------------------------
+
+@pytest.mark.parametrize("audience", sorted(fsi_sso.VENDOR_ADMIN_AUDIENCES))
+@pytest.mark.parametrize("key", ["", KEYS["fsi-app"], "the other console's"])
+def test_a_console_without_a_key_of_its_own_gets_no_token(dev_auth, monkeypatch, audience, key):
+    """The apps' key is in every template build: a console that shares it is open to all of them."""
+    other = next(a for a in fsi_sso.VENDOR_ADMIN_AUDIENCES if a != audience)
+    monkeypatch.setattr(settings, SETTINGS[audience], KEYS[other] if "other" in key else key)
+    with pytest.raises(HTTPException) as excinfo:
+        _sign(_req("admin@example.com"), audience)
+    assert excinfo.value.status_code == 503
+    assert _payload(_sign(_req("demo@example.com")).token)["aud"] == "fsi-app"      # the apps still work
+
+
+def test_the_backend_signs_its_langfuse_calls_with_the_langfuse_key(monkeypatch, keys):
+    from services.langfuse_provisioning import LangfuseProvisioningService
+
+    service = LangfuseProvisioningService.__new__(LangfuseProvisioningService)
+    (value,) = service._s2s_header("https://langfuse.example/api/public/projects").values()
+    stamp, mac = value.split(".")
+    message = f"{stamp}:/api/public/projects".encode()
+    assert [a for a, key in KEYS.items() if hmac.new(key.encode(), message, hashlib.sha256).hexdigest() == mac] == ["langfuse-admin"]
+    monkeypatch.setattr(settings, "LANGFUSE_EDGE_SIGNING_SECRET", "")
+    assert service._s2s_header("https://langfuse.example/api") == {}
 
 
 # --- action table ---------------------------------------------------------------

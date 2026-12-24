@@ -70,6 +70,22 @@ resource "aws_iam_role" "codebuild" {
   tags = var.tags
 }
 
+# An empty list protects nothing, so say it at every plan.
+check "peer_lists" {
+  assert {
+    condition     = length(var.peer_networks) > 0
+    error_message = "peer_networks is empty: the shared build places nothing in any network, and the backend starts none of its builds. List every deployed gateway and foundation."
+  }
+  assert {
+    condition     = length(var.gateway_distribution_arns) >= length([for n in values(var.peer_networks) : n if n.authority == "gateway"])
+    error_message = "Fewer gateway_distribution_arns than gateways in peer_networks: a missing distribution is closed to the shared build only if it carries the Module tag."
+  }
+  assert {
+    condition     = length(var.foundation_distribution_arns) >= length([for n in values(var.peer_networks) : n if n.authority == "foundation"])
+    error_message = "Fewer foundation_distribution_arns than foundations in peer_networks: a missing distribution is closed to other builds only if it carries the Module tag."
+  }
+}
+
 module "authority" {
   source   = "../build_authority"
   for_each = local.builds
@@ -85,7 +101,12 @@ module "authority" {
   lock_table_arn                = var.lock_table_arn
   control                       = var.control
   extra_protected_name_prefixes = var.extra_protected_name_prefixes
+  peer_networks                 = var.peer_networks
   gateway_distribution_arns     = var.gateway_distribution_arns
+  foundation_distribution_arns  = var.foundation_distribution_arns
+  isolated_deployment_ids       = var.isolated_deployment_ids
+  own_guardrail_arns            = var.own_guardrail_arns
+  signing_secret_arn            = startswith(var.signing_secrets[each.key], "arn:") ? var.signing_secrets[each.key] : ""
   legacy_iam_arns               = var.legacy_iam_arns
   tags                          = var.tags
 }
@@ -228,16 +249,12 @@ resource "aws_codebuild_project" "deployment" {
       value = var.agent_registry_arn
     }
 
-    # FSI Foundry SSO — buildspec forwards these into ui_iac/deploy.auto.tfvars.
-    # Empty values keep JWT auth disabled for backward compatibility. The Langfuse edge
-    # function of the foundation uses it too; the gateway has no use for it.
-    dynamic "environment_variable" {
-      for_each = each.key == "gateway" ? [] : [1]
-      content {
-        name  = "AVA_FSI_APP_SIGNING_SECRET"
-        value = var.fsi_app_signing_secret_arn != "" ? var.fsi_app_signing_secret_arn : var.fsi_app_signing_secret
-        type  = var.fsi_app_signing_secret_arn != "" ? "SECRETS_MANAGER" : "PLAINTEXT"
-      }
+    # The key of the edge gate this build's template deploys. The shared build gets the key of the
+    # FSI apps under its old name; it cannot read the other two.
+    environment_variable {
+      name  = each.key == "shared" ? "AVA_FSI_APP_SIGNING_SECRET" : "AVA_EDGE_SIGNING_SECRET"
+      value = var.signing_secrets[each.key]
+      type  = "SECRETS_MANAGER"
     }
 
     environment_variable {

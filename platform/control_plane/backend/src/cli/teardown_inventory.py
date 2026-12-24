@@ -41,7 +41,7 @@ def _row(record: Any, svc: Any) -> Dict[str, Any]:
         return row
     try:
         deployments._require_destroyable(record, svc)
-        deployments._refuse_existing_build(record)
+        deployments._refuse_existing_build(record, destroying=True)
         row["destroy"] = "supported"
     except HTTPException as e:
         detail = e.detail if isinstance(e.detail, dict) else {}

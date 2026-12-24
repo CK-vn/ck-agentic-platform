@@ -7,7 +7,8 @@ resource "aws_security_group" "postgres" {
     from_port   = 5432
     to_port     = 5432
     protocol    = "tcp"
-    cidr_blocks = [data.aws_vpc.vpc.cidr_block]
+    # Only the service's own tasks. The VPC may hold other workloads.
+    security_groups = [aws_security_group.ecs_tasks.id]
   }
 
   egress {

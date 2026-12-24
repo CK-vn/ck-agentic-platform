@@ -5,7 +5,7 @@ resource "random_string" "suffix" {
 }
 
 resource "aws_s3_bucket" "langfuse" {
-  bucket = "${local.bucket_prefix}-${var.name}-${random_string.suffix.result}"
+  bucket        = "${local.bucket_prefix}-${var.name}-${random_string.suffix.result}"
   force_destroy = true
   # Add tags for better resource management
   tags = merge({
@@ -146,7 +146,8 @@ resource "aws_iam_role_policy" "ecs_secrets_access" {
           "secretsmanager:GetSecretValue"
         ]
         Resource = [
-          aws_secretsmanager_secret.langfuse.arn
+          aws_secretsmanager_secret.langfuse.arn,
+          aws_secretsmanager_secret.langfuse_init.arn
         ]
       }
     ]

@@ -262,14 +262,17 @@ phases:
         test -f /tmp/source_verified || { echo "ERROR: source was not verified; refusing to build" >&2; exit 1; }
       # State and outputs of the isolated builds live under their own prefix, closed to every other
       # build. A deployment made before that still has its state at the old key: building it here
-      # would create everything a second time, or destroy nothing and report success.
+      # would create everything a second time, or destroy nothing and report success. Once this build
+      # has state of its own, the old key says nothing any more: other builds can write there, and an
+      # object planted at it must not stop this one.
       - |
         STATE_ROOT=deployments; OUTPUT_PREFIX=""
         case "$BUILD_AUTHORITY" in
           gateway|foundation)
             STATE_ROOT="$BUILD_AUTHORITY"; OUTPUT_PREFIX="$BUILD_AUTHORITY/"
+            OWN=$(aws s3api list-objects-v2 --bucket "$STATE_BUCKET" --prefix "$STATE_ROOT/$DEPLOYMENT_ID/terraform.tfstate" --query 'length(Contents || `[]`)' --output text) || exit 1
             LEGACY=$(aws s3api list-objects-v2 --bucket "$STATE_BUCKET" --prefix "deployments/$DEPLOYMENT_ID/terraform.tfstate" --query 'length(Contents || `[]`)' --output text) || exit 1
-            [ "$LEGACY" = "0" ] || { echo "ERROR: this deployment's Terraform state is still at its old location; an administrator must move it first (docs/secure-build-boundary.md). Nothing was changed." >&2; exit 1; } ;;
+            [ "$LEGACY" = "0" ] || [ "$OWN" != "0" ] || { echo "ERROR: this deployment's Terraform state is still at its old location; an administrator must move it first (docs/secure-build-boundary.md). Nothing was changed." >&2; exit 1; } ;;
         esac
       # The verified source, and what is added to it, are both on record in this log.
       - |
@@ -314,12 +317,19 @@ phases:
         else
         case "$IAC_TYPE" in
           terraform)
-            # AVA FSI SSO — export as TF_VAR_* so terraform picks them up
-            # uniformly for every terraform template (foundation-stack,
-            # FSI Foundry multi-stage, ref-impl single-dir, future templates).
-            # Empty values are opt-in — templates that don't declare these
-            # variables ignore them.
-            export TF_VAR_fsi_app_signing_secret="${AVA_FSI_APP_SIGNING_SECRET:-}"
+            # The key of the edge gate this template deploys, as TF_VAR_* so that every template
+            # gets it the same way; one that does not declare the variable ignores it. Each build
+            # has another key. Without one the Langfuse and LiteLLM templates leave their gate out,
+            # so those two are not deployed without it.
+            case "$BUILD_AUTHORITY" in
+              gateway|foundation)
+                if [ -z "${AVA_EDGE_SIGNING_SECRET:-}" ] && [ "${ACTION:-deploy}" != "destroy" ]; then
+                  echo "ERROR: this build has no signing key for its edge gate; refusing to deploy a console without one" >&2
+                  exit 1
+                fi
+                export TF_VAR_fsi_app_signing_secret="${AVA_EDGE_SIGNING_SECRET:-}" ;;
+              *) export TF_VAR_fsi_app_signing_secret="${AVA_FSI_APP_SIGNING_SECRET:-}" ;;
+            esac
             export TF_VAR_ava_ui_login_url="${AVA_UI_LOGIN_URL:-}"
             if [ -d "/tmp/workspace/infra" ] && [ -d "/tmp/workspace/runtime" ]; then
               echo "Multi-stage TF"
