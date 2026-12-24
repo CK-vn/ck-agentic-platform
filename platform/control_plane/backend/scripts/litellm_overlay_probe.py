@@ -12,7 +12,7 @@ PYTHONPATH and no source tree. The only fakes are the two provider boundaries, s
 
 Nothing leaves the container. The verdicts are scripted: this is evidence about the gateway PATH, not about Bedrock policy quality, not a live canary.
 
-Usage (the host script `verify-litellm-overlay-image.sh` does this):  python3 litellm_overlay_probe.py <sha256 of ck_secure_guardrails.py in git>
+Usage (the host script `verify-litellm-overlay-image.sh` does this):  python3 litellm_overlay_probe.py <sha256 of ck_secure_guardrails.py in git> <sha256 of litellm-upstream.json in git>
 Exit 0 every check passed; 1 a check failed; 2 the probe could not be set up.
 """
 
@@ -24,6 +24,7 @@ import http.server
 import json
 import os
 import re
+import shutil
 import socketserver
 import ssl
 import subprocess
@@ -35,8 +36,10 @@ import urllib.request
 import importlib.metadata as md
 
 EXPECT_SHA = sys.argv[1] if len(sys.argv) > 1 else ""
-PIN = "1.106.6"
+EXPECT_PIN_SHA = sys.argv[2] if len(sys.argv) > 2 else ""
 CFG_DIR, CFG, MOD = "/etc/litellm", "/etc/litellm/config.yaml", "/etc/litellm/ck_secure_guardrails.py"
+PIN_FILE = "/etc/litellm/litellm-upstream.json"
+PIN = json.load(open(PIN_FILE))["sdk_version"] if os.path.isfile(PIN_FILE) else "missing"
 WORK = "/tmp/ck-overlay-probe"
 GID, VER, REV = "gr0abc123", "3", 7
 PII = "SSN-123-45-6789"
@@ -251,6 +254,8 @@ def identity():
     body = open(MOD, "rb").read() if os.path.isfile(MOD) else b""
     got = hashlib.sha256(body).hexdigest()
     check("the module is in the config directory and is byte-identical to git", got == EXPECT_SHA, f"image {got[:12]} git {EXPECT_SHA[:12]}")
+    got = hashlib.sha256(open(PIN_FILE, "rb").read()).hexdigest() if os.path.isfile(PIN_FILE) else ""
+    check("the upstream pin is in the config directory and is byte-identical to git", got == EXPECT_PIN_SHA, f"image {got[:12]} git {EXPECT_PIN_SHA[:12]}")
     rc, out = run([sys.executable, "-c", "import ck_secure_guardrails"], env={"PATH": ENV["PATH"], "HOME": "/tmp"}, cwd="/")
     check("it is NOT importable from the default path (it loads only through the config directory)", rc != 0, out[-200:])
     rc, out = run([sys.executable, "-c", "import sys; sys.path.insert(0, '/etc/litellm'); import ck_secure_guardrails as m; print(m.__file__, m.PINNED_LITELLM)"],
@@ -266,6 +271,14 @@ def startup_checks():
     write_config(bad, config(version="DRAFT"))
     rc, out = run([sys.executable, MOD, "--startup", bad])
     check("--startup refuses a DRAFT binding (exit 2) so the container never serves unguarded", rc == 2 and "refusing to start" in out, f"rc={rc} {out[-200:]}")
+    # The same module beside a pin that names other SDK bytes: the version still matches, the content does not.
+    os.makedirs(f"{WORK}/tampered", exist_ok=True)
+    shutil.copy(MOD, f"{WORK}/tampered/ck_secure_guardrails.py")
+    pin = json.load(open(PIN_FILE))
+    pin["sdk_files_sha256"] = {f: "0" * 64 for f in pin["sdk_files_sha256"]}
+    write_config(f"{WORK}/tampered/litellm-upstream.json", pin)
+    rc, out = run([sys.executable, f"{WORK}/tampered/ck_secure_guardrails.py", "--startup", CFG])
+    check("--startup refuses SDK bytes other than the reviewed ones although the version matches (exit 4)", rc == 4 and "sdk_file_mismatch" in out and "sdk_version_mismatch" not in out, f"rc={rc} {out[-200:]}")
     S.reset(mode="missing_version")
     rc, out = run([sys.executable, MOD, "--startup", CFG])
     check("--startup refuses when the bound version cannot be applied (exit 3)", rc == 3, f"rc={rc} {out[-200:]}")
@@ -368,8 +381,8 @@ def proxy_checks():
 
 
 def main():
-    if not EXPECT_SHA:
-        print("setup error: pass the git sha256 of ck_secure_guardrails.py", file=sys.stderr)
+    if not EXPECT_SHA or not EXPECT_PIN_SHA:
+        print("setup error: pass the git sha256 of ck_secure_guardrails.py and of litellm-upstream.json", file=sys.stderr)
         return 2
     if not os.path.isdir(CFG_DIR):
         print(f"setup error: {CFG_DIR} does not exist in this image", file=sys.stderr)

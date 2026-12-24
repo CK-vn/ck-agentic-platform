@@ -199,7 +199,7 @@ def test_the_overlay_gate_passes_only_when_build_and_probe_pass_and_is_isolated(
     assert r.returncode == 0 and "OK: the overlay image verified" in r.stdout and "module sha256 = " in r.stdout
     log = Path(env["DOCKER_LOG"]).read_text()
     context = [line.split()[1] for line in log.splitlines() if line.startswith("CONTEXT ")]
-    assert sorted(context) == ["./Dockerfile", "./ck_secure_guardrails.py", "./test_secure_guardrail_enforcement.py"]  # the runtime directory and nothing else
+    assert sorted(context) == ["./Dockerfile", "./ck_secure_guardrails.py", "./litellm-upstream.json", "./test_secure_guardrail_enforcement.py"]  # the runtime directory and nothing else
     (create,) = [line for line in log.splitlines() if line.startswith("create ")]
     assert "--network none" in create and "--add-host bedrock-runtime.us-east-1.amazonaws.com:127.0.0.1" in create
     assert not [line for line in log.splitlines() if any(f in line.split() for f in ("-v", "--volume", "--mount", "--env-file", "--privileged"))]

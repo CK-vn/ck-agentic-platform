@@ -55,7 +55,7 @@ graph TB
 | `langfuse_secret_key_secret_arn` | no | — | Secrets Manager ARN for Langfuse secret key |
 | `existing_vpc_id` | no | — | Reuse the Foundation Stack VPC (recommended) |
 | `cognito_user_pool_id` | no | — | Optional admin-UI SSO |
-| `litellm_version` | no | `v1.106.6` | LiteLLM container tag. Must be an exact release (`vX.Y.Z`); floating tags are rejected |
+| `litellm_version` | no | `v1.106.6` | LiteLLM release. Must equal the reviewed release in `runtime/litellm-upstream.json`; any other value fails the plan |
 
 ## Deployment
 
@@ -72,11 +72,19 @@ The deployment provisions:
 - Aurora PostgreSQL Serverless v2 cluster (2 instances)
 - ElastiCache Valkey 7.2 replication group
 - ALB with HTTP→target group health check on `/health/liveliness`
-- ECR repository + first pull/push of `ghcr.io/berriai/litellm-database:<version>`
+- ECR repository (immutable tags) + the overlay image, built from the exact upstream digest in `runtime/litellm-upstream.json`
 - Secrets Manager secret (master_key, db password, redis password, salt)
 - SSM Parameter `/llm-gateway/<env>/litellm/config.yaml` — the live config
 - CloudWatch log group `/aws/ecs/<name>/litellm` (30-day retention)
 - IAM task role with `bedrock:InvokeModel`, `bedrock:Converse*`, `bedrock:ApplyGuardrail`
+
+## Upgrading LiteLLM
+
+`runtime/litellm-upstream.json` is the only place the upstream image is named: release, image digest, and the
+SHA-256 of the SDK files the mandatory guardrail depends on. The image tag hashes it, so a new digest is a new tag
+and a new rollout. To move it, change the pin, the `litellm_version` defaults and `PINNED_LITELLM` together, rerun
+`runtime/test_secure_guardrail_enforcement.py`, commit, then run
+`backend/scripts/verify-litellm-overlay-image.sh` (needs Docker) on that commit.
 
 ## Outputs
 

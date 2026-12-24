@@ -343,12 +343,53 @@ def validate_config(config: Any) -> List[str]:
     return issues
 
 
-def startup_check(config_path: str, apply_probe=None) -> int:
+#: The reviewed upstream pin, shipped next to this module (Dockerfile COPY).
+PIN_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "litellm-upstream.json")
+
+
+def sdk_identity_issues(pin_path: str = PIN_FILE) -> List[str]:
+    """The installed LiteLLM must be the reviewed bytes, not only report the version.
+
+    A reported `1.106.6` proves nothing about content; this hashes the SDK files this module
+    subclasses and depends on against `sdk_files_sha256` in the pin."""
+    import hashlib
+    import importlib.metadata as md
+
+    import litellm
+
+    try:
+        with open(pin_path) as fh:
+            pin = json.load(fh)
+        files = pin["sdk_files_sha256"]
+        if not isinstance(files, dict) or not files or pin.get("sdk_version") != PINNED_LITELLM:
+            return ["pin_invalid"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return ["pin_missing"]
+    issues = []
+    if md.version("litellm") != pin["sdk_version"]:
+        issues.append("sdk_version_mismatch")
+    root = os.path.dirname(litellm.__file__)
+    for rel, want in sorted(files.items()):
+        try:
+            with open(os.path.join(root, rel), "rb") as fh:
+                got = hashlib.sha256(fh.read()).hexdigest()
+        except OSError:
+            got = None
+        if got != want:
+            issues.append(f"sdk_file_mismatch:{rel}")
+    return issues
+
+
+def startup_check(config_path: str, apply_probe=None, pin_path: str = PIN_FILE) -> int:
     """Run before `litellm` starts. Non-zero exit keeps the container from serving."""
     import yaml
 
     with contextlib.suppress(FileNotFoundError):
         os.remove(MARKER)
+    sdk = sdk_identity_issues(pin_path)
+    if sdk:
+        print(f"ck-secure: refusing to start, LiteLLM is not the reviewed build: {','.join(sdk)}", file=sys.stderr)
+        return 4
     with open(config_path) as fh:
         config = yaml.safe_load(fh)
     issues = validate_config(config)
@@ -376,10 +417,12 @@ def _apply_probe(guardrail_id: str, version: str, region: Optional[str]) -> None
         raise RuntimeError("unexpected ApplyGuardrail action")
 
 
-def ready(config_path: str) -> int:
-    """Container health: the proxy process instantiated exactly the configured binding."""
+def ready(config_path: str, pin_path: str = PIN_FILE) -> int:
+    """Container health: the reviewed SDK bytes, and a proxy that instantiated exactly the configured binding."""
     import yaml
 
+    if sdk_identity_issues(pin_path):
+        return 1
     try:
         with open(MARKER) as fh:
             loaded = json.load(fh)

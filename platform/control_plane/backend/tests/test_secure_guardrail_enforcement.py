@@ -467,6 +467,7 @@ def rollout(world, monkeypatch):
     monkeypatch.setattr(deployments, "get_deploy_svc", lambda: w.deploy_svc)
     monkeypatch.setattr(deployments, "get_s3_svc", lambda: w.s3)
     monkeypatch.setattr(deployments, "get_pipeline_svc", lambda: w.sfn)
+    w.template = template
     monkeypatch.setattr(deployments, "get_catalog", lambda: SimpleNamespace(get_template=lambda _id: template))
     monkeypatch.setattr(deployments.settings, "STATE_MACHINE_ARN", "arn:aws:states:us-east-1:111111111111:stateMachine:x")
     return w
@@ -517,8 +518,19 @@ def test_rollout_without_a_desired_binding_is_refused(rollout):
     no_rollout_side_effects(w)
 
 
-@pytest.mark.parametrize("change", ["binding", "deployment", "template_mismatch", "version_deleted"])
-def test_rollout_target_changed_after_approval_writes_nothing(rollout, change):
+def _repin(w, tmp_path, **changes):
+    """Point the catalog template at a copy whose upstream pin differs."""
+    import json as _json
+    import shutil
+
+    shutil.copytree(TEMPLATE_DIR / "runtime", tmp_path / "t" / "runtime")
+    path = tmp_path / "t" / "runtime" / "litellm-upstream.json"
+    path.write_text(_json.dumps({**_json.loads(path.read_text()), **changes}))
+    w.template.path = str(tmp_path / "t")
+
+
+@pytest.mark.parametrize("change", ["binding", "deployment", "template_mismatch", "version_deleted", "upstream_digest"])
+def test_rollout_target_changed_after_approval_writes_nothing(rollout, tmp_path, change):
     w = rollout
     approve(roll(w).json()["approval_request_id"])
     if change == "binding":
@@ -528,10 +540,28 @@ def test_rollout_target_changed_after_approval_writes_nothing(rollout, change):
         w.dep.status_history.append(StatusHistoryEntry(status="deployed", timestamp="t2"))
     elif change == "template_mismatch":
         w.dep.template_id = "agent-x"
+    elif change == "upstream_digest":  # the approval named the image built from the previous digest
+        before = sg.rollout_revision(w.binding.id)
+        _repin(w, tmp_path, digest="sha256:" + "ab" * 32)
+        assert sg.rollout_revision(w.binding.id) != before
     else:
         del w.bedrock.guardrails[GID]["3"]
     r = roll(w)
     assert r.status_code in (404, 409), r.text
+    no_rollout_side_effects(w)
+
+
+@pytest.mark.parametrize("pin,version,code", [
+    ({"digest": "v1.106.6"}, "v1.106.6", "runtime_pin_invalid"),
+    ({}, "v1.106.5", "litellm_version_not_pinned"),
+], ids=["mutable-pin", "deployment-of-another-release"])
+def test_a_rollout_without_a_reviewed_upstream_digest_is_refused(rollout, tmp_path, pin, version, code):
+    w = rollout
+    _repin(w, tmp_path, **pin)
+    w.dep.parameters["litellm_version"] = version
+    r = roll(w)
+    assert r.status_code in (409, 503) and r.json()["detail"]["code"] == code
+    assert w.gate.table.rows == {}
     no_rollout_side_effects(w)
 
 
@@ -560,11 +590,12 @@ def test_image_tag_matches_the_terraform_formula_over_the_runtime_files():
     import hashlib
 
     rt = TEMPLATE_DIR / "runtime"
-    inner = "".join(hashlib.sha256((rt / f).read_bytes()).hexdigest() for f in ("Dockerfile", "ck_secure_guardrails.py"))
+    files = ("Dockerfile", "ck_secure_guardrails.py", "litellm-upstream.json")
+    inner = "".join(hashlib.sha256((rt / f).read_bytes()).hexdigest() for f in files)
     assert sg.expected_image_tag(str(TEMPLATE_DIR), "v1.106.6") == f"v1.106.6-ck-{hashlib.sha256(inner.encode()).hexdigest()[:12]}"
     ecr = (TEMPLATE_DIR / "iac/terraform/modules/litellm/ecr.tf").read_text()
-    assert 'filesha256("${local.runtime_dir}/Dockerfile")' in ecr and 'filesha256("${local.runtime_dir}/ck_secure_guardrails.py")' in ecr
-    assert 'image_tag = "${var.litellm_version}-ck-${local.runtime_sha}"' in ecr
+    assert all('filesha256("${local.runtime_dir}/%s")' % f in ecr for f in files)
+    assert 'image_tag = "${local.upstream.version}-ck-${local.runtime_sha}"' in ecr
 
 
 # ----------------------------------------------------------------------------- readback
@@ -661,7 +692,7 @@ def test_redeploy_archive_carries_the_runtime_overlay_where_terraform_reads_it_a
     # Terraform: local.runtime_dir = "${path.module}/../../../../runtime", path.module = iac/terraform/modules/litellm
     runtime_dir = posixpath.normpath(posixpath.join("iac/terraform/modules/litellm", "../../../../runtime"))
     assert runtime_dir == "runtime"
-    for f in ("Dockerfile", "ck_secure_guardrails.py"):
+    for f in ("Dockerfile", "ck_secure_guardrails.py", "litellm-upstream.json"):
         assert f"{runtime_dir}/{f}" in names
         # Byte-identical to the repo, so the image tag Terraform hashes is the one readback expects.
         assert z.read(f"{runtime_dir}/{f}") == (TEMPLATE_DIR / "runtime" / f).read_bytes(), f"{f} rewritten by packaging"
