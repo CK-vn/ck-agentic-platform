@@ -266,9 +266,9 @@ def test_replaying_a_deploy_returns_its_result_instead_of_a_state_refusal(world)
     assert actions(world) == ["deploy"]
 
 
-def _client_error(code, retries=0):
-    return ClientError({"Error": {"Code": code, "Message": "x"}, "ResponseMetadata": {"RetryAttempts": retries}},
-                       "StartExecution")
+def _client_error(code, retries=0, status=400, operation="StartExecution"):
+    return ClientError({"Error": {"Code": code, "Message": "x"},
+                        "ResponseMetadata": {"RetryAttempts": retries, "HTTPStatusCode": status}}, operation)
 
 
 @pytest.mark.parametrize("error, released", [
@@ -276,6 +276,9 @@ def _client_error(code, retries=0):
     (_client_error("AccessDeniedException"), True),
     (_client_error("StateMachineDoesNotExist", retries=1), False),
     (_client_error("ExecutionAlreadyExists"), False),
+    (_client_error("ExecutionLimitExceeded"), True),
+    (_client_error("AccessDeniedException", status=500), False),
+    (_client_error("AccessDeniedException", operation="DescribeExecution"), False),
     (_client_error("InternalServerError"), False),
     (ReadTimeoutError(endpoint_url="https://states"), False),
     (ConnectionError("reset"), False),
@@ -366,7 +369,6 @@ def test_only_a_completed_destroy_build_confirms_the_destroy(world):
     ({"fail": {"ValidateInput": "DynamoDB.ResourceNotFoundException"}}, True),
     ({"fail": {"PackageTemplate": "DynamoDB.InternalServerError"}}, True),
     ({"fail": {"RecordStatusDestroying": "DynamoDB.InternalServerError"}}, True),
-    ({"fail": {"ReadOutputArtifact": "S3.NoSuchKeyException"}}, True),
     ({"fail": {"ConfirmLease": "DynamoDB.InternalServerError"}}, True),
 ])
 def test_a_failed_run_releases_the_lease_only_when_no_build_can_be_running(world, how, released):
@@ -414,6 +416,72 @@ def test_a_late_completion_cannot_confirm_destroy_or_release_a_newer_lease(world
     before = record(world, a)
     old.run()
     assert record(world, a) == before and lease(world) == newer["state_lock_token"]
+
+
+def test_a_late_output_write_cannot_change_the_record_or_release_a_newer_lease(world):
+    """The same operator release, one state later: the old build's outputs are about to be stored."""
+    from services import state_lock
+
+    a, sent = started(world)
+    old = Execution(sent, outputs={"url": {"S": "https://stale.example"}}).run(until="StoreBuildOutputs")
+    assert state_lock.release(_svc().table, FOUNDRY_KEY, old.data["state_lock_token"])
+    set_failed(world, a)
+    require_approval(world)
+    newer = destroying(world, a)
+    before = record(world, a)
+    old.run()
+    assert old.status == "FAILED", old.visited
+    assert record(world, a) == before and lease(world) == newer["state_lock_token"]
+
+
+def test_a_successful_deploy_stores_what_its_build_wrote(world):
+    a, sent = started(world)
+    Execution(sent).run()
+    assert record(world, a)["outputs"] == {"url": "https://built.example"}
+
+
+@pytest.mark.parametrize("fail", [{"ReadOutputArtifact": "S3.NoSuchKeyException"},
+                                  {"StoreBuildOutputs": "DynamoDB.ValidationException"}])
+def test_outputs_that_cannot_be_stored_fail_the_run_and_release_its_own_lease(world, fail):
+    a, sent = started(world)
+    run = Execution(sent, fail=fail).run()
+    assert run.status == "FAILED" and record(world, a)["status"] == "failed" and lease(world) is None
+
+
+@pytest.mark.parametrize("change", [{"codecommit_repo": "their-repo"}, {"s3_sha256": ""}])
+def test_a_refused_build_source_builds_nothing_and_releases_only_its_own_lease(world, released_gateway_image,
+                                                                               change):
+    did, sent, key = _gateway(world)
+    run = Execution({**sent, **change}).run()
+    assert run.status == "FAILED" and run.builds == 0 and "RefuseBuildSource" in run.visited
+    assert record(world, did)["status"] == "failed" and lease(world, key) is None
+
+    hold(world, key)
+    again = Execution({**sent, **change}).run()
+    assert again.status == "FAILED" and again.builds == 0 and lease(world, key) == "someone-else"
+
+
+def test_the_state_migration_tool_and_the_pipeline_exclude_each_other(world, released_gateway_image):
+    """`cli.migrate_state` writes the lease row itself; it has to be the row the pipeline claims."""
+    from cli import migrate_state, state_locks
+
+    did, sent, key = _gateway(world)
+    migration = migrate_state.Migration(did, "state", "tf-locks")
+    with pytest.raises(migrate_state.Refused):  # the pipeline run is not over
+        migration.claim("migration-token")
+    Execution(sent).run()
+
+    migration.claim("migration-token")
+    before = record(world, did)
+    set_failed(world, did)
+    r = world.http.post(f"/deployments/{did}/redeploy",
+                        headers={"x-test-principal": "alice@example.com", "Idempotency-Key": "idem-re-0003"})
+    assert refusal(r) == "state_busy" and len(world.sfn.inputs) == 1
+    assert record(world, did)["lifecycle_token"] == before["lifecycle_token"]
+    released, why = state_locks.release(_svc().table, world.sfn, None, key, checked=True)
+    assert not released and "offline migration" in why and lease(world, key) == "migration-token"
+    migration.release("migration-token")
+    assert lease(world, key) is None
 
 
 def test_a_repeated_completion_changes_nothing(world):

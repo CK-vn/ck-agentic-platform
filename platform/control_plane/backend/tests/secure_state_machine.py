@@ -16,47 +16,18 @@ from botocore.exceptions import ClientError
 
 from secure_alt_deploy_world import ACCOUNT, REGION
 
-MODULES = Path(__file__).resolve().parents[2] / "infrastructure" / "modules"
-VARIABLES = {"var.deployments_table_name": "deployments", "var.application_catalog_table_name": "catalog",
-             "var.codebuild_project_name": "builds", "var.state_backend_bucket_name": "state"}
-_TOKEN = re.compile(r'\s+|#[^\n]*|("(?:\\.|[^"\\])*")|([{}\[\](),=])|([^\s{}\[\](),="#]+)')
-
-
-def _parse(tokens):
-    token = tokens.pop()
-    if token == "{":
-        out = {}
-        while tokens[-1] != "}":
-            key = tokens.pop()
-            if key == ",":
-                continue
-            assert tokens.pop() == "=", key
-            out[json.loads(key) if key.startswith('"') else key] = _parse(tokens)
-        tokens.pop()
-        return out
-    if token == "[":
-        items = []
-        while tokens[-1] != "]":
-            if tokens[-1] == ",":
-                tokens.pop()
-                continue
-            items.append(_parse(tokens))
-        tokens.pop()
-        return items
-    if token.startswith('"'):
-        return json.loads(token)
-    if token in ("true", "false", "null"):
-        return json.loads(token)
-    if token in VARIABLES:
-        return VARIABLES[token]
-    return float(token) if "." in token else int(token)
+#: `modules/step_functions` as `terraform plan` renders it. The infrastructure suite
+#: (tests/build_authority/test_build_pipeline.py) fails when this file is stale, and writes it.
+RENDERED = Path(__file__).with_suffix(".json")
+_PLANNED = "ava-cp-dev-223333-"
+TABLES = {"deployments": "deployments", "application-catalog": "catalog", "tf-state": "state", "deployment": "builds"}
 
 
 def definition():
-    text = (MODULES / "step_functions" / "main.tf").read_text()
-    body = text[text.index("definition = jsonencode(") + len("definition = jsonencode("):]
-    tokens = [m.group(m.lastindex) for m in _TOKEN.finditer(body) if m.lastindex]
-    return _parse(tokens[::-1])
+    text = RENDERED.read_text()
+    for planned, here in TABLES.items():
+        text = text.replace(f'"{_PLANNED}{planned}"', f'"{here}"')
+    return json.loads(text)
 
 
 def _path(data, path):
@@ -129,6 +100,8 @@ class TaskError(Exception):
 def _matches(choice, data):
     if "And" in choice:
         return all(_matches(c, data) for c in choice["And"])
+    if "Not" in choice:
+        return not _matches(choice["Not"], data)
     try:
         value, present = _path(data, choice["Variable"]), True
     except (KeyError, IndexError, TypeError):
@@ -141,11 +114,13 @@ def _matches(choice, data):
 
 class Execution:
     """One run. `build`: the CodeBuild status, or `start=<error>` / `poll=<error>` for the two calls
-    that can fail without saying whether a build runs. `fail`: {state name: error name}."""
+    that can fail without saying whether a build runs. `fail`: {state name: error name}.
+    `outputs`: the outputs file the build wrote, in DynamoDB attribute values."""
 
-    def __init__(self, sent, *, build="SUCCEEDED", start=None, poll=None, fail=None, name="x"):
+    def __init__(self, sent, *, build="SUCCEEDED", start=None, poll=None, fail=None, name="x", outputs=None):
         self.data, self.build, self.start, self.poll = json.loads(json.dumps(sent)), build, start, poll
         self.fail = fail or {}
+        self.outputs = outputs or {"url": {"S": "https://built.example"}}
         self.arn = f"arn:aws:states:{REGION}:{ACCOUNT}:execution:x:{name}"
         self.visited, self.builds, self.status, self.next = [], 0, None, None
 
@@ -169,9 +144,10 @@ class Execution:
         if resource == "aws-sdk:codebuild:batchGetBuilds":
             if self.poll:
                 raise TaskError(self.poll)
-            return {"Builds": [{"BuildStatus": self.build}]}
+            return {"Builds": [{"BuildStatus": self.build, "ExportedEnvironmentVariables": [
+                {"Name": "OUTPUTS_VERSION", "Value": "v1"}]}]}
         assert resource == "aws-sdk:s3:getObject", resource
-        return {}
+        return {"Body": json.dumps(self.outputs)}
 
     def run(self, until=None):
         """Run to the end, or stop before the state `until` (call again to resume)."""
@@ -197,8 +173,12 @@ class Execution:
                 continue
             try:
                 result = _render(state["Parameters"], self.data, context) if "Parameters" in state else self.data
+                if "Result" in state:
+                    result = state["Result"]
                 if kind == "Task":
                     result = self._task(name, state, result)
+                if "ResultSelector" in state:
+                    result = _render(state["ResultSelector"], result, context)
             except TaskError as error:
                 catch = next((c for c in state.get("Catch", [])
                               if error.name in c["ErrorEquals"] or "States.ALL" in c["ErrorEquals"]), None)

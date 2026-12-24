@@ -362,6 +362,22 @@ def test_a_platform_refusal_before_the_start_is_a_409_and_gives_the_key_back(wor
     assert keys() == {} and world.lite.keys == {}
 
 
+def test_a_lease_lost_at_the_start_is_a_409_and_gives_the_key_back(world, monkeypatch):
+    """The real state lease, not a stand-in refusal: another run claims it just before the start."""
+    from services import state_lock
+
+    real = state_lock.start
+
+    def start(sfn, svc, deployment, **kwargs):
+        state_lock.claim(svc.table, state_lock._key_of(deployment)[0], deployment_id="another", action="deploy")
+        return real(sfn, svc, deployment, **kwargs)
+
+    monkeypatch.setattr(state_lock, "start", start)
+    r = world.post("foundry", key="idem-lost-lease-0001")
+    assert r.status_code == 409 and r.json()["detail"]["code"] == "state_busy", r.text
+    assert keys() == {} and world.lite.keys == {} and world.sfn.inputs == []
+
+
 def test_an_exception_cannot_claim_that_nothing_started():
     from services.pipeline_start import never_started
 

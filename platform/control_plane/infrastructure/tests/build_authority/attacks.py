@@ -106,6 +106,14 @@ CONTROL = {
     "open a staged secret": ("secretsmanager:PutResourcePolicy", arn("secretsmanager", "secret:ck-secure-input/deployment/foundation-stack/x/1-AbCdEf"), {}),
     "erase the build log": ("logs:DeleteLogGroup", arn("logs", f"log-group:/aws/codebuild/{P}-deployment"), {}),
     "erase execution logs": ("logs:DeleteLogStream", arn("logs", f"log-group:/aws/vendedlogs/states/{P}-deployment:log-stream:x"), {}),
+    # The scheduled gateway key cleanup (modules/ecs/key_cleanup.tf). Its "stopped" alarm counts
+    # completed sweeps read from its log, so whoever writes that log or metric can silence it.
+    "forge a completed key cleanup sweep": ("logs:PutLogEvents", arn("logs", f"log-group:/ecs/{P}-key-cleanup:log-stream:x"), {}),
+    "add a stream to the key cleanup log": ("logs:CreateLogStream", arn("logs", f"log-group:/ecs/{P}-key-cleanup"), {}),
+    "forge the key cleanup metric": ("cloudwatch:PutMetricData", "*", {"cloudwatch:namespace": f"{P}-key-cleanup"}),
+    "silence the key cleanup alarm": ("cloudwatch:PutMetricAlarm", arn("cloudwatch", f"alarm:{P}-key-cleanup-stopped"), {}),
+    "change the key cleanup role": ("iam:PutRolePolicy", f"{IAM}:role/{P}-key-cleanup-role", {}),
+    "pass the key cleanup role to a task": ("iam:PassRole", f"{IAM}:role/{P}-key-cleanup-role", {"iam:PassedToService": "ecs-tasks.amazonaws.com"}),
     # The other control plane of the account, protected through extra_protected_name_prefixes.
     "approve in another control plane": ("dynamodb:PutItem", arn("dynamodb", "table/ck-agentic-platform-approval-requests"), {}),
 }

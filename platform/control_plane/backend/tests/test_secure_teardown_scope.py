@@ -20,7 +20,9 @@ TARGET, CONTROL_PLANE = "eu-west-1", "us-east-1"
 #: template -> IaC type of its records. None of these has a teardown the platform may run.
 REFUSED = [("kyc-governance-insights", "terraform"), ("agent-safety", "terraform"),
            ("agentcore-in-a-box", "cdk"), ("ai-eval-platform", "cdk")]
-SUPPORTED = ("merchant-onboarding", "secure-agentcore-app", "shopping-concierge-agent", "sales-recommend")
+#: Refused by the build boundary: their CDK or own-script IAM roles cannot be held to it.
+UNBUILDABLE = ("merchant-onboarding", "secure-agentcore-app", "shopping-concierge-agent")
+SUPPORTED = ("sales-recommend",)
 
 
 def _script(template_id: str, name: str) -> str:
@@ -42,10 +44,11 @@ def test_the_inventory_names_every_teardown_the_platform_refuses(world):
 
     for template_id, iac_type in REFUSED:
         seed_record(world, template_id, template_id, iac_type=iac_type)
-    for template_id in SUPPORTED:
-        seed_record(world, template_id, template_id, iac_type="cdk")
+    for template_id in UNBUILDABLE + SUPPORTED:
+        seed_record(world, template_id, template_id, iac_type="terraform")
     rows = {r["deployment_id"]: r["destroy"] for r in teardown_inventory.inventory()}
     assert {t: rows[t] for t, _ in REFUSED} == {t: "destroy_manual_teardown_required" for t, _ in REFUSED}
+    assert {t: rows[t] for t in UNBUILDABLE} == {t: "build_not_supported" for t in UNBUILDABLE}
     assert {t: rows[t] for t in SUPPORTED} == {t: "supported" for t in SUPPORTED}
 
 

@@ -861,8 +861,11 @@ resource "aws_sfn_state_machine" "deployment" {
             sk = { S = "META" }
           }
           UpdateExpression = "SET outputs = :o"
+          # Like every record write: a run that no longer owns the record stores nothing.
+          ConditionExpression = "lifecycle_token = :token"
           ExpressionAttributeValues = {
-            ":o" = { "M.$" = "States.StringToJson($.outputArtifact.Body)" }
+            ":o"     = { "M.$" = "States.StringToJson($.outputArtifact.Body)" }
+            ":token" = { "S.$" = "$.state_lock_token" }
           }
         }
         ResultPath = null

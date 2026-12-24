@@ -74,6 +74,17 @@ def definition(module: str) -> dict:
     return json.loads(planned()[f"module.{module}.aws_sfn_state_machine.deployment"]["definition"])
 
 
+#: The rendered definition the backend suite runs against moto (backend CI has no terraform).
+RENDERED = HERE.parents[2] / "backend" / "tests" / "secure_state_machine.json"
+
+
+def test_the_backend_runs_the_definition_terraform_renders():
+    """Write it again after a change to the state machine: CK_WRITE_SFN=1 pytest <this file> -k backend_runs."""
+    if os.environ.get("CK_WRITE_SFN"):
+        RENDERED.write_text(json.dumps(definition("step_functions"), indent=1, sort_keys=True) + "\n")
+    assert json.loads(RENDERED.read_text()) == definition("step_functions")
+
+
 # --- a small interpreter for the Choice and Pass states, so that routes are followed and not matched ---
 
 def look(path: str, data):

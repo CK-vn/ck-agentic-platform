@@ -223,7 +223,7 @@ locals {
   # What a workload created by a build may do at most
   # --------------------------------------------------------------------------
   workload_common = [
-    "cloudwatch:PutMetricData", "ecr:BatchCheckLayerAvailability", "ecr:BatchGetImage", "ecr:GetAuthorizationToken",
+    "ecr:BatchCheckLayerAvailability", "ecr:BatchGetImage", "ecr:GetAuthorizationToken",
     "ecr:GetDownloadUrlForLayer", "logs:CreateLogGroup", "logs:CreateLogStream", "logs:Describe*", "logs:PutLogEvents",
     "logs:PutRetentionPolicy", "secretsmanager:DescribeSecret", "secretsmanager:GetSecretValue", "sts:GetCallerIdentity",
   ]
@@ -561,6 +561,21 @@ locals {
         NotAction = ["logs:CreateLogStream", "logs:PutLogEvents"]
         Resource  = [for n in local.control_names : "arn:aws:logs:*:${local.acct}:log-group:*${n}"]
       },
+      {
+        # The control plane's own services report through these. The "stopped" alarm of the
+        # gateway key cleanup counts sweeps from its log: a build writes neither line nor metric.
+        Sid      = "ControlServiceLogs"
+        Effect   = "Deny"
+        Action   = ["logs:CreateLogStream", "logs:PutLogEvents"]
+        Resource = [for n in local.control_names : "arn:aws:logs:*:${local.acct}:log-group:/ecs/${n}"]
+      },
+      {
+        Sid       = "ControlMetrics"
+        Effect    = "Deny"
+        Action    = "cloudwatch:PutMetricData"
+        Resource  = "*"
+        Condition = { StringLike = { "cloudwatch:namespace" = local.control_names } }
+      },
     ]
   }
 
@@ -718,6 +733,8 @@ locals {
     Statement = concat(
       [
         { Sid = "Workload", Effect = "Allow", Action = local.workload, Resource = "*" },
+        # Apart from the rest: no workload may report as a gateway key cleanup.
+        { Effect = "Allow", Action = "cloudwatch:PutMetricData", Resource = "*", Condition = { StringNotLike = { "cloudwatch:namespace" = "*-key-cleanup" } } },
         { Sid = "ControlPlane", Effect = "Deny", Action = "*", Resource = local.workload_denied },
       ],
       [

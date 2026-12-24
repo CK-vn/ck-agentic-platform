@@ -51,6 +51,7 @@ its role switched off). If a role is missed for that or any other reason, IAM re
 | State machines, EventBridge | nothing: `states:*` and `events:*` are denied, so no execution can be started with a chosen hash |
 | CodeBuild projects, functions, clusters, services, images, load balancers, secrets, parameters, queues, databases, stacks named `<prefix>-*` | nothing |
 | Released and cached images | pull |
+| Log groups `/ecs/<prefix>*` of the control services, metric namespaces `<prefix>*` | nothing is written. The alarm "gateway key cleanup stopped" counts sweeps from that log. A workload of a build may not report to any namespace ending `-key-cleanup` either |
 | User pool, API, CloudFront distributions, AgentCore resources, DNS names of the control plane | nothing |
 | Its own role, policies and boundary, and every IAM object outside `/ck-build/<build>/` | nothing |
 

@@ -25,6 +25,7 @@ from botocore.exceptions import ClientError
 
 from models.deployment import Deployment, DeploymentStatus
 from services import teardown
+from services.pipeline_start import StartRefused, never_started
 
 logger = logging.getLogger(__name__)
 
@@ -41,22 +42,15 @@ _OWNS = frozenset({
     DeploymentStatus.VERIFYING.value, DeploymentStatus.DEPLOYED.value, DeploymentStatus.DESTROYING.value,
 })
 
-#: StartExecution rejections that mean no execution exists, when no earlier attempt was made.
-_NEVER_STARTED = frozenset({
-    "AccessDeniedException", "InvalidArn", "InvalidExecutionInput", "InvalidName", "KmsAccessDeniedException",
-    "StateMachineDeleting", "StateMachineDoesNotExist", "ValidationException",
-})
-
 _HOLDER = ("holder_token", "holder_deployment_id", "holder_action", "holder_execution_name",
            "holder_state_machine_arn", "holder_execution_arn", "holder_build_id", "acquired_at")
 
 
-class StateLockRefused(Exception):
+class StateLockRefused(StartRefused):
     """Nothing was started. `detail` is the machine-readable refusal."""
 
-    def __init__(self, detail: Dict[str, Any]):
-        super().__init__(detail["message"])
-        self.detail = detail
+    def __str__(self) -> str:
+        return str(self.detail["message"])
 
 
 @dataclass(frozen=True)
@@ -232,15 +226,6 @@ def release(table: Any, key: str, token: str) -> bool:
     return True
 
 
-def _never_started(exc: BaseException) -> bool:
-    """Only a rejection of the first attempt proves that no execution exists. A timeout, a server
-    error, a retried call or an existing name may each have a running execution behind it."""
-    if not isinstance(exc, ClientError):
-        return False
-    retried = (exc.response.get("ResponseMetadata") or {}).get("RetryAttempts")
-    return not retried and exc.response["Error"]["Code"] in _NEVER_STARTED
-
-
 def start(sfn_client: Any, svc: Any, deployment: Deployment, *, action: str, state_machine_arn: str, name: str,
           sf_input: Dict[str, Any], lease: Optional[Lease] = None) -> Dict[str, Any]:
     """The only way to start the deployment pipeline. `lease`: one `admit` already returned."""
@@ -258,7 +243,7 @@ def start(sfn_client: Any, svc: Any, deployment: Deployment, *, action: str, sta
     try:
         return sfn_client.start_execution(stateMachineArn=state_machine_arn, name=name, input=payload)
     except Exception as exc:
-        if _never_started(exc):
+        if never_started(exc):
             release(lease.table, lease.key, lease.token)
         else:
             logger.warning("Start of %s is unknown; the lease on %s stays held", name, lease.key)
