@@ -19,7 +19,7 @@ checked, and how"); the checks in section 7 have to be made on the real account.
 
 The gateway enforces the guardrails and the foundation holds the shared Langfuse store, so no other
 build, and no role made by one, may change either of them, read their data or enter their network.
-Section 8 has the places where IAM cannot enforce that. In return those two builds run only the platform's own template, from
+Their networks have to be listed for that (section 6, step 7), and section 8 has what IAM cannot enforce. In return those two builds run only the platform's own template, from
 the bundle the server packaged. That is checked three times: by the API before approval and again
 before the execution starts (`secure/build_boundary.py`), by the state machine when it picks the project,
 and by the build before its first tool runs. A Git repository is refused for both.
@@ -52,8 +52,9 @@ its role switched off). If a role is missed for that or any other reason, IAM re
 | State machines, EventBridge | nothing: `states:*` and `events:*` are denied, so no execution can be started with a chosen hash |
 | CodeBuild projects, functions, clusters, services, images, load balancers, secrets, parameters, queues, databases, stacks named `<prefix>-*` | nothing |
 | The gateway's and the foundation's databases and caches, also through a snapshot, automated ones (`rds:<cluster>-...`) included | nothing. No build at all may restore, copy, share or export an RDS snapshot: retained backups have no name in their ARN |
-| Their networks: VPCs, subnets, security groups, endpoints, routes tagged `Module = llm-gateway` or `foundation-stack` | nothing by another build: not opened, not used for an instance or a network interface |
-| Their log groups (`/aws/ecs/<name>/...` too), functions, buckets, secrets, private DNS names, file systems and listed CloudFront distributions | nothing by another build |
+| Their networks, and the control plane's: the listed VPCs, subnets and security groups, and what is tagged `Module = llm-gateway` or `foundation-stack` | nothing by another build: not changed, and not used for an instance, a network interface, an ECS service, a load balancer, an Auto Scaling group, a function, or an AgentCore runtime or code interpreter. The foundation may use the control plane's subnets, because it is placed there by default, but not its security groups |
+| Ways into a network that no supported template uses: `ecs:RunTask`, `StartTask`, task sets, Express services, capacity providers, Spot requests, fleets, launch configurations, peering, transit gateways, VPNs, VPC links, RDS proxies, browsers, function network connectors | nothing by any build |
+| Their log groups (`/aws/ecs/<name>/...` too), functions, buckets, secrets, private DNS names, file systems, and CloudFront distributions that are listed or carry the `Module` tag | nothing by another build |
 | State, checksum rows and outputs of listed deployments at the old location | nothing, by any build (section 5) |
 | Edge signing keys | each build reads the key of the gate its own template deploys, a role it creates none (section 9) |
 | Account-wide log policies, traffic mirroring | nothing; `logs:PutResourcePolicy` only for the shared build |
@@ -94,6 +95,21 @@ in `secure/build_boundary.py` is refused too.
 The refusal comes before approval, for create, redeploy and destroy, and again when an approved request
 is run. The catalog and the deploy forms show it. Reading and listing records is not affected.
 
+### Until the networks are listed
+
+IAM can keep the shared build out of a gateway's or foundation's network only when its ids are in the policies.
+Terraform's `build_peer_networks` puts them there, and `BUILD_PEER_DEPLOYMENT_IDS` tells the backend which
+deployments are in it. The backend refuses every shared build with `peer_networks_not_listed`
+
+- while one gateway or foundation that is not `destroyed` is missing from the list. One that is still being
+  created, or that failed, counts too, because nobody knows what it left behind.
+- while the list is empty, also when there is no gateway or foundation yet. A teardown is then still possible.
+
+It is checked before approval, when the approved request runs, and right before the execution starts. IAM holds the
+second case on its own: with an empty list the shared build can place nothing in any network. It cannot see the first
+case. The backend compares ids only: it does not know whether the listed subnets are complete, or whether the policies
+were really applied.
+
 ### Deploying or removing a refused template by hand
 
 1. Use a reviewed checkout of this repository and your own administrator session, not the pipeline's role.
@@ -117,6 +133,8 @@ request the redeploy.
 | `build_not_supported` | the template or IaC type is not built here | section 3 |
 | `control_user_pool_not_allowed` | the deployment would change this platform's user pool | section 3 |
 | `state_migration_required` | gateway or foundation made before it had its own build | section 5 |
+| `peer_networks_not_listed` | a gateway's or foundation's network is still open to catalog templates (`deployment_ids`) | section 6, step 7 |
+| `gateway_needs_its_own_vpc` | `existing_vpc_id` of a gateway is the control plane's VPC or a foundation's | section 6, "The network of one gateway or foundation" |
 
 `python -m cli.teardown_inventory` shows the code for every record before a rollout.
 
@@ -144,8 +162,19 @@ CloudFormation-based stack) **with the release of section 6, step 4**. From then
 state, the checksum rows and the outputs of these deployments at the old location, whatever it may do
 elsewhere. At most 15 ids fit into the policy; with more, do them in groups and purge each group first. Note
 the time at which the change was applied to all builds, and that no build was running: it is
-`--protected-since` below. The tool cannot check that statement. An id may leave the list once its old copies
-are purged.
+`--protected-since` below. The tool does not check that statement, so keep the evidence with each move:
+
+```bash
+# For each of the four build roles: the policy must be attached and name the id under deployments/<id>.
+aws iam list-attached-role-policies --role-name <build role>        # find ...guard-old-state
+aws iam get-policy --policy-arn <arn>                               # DefaultVersionId, UpdateDate
+aws iam get-policy-version --policy-arn <arn> --version-id <DefaultVersionId>   # Document, CreateDate
+aws codebuild list-builds-for-project --project-name <project>      # none of them running at that time
+```
+
+`--protected-since` may not be earlier than the latest `CreateDate`, nor earlier than the time at which the policy was
+attached, which only CloudTrail (`AttachRolePolicy`) shows. IAM changes take a few seconds to reach every region. An id
+may leave the list once its old copies are purged.
 
 ### Choose the version, and plan
 
@@ -188,8 +217,15 @@ first, each with `first_seen`: the time of the first version that named the same
 person check:
 
 1. the chosen version against the deployment's own history
-2. each claim in the account: that it exists, its creation time, and that it belongs to this deployment
+2. each claim in the account: that it exists, its creation time, and that it belongs to this deployment.
+   `names_this_deployment` is only a sorting aid. It is true for a name the template gives (`<project>-litellm-<suffix>`,
+   `<project>-langfuse`), and whoever writes a state can write such a name too
 3. template, digest, both keys, serial and lineage
+
+**The secrets in the state are not reviewed.** A forged state can hold a database password or an encryption key that its
+author knows, under the right address, and Terraform would then apply it. The plan does not show them, because it must not
+print secrets. So treat every generated secret of a moved deployment as known to others: after the first deployment from
+the new location, replace all of them (section 6, "Rotating what was readable"), and only then open the deployment to users.
 
 The first Terraform plan after the move is the last look: it must not replace or destroy anything unexpected.
 Then, with the digest that `plan` printed. It is the digest of the whole plan, so that what is applied is what was
@@ -210,8 +246,7 @@ python -m cli.migrate_state apply ../move/<deployment_id>.json --reviewed <diges
 
 Request a redeploy and check in the build log that the Terraform plan shows only the changes you expect.
 The first one replaces the deployment's IAM roles, because their path changes (see section 6, step 5).
-When it has succeeded, delete the old copies. They contain the gateway's secrets. If untrusted templates ran
-before the old location was closed, those secrets may have been read: rotate them.
+When it has succeeded, rotate the generated secrets, then delete the old copies. They contain the secrets too.
 
 ```bash
 python -m cli.migrate_state purge ../move/<deployment_id>.json --reviewed <digest>     # permanent
@@ -270,12 +305,92 @@ In this order. Each step is for an operator; nothing here has been run.
 5. Existing deployments have roles outside the new path. Put their exact ARNs into `build_legacy_iam_arns`:
    builds may then delete them, and nothing more. Empty the list when they are gone.
 6. Move the state of each gateway and foundation (section 5).
-7. After each gateway or foundation deployment, add its CloudFront distribution to
-   `build_gateway_distribution_arns` or `build_foundation_distribution_arns`. The ARN has no name in it, so
-   until then the other builds are not kept away from it. Before a market-surveillance deployment is
-   redeployed or destroyed, add its guardrail to `build_shared_guardrail_arns`; without that the build stops
-   at the guardrail.
-8. Make the checks in section 7.
+7. After each gateway or foundation deployment, list it, and apply. **Until then no catalog or customer template is
+   built** (section 3):
+   - its network in `build_peer_networks`, under its deployment id (below)
+   - its CloudFront distribution in `build_gateway_distribution_arns` or `build_foundation_distribution_arns`. The ARN
+     has no name in it. The `Module` tag also closes it, but only from its next deployment on. Terraform warns when
+     there are fewer distributions than deployments
+   With the CloudFormation-based stack, apply `pipeline/` first, then give its output `build_peer_deployment_ids` to
+   the service stack as `BuildPeerDeploymentIds`: the policies before the backend's permission to build.
+8. Before a market-surveillance deployment is redeployed or destroyed, add its guardrail to
+   `build_shared_guardrail_arns`; without that the build stops at the guardrail.
+9. Rotate what was readable (below), before the first shared template runs.
+10. Make the checks in section 7.
+
+A gateway that was requested while a shared build was already running is not protected from that build. Let shared
+executions finish before you deploy a gateway or foundation. A role that a shared build made earlier stays: its boundary
+closes the new network when the list is applied, not before.
+
+### The network of one gateway or foundation
+
+```hcl
+build_peer_networks = {
+  "<deployment id>" = {
+    authority          = "gateway"                 # or "foundation"
+    vpc_id             = "vpc-..."
+    subnet_ids         = ["subnet-...", "subnet-..."]
+    security_group_ids = ["sg-...", "sg-..."]
+  }
+}
+```
+
+For one with a VPC of its own, take everything in that VPC:
+
+```bash
+aws ec2 describe-subnets         --filters Name=vpc-id,Values=<vpc> --query 'Subnets[].SubnetId'
+aws ec2 describe-security-groups --filters Name=vpc-id,Values=<vpc> --query 'SecurityGroups[].GroupId'
+```
+
+- A foundation in the control plane's VPC (the default of the Terraform installation): that VPC, the subnets the
+  foundation uses, and **only its own** security groups (add `Name=tag:Module,Values=foundation-stack`).
+- **A gateway needs a VPC of its own.** The backend refuses `existing_vpc_id` with the control plane's VPC or a
+  foundation's (`gateway_needs_its_own_vpc`), and IAM would stop that build halfway. Earlier versions recommended a
+  foundation's VPC. Such a gateway keeps running, but cannot be redeployed or destroyed here: deploy a new one, move its
+  clients, and remove the old one by hand.
+- When you add a subnet or security group by hand later, add it here too.
+- A deployment that failed before it had a network cannot be listed. Destroy it from the platform; its record then no
+  longer counts.
+- An entry may go when the record says `destroyed`.
+- About three gateways and foundations with a usual number of subnets and groups fit into the policy size IAM allows.
+  With more, Terraform fails at the size check and nothing is applied. Then more accounts are needed.
+
+The control plane's own network comes from `infrastructure/main.tf` or, with the CloudFormation-based stack, from a lookup
+by VPC. Terraform refuses to render the policies without it. In a VPC you brought yourself, all subnets are closed, but the
+security groups of other workloads there are not known to these policies.
+
+### Rotating what was readable
+
+Every build may read every task definition, and its old revisions stay readable. Until its first deployment from this
+release, a gateway has its database URL with the password there, and a foundation its passwords and keys. Terraform
+states at the old location hold them too. **Deregistering a revision does not remove its content.** Nothing here rotates
+anything on its own. For each gateway and foundation, after its deployment from this release:
+
+1. Check that the running task definition has only references: `aws ecs describe-task-definition` shows passwords, keys and
+   `DATABASE_URL` under `secrets`, none under `environment`.
+2. Replace every generated secret: database password, cache password, for Langfuse also the ClickHouse password, `SALT`,
+   `NEXTAUTH_SECRET`, project keys. An administrator does it with the deployment's own state and lease
+   (`terraform apply -replace=<random_password address>`). Expect an interruption while the tasks change over.
+3. Langfuse's `ENCRYPTION_KEY` protects data already stored. Replacing it makes that data unreadable: plan it separately.
+4. Replace the LiteLLM master key and the keys issued with it if a shared template ran before.
+5. Check that the old password no longer opens the database, and record who did it and when.
+
+### Caches that had no password
+
+A new gateway or foundation gets a cache that requires TLS and a password. For an existing one, ElastiCache changes the
+live group, and **AWS adds a password in two steps**: `ROTATE` adds it while clients without one still work, then `SET`
+makes it required. The templates ask for `SET`. So before the first deployment from this release choose one:
+
+- **Replace the cache.** LiteLLM's holds only counters and cached answers: they are lost. Langfuse's holds its queue: stop
+  ingestion and wait until the worker has emptied it, or events are lost.
+- **Change it by hand first**, with the password from the Terraform state, given from a file and never on the command line:
+  `aws elasticache modify-replication-group --replication-group-id <id> --auth-token-update-strategy ROTATE
+  --apply-immediately --cli-input-json file://<file with AuthToken>`, wait until it is `available`, then the same with `SET`.
+
+A group without TLS must first be brought to `transit_encryption_mode = preferred`. Clients without the password lose
+the connection at `SET` until the new tasks run. Afterwards `aws elasticache describe-replication-groups` must show
+`AuthTokenEnabled: true` and `TransitEncryptionMode: required`. How AWS treats an existing group was read in its
+documentation, not tried.
 
 To go back, release all of the parts in step 4 in their old version together. A gateway or foundation whose
 state was moved has to be moved back by hand first; the old build does not look at the new location.
@@ -290,16 +405,21 @@ Offline, in `infrastructure/tests/build_authority`:
 - For each supported template, the actions its resources need (`required_actions.json`) are allowed. The list
   was made from the resource types in the templates and the providers' documentation. **It is hand-made, not
   recorded from a deployment.** A missing action shows up as a failed deployment, not as extra access.
-- 120 ways to read or change a protected asset, 38 ways to gain rights and 20 to 86 ways for each build to reach
-  the others are refused, also with `AdministratorAccess` attached to the build role, and also for a role that a
-  build creates.
+- For each build, 119 ways to read or change a protected asset, 38 ways to gain rights, 21 to 89 ways to reach the other
+  builds' things and 69 to 132 ways into a network are refused, also with `AdministratorAccess` attached to the build role,
+  and also for a role that a build creates.
 - The state machine definitions are checked by a local validator and followed state by state.
 - Terraform validates every supported template with the added file, and its resource graph is compared with it.
-- Plans of the Langfuse and LiteLLM modules with mock providers (`test_template_isolation.py`): no secret value in a
-  task definition, the file system open to one task only, the console behind its gate.
+- Plans of the Langfuse and LiteLLM modules with mock providers (`test_template_isolation.py`). Every generated secret is
+  followed through the whole plan: it may be only in the resources that need it, never in a task definition. The caches
+  require TLS and the password that the tasks are given. Databases and caches admit the tasks' security group only.
+- Plans of the supported templates (`test_template_networks.py`): the network requests they would make, for sales-recommend,
+  market-surveillance, the gateway, and the foundation in its own and in the control plane's network, are allowed with
+  the condition keys that request sends. This list comes from the templates, not from a person.
 - The migration tool runs against a local model of S3 and DynamoDB, with the real templates and forged states.
 
-What this does not show: the simulator covers identity policies, boundaries, resource policies and
+**None of the positive checks proves that a template can be deployed.** A plan with mock providers has no AWS behind it, and
+the simulator is not IAM. What this does not show: the simulator covers identity policies, boundaries, resource policies and
 conditions. It does not cover service control policies, session policies, or what AWS services really send as
 condition keys. In particular these need a check on a real account before anybody relies on them:
 
@@ -310,7 +430,12 @@ condition keys. In particular these need a check on a real account before anybod
 | Read or write another build's state key and lock row (`dynamodb:LeadingKeys`) | denied |
 | Use a control key (`kms:ResourceAliases`), run a task in the control cluster (`ecs:cluster`) | denied |
 | Change a control security group (`aws:ResourceTag/Name`) | denied |
-| As the shared build: restore an automated snapshot of the foundation's cluster, open one of its security groups, start an instance in its subnet (`aws:ResourceTag/Module`), read its logs | denied |
+| As the shared build: restore an automated snapshot of the foundation's cluster, open one of its security groups, start an instance in its subnet (`aws:ResourceTag/Module`, `ec2:Vpc`), read its logs | denied |
+| As the shared build, in a listed subnet, and again in one of the control plane's: an ECS service (`ecs:subnet`), a load balancer (`elasticloadbalancing:Subnet`, also with subnet mappings), an Auto Scaling group (`autoscaling:VPCZoneIdentifiers`), a function (`lambda:VpcIds`), an AgentCore runtime and code interpreter (`bedrock-agentcore:subnets`) | denied |
+| The same with an own subnet and a listed security group: a load balancer (`elasticloadbalancing:SecurityGroup`), an AgentCore runtime (`bedrock-agentcore:securityGroups`) | denied |
+| The same calls without naming a subnet; `ecs:RunTask`, `ecs:CreateTaskSet` | denied |
+| As a role made by the shared build: `ec2:CreateNetworkInterface` in a listed subnet | denied |
+| From a shared deployment's own network: open a connection to the gateway's cache and database | no connection |
 | As the shared build: read or write `deployments/<listed id>/`, and its lock rows | denied |
 | Deploy market-surveillance and a Foundry template with vended log delivery | works |
 | Deploy, redeploy and destroy each supported template once | works |
@@ -323,21 +448,33 @@ condition keys. In particular these need a check on a real account before anybod
 - A shared template can read the key of the FSI apps (`AVA_FSI_APP_SIGNING_SECRET`) and sign itself into every
   app that accepts it. It does not open the consoles of Langfuse or LiteLLM (section 9).
 - Control resources that have neither the prefix nor an entry in `control` are open.
-- **An ECS service can be put into another build's network.** IAM has no condition for the subnets and security groups
-  of `ecs:CreateService` or `ecs:RunTask`. A shared template that knows the ids can start a task in the security group of
-  the gateway's or foundation's tasks and reach what that group reaches. Database, cache and file system then
-  still ask for a password or role. Only a separate account closes this.
+- **The networks are closed by lists that people keep.** A subnet or security group that is missing there is open to the
+  build; the backend checks only that the deployment is named. The rule depends on AWS sending the condition keys as
+  documented, which only the live checks of section 7 can show. A separate account would not depend on either.
+- **RDS and ElastiCache have no condition key for a subnet group or its security groups.** The shared build could put a
+  database or cache of its own into a listed subnet. It is reached by nobody there and it starts no code, but it
+  can use an address, and a database can be given a listed security group. The gateway's and foundation's own databases and caches admit
+  only their tasks' groups and ask for a password.
+- For an AgentCore gateway target with a private endpoint, IAM has no condition for the network either.
+- The foundation's build may put its services into the control plane's subnets. For ECS, IAM knows the subnet of a service but not its
+  security groups, so that build could give its service a control group. It may also tie a private DNS zone to that network.
+  It runs only the reviewed template. A foundation with a VPC of its own avoids both.
+- The value with which CloudFront identifies itself to the load balancer (`x-origin-verify`) is in the listener rule and in
+  the distribution, and listener rules can be read by every build. The load balancer admits only CloudFront, but a shared
+  template can make a distribution of its own, send the value and so go around the gate of section 9. The console and the API
+  behind it still ask for a login or a key.
 - **Task definitions can be read by every build** (`ecs:DescribeTaskDefinition` has no resource). No secret value may be in
-  one. The platform's own templates now use references; an older deployment has them there until it is redeployed, and its
-  old revisions keep the values: rotate those secrets.
+  one. The platform's own templates now use references, for the gateway's database URL too. An older deployment has them there
+  until it is redeployed, and its old revisions keep the values: section 6, "Rotating what was readable".
 - The gateway and foundation builds may deregister any task definition: their templates retire their own, and IAM cannot
   tell whose one is. Both run reviewed templates only. The shared and frontier builds may not. For that reason
   sales-recommend keeps its old revisions (`skip_destroy`). A deployment of it from before this change stops
   once, at `DeregisterTaskDefinition`: an administrator deregisters that revision by hand, then it is run again.
 - The shared build may call `logs:PutResourcePolicy`: AWS adds a policy for the caller when a Foundry or
   market-surveillance template sets up log delivery. It could let an AWS service write to log groups. It cannot remove a policy.
-- Networks of a gateway or foundation from before this change have no `Module` tag. The foundation's are known by their
-  name tags. An older gateway's VPC, subnets and routes are open until its next deployment.
+- Networks of a gateway or foundation from before this change have no `Module` tag. Listed ids close their VPC, subnets,
+  groups, routes and network ACLs without it. Other things of theirs that have neither a known name nor the tag stay open until
+  their next deployment, so redeploy them before shared templates run.
 - The ID-only ARNs of distributions, guardrails and other people's user pools: protected once listed, or not at all for
   user pools that belong to nobody named here.
 - A build can create load on `*`-only calls and put its own instances into an untagged shared subnet.
