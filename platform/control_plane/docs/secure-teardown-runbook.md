@@ -8,10 +8,11 @@ operator to run deliberately; the platform and its pipeline run none of them.
 
 | Deployment | What the build runs |
 | --- | --- |
-| Template with a `destroy.sh` | that script, from a freshly packaged bundle |
+| A template or IaC type the build pipeline does not support (secure-build-boundary.md, section 3) | nothing: refused before approval |
+| Other template with a `destroy.sh` | that script, from a freshly packaged bundle |
 | Single-directory Terraform template | `terraform destroy` |
 | FSI Foundry and App Factory (`ui_iac`, `runtime`, `infra`) | `terraform destroy` in reverse order: UI, runtime, infrastructure |
-| Anything else (`deploy.sh` only, CDK or CloudFormation without `destroy.sh`, no pipeline jobs) | nothing: refused before approval |
+| Anything else (`deploy.sh` only, no pipeline jobs) | nothing: refused before approval |
 
 A destroy never runs deploy code. The record becomes `destroyed` only after the teardown
 build succeeds. The LLM Gateway virtual key of a Foundry deployment is revoked on the first
@@ -43,6 +44,9 @@ No values are printed.
 | `destroy_manual_teardown_required` | no recorded bundle, a Git-built Foundry app, or no state owner | section 3 |
 | `destroy_shared_state` | other live records use the same Terraform state | section 4 |
 | `destroy_identifiers_invalid` | a stored region, IaC type or build value is one the build refuses | section 5 |
+| `build_not_supported` | the build pipeline may not run this template: it creates roles through CDK, CloudFormation or its own scripts | section 3 |
+| `state_migration_required` | a gateway or foundation whose Terraform state is still at the old location | secure-build-boundary.md, section 5, then the normal destroy |
+| `control_user_pool_not_allowed` | the gateway or foundation has a client in this platform's own user pool | secure-build-boundary.md, section 3 |
 | `no_destroy_path` | the template runs no pipeline job | remove whatever the delivered bundle was used to create |
 | `template_not_found` | the record's template is not in the catalog (App Factory records, removed templates) | section 3 |
 
@@ -55,8 +59,11 @@ No values are printed.
      `market-surveillance-tf-state-new-<account>`, shared by every region of the account);
      remove the web application that `scripts/deploy-webapp-ec2.sh` created as well.
    - case-management: `cleanup.sh`, then check for the AgentCore SAR stack.
+   - The other templates the pipeline does not support: their own `destroy.sh` or README, with your own
+     administrator session. agent-safety, agentcore-in-a-box and ai-eval-platform ask for confirmation.
    - Terraform templates: `terraform init` against the deployment's backend key
-     (`deployments/<deployment_id>/terraform.tfstate`, or
+     (`deployments/<deployment_id>/terraform.tfstate`, `gateway/<deployment_id>/terraform.tfstate`,
+     `foundation/<deployment_id>/terraform.tfstate`, or
      `foundry/<use case>/<framework>/{ui,runtime,infra}/terraform.tfstate`), then
      `terraform plan -destroy`, read the plan, then `terraform destroy` in the order UI,
      runtime, infrastructure.
@@ -141,13 +148,15 @@ Nothing here has been applied to a live account. In order:
    | Deployment build commands | `infrastructure/modules/codebuild/buildspec.yml` |
    | Deployment state machine (passes `ARCHIVE_SHA256`) | `infrastructure/modules/step_functions/main.tf` |
    | Frontier build commands and state machine | `infrastructure/modules/frontier_agents_pipeline/` |
+   | Build roles and boundaries, all callers of the modules above | `infrastructure/modules/build_authority/`, `infrastructure/main.tf`, `infrastructure/aws-backend/pipeline/main.tf` |
 
    The build refuses an S3 archive without a matching `ARCHIVE_SHA256`, so an old backend with
    the new build, or the new backend with an old state machine, fails every archive build
    before anything runs. Roll back all of them together too.
 3. IAM. In `infrastructure/modules/ecs` the backend task role already has the Secrets Manager
    actions that per-deployment keys use (`CreateSecret`, `TagResource`, `DescribeSecret`,
-   `GetSecretValue`, `DeleteSecret`), and the CodeBuild role already has `ecr:*`.
+   `GetSecretValue`, `DeleteSecret`). The build roles changed completely; their own rollout is
+   secure-build-boundary.md, section 6, and has to be done with this one.
    `infrastructure/aws-backend/service.json` grants none of those actions for
    `llm-gateway-foundry-*` secrets (it did not before this change either): grant them there
    before using a gateway from that backend.
@@ -161,15 +170,14 @@ Nothing here has been applied to a live account. In order:
 
 ## 9. Known limits
 
-- Some shipped `destroy.sh` scripts cannot run unattended and fail the build (the record
-  stays `failed`, not `destroyed`): agent-safety (needs `--profile` and a confirmation),
-  agentcore-in-a-box and ai-eval-platform (confirmation prompt). Tear those down manually.
+- Eight reference implementations can only be removed by hand: the pipeline does not build or destroy
+  them any more (secure-build-boundary.md).
 - Foundry teardown leaves the AgentCore traces log delivery source and destination, the
   account-wide X-Ray resource policy and the shared dashboard.
 - A new deployment of the same use case and framework started while a destroy is running is
   stopped only by the Terraform state lock.
-- The CodeBuild role can still write to the deployment buckets; the digest in the execution
-  input is what stops a changed archive from being run.
+- The build roles can no longer write to the deployment buckets, and the digest in the execution input
+  stops a changed archive from being run. secure-build-boundary.md has what the roles can still do.
 - A destroyed deployment's gateway key is revoked when somebody next reads the record. A
   destroyed record that nobody opens keeps its key until then.
 - Market surveillance now has one fixed project name. A record made under another name

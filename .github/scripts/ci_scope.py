@@ -38,8 +38,17 @@ SCOPES: dict[str, tuple[str, ...]] = {
         CP + "aaas/",
         "applications/",
     ),
-    # generate.py also derives the templates from the backend settings module.
-    "infra": (CP + "infrastructure/", CP + "backend/src/core/config.py"),
+    # generate.py also derives the templates from the backend settings module, and the build boundary
+    # is checked against the Terraform of every template the pipeline builds.
+    "infra": (
+        CP + "infrastructure/",
+        CP + "backend/src/core/config.py",
+        CP + "templates/foundation-stack/",
+        CP + "templates/llm-gateway/",
+        CP + "aaas/",
+        "applications/fsi_foundry/foundations/iac/",
+        "applications/reference_implementations/",
+    ),
 }
 # A change to CI itself must exercise every job.
 RUN_EVERYTHING = (".github/",)
