@@ -25,11 +25,12 @@ function Items({ title, items }: { title: string; items: ApprovalReviewItem[] })
   return (
     <div>
       <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-500 mt-2">{title}</div>
-      <dl className="grid grid-cols-[minmax(8rem,auto)_1fr] gap-x-3 gap-y-0.5 text-[11px]">
+      {/* Name above value: this sits in a narrow table cell, where two columns leave the value no room. */}
+      <dl className="space-y-1 text-[11px]">
         {items.map((i, n) => (
-          <div key={`${i.name}-${n}`} className="contents">
+          <div key={`${i.name}-${n}`}>
             <dt className="font-mono text-slate-500 break-all">{i.name}</dt>
-            <dd className="font-mono text-slate-800 break-all">
+            <dd className="font-mono text-slate-800 break-all pl-2">
               {i.withheld
                 ? <span className="italic text-slate-500">{WITHHELD[i.withheld] ?? 'withheld'}</span>
                 : i.value === '' ? <span className="italic text-slate-400">empty</span> : i.value}
@@ -61,9 +62,9 @@ export default function ApprovalReviewPanel({ r }: { r: ApprovalRequest }) {
       {review.warnings.map((w) => (
         <div key={w} role="note" className="text-[11px] text-amber-900 bg-amber-50 border border-amber-200 rounded px-2 py-1 max-w-xl">{w}</div>
       ))}
-      <details className="max-w-xl">
+      <details className="max-w-xl open:min-w-72">
         <summary className="cursor-pointer text-[11px] text-indigo-700 hover:underline">Review what this runs</summary>
-        <div className="mt-1 border border-slate-200 rounded-lg bg-slate-50/70 p-2.5 text-[11px] text-slate-700">
+        <div className="mt-1 border border-slate-200 rounded-lg bg-slate-50 p-2.5 text-[11px] text-slate-700">
           <div className="font-semibold text-slate-800">{review.title}</div>
           <div className="break-all">Source: {source(review)}</div>
           {review.model_access.mode === 'llm-gateway' && (

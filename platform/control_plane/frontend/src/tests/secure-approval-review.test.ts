@@ -53,6 +53,16 @@ describe('F5: the approval review', () => {
     expect(html({ review: { ...REVIEW, model_access: { mode: 'not-applicable' } } })).not.toContain('Model calls');
   });
 
+  it('stays readable in a narrow table cell and in the dark theme', () => {
+    const out = html({ review: REVIEW });
+    // The dark theme remaps `bg-slate-50` but not its opacity variants, which stay near-white
+    // under light text.
+    expect(out).not.toMatch(/bg-slate-50\/\d/);
+    // A fixed-width name column leaves the value a few characters wide in the request column.
+    expect(out).not.toContain('grid-cols-');
+    expect(out).toContain('open:min-w-72');
+  });
+
   it('tells someone who cannot vote who can see it, and stays silent on other rows', () => {
     expect(html({ review_requires_role: 'ADMIN' })).toContain('visible to approvers (ADMIN)');
     expect(html({})).toBe('');
