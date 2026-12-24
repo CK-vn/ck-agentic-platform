@@ -9,6 +9,7 @@ principal resolver into the gate.
 from __future__ import annotations
 
 import copy
+import json
 import threading
 from types import SimpleNamespace
 from typing import Any, Dict, List, Optional
@@ -76,6 +77,29 @@ class CasTable:
     def scan(self, **kw):
         with self.lock:
             return {"Items": [copy.deepcopy(r) for r in self.rows.values()]}
+
+
+class DdbTable:
+    """The audit table. `down=True` (or an action suffix in `fail_on`) makes put_item fail
+    like an unreachable DynamoDB, so the real service buffers and `append_strict` refuses."""
+
+    def __init__(self) -> None:
+        self.items: List[dict] = []
+        self.down = False
+        self.fail_on: tuple = ()
+
+    def put_item(self, Item: dict, **kw):  # noqa: N803
+        if self.down or (self.fail_on and json.loads(Item["data"])["action"].endswith(self.fail_on)):
+            raise RuntimeError("ResourceNotFoundException")
+        self.items.append(Item)
+        return {}
+
+    def events(self, action_suffix: str = "") -> List[dict]:
+        bodies = [json.loads(it["data"]) for it in self.items]
+        return [b for b in bodies if b["action"].endswith(action_suffix)]
+
+    def contexts(self, action_suffix: str = "") -> List[dict]:
+        return [json.loads(b["decision_context"]) for b in self.events(action_suffix)]
 
 
 def policy(**over) -> dict:

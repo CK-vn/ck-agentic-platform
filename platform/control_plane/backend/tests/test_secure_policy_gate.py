@@ -17,12 +17,13 @@ from botocore.exceptions import ClientError
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from secure_gate_fakes import CasTable, install_gate, policy
+from secure_gate_fakes import CasTable, DdbTable, install_gate, policy
 
 from api.routes import approval_policies, approval_requests
 from core import rbac
 from core.rbac import Role
 from models.govern_audit import AuditEvent
+from services.govern_audit_service import GovernAuditService
 from secure import audit, commands, policy_gate
 from services import approval_policy_engine as engine
 
@@ -293,3 +294,84 @@ def test_approval_policy_is_not_an_authorable_kind():
     from services import approval_policy_bootstrap
 
     assert all(p.get("resource_kind") not in ("*", policy_gate.KIND) for p in approval_policy_bootstrap._DEFAULTS)
+
+
+# ============================================================================ audit provenance (R4)
+#
+# The real `secure.audit` builder and strict append into a real `GovernAuditService`; only its
+# DynamoDB table is a fake. Assertions read what was persisted, not what the wrapper was given.
+
+
+@pytest.fixture
+def stored(env, monkeypatch):
+    table = DdbTable()
+    svc = GovernAuditService.__new__(GovernAuditService)  # real service, only storage replaced
+    svc.table_name, svc.region, svc.table = "audit", "us-east-1", table
+    monkeypatch.setattr(GovernAuditService, "_table_ok", None)
+    monkeypatch.setattr(GovernAuditService, "_table_failed_at", None)
+    monkeypatch.setattr(GovernAuditService, "_mem", [])
+    monkeypatch.setattr(audit, "service_provider", lambda: svc)
+    return table
+
+
+def _assert_provenance(env, stored, rid, kinds):
+    """Every persisted event of command `rid` is attributed to the policy gate."""
+    row = env.gate.table.rows[rid]
+    events = stored.events()
+    assert [e["action"] for e in events] == [f"secure.approval_policy.command.{k}" for k in kinds]
+    for event, context in zip(events, stored.contexts()):
+        assert event["category"] == "config" and event["actor"] == REQUESTER and event["evidence"] == rid
+        assert (context["source"], context["intent_id"], context["command"], context["target"]) == (
+            "ck-approval-policy", rid, row["command_action"], row["resource_id"])
+        assert context["is_test"] is False and context["revision"] == row["command_revision"]
+
+
+def _request_create(env, key):
+    r = env.client.post("/approval-policies", json=BODY, headers=_h(key=key))
+    assert r.status_code == 202, r.text
+    return r.json()["approval_request_id"]
+
+
+def test_requested_started_and_succeeded_are_stored_as_policy_events(env, stored):
+    rid = _request_create(env, "idem-prov-ok-1")
+    _assert_provenance(env, stored, rid, ["requested"])
+    assert _approve(env, rid).status_code == 200
+    _assert_provenance(env, stored, rid, ["requested", "started", "succeeded"])
+    assert [c["op"] for c in stored.contexts()] == ["create"] * 3
+    assert stored.contexts("succeeded")[0]["outcome"] == "applied"
+
+
+@pytest.mark.parametrize("fault,kind,outcome,state", [
+    (TimeoutError("write timed out"), "unknown", "unknown", "unknown"),
+    (_ccf(), "failed", "no_write", "failed"),
+])
+def test_a_write_that_does_not_succeed_is_stored_once_and_never_retried(env, stored, monkeypatch, fault, kind, outcome, state):
+    rid = _request_create(env, f"idem-prov-{kind}-1")
+    attempts = []
+
+    def put_item(Item, **kw):  # noqa: N803
+        attempts.append(Item["policy_id"])
+        raise fault
+
+    monkeypatch.setattr(env.table, "put_item", put_item)
+    assert _approve(env, rid).status_code == 502
+    _assert_provenance(env, stored, rid, ["requested", "started", kind])
+    assert stored.contexts(kind)[0]["outcome"] == outcome
+    assert env.gate.table.rows[rid]["execution_state"] == state
+    assert _approve(env, rid, APPROVER_2).status_code == 409
+    assert len(attempts) == 1 and len(stored.items) == 3
+
+
+@pytest.mark.parametrize("lost", ["requested", "started"])
+def test_a_policy_event_that_is_not_durable_stops_the_change_before_any_write(env, stored, lost):
+    stored.fail_on = (f".{lost}",)
+    r = env.client.post("/approval-policies", json=BODY, headers=_h(key=f"idem-prov-lost-{lost}"))
+    if lost == "requested":
+        assert r.status_code == 503, r.text
+        (row,) = env.gate.table.rows.values()
+        assert row["status"] == "cancelled"
+    else:
+        rid = r.json()["approval_request_id"]
+        assert _approve(env, rid).status_code == 502
+        assert env.gate.table.rows[rid]["execution_state"] == "failed"
+    assert env.table.writes == []
