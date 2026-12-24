@@ -130,12 +130,34 @@ expire CodeBuild logs of builds that predate the input contract.
 
 ## 8. Rolling this out
 
-- Apply the backend, both buildspecs and both state machines **together**. The build refuses
-  an S3 archive without a matching `ARCHIVE_SHA256`, so an old backend with the new build, or
-  the new backend with an old state machine, fails every archive build before anything runs.
-- Let in-flight executions finish first.
-- Approvals still pending from before the rollout were requested without these checks; read
-  the inventory before approving them, or reject them and request again.
+Nothing here has been applied to a live account. In order:
+
+1. Before the release, let in-flight executions finish and run the inventory (step 1).
+2. Release these **together**, as one change:
+
+   | Part | Source |
+   |---|---|
+   | Backend, with its frontend | `backend/`, `frontend/` |
+   | Deployment build commands | `infrastructure/modules/codebuild/buildspec.yml` |
+   | Deployment state machine (passes `ARCHIVE_SHA256`) | `infrastructure/modules/step_functions/main.tf` |
+   | Frontier build commands and state machine | `infrastructure/modules/frontier_agents_pipeline/` |
+
+   The build refuses an S3 archive without a matching `ARCHIVE_SHA256`, so an old backend with
+   the new build, or the new backend with an old state machine, fails every archive build
+   before anything runs. Roll back all of them together too.
+3. IAM. In `infrastructure/modules/ecs` the backend task role already has the Secrets Manager
+   actions that per-deployment keys use (`CreateSecret`, `TagResource`, `DescribeSecret`,
+   `GetSecretValue`, `DeleteSecret`), and the CodeBuild role already has `ecr:*`.
+   `infrastructure/aws-backend/service.json` grants none of those actions for
+   `llm-gateway-foundry-*` secrets (it did not before this change either): grant them there
+   before using a gateway from that backend.
+4. To deploy or redeploy a gateway, an administrator also has to release its image first:
+   the release repository stack, the release script, then the reviewed
+   `litellm-overlay-release.json` (see "Releasing the gateway image" in
+   `templates/llm-gateway/README.md`). Until then those requests return 409. Running
+   gateways and destroy are not affected.
+5. Approvals still pending from before the rollout were requested without these checks; read
+   the inventory before approving them, or reject them and request again.
 
 ## 9. Known limits
 
@@ -148,3 +170,7 @@ expire CodeBuild logs of builds that predate the input contract.
   stopped only by the Terraform state lock.
 - The CodeBuild role can still write to the deployment buckets; the digest in the execution
   input is what stops a changed archive from being run.
+- A destroyed deployment's gateway key is revoked when somebody next reads the record. A
+  destroyed record that nobody opens keeps its key until then.
+- Market surveillance now has one fixed project name. A record made under another name
+  refuses redeploy and needs a manual move.
