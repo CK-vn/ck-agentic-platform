@@ -205,6 +205,19 @@ def _reset_aws_client_cache():
 
 
 @pytest.fixture
+def lease_always_free(monkeypatch):
+    """For tests about something else whose deployment table is a stand-in that cannot do conditional
+    writes. The state lease itself is tested against moto in test_secure_state_lease.py."""
+    from unittest.mock import MagicMock
+
+    from services import state_lock
+
+    monkeypatch.setattr(state_lock, "check", lambda *a, **k: None)
+    monkeypatch.setattr(state_lock, "admit",
+                        lambda svc, d, **k: state_lock.Lease("test", "test", d.deployment_id, MagicMock()))
+
+
+@pytest.fixture
 def released_gateway_image(monkeypatch):
     """For tests about something else that deploy the gateway: act as if an administrator had released its image.
     The committed record names none, so a real gateway deploy is refused (test_secure_overlay_release.py)."""

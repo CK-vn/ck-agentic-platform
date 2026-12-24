@@ -204,11 +204,18 @@ class World:
                if not o.startswith(READS) and not (s == "dynamodb" and '"TableName": "approvals"' in b)]
         return out + [("states", "StartExecution")] * len(self.sfn.inputs)
 
+    def finish(self, deployment_id=None):
+        """The state leases the state machine releases when a run ends (test_secure_state_lease.py)."""
+        for i in self.deployments.scan()["Items"]:
+            if i["sk"] == "LOCK" and deployment_id in (None, i.get("holder_deployment_id")):
+                self.deployments.delete_item(Key={"pk": i["pk"], "sk": i["sk"]})
+
     def approval_rows(self):
         return self.approvals.scan()["Items"]
 
     def deployed_rows(self):
-        return [i for i in self.deployments.scan()["Items"] if i["deployment_id"] not in ("fdn-1", "gw-1", "gw-2")]
+        return [i for i in self.deployments.scan()["Items"]
+                if i["sk"] == "META" and i["deployment_id"] not in ("fdn-1", "gw-1", "gw-2")]
 
     def persisted(self, caplog=None):
         """Every durable byte the backend produced, archives unpacked, plus its log lines."""

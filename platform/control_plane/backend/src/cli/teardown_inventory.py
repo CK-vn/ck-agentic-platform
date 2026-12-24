@@ -2,8 +2,9 @@
 
     python -m cli.teardown_inventory          # from backend/src, with the backend's environment
 
-One JSON object per line. `destroy` is `supported`, `destroyed`, or the reason the platform
-refuses (see docs/secure-teardown-runbook.md). Field names only, never values. It runs the
+One JSON object per line. `destroy` is `supported`, `destroyed` (a teardown build completed),
+`destroyed_unverified` (check the account), or the reason the platform refuses
+(see docs/secure-teardown-runbook.md). Field names only, never values. It runs the
 destroy preflight's own checks, so it cannot disagree with the API, and writes nothing.
 """
 
@@ -35,7 +36,8 @@ def _row(record: Any, svc: Any) -> Dict[str, Any]:
             template and deployments._other_project_name(template, record.parameters or {})),
     }
     if row["status"] == "destroyed":
-        row["destroy"] = "destroyed"
+        # Without the marker an earlier release wrote the status, which did not prove a teardown ran.
+        row["destroy"] = "destroyed" if record.destroy_confirmed_at else "destroyed_unverified"
         return row
     try:
         deployments._require_destroyable(record, svc)

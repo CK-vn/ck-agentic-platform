@@ -4,13 +4,17 @@ import boto3
 import json
 import logging
 import time
+from contextlib import nullcontext
 from typing import Dict, List, Optional
 
 from core.aws_paging import paginate_bounded
 from core import aws_clients
 from core import region_config
+from core.config import settings
 from models.deployment import Deployment
 from models.template import Template
+from services import state_lock
+from services.deployment_service import DeploymentService
 from services.pipeline_inputs import PipelineInput
 from services.template_job_service import extract_job
 
@@ -36,7 +40,15 @@ class PipelineService:
         self.state_machine_arn = state_machine_arn
         self.region = region
 
-    def start_pipeline(self, deployment: Deployment, template: Template) -> str:
+    def _start(self, deployment: Deployment, action: str, name: str, sf_input: Dict,
+               lease: Optional[state_lock.Lease] = None) -> str:
+        svc = DeploymentService(table_name=settings.DEPLOYMENTS_TABLE_NAME, region=settings.AWS_REGION)
+        return state_lock.start(
+            self.sfn_client, svc, deployment, action=action, state_machine_arn=self.state_machine_arn,
+            name=name, sf_input=sf_input, lease=lease)["executionArn"]
+
+    def start_pipeline(self, deployment: Deployment, template: Template,
+                       lease: Optional[state_lock.Lease] = None) -> str:
         """Start a Step Functions execution for a deployment.
 
         Extracts the onboarding job from the template metadata and builds
@@ -44,23 +56,18 @@ class PipelineService:
 
         Returns the execution ARN.
         """
-        onboarding_job = self._extract_job(template, "onboarding")
-        if not onboarding_job:
-            raise ValueError(
-                f"Template '{template.metadata.id}' has no onboarding job defined"
-            )
+        with lease.unless_started() if lease else nullcontext():
+            onboarding_job = self._extract_job(template, "onboarding")
+            if not onboarding_job:
+                raise ValueError(
+                    f"Template '{template.metadata.id}' has no onboarding job defined"
+                )
 
-        sf_input = self._build_execution_input(deployment, onboarding_job)
-        ts = int(time.time())
-        execution_name = f"deploy-{deployment.deployment_id}-{ts}"
+            sf_input = self._build_execution_input(deployment, onboarding_job)
+            ts = int(time.time())
+            execution_name = f"deploy-{deployment.deployment_id}-{ts}"
 
-        response = self.sfn_client.start_execution(
-            stateMachineArn=self.state_machine_arn,
-            name=execution_name,
-            input=json.dumps(sf_input),
-        )
-
-        execution_arn = response["executionArn"]
+        execution_arn = self._start(deployment, "deploy", execution_name, sf_input, lease)
         logger.info(
             f"Started pipeline execution {execution_arn} for "
             f"deployment {deployment.deployment_id}"
@@ -128,7 +135,8 @@ class PipelineService:
             "events_note": history.note,
         }
 
-    def start_destroy_pipeline(self, deployment: Deployment, template: Template) -> str:
+    def start_destroy_pipeline(self, deployment: Deployment, template: Template,
+                               lease: Optional[state_lock.Lease] = None) -> str:
         """Start the offboarding/destroy pipeline execution.
 
         Extracts the offboarding job from the template metadata and builds
@@ -136,23 +144,18 @@ class PipelineService:
 
         Returns the execution ARN.
         """
-        offboarding_job = self._extract_job(template, "offboarding")
-        if not offboarding_job:
-            raise ValueError(
-                f"Template '{template.metadata.id}' has no offboarding job defined"
-            )
+        with lease.unless_started() if lease else nullcontext():
+            offboarding_job = self._extract_job(template, "offboarding")
+            if not offboarding_job:
+                raise ValueError(
+                    f"Template '{template.metadata.id}' has no offboarding job defined"
+                )
 
-        sf_input = self._build_execution_input(deployment, offboarding_job, action="destroy")
-        ts = int(time.time())
-        execution_name = f"destroy-{deployment.deployment_id}-{ts}"
+            sf_input = self._build_execution_input(deployment, offboarding_job, action="destroy")
+            ts = int(time.time())
+            execution_name = f"destroy-{deployment.deployment_id}-{ts}"
 
-        response = self.sfn_client.start_execution(
-            stateMachineArn=self.state_machine_arn,
-            name=execution_name,
-            input=json.dumps(sf_input),
-        )
-
-        execution_arn = response["executionArn"]
+        execution_arn = self._start(deployment, "destroy", execution_name, sf_input, lease)
         logger.info(
             f"Started destroy pipeline execution {execution_arn} for "
             f"deployment {deployment.deployment_id}"

@@ -23,6 +23,7 @@ from core import region_config
 from core.config import settings
 from models.deployment import Deployment, DeploymentCreate, DeploymentStatus
 from secure import app_factory_gate, commands, deploy_admission
+from services import state_lock
 from services.deployment_service import DeploymentService
 from services.pipeline_service import PipelineService
 from services.s3_delivery_service import record_bundle, upload_bundle
@@ -643,10 +644,9 @@ def _deploy_submission_now(submission_id: str, created_by: str) -> Deployment:
             },
         }
         execution_name = f"appfactory-{deployment.deployment_id}"
-        response = pipeline_svc.sfn_client.start_execution(
-            stateMachineArn=pipeline_svc.state_machine_arn,
-            name=execution_name,
-            input=json.dumps(sf_input),
+        response = state_lock.start(
+            pipeline_svc.sfn_client, svc, deployment, action="deploy",
+            state_machine_arn=pipeline_svc.state_machine_arn, name=execution_name, sf_input=sf_input,
         )
         deployment.execution_arn = response["executionArn"]
         svc.table.put_item(Item=svc._to_item(deployment))

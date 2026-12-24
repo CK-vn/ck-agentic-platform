@@ -10,7 +10,9 @@ else
   PROJECT_NAME="merchant-onboarding"
 fi
 
-REGION="${AWS_REGION:-us-east-2}"
+# Same precedence as deploy.sh: the deployment region, not the build region.
+REGION="${AWS_TARGET_REGION:-${AWS_REGION:-us-east-2}}"
+export AWS_REGION="$REGION"
 
 echo "Destroying stacks for project: $PROJECT_NAME in $REGION"
 

@@ -16,7 +16,7 @@ from services.deployment_service import DeploymentService, _get_current_account
 from services.pipeline_service import PipelineService
 from services.pipeline_inputs import FoundryPipelineInput
 from services.foundry_catalog import FoundryCatalog
-from services import foundry_bundle
+from services import foundry_bundle, state_lock
 from services.s3_delivery_service import S3DeliveryService, record_bundle, upload_bundle
 from services.langfuse_provisioning import LangfuseProvisioningService
 from services.llm_gateway_provisioning import KeyOwnershipError, LLMGatewayProvisioningService
@@ -178,6 +178,12 @@ def _gate_foundry(op: str, req, request: Request, role, idempotency_key: Optiona
     _check_use_case(req)
     body = req.model_dump(mode="json")
 
+    def lease_refusal() -> Optional[Dict[str, Any]]:
+        return state_lock.check(
+            get_deploy_svc(), template_id=f"foundry-{req.use_case_name}", deployment_id="",
+            deployment_name=req.deployment_name, region=req.aws_region, action="deploy",
+            parameters={"USE_CASE_ID": req.use_case_name, "FRAMEWORK": req.framework})
+
     def server() -> Dict[str, Any]:
         # Pin the approval to the commit the branch points at NOW, never the mutable branch,
         # and to the foundation and gateway the platform has now.
@@ -188,7 +194,7 @@ def _gate_foundry(op: str, req, request: Request, role, idempotency_key: Optiona
         request, role, idempotency_key, op=op, target=f"foundry-{req.use_case_name}",
         request_body=body, label=req.deployment_name,
         justification=f"Deploy Foundry use case '{req.use_case_name}' as '{req.deployment_name}'",
-        scope_use_case_id=req.scope_use_case_id, server_fields=server,
+        scope_use_case_id=req.scope_use_case_id, server_fields=server, preflight=lease_refusal,
     )
     if isinstance(outcome, Deployment):
         return DeploymentResponse(**outcome.dict())
@@ -398,13 +404,15 @@ def _deploy_foundry_now(req: FoundryDeployRequest, created_by: str, platform: Di
             },
         }
         execution_name = f"deploy-{deployment.deployment_id}"
-        response = pipeline_svc.sfn_client.start_execution(
-            stateMachineArn=pipeline_svc.state_machine_arn,
-            name=execution_name,
-            input=json.dumps(sf_input),
+        response = state_lock.start(
+            pipeline_svc.sfn_client, svc, deployment, action="deploy",
+            state_machine_arn=pipeline_svc.state_machine_arn, name=execution_name, sf_input=sf_input,
         )
         deployment.execution_arn = response["executionArn"]
         svc.table.put_item(Item=svc._to_item(deployment))
+    except state_lock.StateLockRefused as e:
+        svc.update_status(deployment.deployment_id, DeploymentStatus.FAILED, error_message=str(e))
+        raise HTTPException(status_code=409, detail=e.detail)
     except Exception as e:
         logger.error(f"Pipeline start failed: {e}")
         svc.update_status(deployment.deployment_id, DeploymentStatus.FAILED, error_message=str(e))
@@ -540,13 +548,15 @@ def _deploy_foundry_from_git_now(req: FoundryDeployFromGitRequest, created_by: s
             },
         }
         execution_name = f"deploy-{deployment.deployment_id}"
-        response = pipeline_svc.sfn_client.start_execution(
-            stateMachineArn=pipeline_svc.state_machine_arn,
-            name=execution_name,
-            input=json.dumps(sf_input),
+        response = state_lock.start(
+            pipeline_svc.sfn_client, svc, deployment, action="deploy",
+            state_machine_arn=pipeline_svc.state_machine_arn, name=execution_name, sf_input=sf_input,
         )
         deployment.execution_arn = response["executionArn"]
         svc.table.put_item(Item=svc._to_item(deployment))
+    except state_lock.StateLockRefused as e:
+        svc.update_status(deployment.deployment_id, DeploymentStatus.FAILED, error_message=str(e))
+        raise HTTPException(status_code=409, detail=e.detail)
     except Exception as e:
         logger.error(f"Pipeline start failed: {e}")
         svc.update_status(deployment.deployment_id, DeploymentStatus.FAILED, error_message=str(e))

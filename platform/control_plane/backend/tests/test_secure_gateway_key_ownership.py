@@ -52,12 +52,15 @@ def keys():
 def deploy(world, name, op="foundry"):
     r = world.post(op, key=f"idem-{op}-{name}-{len(world.sfn.inputs)}", deployment_name=name)
     assert r.status_code == 201, r.text
+    world.finish(r.json()["deployment_id"])  # its pipeline run is over
     row = next(d for d in world.deployed_rows() if d["deployment_id"] == r.json()["deployment_id"])
     return row
 
 
 def update(world, row, **change):
     world.deployments.put_item(Item={**row, **change})
+    if change.get("status") in ("deployed", "destroyed", "failed"):
+        world.finish(row["deployment_id"])  # the run that wrote this has ended
 
 
 def fetch_row(world, row):

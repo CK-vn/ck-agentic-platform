@@ -197,6 +197,12 @@ variable "infra_state_bucket" {
   default     = ""
 }
 
+variable "infra_state_region" {
+  description = "Region of infra_state_bucket, when it differs from aws_region. Empty means aws_region."
+  type        = string
+  default     = ""
+}
+
 variable "infra_state_key" {
   description = "S3 key of the infra module's Terraform state. Required when infra_state_bucket is set."
   type        = string

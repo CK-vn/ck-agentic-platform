@@ -67,7 +67,16 @@ To retire a shared key, an operator:
 1. Lists secrets named `llm-gateway-foundry-*` that have no `purpose` tag.
 2. Finds every deployment that is not `destroyed` and has that secret in
    `LLM_GATEWAY_API_KEY_SECRET_ARN`.
-3. Replaces those deployments: deploy again (new key), check, then destroy the old one.
+3. Moves each of those deployments off the key. A second deployment of the same use case and
+   framework writes the same Terraform state, so it is refused while the first is live
+   (`state_in_use`), and destroying "the old one" would remove the new resources. Either:
+   - destroy the deployment through the platform, then deploy it again (new key). Its data goes
+     with it: copy out what must be kept first, and expect an outage; or
+   - deploy the replacement under a different use case or framework, move the callers, then
+     destroy the old deployment, which has a state of its own.
+
+   When several live records already share one state, the platform destroys none of them; see
+   secure-teardown-runbook.md, section 4.
 4. When none is left, revokes the key in the gateway's admin UI and deletes the secret.
 
 No migration script is shipped and none has been run.

@@ -45,6 +45,8 @@ from models.deployment import (
 )
 from models.template import DeploymentPattern, Job, Template, TemplateMetadata
 
+pytestmark = pytest.mark.usefixtures("lease_always_free")  # stand-in deployment table
+
 
 @pytest.fixture(autouse=True)
 def _secure_gate_auto_approves(monkeypatch):

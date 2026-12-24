@@ -31,7 +31,7 @@ from models.deployment import (
     classify_provisioning_evidence,
 )
 from services.deployment_service import DeploymentService, _get_current_account
-from services import foundry_bundle, teardown
+from services import foundry_bundle, state_lock, teardown
 from services.s3_delivery_service import S3DeliveryService, record_bundle, upload_bundle
 from services.template_catalog import TemplateCatalog
 from services.pipeline_service import PipelineService
@@ -361,6 +361,11 @@ def create_deployment(
         # A replayed request reports its own run; only a new one is a second deployment.
         if holder and not _is_replay(request, _, idempotency_key, req.template_id):
             raise HTTPException(status_code=409, detail=_already_deployed(holder))
+        busy = state_lock.check(
+            get_deploy_svc(), template_id=req.template_id, deployment_id="", deployment_name=req.deployment_name,
+            parameters=req.parameters, region=req.aws_region, action="deploy") if has_pipeline_jobs(template) else None
+        if busy and not _is_replay(request, _, idempotency_key, req.template_id):
+            raise HTTPException(status_code=409, detail=busy)
     except commands.CommandError as e:
         raise _gate_http(e)
     except secure_secrets.SecretInputError as e:
@@ -991,6 +996,7 @@ def gated_deploy(
     justification: str,
     scope_use_case_id: Optional[str] = None,
     server_fields: Optional[Callable[[], Dict[str, Any]]] = None,
+    preflight: Optional[Callable[[], Optional[Dict[str, Any]]]] = None,
 ):
     """The one admission path for every deploy route (F1).
 
@@ -1004,7 +1010,9 @@ def gated_deploy(
 
     `server_fields` reads the server-derived facts the deploy will use (the pinned commit, the
     foundation and gateway, the Security Agent Application), never client-supplied ones. They
-    become `payload["server"]`: approved, revision-bound, and the only copy the executor uses."""
+    become `payload["server"]`: approved, revision-bound, and the only copy the executor uses.
+
+    `preflight` returns a refusal for the current state of the platform; it is not asked about a replay."""
     try:
         deploy_inputs.check(op, request_body)
     except secure_secrets.SecretInputError as e:
@@ -1024,7 +1032,16 @@ def gated_deploy(
         raise _input_refused(e)
     except Exception:  # noqa: BLE001 - the target could not be described: refuse, write nothing
         raise HTTPException(status_code=503, detail="Deployment target could not be read; nothing was written")
-    intent = _submit(request, role, idempotency_key, target=target, revision=revision, payload=payload,
+    key = _idempotency_key(idempotency_key)
+    refusal = preflight() if preflight else None
+    if refusal:
+        try:
+            replay = _is_replay(request, role, key, target)
+        except commands.CommandError as e:
+            raise _gate_http(e)
+        if not replay:
+            raise HTTPException(status_code=409, detail=refusal)
+    intent = _submit(request, role, key, target=target, revision=revision, payload=payload,
                      label=label, justification=justification, scope_use_case_id=scope_use_case_id)
     return _run_intent(intent, transient=secrets)
 
@@ -1381,6 +1398,9 @@ def _destroy_preflight(deployment_id: str):
             detail=f"Cannot destroy deployment in '{current_status.value}' status. Only DEPLOYED or FAILED deployments can be destroyed.",
         )
     _require_destroyable(deployment, svc)
+    refusal = state_lock.check_record(svc, deployment, "destroy")
+    if refusal:
+        raise HTTPException(status_code=409, detail=refusal)
     return deployment
 
 
@@ -1419,6 +1439,14 @@ def _execute_destroy(lease: "commands.ExecutionLease") -> Dict[str, Any]:
     return {"deployment_id": deployment_id, "execution_arn": deployment.execution_arn or "", "_deployment": deployment}
 
 
+def _claim_state(svc, deployment: Deployment, action: str) -> "state_lock.Lease":
+    """The lease of one run, taken before anything the run shares is written."""
+    try:
+        return state_lock.admit(svc, deployment, action=action)
+    except state_lock.StateLockRefused as e:
+        raise commands.DefinitiveFailure(str(e.detail), status_code=409)
+
+
 def _destroy_now(deployment_id: str) -> Deployment:
     """The teardown itself. Only reachable through a claimed `application:delete` lease,
     after `_destroy_preflight` re-ran its read-only checks."""
@@ -1435,31 +1463,34 @@ def _destroy_now(deployment_id: str) -> Deployment:
     # branch, destroy silently fails at catalog.get_template() below.
     is_foundry = deployment.template_id and deployment.template_id.startswith("foundry-")
 
-    # Package first, from the sources in this image. The archive left in S3 by an earlier
-    # request is never run, and a packaging failure changes nothing.
-    try:
-        s3_svc = get_s3_svc()
-        if is_foundry:
-            use_case_name, pattern_id = _foundry_source_names(deployment)
-            record_bundle(deployment, upload_bundle(
-                s3_svc.s3, deployment.s3_bucket, f"deployments/{deployment.deployment_id}/{use_case_name}.zip",
-                foundry_bundle.build(use_case_name, pattern_id)))
-        else:
-            # Template existence and the teardown support were checked in `_destroy_preflight`
-            # (before approval AND again before this teardown).
-            template = get_catalog().get_template(deployment.template_id)
-            pattern = template.get_deployment_pattern(deployment.iac_type)
-            record_bundle(deployment, s3_svc.deliver_template(
-                template_path=template.path,
-                template_id=deployment.template_id,
-                deployment_id=deployment.deployment_id,
-                iac_path=(pattern.path if pattern and pattern.path else "iac/terraform"),
-                parameters=deployment.parameters,
-                s3_bucket=deployment.s3_bucket,
-            ))
-    except Exception:
-        detail = _client_safe_error("Destroy packaging failed", deployment_id)
-        raise _with_result(HTTPException(status_code=500, detail=detail), deployment_id)
+    # Claimed before packaging: the archive key is the one a running execution reads.
+    lease = _claim_state(svc, deployment, "destroy")
+    with lease.unless_started():
+        # Package first, from the sources in this image. The archive left in S3 by an earlier
+        # request is never run, and a packaging failure changes nothing.
+        try:
+            s3_svc = get_s3_svc()
+            if is_foundry:
+                use_case_name, pattern_id = _foundry_source_names(deployment)
+                record_bundle(deployment, upload_bundle(
+                    s3_svc.s3, deployment.s3_bucket, f"deployments/{deployment.deployment_id}/{use_case_name}.zip",
+                    foundry_bundle.build(use_case_name, pattern_id)))
+            else:
+                # Template existence and the teardown support were checked in `_destroy_preflight`
+                # (before approval AND again before this teardown).
+                template = get_catalog().get_template(deployment.template_id)
+                pattern = template.get_deployment_pattern(deployment.iac_type)
+                record_bundle(deployment, s3_svc.deliver_template(
+                    template_path=template.path,
+                    template_id=deployment.template_id,
+                    deployment_id=deployment.deployment_id,
+                    iac_path=(pattern.path if pattern and pattern.path else "iac/terraform"),
+                    parameters=deployment.parameters,
+                    s3_bucket=deployment.s3_bucket,
+                ))
+        except Exception:
+            detail = _client_safe_error("Destroy packaging failed", deployment_id)
+            raise _with_result(HTTPException(status_code=500, detail=detail), deployment_id)
 
     try:
         pipeline_svc = get_pipeline_svc()
@@ -1484,13 +1515,13 @@ def _destroy_now(deployment_id: str) -> Deployment:
                     "outgoing_event": f"{use_case_name}_offboarding_success",
                 },
             }
-            execution_arn = pipeline_svc.sfn_client.start_execution(
-                stateMachineArn=pipeline_svc.state_machine_arn,
-                name=f"destroy-{deployment.deployment_id}-{int(time.time())}",
-                input=json.dumps(sf_input),
+            execution_arn = state_lock.start(
+                pipeline_svc.sfn_client, svc, deployment, action="destroy",
+                state_machine_arn=pipeline_svc.state_machine_arn,
+                name=f"destroy-{deployment.deployment_id}-{int(time.time())}", sf_input=sf_input, lease=lease,
             )["executionArn"]
         else:
-            execution_arn = pipeline_svc.start_destroy_pipeline(deployment, template)
+            execution_arn = pipeline_svc.start_destroy_pipeline(deployment, template, lease=lease)
         bundle = (deployment.s3_key, deployment.s3_sha256)
         deployment = svc.update_status(deployment.deployment_id, DeploymentStatus.DESTROYING, "Destroy pipeline started")
         deployment.execution_arn = execution_arn
@@ -1621,6 +1652,9 @@ def _redeploy_preflight(deployment_id: str):
             "code": "fixed_project_name_migration_required",
             "message": f"{unused} See docs/secure-teardown-runbook.md before redeploying.",
         })
+    refusal = state_lock.check_record(svc, deployment, "deploy")
+    if refusal:
+        raise HTTPException(status_code=409, detail=refusal)
     return deployment, template
 
 
@@ -1651,40 +1685,42 @@ def redeploy_now(deployment, template) -> Dict[str, Any]:
         raise commands.DefinitiveFailure("legacy_raw_secret_migration_required", status_code=409)
     svc = get_deploy_svc()
 
-    # Re-package template to S3
-    try:
-        s3_svc = get_s3_svc()
-        pattern = template.get_deployment_pattern(deployment.iac_type)
-        s3_key = s3_svc.deliver_template(
-            template_path=template.path,
-            template_id=deployment.template_id,
-            deployment_id=deployment.deployment_id,
-            iac_path=(pattern.path if pattern and pattern.path else "iac/terraform"),
-            parameters=deployment.parameters,
-            s3_bucket=deployment.s3_bucket,
-        )
-        record_bundle(deployment, s3_key)
-    except Exception:
-        detail = _client_safe_error("Redeploy packaging failed", deployment_id)
-        raise _with_result(HTTPException(status_code=500, detail=detail), deployment_id)
+    lease = _claim_state(svc, deployment, "deploy")
+    with lease.unless_started():
+        # Re-package template to S3
+        try:
+            s3_svc = get_s3_svc()
+            pattern = template.get_deployment_pattern(deployment.iac_type)
+            s3_key = s3_svc.deliver_template(
+                template_path=template.path,
+                template_id=deployment.template_id,
+                deployment_id=deployment.deployment_id,
+                iac_path=(pattern.path if pattern and pattern.path else "iac/terraform"),
+                parameters=deployment.parameters,
+                s3_bucket=deployment.s3_bucket,
+            )
+            record_bundle(deployment, s3_key)
+        except Exception:
+            detail = _client_safe_error("Redeploy packaging failed", deployment_id)
+            raise _with_result(HTTPException(status_code=500, detail=detail), deployment_id)
 
-    # Reset status to PENDING then advance through pipeline
-    deployment.status = DeploymentStatus.PENDING
-    deployment.error_message = None
-    deployment.failed_stage = None
-    deployment.outputs = {}
-    deployment.status_history.append(
-        StatusHistoryEntry(
-            status=DeploymentStatus.PENDING.value,
-            timestamp=datetime.utcnow().isoformat(),
-            message="Redeployment initiated",
+        # Reset status to PENDING then advance through pipeline
+        deployment.status = DeploymentStatus.PENDING
+        deployment.error_message = None
+        deployment.failed_stage = None
+        deployment.outputs = {}
+        deployment.status_history.append(
+            StatusHistoryEntry(
+                status=DeploymentStatus.PENDING.value,
+                timestamp=datetime.utcnow().isoformat(),
+                message="Redeployment initiated",
+            )
         )
-    )
-    svc.table.put_item(Item=svc._to_item(deployment))
+        svc.table.put_item(Item=svc._to_item(deployment))
 
     try:
         pipeline_svc = get_pipeline_svc()
-        execution_arn = pipeline_svc.start_pipeline(deployment, template)
+        execution_arn = pipeline_svc.start_pipeline(deployment, template, lease=lease)
         deployment.execution_arn = execution_arn
         svc.table.put_item(Item=svc._to_item(deployment))
     except Exception:

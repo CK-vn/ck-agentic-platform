@@ -108,7 +108,7 @@ data "terraform_remote_state" "infra" {
   config = var.infra_state_bucket != "" ? {
     bucket = var.infra_state_bucket
     key    = var.infra_state_key
-    region = var.aws_region
+    region = var.infra_state_region != "" ? var.infra_state_region : var.aws_region
     } : {
     path = local.infra_state_path
   }
