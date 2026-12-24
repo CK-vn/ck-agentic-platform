@@ -169,7 +169,7 @@
       "type": "string",
       "required": false,
       "default": "",
-      "description": "Existing VPC ID to reuse (leave empty to create new — Foundation Stack output recommended)"
+      "description": "Existing VPC ID to reuse (leave empty to create new). Not the VPC of this platform or of a Foundation Stack"
     },
     {
       "name": "cognito_user_pool_id",

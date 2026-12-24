@@ -187,9 +187,10 @@ resource "aws_ecs_task_definition" "litellm" {
 
       environment = concat([
         { name = "PORT", value = "4000" },
-        { name = "DATABASE_URL", value = "postgresql://litellm:${random_password.postgres_password.result}@${aws_rds_cluster.postgres.endpoint}:5432/litellm" },
         { name = "REDIS_HOST", value = aws_elasticache_replication_group.redis.primary_endpoint_address },
         { name = "REDIS_PORT", value = "6379" },
+        # LiteLLM adds REDIS_SSL and REDIS_PASSWORD to every Redis client it makes (cache and router).
+        { name = "REDIS_SSL", value = "True" },
         { name = "LITELLM_CONFIG_PARAM", value = aws_ssm_parameter.config.name },
         { name = "AWS_REGION_NAME", value = data.aws_region.current.region },
         { name = "STORE_MODEL_IN_DB", value = "True" },
@@ -210,6 +211,8 @@ resource "aws_ecs_task_definition" "litellm" {
       secrets = concat([
         { name = "LITELLM_MASTER_KEY", valueFrom = local.master_key_value_from },
         { name = "LITELLM_SALT_KEY", valueFrom = "${aws_secretsmanager_secret.litellm.arn}:salt::" },
+        { name = "DATABASE_URL", valueFrom = "${aws_secretsmanager_secret.litellm.arn}:database_url::" },
+        { name = "REDIS_PASSWORD", valueFrom = "${aws_secretsmanager_secret.litellm.arn}:redis_password::" },
         ], local.attach_lf ? [
         # The secrets are JSON ({"langfuse_public_key": ..., "langfuse_secret_key": ...}, the
         # shape the Secure registry reads). Select the field: a bare ARN would inject the
@@ -235,7 +238,8 @@ resource "aws_ecs_task_definition" "litellm" {
     cpu_architecture = "X86_64"
   }
 
-  depends_on = [null_resource.released_image]
+  # The secret's version too: a task that starts before it has its new fields cannot start at all.
+  depends_on = [null_resource.released_image, aws_secretsmanager_secret_version.litellm]
   tags       = merge(local.common_tags, { Name = "${local.tag_name} Task" })
 }
 

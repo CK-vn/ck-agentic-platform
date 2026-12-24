@@ -32,6 +32,62 @@ override_resource {
   override_during = plan
   values          = { result = "publickey" }
 }
+# Every generated secret has its own value, so that the Python test can look for it in the whole plan.
+override_resource {
+  target          = random_password.postgres_password
+  override_during = plan
+  values          = { result = "postgres-password-generated" }
+}
+override_resource {
+  target          = random_password.redis_password
+  override_during = plan
+  values          = { result = "redis-password-generated" }
+}
+override_resource {
+  target          = random_password.clickhouse_password
+  override_during = plan
+  values          = { result = "clickhouse-password-generated" }
+}
+override_resource {
+  target          = random_password.origin_verify
+  override_during = plan
+  values          = { result = "origin-verify-generated" }
+}
+override_resource {
+  target          = random_bytes.salt
+  override_during = plan
+  values          = { base64 = "salt-base64", hex = "salt-hex" }
+}
+override_resource {
+  target          = random_bytes.nextauth_secret
+  override_during = plan
+  values          = { base64 = "nextauth-secret-base64", hex = "nextauth-secret-hex" }
+}
+override_resource {
+  target          = random_bytes.encryption_key
+  override_during = plan
+  values          = { base64 = "encryption-key-base64", hex = "encryption-key-hex" }
+}
+override_resource {
+  target          = random_string.suffix
+  override_during = plan
+  values          = { result = "bucketsuffix" }
+}
+override_resource {
+  target          = aws_security_group.alb
+  override_during = plan
+  values          = { id = "sg-alb" }
+}
+override_resource {
+  target          = aws_security_group.redis_server_sg
+  override_during = plan
+  values          = { id = "sg-redis" }
+}
+override_resource {
+  target          = aws_security_group.postgres
+  override_during = plan
+  values          = { id = "sg-postgres" }
+}
 override_resource {
   target          = aws_cognito_user_pool_client.langfuse
   override_during = plan
@@ -153,5 +209,58 @@ run "without_single_sign_on_there_is_no_client_secret" {
   assert {
     condition     = !contains([for s in jsondecode(nonsensitive(aws_ecs_task_definition.langfuse_worker.container_definitions))[0].secrets : s.name], "AUTH_CUSTOM_CLIENT_SECRET")
     error_message = "a client secret is asked for that does not exist"
+  }
+}
+
+run "only_the_tasks_reach_the_cache_and_the_databases" {
+  command = plan
+
+  assert {
+    condition = alltrue(flatten([for group in [aws_security_group.redis_server_sg, aws_security_group.postgres] : [
+      for rule in group.ingress : length(coalesce(rule.cidr_blocks, [])) + length(coalesce(rule.ipv6_cidr_blocks, [])) + length(coalesce(rule.prefix_list_ids, [])) == 0 && !coalesce(rule.self, false) && rule.security_groups == toset(["sg-tasks"])
+    ]]))
+    error_message = "the cache or PostgreSQL accepts more than the tasks' security group"
+  }
+  assert {
+    condition     = length(aws_security_group.redis_server_sg.ingress) == 1 && length(aws_security_group.postgres.ingress) == 1
+    error_message = "the tasks no longer reach the cache or PostgreSQL"
+  }
+  assert {
+    condition     = aws_elasticache_replication_group.redis.security_group_ids == toset(["sg-redis"]) && aws_rds_cluster.postgres.vpc_security_group_ids == toset(["sg-postgres"])
+    error_message = "the cache or PostgreSQL is in another security group than the checked one"
+  }
+  assert {
+    condition = {
+      for rule in aws_security_group.ecs_tasks.ingress : rule.from_port => rule.to_port == rule.from_port && length(coalesce(rule.cidr_blocks, [])) == 0 ? (coalesce(rule.self, false) ? "tasks" : join(",", rule.security_groups)) : "open"
+    } == { 3000 = "sg-alb", 8123 = "tasks", 9000 = "tasks" }
+    error_message = "the tasks (ClickHouse is one) accept more than the load balancer and each other"
+  }
+  assert {
+    condition     = alltrue([for service in [aws_ecs_service.langfuse, aws_ecs_service.langfuse-worker, aws_ecs_service.clickhouse] : one(service.network_configuration).security_groups == toset(["sg-tasks"])])
+    error_message = "a service is not in the group that the databases let in"
+  }
+}
+
+run "the_cache_asks_for_its_password_and_the_tasks_have_it" {
+  command = plan
+
+  assert {
+    condition     = nonsensitive(aws_elasticache_replication_group.redis.auth_token) == "redis-password-generated" && aws_elasticache_replication_group.redis.auth_token_update_strategy == "SET"
+    error_message = "the cache does not ask for the generated password"
+  }
+  assert {
+    condition     = tobool(aws_elasticache_replication_group.redis.transit_encryption_enabled) && aws_elasticache_replication_group.redis.transit_encryption_mode == "required"
+    error_message = "the cache accepts connections without TLS"
+  }
+  assert {
+    condition     = nonsensitive(jsondecode(aws_secretsmanager_secret_version.langfuse.secret_string)).redis_password == "redis-password-generated"
+    error_message = "the secret does not hold the cache's password"
+  }
+  assert {
+    condition = alltrue([for definition in [aws_ecs_task_definition.langfuse, aws_ecs_task_definition.langfuse_worker] :
+      { for s in jsondecode(nonsensitive(definition.container_definitions))[0].secrets : s.name => s.valueFrom }["REDIS_AUTH"] == "arn:aws:secretsmanager:us-east-1:111122223333:secret:fdn-test-langfuse-secrets-AbCdEf:redis_password::" &&
+      { for e in jsondecode(nonsensitive(definition.container_definitions))[0].environment : e.name => e.value }["REDIS_TLS_ENABLED"] == "true"
+    ])
+    error_message = "Langfuse connects without the password or without TLS"
   }
 }

@@ -57,6 +57,10 @@ resource "aws_ecs_task_definition" "langfuse_worker" {
           value = "default"
         },
         {
+          name  = "REDIS_TLS_ENABLED"
+          value = "true"
+        },
+        {
           name  = "HOSTNAME"
           value = "0.0.0.0"
         },
@@ -290,6 +294,10 @@ resource "aws_ecs_task_definition" "langfuse" {
         {
           name  = "REDIS_USERNAME"
           value = "default"
+        },
+        {
+          name  = "REDIS_TLS_ENABLED"
+          value = "true"
         },
         {
           name  = "HOSTNAME"

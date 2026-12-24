@@ -27,6 +27,9 @@ resource "aws_secretsmanager_secret_version" "litellm" {
     postgres_password = random_password.postgres_password.result
     redis_password    = random_password.redis_password.result
     salt              = random_bytes.salt.base64
+    # The whole URL, because LiteLLM takes no separate password. It used to be a plain variable of the
+    # task definition, which every principal with ecs:DescribeTaskDefinition can read.
+    database_url = "postgresql://litellm:${random_password.postgres_password.result}@${aws_rds_cluster.postgres.endpoint}:5432/litellm"
   })
 }
 

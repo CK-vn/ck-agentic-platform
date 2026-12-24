@@ -53,7 +53,7 @@ graph TB
 | `langfuse_host` | no | — | Foundation Stack output — enables trace emission when set |
 | `langfuse_public_key_secret_arn` | no | — | Secrets Manager ARN for Langfuse public key |
 | `langfuse_secret_key_secret_arn` | no | — | Secrets Manager ARN for Langfuse secret key |
-| `existing_vpc_id` | no | — | Reuse the Foundation Stack VPC (recommended) |
+| `existing_vpc_id` | no | — | Reuse a VPC. Not this platform's, nor a Foundation Stack's: IAM closes both to the gateway build |
 | `cognito_user_pool_id` | no | — | Optional admin-UI SSO |
 | `litellm_version` | no | `v1.106.6` | LiteLLM release. Must equal the reviewed release in `runtime/litellm-upstream.json`; any other value fails the plan |
 
