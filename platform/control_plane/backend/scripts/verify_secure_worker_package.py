@@ -33,6 +33,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -41,6 +42,7 @@ from pathlib import Path
 from typing import List, Optional
 
 BACKEND = Path(__file__).resolve().parent.parent  # (/ when the probe is copied to the image root)
+IMAGE_DOCKERFILE = BACKEND / "Dockerfile.secure-worker"
 RUNTIME_PYTHON = (3, 11)  # backend/Dockerfile is python:3.11-slim; the worker image is the Lambda 3.11 base
 
 #: Loaded by nothing in the worker closure. If one appears, the closure grew a test or API dependency.
@@ -176,6 +178,13 @@ def run(cmd: List[str], **kw) -> subprocess.CompletedProcess:
     return subprocess.run(cmd, check=False, **kw)
 
 
+def image_env(task: Path) -> dict:
+    """The worker image's `ENV NAME=value` lines, with Lambda's task root moved to `task`. Outside the image the probe
+    starts from an empty environment, so without these it does not load the package the way Lambda does."""
+    text = IMAGE_DOCKERFILE.read_text(encoding="utf-8")
+    return {k: v.replace("/var/task", str(task)) for k, v in re.findall(r"^ENV (\w+)=(\S+)[ \t]*$", text, re.M)}
+
+
 def build_task_root(src: Path, task: Path) -> int:
     """Copy `src/` exactly as the Dockerfile does: source only, no caches, no tests."""
     if not (src / "secure" / "worker.py").is_file():
@@ -245,7 +254,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             return 2
         # In the image the container's own environment IS part of what is verified (the Dockerfile's ENV): keep it. Outside, start from nothing.
         inherited = dict(os.environ) if args.in_image else {}
-        env = {**inherited, "PATH": os.environ.get("PATH", ""), "LAMBDA_TASK_ROOT": str(task), "AWS_REGION": "us-east-1", "AWS_DEFAULT_REGION": "us-east-1",
+        image = {} if args.in_image else image_env(task)
+        env = {**inherited, **image, "PATH": os.environ.get("PATH", ""), "LAMBDA_TASK_ROOT": str(task), "AWS_REGION": "us-east-1", "AWS_DEFAULT_REGION": "us-east-1",
                "AWS_ACCESS_KEY_ID": "probe", "AWS_SECRET_ACCESS_KEY": "probe", "AWS_MAX_ATTEMPTS": "1", "AWS_EC2_METADATA_DISABLED": "true",
                "ENVIRONMENT": "production", "USE_DEV_AUTH": "false", "SECURE_JOBS_WORKER_ENABLED": "true", "SECURE_JOBS_BUCKET": "probe-bucket",
                "SECURE_JOBS_QUEUE_URL": "https://sqs.us-east-1.amazonaws.com/111111111111/probe", "SECURE_JOBS_DLQ_URL": "https://sqs.us-east-1.amazonaws.com/111111111111/probe-dlq"}

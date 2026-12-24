@@ -27,11 +27,11 @@ SITE = sysconfig.get_paths()["purelib"]
 pytestmark = pytest.mark.skipif(not (BACKEND / "src" / "secure" / "worker.py").is_file(), reason="backend source is not mounted")
 
 
-def harness(*extra: str, src: Path = BACKEND / "src", site: str = SITE):
+def harness(*extra: str, src: Path = BACKEND / "src", site: str = SITE, env: dict | None = None):
     # The host environment is not the locked image, so its versions are compared with the floors in requirements.txt, not the lock's pins.
     cmd = [sys.executable, str(SCRIPT), "--python", sys.executable, "--src", str(src), "--site", site, "--allow-python-mismatch",
            "--requirements", str(BACKEND / "requirements.txt"), *extra]
-    return subprocess.run(cmd, capture_output=True, text=True, cwd="/")  # not the repository: the check must not depend on it
+    return subprocess.run(cmd, capture_output=True, text=True, cwd="/", env=env)  # not the repository: the check must not depend on it
 
 
 @pytest.fixture
@@ -50,6 +50,14 @@ def test_the_worker_closure_and_cold_start_pass_from_the_copied_source_alone():
         assert f'"{dist}"' in r.stdout  # the third-party distributions the closure really uses are listed
     for dist in ("pytest", "moto", "uvicorn"):
         assert f'"{dist}"' not in r.stdout  # and test or server tooling is not among them
+
+
+def test_the_check_loads_a_task_root_as_shallow_as_lambdas_with_the_images_environment():
+    """Lambda's task root is /var/task. `core.config` derives repo paths from parents of its own file that do not
+    exist that high up, and the image's ENV is what stops it. A temp dir under /tmp is that shallow (the Linux
+    default; macOS's default is deep enough to hide it)."""
+    r = harness(env={**os.environ, "TMPDIR": "/tmp"})
+    assert r.returncode == 0, r.stdout + r.stderr
 
 
 def test_a_missing_module_in_the_copied_source_is_a_failing_exit_code(src_copy):

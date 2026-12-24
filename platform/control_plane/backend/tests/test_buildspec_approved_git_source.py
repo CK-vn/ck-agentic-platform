@@ -56,8 +56,10 @@ def env(tmp_path):
     _git(origin, "commit", "-q", "-m", "approved")
     approved = _git(origin, "rev-parse", "HEAD")
 
-    root = tmp_path / "root"  # stands in for /tmp/ inside CodeBuild
-    root.mkdir()
+    # Stands in for /tmp/ inside CodeBuild. Its own path contains "/tmp/", as pytest's temp dir does on Linux, so
+    # a second "/tmp/" rewrite of an already rooted path fails here on every OS and not only on the CI runner.
+    root = tmp_path / "tmp" / "root"
+    root.mkdir(parents=True)
     home = tmp_path / "home"
     home.mkdir()
     bin_dir = tmp_path / "bin"
@@ -99,9 +101,10 @@ def env(tmp_path):
                              env=e, capture_output=True, text=True)
         # The build phase runs as its own process so the guard alone is what stops it,
         # independent of CodeBuild's phase-transition rules.
-        deploy = _build_guard().rstrip("\n") + f'\ncd "{root}/workspace" && cat app.txt > "{root}/deployed.txt"\n'
-        build = subprocess.run(["sh", "-c", deploy.replace("/tmp/", f"{root}/")], env=e,
-                               capture_output=True, text=True)
+        # Only the buildspec's own "/tmp/" paths are rewritten: the appended step is already rooted.
+        deploy = (_build_guard().replace("/tmp/", f"{root}/").rstrip("\n")
+                  + f'\ncd "{root}/workspace" && cat app.txt > "{root}/deployed.txt"\n')
+        build = subprocess.run(["sh", "-c", deploy], env=e, capture_output=True, text=True)
         deployed = root / "deployed.txt"
         return {
             "src": src, "build": build,
