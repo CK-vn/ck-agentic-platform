@@ -105,7 +105,8 @@ deployments are in it. The backend refuses every shared build with `peer_network
   created, or that failed, counts too, because nobody knows what it left behind.
 - while the list is empty, also when there is no gateway or foundation yet. A teardown is then still possible.
 
-It is checked before approval, when the approved request runs, and right before the execution starts. IAM holds the
+It is checked before approval, when the approved request runs, and at every start of the pipeline (`state_lock.start`),
+for catalog and Foundry builds alike. IAM holds the
 second case on its own: with an empty list the shared build can place nothing in any network. It cannot see the first
 case. The backend compares ids only: it does not know whether the listed subnets are complete, or whether the policies
 were really applied.
@@ -157,8 +158,8 @@ person chooses the version and checks what it claims.
 python -m cli.migrate_state list          # reads only; from backend/src, before the release
 ```
 
-Put the printed ids into `build_isolated_deployment_ids` (`isolated_deployment_ids` for the
-CloudFormation-based stack) **with the release of section 6, step 4**. From then on every build is denied the
+Put the printed ids into `build_isolated_deployment_ids` (the same name in `infrastructure/` and in
+`aws-backend/pipeline/`) **with the release of section 6, step 4**. From then on every build is denied the
 state, the checksum rows and the outputs of these deployments at the old location, whatever it may do
 elsewhere. At most 15 ids fit into the policy; with more, do them in groups and purge each group first. Note
 the time at which the change was applied to all builds, and that no build was running: it is
@@ -347,7 +348,8 @@ aws ec2 describe-security-groups --filters Name=vpc-id,Values=<vpc> --query 'Sec
 - **A gateway needs a VPC of its own.** The backend refuses `existing_vpc_id` with the control plane's VPC or a
   foundation's (`gateway_needs_its_own_vpc`), and IAM would stop that build halfway. Earlier versions recommended a
   foundation's VPC. Such a gateway keeps running, but cannot be redeployed or destroyed here: deploy a new one, move its
-  clients, and remove the old one by hand.
+  clients, and remove the old one by hand. While a foundation in that VPC still has to be redeployed, do not list the
+  old gateway: it would close the VPC to the foundation's build (secure-teardown-runbook.md, section 3).
 - When you add a subnet or security group by hand later, add it here too.
 - A deployment that failed before it had a network cannot be listed. Destroy it from the platform; its record then no
   longer counts.
@@ -454,9 +456,16 @@ condition keys. In particular these need a check on a real account before anybod
   build; the backend checks only that the deployment is named. The rule depends on AWS sending the condition keys as
   documented, which only the live checks of section 7 can show. A separate account would not depend on either.
 - **RDS and ElastiCache have no condition key for a subnet group or its security groups.** The shared build could put a
-  database or cache of its own into a listed subnet. It is reached by nobody there and it starts no code, but it
-  can use an address, and a database can be given a listed security group. The gateway's and foundation's own databases and caches admit
-  only their tasks' groups and ask for a password.
+  database or cache of its own into a listed subnet, and give a database a listed security group. Do not count on that
+  being harmless: RDS can run scheduled SQL inside an instance, and AWS documents moving an instance to another VPC; the
+  policies allow these calls, and the move was not tried. Such a database could open connections from a security group
+  that is trusted by the gateway's or foundation's stores. **Their passwords are then the only barrier**, so rotate them
+  (section 6) and keep their rules to the tasks' groups.
+- `cloudfront:CreateVpcOrigin` is allowed. It is another way into a private network and IAM has no condition for the
+  network there. No supported template uses it.
+- Listing a gateway that shares a VPC with a foundation, or with the control plane's subnets the foundation uses, also
+  closes those to the foundation's own build. Redeploy the foundation first and remove the old gateway
+  (secure-teardown-runbook.md, section 3).
 - For an AgentCore gateway target with a private endpoint, IAM has no condition for the network either.
 - The foundation's build may put its services into the control plane's subnets. For ECS, IAM knows the subnet of a service but not its
   security groups, so that build could give its service a control group. It may also tie a private DNS zone to that network.

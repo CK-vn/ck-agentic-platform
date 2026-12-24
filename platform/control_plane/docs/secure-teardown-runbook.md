@@ -75,6 +75,8 @@ deploy script for a destroy. Before rollout, reconcile each of them:
 | `build_not_supported` | the build pipeline may not run this template: it creates roles through CDK, CloudFormation or its own scripts | section 3 |
 | `state_migration_required` | a gateway or foundation whose Terraform state is still at the old location | secure-build-boundary.md, section 5, then the normal destroy |
 | `control_user_pool_not_allowed` | the gateway or foundation has a client in this platform's own user pool | secure-build-boundary.md, section 3 |
+| `peer_networks_not_listed` | the network of a gateway or foundation (`deployment_ids`) is not yet closed to catalog and customer templates; their teardown waits too | secure-build-boundary.md, section 6, "The network of one gateway or foundation", then the normal destroy |
+| `gateway_needs_its_own_vpc` | the gateway's `existing_vpc_id` is the control plane's VPC or a foundation's | section 3, "A gateway in a VPC that is not its own" |
 | `no_destroy_path` | the template runs no pipeline job | remove whatever the delivered bundle was used to create |
 | `template_not_found` | the record's template is not in the catalog (App Factory records, removed templates) | section 3 |
 
@@ -110,10 +112,38 @@ deploy script for a destroy. Before rollout, reconcile each of them:
      `foundry/<use case>/<framework>/{ui,runtime,infra}/terraform.tfstate`), then
      `terraform plan -destroy`, read the plan, then `terraform destroy` in the order UI,
      runtime, infrastructure.
+   - A gateway or foundation: **never run Terraform against its state at the old location**
+     (`deployments/<deployment_id>/`). Every shared build could write it, and Terraform installs
+     the providers a state names and acts on the objects its ids point at. Move the state first
+     (secure-build-boundary.md, section 5), then work from `gateway/` or `foundation/`.
 4. Revoke the deployment's LLM Gateway key if it had one (`LLM_GATEWAY_API_KEY_SECRET_ARN`), as
    described in llm-gateway-key-ownership.md. The platform revokes keys only after a teardown it
    ran itself.
 5. Verify in the account that the resources are gone, then confirm the record (below).
+
+### A gateway in a VPC that is not its own
+
+The platform neither redeploys nor destroys a gateway whose `existing_vpc_id` is the control
+plane's VPC or a foundation's (`gateway_needs_its_own_vpc`). It keeps running.
+
+**Order matters when a foundation is in the same VPC.** Listing such a gateway in
+`build_peer_networks` closes the shared VPC and subnets to the foundation's build too: it is then
+denied changes to its own security groups, service, load balancer and file system mount. So redeploy
+that foundation **before** the gateway is listed. Until the gateway is listed or confirmed destroyed,
+catalog and customer templates are refused; that is the safe state to do this in.
+
+1. Redeploy the foundation in that VPC, if there is one (section 8, steps 9 and 11).
+2. Deploy a replacement gateway with a VPC of its own, and move its clients and their keys.
+3. If the old gateway's state is still at the old location, move it (section 8, step 9). That runs
+   no build.
+4. Destroy it by hand from the new location (step 3 above). The shared VPC is not part of its
+   state and stays.
+5. Run `migrate_state purge` if the state was moved, then confirm the record (below). It never has
+   to be listed then.
+
+To build catalog templates before the old gateway is gone, list it after step 1 (the VPC, the subnets
+it uses, and only its own security groups). The foundation in that VPC cannot be redeployed again
+until the gateway is removed and its entry deleted.
 
 ### Confirming that the resources are gone
 
@@ -135,6 +165,9 @@ have kept Terraform state. Only when each is empty or was never written does it 
 `destroyed` with `destroy_confirmed_at`, in one conditional write, between two audit events. The
 gateway key cleanup then revokes the key. It cannot see resources made outside Terraform: that is
 what `--checked-no-resources` states, in your name.
+
+A confirmed gateway or foundation no longer has to be in `build_peer_networks`. This is the way out
+for one that failed before it had a network to list, when no build can destroy it.
 
 **Read `last_nonempty` in the report-only run first.** For each empty or deleted state it shows the
 newest earlier version that held resources: its version id, time and resource types. After a real
@@ -283,18 +316,35 @@ The build boundary steps are detailed in [secure-build-boundary.md](secure-build
 
 1. Before the release, let in-flight executions finish and run the inventory (step 1). Run
    `python -m cli.migrate_state list` (reads only) and put the printed ids into
-   `build_isolated_deployment_ids` (`isolated_deployment_ids` for the CloudFormation-based stack), to be
-   applied **with** step 3: from then on no build can read or write the old state of those deployments.
-   The policy holds at most 15; with more, do them in groups and purge each group first. Note the time at
-   which every build had it and none was running. Step 9 needs it as `--protected-since`.
+   `build_isolated_deployment_ids` (the same name in `infrastructure/` and in `aws-backend/pipeline/`),
+   to be applied **with** step 3: from then on no build can read or write the old state of those
+   deployments. The policy holds at most 15; with more, do them in groups and purge each group first.
+   Note the time at which every build had it and none was running. Step 9 needs it as `--protected-since`.
+
+   Also write the `build_peer_networks` entry of every existing gateway and foundation
+   (secure-build-boundary.md, section 6, "The network of one gateway or foundation"), and apply it
+   **with** step 3: without it the new backend refuses every catalog and customer template
+   (`peer_networks_not_listed`). About three gateways and foundations fit into the policy size IAM
+   allows; with more, Terraform stops at its size check and more accounts are needed.
+
+   **Leave out, for now, any gateway whose `existing_vpc_id` is the control plane's VPC or a
+   foundation's**: listing it locks that foundation's own build out, and the new release can neither
+   redeploy nor destroy it. Follow section 3, "A gateway in a VPC that is not its own".
+
+   Prepare each existing cache now, before the first redeploy from this release (step 9): decide
+   whether it is replaced or gets a password by hand, and whether it has TLS
+   (`aws elasticache describe-replication-groups`: `TransitEncryptionEnabled`,
+   `TransitEncryptionMode`, `AuthTokenEnabled`).
 2. Protect what the new build roles must not reach, **before the roles exist** (secure-build-boundary.md,
    section 6, steps 2, 3 and 5). List the other privileged names in the account in
    `build_extra_protected_name_prefixes`, fill `protected_identifiers` for the CloudFormation-based stack,
    and put the exact ARNs of the roles of existing deployments into `build_legacy_iam_arns`. Run
    `terraform plan` with these values and read it: the shared project and role must show as moved, not as
    destroyed and created, and the protected names must be in the boundary. Do not apply a plan without them.
-3. Release these **together**, as one change. With the CloudFormation-based stack, update the **core
-   stack before the service stack and the pipeline**: they need its two new signing secrets.
+3. Release these **together**, as one change. With the CloudFormation-based stack the order is: the
+   **core stack** (the others need its two new signing secrets), then `aws-backend/pipeline/`, then
+   the service stack, with the pipeline's outputs `state_machine_arn` as `DeploymentStateMachineArn`
+   and `build_peer_deployment_ids` as `BuildPeerDeploymentIds`.
 
    | Part | Source |
    |---|---|
@@ -348,10 +398,11 @@ The build boundary steps are detailed in [secure-build-boundary.md](secure-build
    From `backend/src`, with `W="--state-bucket <prefix>-tf-state --lock-table <prefix>-tf-lock"`:
 
    ```bash
+   umask 077; mkdir -p ../move                                # plans and evidence are kept
    python -m cli.migrate_state inspect <deployment_id> $W     # every version, newest first; reads only
-   python -m cli.migrate_state plan <deployment_id> $W --plan <deployment_id>.json \
+   python -m cli.migrate_state plan <deployment_id> $W --plan ../move/<deployment_id>.json \
      --protected-since <time> --version-id <version>          # reads only; prints a digest
-   python -m cli.migrate_state apply <deployment_id>.json --reviewed <digest>
+   python -m cli.migrate_state apply ../move/<deployment_id>.json --reviewed <digest>
    ```
 
    There is no default version: a person picks the one that fits the deployment's own history. An
@@ -360,15 +411,29 @@ The build boundary steps are detailed in [secure-build-boundary.md](secure-build
    halfway keeps it, and `cli.state_locks` will not release it. Do not remove that row before the state is
    verified by hand.
 
+   A gateway or foundation made before this release has a cache without a password. Before its first
+   redeploy, replace the cache or add the password by hand (secure-build-boundary.md, section 6,
+   "Caches that had no password"). A cache without TLS is first brought to
+   `transit_encryption_mode = preferred`. Each way interrupts it, and neither was tried.
+
    Then redeploy, as soon as possible: until a foundation or gateway is redeployed its console sign-in
    from the platform does not work. Read the plan in the build log. After the redeploy has **succeeded**,
-   delete the old copies with `python -m cli.migrate_state purge <deployment_id>.json --reviewed <digest>`.
+   delete the old copies with `python -m cli.migrate_state purge ../move/<deployment_id>.json --reviewed <digest>`.
    They hold the gateway's secrets; if untrusted templates ran before step 3, rotate those secrets. The
    rollout is not finished while an old copy is left.
-10. After each gateway or foundation deployment, add its distribution to
-    `build_gateway_distribution_arns` or `build_foundation_distribution_arns`. Before a
-    market-surveillance deployment is redeployed or destroyed, add its guardrail to
+10. After each gateway or foundation deployment, list it and apply: its network in
+    `build_peer_networks` under its deployment id, and its distribution in
+    `build_gateway_distribution_arns` or `build_foundation_distribution_arns`. With the
+    CloudFormation-based stack apply `aws-backend/pipeline/` first, then update the service stack's
+    `BuildPeerDeploymentIds`. **Until then every catalog and customer template is refused**, and while
+    no gateway or foundation is listed at all, none is built either. Let shared executions finish
+    before you request a gateway or foundation: a build already running is not kept out of the new
+    network. Before a market-surveillance deployment is redeployed or destroyed, add its guardrail to
     `build_shared_guardrail_arns`, or the build stops there.
+
+    If an apply that adds an id fails, do not approve shared templates until it has succeeded. The
+    Terraform installation passes the list to the backend without waiting for the policies, so the
+    backend can accept an id that IAM does not protect yet.
 11. **Before any shared (untrusted) template is built again**, for every gateway and foundation that
     existed before the rollout. Until this is done, do not approve shared template deploys.
     - Redeploy it, so that its networks carry the tag the build boundary protects. An older
@@ -377,6 +442,10 @@ The build boundary steps are detailed in [secure-build-boundary.md](secure-build
       accepted state can carry a value somebody else chose, and Terraform keeps it.
     - Rotate every secret that an old task definition revision holds. Those revisions stay readable
       after the redeploy.
+
+    secure-build-boundary.md, section 6, "Rotating what was readable", names each secret, the Langfuse
+    `ENCRYPTION_KEY` that cannot be replaced without losing data, and the check that the old password
+    is dead. Nothing rotates anything on its own.
 
 Leases that stay held after a lost, stopped or timed-out run are reconciled by a person (section 4).
 Records of templates the platform no longer builds are removed by hand (section 3).
@@ -389,6 +458,7 @@ None of these has been done:
 - The checks with the build role in secure-build-boundary.md, section 7, in a real account. The policies were
   only simulated; no AWS call has validated the state machine or any IAM condition.
 - A released gateway image (step 5), if the canary includes a gateway.
+- Adding a password to an existing cache, and retiring a gateway from a shared VPC (section 3).
 - A throwaway account or name prefix with nothing else in it. Then deploy, redeploy and destroy each
   supported template once, and do the key revocation check of step 8.
 
@@ -427,5 +497,10 @@ Access and ownership:
   answers `output_not_owned`. When two records name one resource, **both** are refused until one is
   confirmed destroyed: correct the record that should not name it. The check knows only what records
   name; it cannot tell that a resource no record names belongs to someone else.
+- The networks of gateways and foundations are closed by lists that people keep. The backend compares
+  deployment ids only: it cannot tell that a subnet or security group is missing, or that the policies
+  were not applied (secure-build-boundary.md, section 8).
+- With the CloudFormation-based stack the API task has no `CONTROL_PLANE_VPC_ID`, so there the API does
+  not refuse a gateway in the control plane's VPC; IAM stops its build partway. Do not ask for one.
 - Market surveillance now has one fixed project name. A record made under another name
   refuses redeploy and needs a manual move.
