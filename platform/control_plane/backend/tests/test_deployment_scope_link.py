@@ -432,13 +432,16 @@ def _run_route(coro_fn, req):
     return fake.req
 
 
+#: The approved platform snapshot of an account with neither foundation nor gateway.
+PLATFORM = {"foundation": {}, "gateway": None, "references": {}}
+
 # Since Secure F1 the route handlers only GATE; the deploy body runs in these execution
 # functions, which are reachable only under a claimed approval lease (`admit_deploy`).
 ROUTES = [
-    (applications._deploy_foundry_now, applications.FoundryDeployRequest, {}),
+    (lambda req, actor: applications._deploy_foundry_now(req, actor, PLATFORM), applications.FoundryDeployRequest, {}),
     # Git deploys run only against the commit the approval pinned (Secure F1 review).
     (lambda req, actor: applications._deploy_foundry_from_git_now(
-        req, actor, approved_commit=applications._resolve_commit(req.codecommit_repo, req.codecommit_branch)),
+        req, actor, PLATFORM, approved_commit=applications._resolve_commit(req.codecommit_repo, req.codecommit_branch)),
      applications.FoundryDeployFromGitRequest, {"codecommit_repo": "kyc-repo"}),
 ]
 

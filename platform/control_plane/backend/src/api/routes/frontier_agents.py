@@ -228,17 +228,17 @@ def deploy_frontier_agent(
     agent = _find_agent(req.agent_id)
     if req.iac_type not in agent.get("supported_iac_types", []):
         raise HTTPException(status_code=400, detail=f"IaC type '{req.iac_type}' not supported for {req.agent_id}.")
-    server = None
-    if req.agent_id == _SECURITY_AGENT:
-        try:
-            server = {_APPLICATION_FACT: _security_agent_application(req.aws_region)}
-        except commands.CommandError as e:
-            raise HTTPException(status_code=e.status_code, detail=e.to_detail())
+    body = req.model_dump(mode="json")
+
+    def server() -> Dict[str, Any]:
+        _checked_request({"request": body})  # before any call uses the region or a parameter
+        return {_APPLICATION_FACT: _security_agent_application(req.aws_region)}
+
     outcome = gate.gated_deploy(
         request, role, idempotency_key, op="frontier", target=f"frontier-agents-{req.agent_id}",
-        request_body=req.model_dump(mode="json"), label=req.deployment_name,
+        request_body=body, label=req.deployment_name,
         justification=f"Deploy Frontier Agent '{req.agent_id}' as '{req.deployment_name}'",
-        server_fields=server,
+        server_fields=server if req.agent_id == _SECURITY_AGENT else None,
     )
     if isinstance(outcome, Deployment):
         return DeploymentResponse(**outcome.dict())
@@ -289,20 +289,32 @@ def _execute_frontier(lease) -> Dict[str, Any]:
             "_deployment": deployment}
 
 
+def _checked_request(payload: Dict[str, Any]) -> "tuple[Dict[str, Any], Dict[str, Any], str]":
+    """(registry entry, request, IaC directory), once the request is inside the contract: only
+    registry parameters, single-line text, none the IaC declares sensitive, a real region.
+    The values become command arguments and a tfvars file in the build, never shell text."""
+    agent = _find_agent(payload["request"]["agent_id"])
+    iac_dir = str(Path(settings.FRONTIER_AGENTS_PATH).parent / str(agent.get("iac_path") or "")
+                  / str(payload["request"].get("iac_type") or ""))
+    req = deploy_inputs.approved_request("frontier", payload, sensitive=deploy_inputs.declared_sensitive([iac_dir]))
+    deploy_inputs.check_text_parameters(
+        req.get("parameters") or {},
+        [p["name"] for k in ("parameters", "advanced_parameters") for p in agent.get(k) or []])
+    deploy_inputs.check_region(req["aws_region"])
+    return agent, req, iac_dir
+
+
 def _frontier_revision(payload: Dict[str, Any]) -> str:
     from api.routes.deployments import bound_revision
 
-    agent = _find_agent(payload["request"]["agent_id"])
-    declared = [p["name"] for k in ("parameters", "advanced_parameters") for p in agent.get(k) or []]
-    req = deploy_inputs.approved_request("frontier", payload, declared_parameters=declared)
+    agent, req, iac_dir = _checked_request(payload)
     if req["agent_id"] == _SECURITY_AGENT:
         approved = (payload.get("server") or {}).get(_APPLICATION_FACT)
         if _security_agent_application(req["aws_region"]) != approved:
             raise commands.RequiresNewApproval(
                 "the Security Agent Application changed after this request; nothing was written, "
                 "a new approval is required")
-    iac_dir = Path(settings.FRONTIER_AGENTS_PATH).parent / str(agent.get("iac_path") or "") / str(req.get("iac_type") or "")
-    return bound_revision(payload, paths=[str(iac_dir)], extra={"agent": agent})
+    return bound_revision(payload, paths=[iac_dir], extra={"agent": agent})
 
 
 def _deploy_frontier_now(req: "FrontierAgentDeployRequest", created_by: str,

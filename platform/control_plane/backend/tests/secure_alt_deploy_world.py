@@ -228,7 +228,7 @@ class World:
     # --- requests --------------------------------------------------------------------
 
     PATHS = {"foundry": "/applications/foundry/deploy", "foundry_git": "/applications/foundry/deploy-from-git",
-             "frontier": "/frontier-agents/deploy", "llm_gateway": "/llm-gateway/deploy"}
+             "frontier": "/frontier-agents/deploy", "llm_gateway": "/llm-gateway/deploy", "create": "/deployments"}
 
     @staticmethod
     def body(op, params=None, **over):
@@ -237,6 +237,7 @@ class World:
             "foundry_git": {"deployment_name": "kyc-1", "use_case_name": UC, "framework": FRAMEWORK, "codecommit_repo": "r"},
             "frontier": {"deployment_name": "devops-1", "agent_id": "aws-devops"},
             "llm_gateway": {"project_name": "gw"},
+            "create": {"deployment_name": "tpl-1", "template_id": "payments-fraud", "iac_type": "terraform"},
         }[op]
         return {**base, **({"parameters": params} if params is not None else {}), **over}
 

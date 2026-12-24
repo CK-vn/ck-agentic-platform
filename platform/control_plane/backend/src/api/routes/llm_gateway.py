@@ -27,7 +27,7 @@ from core import aws_clients
 from core import region_config
 from core.config import settings
 from core.rbac import Role, authenticated_principal, require_role
-from secure.secrets import REDACTED, SecretInputError, redact_secret_values, verify_reference_scope
+from secure.secrets import REDACTED, SecretInputError, redact_secret_values
 
 if TYPE_CHECKING:  # annotations only; core.safe_fetch is imported where it is used
     from core.safe_fetch import SafeResponse
@@ -424,19 +424,18 @@ def _check_master_key_reference(req: "DeployRequest", request: Request, role: An
     """The reference is approved by value, so prove its owner and purpose before the request
     is stored. `externalize_secret_parameters` proves it again at execution."""
     from secure import commands as _commands
+    from secure import deploy_inputs
     from services import deployment_service
 
-    if req.master_key:
-        raise HTTPException(status_code=400, detail="Supply master_key or master_key_secret_arn, not both")
     try:
-        verify_reference_scope(
-            req.master_key_secret_arn, kind="deployment/llm-gateway/master_key",
+        deploy_inputs.staged_references(
+            "llm-gateway", {"master_key": req.master_key, "master_key_secret_arn": req.master_key_secret_arn},
             owner=_commands.actor_from_request(request, role).principal, region=req.aws_region,
-            account=deployment_service._get_current_account())
+            account=deployment_service._get_current_account)
     except _commands.CommandError as e:
         raise HTTPException(status_code=e.status_code, detail=e.to_detail())
     except SecretInputError as e:
-        raise HTTPException(status_code=400, detail=f"master_key_secret_arn: {e}")
+        raise HTTPException(status_code=400, detail=str(e))
 
 
 def _deploy_gateway_now(req: "DeployRequest", created_by: str):

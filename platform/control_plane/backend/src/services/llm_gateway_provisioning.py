@@ -44,12 +44,13 @@ def virtual_key_secret_name(use_case_name: str, framework: str, deployment_id: s
 class LLMGatewayProvisioningService:
     """Provisions LiteLLM virtual keys for FSI Foundry deployments."""
 
-    def __init__(self, region: str, deployments_table_name: str):
+    def __init__(self, region: str, deployments_table_name: str, approved_gateway: Optional[Dict[str, str]] = None):
+        """`approved_gateway`: use exactly this gateway and never look for another one."""
         self.region = region
         self.deployments_table_name = deployments_table_name
         self._sm = aws_clients.client("secretsmanager", region)
         self._ddb = aws_clients.resource("dynamodb", region).Table(deployments_table_name)
-        self._cached_gateway: Optional[Dict[str, str]] = None
+        self._cached_gateway: Optional[Dict[str, str]] = approved_gateway
 
     # ------------------------------------------------------------------
     # Gateway discovery
@@ -128,8 +129,9 @@ class LLMGatewayProvisioningService:
 
         Returns:
             dict with gateway_endpoint + virtual_key_secret_arn, or None
-            if no gateway is deployed / minting failed. Callers should
-            treat None as "skip gateway routing for this deployment".
+            if no gateway is deployed / minting failed. A caller whose approved
+            plan has a gateway must treat None as a failed deploy, never as
+            "skip gateway routing" (`applications._gateway_parameters`).
 
         Raises secure.deploy_admission.NotAdmitted unless called under a claimed
         `application:deploy` approval lease (F1): minting a key and storing it in Secrets

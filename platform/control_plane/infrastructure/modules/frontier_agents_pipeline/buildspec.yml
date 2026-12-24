@@ -15,6 +15,14 @@ version: 0.2
 #   DEPLOYMENTS_TABLE    — DynamoDB deployments table (status updates)
 #   ACTION               — deploy | destroy
 #   PARAMETERS_JSON      — JSON string of extra parameters (agent_space_name etc.)
+#
+# Every one of these is DATA. The build phase checks them first and stops before any tool
+# runs if one is outside the contract. After that a value only ever travels as a file or as
+# one quoted element of an argument array: no command text is built from it, and nothing is
+# evaluated twice. Regression: control_plane/backend/tests/test_secure_frontier_buildspec_injection.py.
+
+env:
+  shell: bash
 
 phases:
   install:
@@ -60,18 +68,48 @@ phases:
     commands:
       - cd /tmp/workspace
       - |
+        (
+        set -eo pipefail
+        refuse() { echo "ERROR: $1 is outside the deployment contract; nothing was run." >&2; exit 2; }
+
+        # --- contract: checked before any tool runs. Messages never echo a value. ---
+        [[ "$ACTION" == deploy || "$ACTION" == destroy ]] || refuse ACTION
+        [[ "$IAC_TYPE" == terraform || "$IAC_TYPE" == cdk || "$IAC_TYPE" == cloudformation ]] || refuse IAC_TYPE
+        [[ "$AWS_TARGET_REGION" =~ ^[a-z]{2}(-[a-z]+){1,3}-[0-9]{1,2}$ ]] || refuse AWS_TARGET_REGION
+        [[ "$AGENT_ID" =~ ^[a-z0-9][a-z0-9-]{0,63}$ ]] || refuse AGENT_ID
+        [[ "$DEPLOYMENT_ID" =~ ^[A-Za-z0-9][A-Za-z0-9-]{0,63}$ ]] || refuse DEPLOYMENT_ID
+        # One object, known names, single-line text or booleans. The single-line rule is what
+        # lets the argument files below hold one argument per line.
+        printf '%s' "$PARAMETERS_JSON" | jq -es '
+          length == 1 and (.[0] | type == "object" and (to_entries | all(
+            (.key | . == "agent_space_name" or . == "agent_space_description"
+              or . == "name_postfix" or . == "external_id" or . == "create_application"
+              or . == "existing_application_domain") and
+            ((.value | type) == "boolean" or ((.value | type) == "string" and (.value | explode | all(
+              . >= 32 and (. < 127 or . > 159) and . != 8232 and . != 8233)))))))
+        ' >/dev/null 2>&1 || refuse PARAMETERS_JSON
+
+        # `arguments cdk` / `arguments cloudformation`: one Name=value per line, empty values left out.
+        arguments() {
+          printf '%s' "$PARAMETERS_JSON" | jq -r --arg tool "$1" '
+            {agent_space_name: ["agentSpaceName", "AgentSpaceName"],
+             agent_space_description: ["agentSpaceDescription", "AgentSpaceDescription"],
+             name_postfix: ["namePostfix", "NamePostfix"],
+             external_id: ["externalId", "ExternalId"],
+             create_application: ["createApplication", "CreateApplication"],
+             existing_application_domain: ["existingApplicationDomain", "ExistingApplicationDomain"]} as $names
+            | to_entries[] | select(.value != "")
+            | $names[.key][if $tool == "cdk" then 0 else 1 end] + "=" + (.value | tostring)'
+        }
+
         case "$IAC_TYPE" in
 
         # =====================================================================
         # TERRAFORM
         # =====================================================================
         terraform)
-          # Write parameters as tfvars
-          if [ -n "$PARAMETERS_JSON" ]; then
-            echo "$PARAMETERS_JSON" > /tmp/workspace/terraform.auto.tfvars.json
-            echo "--- terraform.auto.tfvars.json ---"
-            cat /tmp/workspace/terraform.auto.tfvars.json
-          fi
+          # Parameters are a tfvars file. Not printed: build logs are widely readable.
+          printf '%s\n' "$PARAMETERS_JSON" > /tmp/workspace/terraform.auto.tfvars.json
           jq -n --arg r "$AWS_TARGET_REGION" '{aws_region: $r}' > /tmp/workspace/region.auto.tfvars.json
 
           echo "=== terraform init ==="
@@ -95,24 +133,13 @@ phases:
         # CDK
         # =====================================================================
         cdk)
+          arguments cdk > /tmp/cdk-context
+          CONTEXT=()
+          while IFS= read -r arg; do CONTEXT+=(-c "$arg"); done < /tmp/cdk-context
+          CONTEXT+=(-c "awsRegion=$AWS_TARGET_REGION")
+
           echo "=== npm install ==="
           npm ci --prefer-offline 2>/dev/null || npm install
-
-          # Parse parameters from PARAMETERS_JSON into CDK context flags
-          CDK_CONTEXT=""
-          if [ -n "$PARAMETERS_JSON" ]; then
-            AGENT_SPACE_NAME=$(echo "$PARAMETERS_JSON" | jq -r '.agent_space_name // empty')
-            AGENT_SPACE_DESC=$(echo "$PARAMETERS_JSON" | jq -r '.agent_space_description // empty')
-            NAME_POSTFIX=$(echo "$PARAMETERS_JSON" | jq -r '.name_postfix // empty')
-            CREATE_APPLICATION=$(echo "$PARAMETERS_JSON" | jq -r '.create_application // empty')
-            EXISTING_APP_DOMAIN=$(echo "$PARAMETERS_JSON" | jq -r '.existing_application_domain // empty')
-            [ -n "$AGENT_SPACE_NAME" ] && CDK_CONTEXT="$CDK_CONTEXT -c agentSpaceName=\"$AGENT_SPACE_NAME\""
-            [ -n "$AGENT_SPACE_DESC" ] && CDK_CONTEXT="$CDK_CONTEXT -c agentSpaceDescription=\"$AGENT_SPACE_DESC\""
-            [ -n "$NAME_POSTFIX" ] && CDK_CONTEXT="$CDK_CONTEXT -c namePostfix=\"$NAME_POSTFIX\""
-            [ -n "$CREATE_APPLICATION" ] && CDK_CONTEXT="$CDK_CONTEXT -c createApplication=\"$CREATE_APPLICATION\""
-            [ -n "$EXISTING_APP_DOMAIN" ] && CDK_CONTEXT="$CDK_CONTEXT -c existingApplicationDomain=\"$EXISTING_APP_DOMAIN\""
-          fi
-          CDK_CONTEXT="$CDK_CONTEXT -c awsRegion=$AWS_TARGET_REGION"
 
           # Each frontier agent's CDK app registers a single stack with its
           # own construct ID (DevOpsAgentStack, SecurityAgentStack, ...).
@@ -121,14 +148,14 @@ phases:
           # frontier agent registry.
           echo "=== cdk bootstrap ==="
           ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
-          cdk bootstrap aws://$ACCOUNT_ID/$AWS_TARGET_REGION --require-approval never 2>&1 || echo "Bootstrap already done or not needed"
+          cdk bootstrap "aws://$ACCOUNT_ID/$AWS_TARGET_REGION" --require-approval never 2>&1 || echo "Bootstrap already done or not needed"
 
           if [ "$ACTION" = "destroy" ]; then
             echo "=== cdk destroy --all ==="
-            eval cdk destroy --all --force $CDK_CONTEXT --require-approval never
+            cdk destroy --all --force "${CONTEXT[@]}" --require-approval never
           else
             echo "=== cdk deploy --all ==="
-            eval cdk deploy --all --require-approval never --outputs-file /tmp/cdk-outputs.json $CDK_CONTEXT
+            cdk deploy --all --require-approval never --outputs-file /tmp/cdk-outputs.json "${CONTEXT[@]}"
           fi
           ;;
 
@@ -147,24 +174,9 @@ phases:
             exit 1
           fi
 
-          # Build --parameter-overrides from PARAMETERS_JSON
           CFN_STACK_NAME="frontier-agents-${AGENT_ID}-${DEPLOYMENT_ID}"
           # CloudFormation stack names max 128 chars, alphanumeric + hyphens
           CFN_STACK_NAME=$(echo "$CFN_STACK_NAME" | sed 's/[^a-zA-Z0-9-]/-/g' | cut -c1-128)
-
-          PARAM_OVERRIDES=""
-          if [ -n "$PARAMETERS_JSON" ]; then
-            AGENT_SPACE_NAME=$(echo "$PARAMETERS_JSON" | jq -r '.agent_space_name // empty')
-            AGENT_SPACE_DESC=$(echo "$PARAMETERS_JSON" | jq -r '.agent_space_description // empty')
-            NAME_POSTFIX=$(echo "$PARAMETERS_JSON" | jq -r '.name_postfix // empty')
-            CREATE_APPLICATION=$(echo "$PARAMETERS_JSON" | jq -r '.create_application // empty')
-            EXISTING_APP_DOMAIN=$(echo "$PARAMETERS_JSON" | jq -r '.existing_application_domain // empty')
-            [ -n "$AGENT_SPACE_NAME" ] && PARAM_OVERRIDES="$PARAM_OVERRIDES \"AgentSpaceName=$AGENT_SPACE_NAME\""
-            [ -n "$AGENT_SPACE_DESC" ] && PARAM_OVERRIDES="$PARAM_OVERRIDES \"AgentSpaceDescription=$AGENT_SPACE_DESC\""
-            [ -n "$NAME_POSTFIX" ] && PARAM_OVERRIDES="$PARAM_OVERRIDES \"NamePostfix=$NAME_POSTFIX\""
-            [ -n "$CREATE_APPLICATION" ] && PARAM_OVERRIDES="$PARAM_OVERRIDES \"CreateApplication=$CREATE_APPLICATION\""
-            [ -n "$EXISTING_APP_DOMAIN" ] && PARAM_OVERRIDES="$PARAM_OVERRIDES \"ExistingApplicationDomain=$EXISTING_APP_DOMAIN\""
-          fi
 
           if [ "$ACTION" = "destroy" ]; then
             echo "=== cloudformation delete-stack ==="
@@ -177,20 +189,23 @@ phases:
               --region "$AWS_TARGET_REGION"
           else
             echo "=== cloudformation deploy ==="
-            DEPLOY_CMD="aws cloudformation deploy \
-              --template-file $TEMPLATE_FILE \
-              --stack-name $CFN_STACK_NAME \
-              --capabilities CAPABILITY_NAMED_IAM \
-              --region $AWS_TARGET_REGION \
-              --no-fail-on-empty-changeset"
-            if [ -n "$PARAM_OVERRIDES" ]; then
-              DEPLOY_CMD="$DEPLOY_CMD --parameter-overrides $PARAM_OVERRIDES"
+            arguments cloudformation > /tmp/cfn-overrides
+            DEPLOY=(aws cloudformation deploy
+              --template-file "$TEMPLATE_FILE"
+              --stack-name "$CFN_STACK_NAME"
+              --capabilities CAPABILITY_NAMED_IAM
+              --region "$AWS_TARGET_REGION"
+              --no-fail-on-empty-changeset)
+            if [ -s /tmp/cfn-overrides ]; then
+              DEPLOY+=(--parameter-overrides)
+              while IFS= read -r arg; do DEPLOY+=("$arg"); done < /tmp/cfn-overrides
             fi
-            eval $DEPLOY_CMD
+            "${DEPLOY[@]}"
           fi
           ;;
 
         esac
+        )
 
   post_build:
     commands:
@@ -233,7 +248,7 @@ phases:
           jq -n --argjson m "$DDB_MAP" --arg t "$TS" '{":o":{"M":$m},":t":{"S":$t}}' > "$EAV_FILE"
           aws dynamodb update-item \
             --table-name "$DEPLOYMENTS_TABLE" \
-            --key "{\"pk\":{\"S\":\"DEPLOY#$DEPLOYMENT_ID\"},\"sk\":{\"S\":\"META\"}}" \
+            --key "$(jq -nc --arg pk "DEPLOY#$DEPLOYMENT_ID" '{pk: {S: $pk}, sk: {S: "META"}}')" \
             --update-expression "SET outputs = :o, updated_at = :t" \
             --expression-attribute-values "file://$EAV_FILE" \
             --region "$AWS_TARGET_REGION" 2>&1 || echo "Output write failed (non-fatal)"

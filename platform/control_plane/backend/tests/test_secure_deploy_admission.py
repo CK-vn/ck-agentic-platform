@@ -232,10 +232,15 @@ def test_gateway_key_provisioning_refuses_without_a_lease(world):
     assert world.calls == [] or ("litellm", "find_active_gateway") not in world.calls
 
 
+#: An approved snapshot with everything to provision: only the missing lease may stop it.
+PLATFORM = {"foundation": {"langfuse_host": "https://lf.example.com", "langfuse_secret_name": "lf"},
+            "gateway": {"endpoint": "https://gw.example.com", "master_key_secret_arn": "m"}, "references": {}}
+
+
 @pytest.mark.parametrize("call", [
-    lambda: applications._deploy_foundry_now(applications.FoundryDeployRequest(deployment_name="d", use_case_name="kyc"), REQUESTER),
+    lambda: applications._deploy_foundry_now(applications.FoundryDeployRequest(deployment_name="d", use_case_name="kyc"), REQUESTER, PLATFORM),
     lambda: applications._deploy_foundry_from_git_now(applications.FoundryDeployFromGitRequest(
-        deployment_name="d", use_case_name="kyc", codecommit_repo="r"), REQUESTER, approved_commit="c0ffee01" * 5),
+        deployment_name="d", use_case_name="kyc", codecommit_repo="r"), REQUESTER, PLATFORM, approved_commit="c0ffee01" * 5),
     lambda: app_factory._deploy_submission_now("sub-1", REQUESTER),
     lambda: frontier_agents._deploy_frontier_now(frontier_agents.FrontierAgentDeployRequest(
         deployment_name="d", agent_id="aws-security"), REQUESTER),
@@ -332,6 +337,20 @@ def test_guardrail_rollout_is_admitted_only_for_its_claimed_deployment(world, mo
         with deploy_admission.rollout(lease, "gw-1"):
             llm_gateway._deploy_gateway_now(llm_gateway.DeployRequest(master_key=RAW_MASTER), REQUESTER)
     assert delivered == ["gw-1"] and world.writes() == []
+
+
+def test_guardrail_rollout_does_not_archive_a_raw_secret_again(world, monkeypatch):
+    """A rollout repackages the stored parameters without the redeploy route's preflight."""
+    lease = _claimed(world, "guardrail:deploy", {"op": "rollout", "integration_id": "sec-1", "deployment_id": "gw-1"}, target="sec-1")
+    delivered = []
+    monkeypatch.setattr(deployments, "get_s3_svc", lambda: SimpleNamespace(deliver_template=lambda **kw: delivered.append(kw)))
+    legacy = _existing_dep()
+    legacy.parameters = {"master_key": RAW_MASTER}
+    with pytest.raises(commands.DefinitiveFailure) as ei:
+        with deploy_admission.rollout(lease, "gw-1"):
+            deployments.redeploy_now(legacy, _template())
+    assert "legacy_raw_secret" in str(ei.value) and RAW_MASTER not in str(ei.value)
+    assert delivered == [] and world.writes() == [] and world.sfn_inputs == []
 
 
 def test_a_create_lease_cannot_touch_an_existing_deployment(world):

@@ -1,17 +1,18 @@
-"""Server-owned input contract for the alternative deploy operations (LLM Gateway, Foundry,
-Foundry-from-git, App Factory, Frontier Agents).
+"""Server-owned input contract for every deploy operation.
 
-Those routes accept free-form `parameters`, and their template ids are dynamic
-(`foundry-<use case>`, `frontier-agents-<agent>`), so nothing downstream knows which of
-their fields is a secret. This module does, per operation:
+All deploy routes accept free-form `parameters`. This module says, per operation (and per
+template for the ordinary `/deployments` route), which of them may carry a secret:
 
-* RAW inputs the backend externalizes to Secrets Manager at execution. Only the LLM
-  Gateway has one. No Foundry or Frontier IaC takes a secret, so they declare none.
+* RAW inputs the backend externalizes to Secrets Manager at execution. For templates these
+  are `secure.secrets.TEMPLATE_SECRET_INPUTS`; Foundry and Frontier have none.
 * REFERENCES that name a secret the platform created. They are not secret: they stay in
   the approved request, and must pass `foundry_references` (or, for the gateway,
   `secrets.verify_reference_scope`).
-* Any other field that looks like a secret, by name or by value, at any depth, is refused
-  before the first write, including the approval row.
+* SENSITIVE inputs the IaC or the template metadata itself declares (`sensitive = true`,
+  `NoEcho`, `input_type: password`), whatever they are called (`declared_sensitive`).
+* A sensitive input that is not a declared raw input, or any other field that looks like a
+  secret by name or by value, at any depth, is refused before the first write, including
+  the approval row.
 
 Messages carry field names, never values.
 """
@@ -19,12 +20,14 @@ Messages carry field names, never values.
 from __future__ import annotations
 
 import json
+import os
 import re
-from dataclasses import dataclass
-from typing import Any, Collection, Dict, FrozenSet, Iterator, Mapping, Optional
+from dataclasses import dataclass, replace
+from typing import Any, Callable, Collection, Dict, FrozenSet, Iterable, Iterator, Mapping, Optional
 
 from core import aws_clients
-from secure.secrets import SecretInputError, _partition_for
+from secure.secrets import (
+    TEMPLATE_SECRET_INPUTS, SecretInputError, _partition_for, reference_name, verify_reference_scope)
 
 LANGFUSE_REF = "LANGFUSE_SECRET_NAME"
 GATEWAY_KEY_REF = "LLM_GATEWAY_API_KEY_SECRET_ARN"
@@ -34,6 +37,10 @@ GATEWAY_KEY_REF = "LLM_GATEWAY_API_KEY_SECRET_ARN"
 class OpInputs:
     raw: FrozenSet[str] = frozenset()
     references: FrozenSet[str] = frozenset()
+    #: Normalised names (`_normal`) the IaC or metadata declares sensitive.
+    sensitive: FrozenSet[str] = frozenset()
+    #: Fields the template types as a number or boolean: `password_min_length` is no secret.
+    numeric: FrozenSet[str] = frozenset()
 
 
 _FOUNDRY = OpInputs(references=frozenset({f"parameters.{LANGFUSE_REF}", f"parameters.{GATEWAY_KEY_REF}"}))
@@ -63,32 +70,117 @@ _SECRET_VALUE = re.compile(
     r"|\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\."
     r"|://[^/\s:@]+:[^/\s@]+@"
 )
+_NUMERIC_VALUE = re.compile(r"^(?:-?\d{1,18}(?:\.\d{1,9})?|true|false)$", re.IGNORECASE)
+_NUMERIC_TYPES = frozenset({"number", "integer", "bool", "boolean"})
 _PRINTABLE_FIELD = re.compile(r"^[A-Za-z0-9_.\-\[\]]{1,120}$")
 _NAME_GRAMMAR = re.compile(r"^[A-Za-z0-9/_+=.@-]{1,512}$")
 _ARN_GRAMMAR = re.compile(r"^arn:aws[a-z-]*:secretsmanager:[a-z0-9-]+:\d{12}:secret:[A-Za-z0-9/_+=.@-]+$")
+_PROJECT_ARN = re.compile(r"^arn:aws[a-z-]*:secretsmanager:[a-z0-9-]+:\d{12}:secret:langfuse-([A-Za-z0-9_-]+)-keys-[A-Za-z0-9]{6}$")
 #: Platform outputs that name a secret (`foundation-stack` publishes this one).
 _REFERENCE_OUTPUTS = frozenset({"langfuse_secret_name"})
 
 
-def _label(path: str) -> str:
+def _normal(name: Any) -> str:
+    return re.sub(r"[^a-z0-9]", "", str(name).lower())
+
+
+# --- what the IaC itself declares sensitive ---------------------------------------------------
+
+_SKIP_DIRS = frozenset({".git", ".terraform", "node_modules", "__pycache__", "cdk.out"})
+_TF_VARIABLE = re.compile(r'^[ \t]*variable[ \t]+"?([\w-]+)"?[ \t]*\{', re.MULTILINE)
+_TF_BLOCK = re.compile(r"^(?:variable|output|resource|data|module|provider|locals|terraform|moved|import|check)\b", re.MULTILINE)
+_TF_SENSITIVE = re.compile(r"\bsensitive\s*=\s*(?!\s|false\b)")
+
+
+def _tf_sensitive(text: str) -> Iterator[str]:
+    """Variables of one .tf file with `sensitive` set to anything but `false`.
+
+    A block is read up to the next top-level block, not to its closing brace, so braces in
+    strings and heredocs cannot end it early. Misreading can only mark MORE as sensitive."""
+    for m in _TF_VARIABLE.finditer(text):
+        following = _TF_BLOCK.search(text, m.end())
+        if _TF_SENSITIVE.search(text, m.end(), following.start() if following else len(text)):
+            yield m.group(1)
+
+
+def _cfn_sensitive(text: str) -> Iterator[str]:
+    """NoEcho parameters of a CloudFormation template, YAML or JSON (JSON is YAML)."""
+    import yaml
+
+    class Loader(yaml.SafeLoader):
+        """`!Sub` and friends are irrelevant here: any unknown tag loads as nothing."""
+
+    Loader.add_multi_constructor("!", lambda loader, suffix, node: None)
+    for document in yaml.load_all(text, Loader=Loader):  # noqa: S506 - SafeLoader subclass
+        parameters = document.get("Parameters") if isinstance(document, dict) else None
+        for name, spec in (parameters or {}).items():
+            if isinstance(spec, dict) and str(spec.get("NoEcho", "false")).lower() != "false":
+                yield str(name)
+
+
+def declared_sensitive(roots: Iterable[Any]) -> FrozenSet[str]:
+    """Normalised names of every input the IaC under `roots` marks sensitive.
+
+    The whole tree counts, nested modules included: a value reaches the archive and the
+    deployment row under any name. A file that cannot be read raises; it is not "none"."""
+    found = set()
+    for root in roots:
+        for directory, dirnames, filenames in os.walk(str(root or "")):
+            dirnames[:] = [d for d in dirnames if d not in _SKIP_DIRS]
+            for name in filenames:
+                if not name.endswith((".tf", ".tf.json", ".yaml", ".yml", ".json", ".template")):
+                    continue
+                with open(os.path.join(directory, name), "rb") as fh:
+                    raw = fh.read()
+                if name.endswith(".tf"):
+                    found.update(_tf_sensitive(raw.decode("utf-8")))
+                elif name.endswith(".tf.json"):
+                    variables = json.loads(raw).get("variable") or {}
+                    found.update(n for n, spec in variables.items() if (spec or {}).get("sensitive"))
+                elif b"NoEcho" in raw:
+                    found.update(_cfn_sensitive(raw.decode("utf-8")))
+    return frozenset(_normal(n) for n in found)
+
+
+#: LLM Gateway inputs naming the Langfuse project keys its tasks read at start.
+_GATEWAY_LANGFUSE_REFS = ("langfuse_public_key_secret_arn", "langfuse_secret_key_secret_arn")
+
+
+def template_inputs(template: Any) -> OpInputs:
+    """The contract of one catalog template, from its metadata, its files and
+    `TEMPLATE_SECRET_INPUTS`."""
+    meta = template.metadata
+    raw = TEMPLATE_SECRET_INPUTS.get(meta.id, {})
+    references = {reference_name(n) for n in raw} | set(_GATEWAY_LANGFUSE_REFS if meta.id == "llm-gateway" else ())
+    declared = list(getattr(meta, "parameters", None) or [])
+    password = {_normal(p.name) for p in declared if str(getattr(p, "input_type", "") or "").lower() == "password"}
+    return OpInputs(
+        raw=frozenset(f"parameters.{n}" for n in raw),
+        references=frozenset(f"parameters.{n}" for n in references),
+        sensitive=declared_sensitive([getattr(template, "path", "")]) | password,
+        numeric=frozenset(f"parameters.{p.name}" for p in declared
+                          if str(getattr(p, "type", "") or "").lower() in _NUMERIC_TYPES))
+
+
+def label(path: str) -> str:
     return path if _PRINTABLE_FIELD.match(path) and not _SECRET_VALUE.search(path) else "<name withheld>"
 
 
-def _secret_fields(value: Any, path: str, declared: Collection[str]) -> Iterator[str]:
+def _secret_fields(value: Any, path: str, declared: Collection[str], schema: OpInputs = OpInputs()) -> Iterator[str]:
     if isinstance(value, Mapping):
         for key, child in value.items():
-            name = f"{path}.{key}" if path else str(key)
-            if name in declared:
+            name, normal = f"{path}.{key}" if path else str(key), _normal(key)
+            if name in declared or (name in schema.numeric and _NUMERIC_VALUE.match(str(child))):
                 continue
             if _SECRET_VALUE.search(str(key)):
                 yield name
-            elif child not in (None, "") and _SENSITIVE_NAME.search(re.sub(r"[^a-z0-9]", "", str(key).lower())):
+            elif child not in (None, "") and (normal in schema.sensitive or _SENSITIVE_NAME.search(normal)):
                 yield name
             else:
-                yield from _secret_fields(child, name, declared)
+                yield from _secret_fields(child, name, declared, schema)
     elif isinstance(value, (list, tuple)):
         for i, child in enumerate(value):
-            yield from _secret_fields(child, f"{path}[{i}]", declared)
+            yield from _secret_fields(child, f"{path}[{i}]", declared, schema)
     elif isinstance(value, str):
         if _SECRET_VALUE.search(value):
             yield path
@@ -97,67 +189,154 @@ def _secret_fields(value: Any, path: str, declared: Collection[str]) -> Iterator
                 nested = json.loads(value)
             except (ValueError, RecursionError):
                 return
-            yield from _secret_fields(nested, path, declared)
+            yield from _secret_fields(nested, path, declared, schema)
 
 
 def _refuse(fields: Iterator[str], what: str) -> None:
-    names = sorted({_label(f) for f in fields})
+    names = sorted({label(f) for f in fields})
     if names:
         raise SecretInputError(f"{what}: {', '.join(names)}")
 
 
-def check(op: str, request: Mapping[str, Any], *, declared_parameters: Optional[Collection[str]] = None) -> None:
-    """Refuse a request this op has no contract for. Pure: makes no AWS call.
+def check_request(schema: OpInputs, request: Mapping[str, Any]) -> None:
+    """Refuse a secret `schema` has no place for. Pure: makes no AWS call."""
+    _refuse(_secret_fields(request, "", schema.raw | schema.references, schema),
+            "this deployment has no secure input for these sensitive fields")
 
-    `declared_parameters`: when the op's catalog lists its parameters, any other name is
-    refused too."""
+
+def check(op: str, request: Mapping[str, Any], *, sensitive: FrozenSet[str] = frozenset()) -> None:
+    """`check_request` for an op of `SCHEMAS`; `sensitive` comes from `declared_sensitive`."""
     schema = SCHEMAS.get(op)
     if schema is None:
         raise SecretInputError("this deploy operation declares no input contract")
-    _refuse(_secret_fields(request, "", schema.raw | schema.references),
-            "this deployment has no secure input for these secret-looking fields")
-    if declared_parameters is not None:
-        _refuse(iter(set(request.get("parameters") or {}) - set(declared_parameters)), "unknown parameters")
+    check_request(replace(schema, sensitive=sensitive), request)
 
 
-def approved_request(op: str, payload: Mapping[str, Any], *,
-                     declared_parameters: Optional[Collection[str]] = None) -> Dict[str, Any]:
+#: Terraform, CDK and CloudFormation all take longer text; no Frontier parameter needs it.
+_MAX_TEXT = 1024
+_CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
+_REGION = re.compile(r"^[a-z]{2}(?:-[a-z]+){1,3}-\d{1,2}$")
+
+
+def check_text_parameters(parameters: Mapping[str, Any], declared: Collection[str]) -> None:
+    """Only declared names, each a single line of text. Punctuation is allowed: the build
+    passes values as arguments and never evaluates them."""
+    _refuse(iter(set(parameters) - set(declared)), "unknown parameters")
+    _refuse((n for n, v in parameters.items()
+             if not isinstance(v, str) or len(v) > _MAX_TEXT or _CONTROL.search(v)),
+            "these parameters must be one line of text")
+
+
+def check_region(region: Any) -> None:
+    if not isinstance(region, str) or not _REGION.match(region):
+        raise SecretInputError("aws_region is not an AWS region name")
+
+
+def approved_request(op: str, payload: Mapping[str, Any], *, sensitive: FrozenSet[str] = frozenset()) -> Dict[str, Any]:
     """The stored request of an op without raw inputs, re-checked against the contract.
 
     A row written before this contract may list write-only fields; it is not runnable."""
     if payload.get("write_only_fields"):
         raise SecretInputError("this approval predates the input contract; request a new approval")
     request = dict(payload["request"])
-    check(op, request, declared_parameters=declared_parameters)
+    check(op, request, sensitive=sensitive)
     return request
+
+
+def split_raw(schema: OpInputs, request: Mapping[str, Any], marker: str) -> "tuple[Dict[str, Any], Dict[str, Any]]":
+    """(request safe to store, {declared raw field: value}) for a request that passed `check`."""
+    body, raw = dict(request), {}
+    body["parameters"] = dict(body.get("parameters") or {})
+    for field in schema.raw:
+        holder, name = (body["parameters"], field.split(".", 1)[1]) if field.startswith("parameters.") else (body, field)
+        if holder.get(name) not in (None, ""):
+            raw[field], holder[name] = holder[name], marker
+    if "parameters" not in request:
+        del body["parameters"]
+    return body, raw
+
+
+def stored_secrets(template: Any, parameters: Mapping[str, Any]) -> list:
+    """Names of the parameters of an EXISTING deployment that hold a secret raw.
+
+    When the template cannot be read, nothing proves any of them safe: all are named."""
+    try:
+        schema = template_inputs(template)
+    except Exception:  # noqa: BLE001 - unreadable is not "no secrets"
+        return sorted(parameters)
+    ok = {f"parameters.{n}" for n in _named_references(parameters)} | schema.references
+    return sorted(n for n, v in parameters.items() if any(_secret_fields({"parameters": {n: v}}, "", ok, schema)))
 
 
 def refuse_raw_parameters(template_id: str, parameters: Mapping[str, Any]) -> None:
     """Last check inside `DeploymentService`, over the parameters about to be persisted."""
     if not _DYNAMIC_TEMPLATE.match(template_id or ""):
         return
+    _refuse(_secret_fields(parameters, "", _named_references(parameters)), "raw secret parameters cannot be stored")
+
+
+def _named_references(parameters: Mapping[str, Any]) -> FrozenSet[str]:
+    """The parameters the SERVER adds that name a platform secret, when well-formed."""
     references = {LANGFUSE_REF: _NAME_GRAMMAR, GATEWAY_KEY_REF: _ARN_GRAMMAR,
                   **{n: _NAME_GRAMMAR for n in _REFERENCE_OUTPUTS}}
-    good = {n for n, grammar in references.items() if _is_reference(parameters.get(n), grammar)}
-    _refuse(_secret_fields(parameters, "", good), "raw secret parameters cannot be stored")
+    return frozenset(n for n, grammar in references.items() if _is_reference(parameters.get(n), grammar))
 
 
 def _is_reference(value: Any, grammar: "re.Pattern[str]") -> bool:
     return isinstance(value, str) and bool(grammar.match(value)) and not _SECRET_VALUE.search(value)
 
 
-def reference_outputs(outputs: Mapping[str, Any]) -> Dict[str, str]:
-    """The dependency outputs that NAME a platform secret: safe to store, hash and compare."""
-    return {n: outputs[n] for n in _REFERENCE_OUTPUTS if _is_reference(outputs.get(n), _NAME_GRAMMAR)}
+def safe_outputs(outputs: Mapping[str, Any], schema: OpInputs = OpInputs()) -> Dict[str, Any]:
+    """Dependency outputs that may be approved, stored and copied into a deployment row: no
+    field that is secret by name, by value or by `schema`. The ones that NAME a platform
+    secret stay."""
+    named = {n for n in _REFERENCE_OUTPUTS if _is_reference(outputs.get(n), _NAME_GRAMMAR)}
+    return {k: v for k, v in outputs.items() if k in named or not any(_secret_fields({k: v}, "", (), schema))}
 
 
-def safe_outputs(outputs: Mapping[str, Any]) -> Dict[str, Any]:
-    """Dependency outputs that may be copied into a deployment row: no secret-looking field."""
-    references = reference_outputs(outputs)
-    return {k: v for k, v in outputs.items() if k in references or not any(_secret_fields({k: v}, "", ()))}
+def snapshot(facts: Mapping[str, Any]) -> Dict[str, Any]:
+    """`facts` exactly as the approval row will return them, so a live read can be compared
+    with the approved one."""
+    return json.loads(json.dumps(facts, default=str))
 
 
 # --- references: proven against platform records and secret metadata, never a value --------
+
+
+def staged_references(template_id: str, parameters: Mapping[str, Any], *, owner: str, region: str,
+                      account: Callable[[], str]) -> None:
+    """Prove the owner and purpose of every `<input>_secret_arn` before the request is stored.
+    `externalize_secret_parameters` proves it again at execution."""
+    for name in TEMPLATE_SECRET_INPUTS.get(template_id, {}):
+        ref = parameters.get(reference_name(name))
+        if not ref:
+            continue
+        if parameters.get(name):
+            raise SecretInputError(f"supply {name} or {reference_name(name)}, not both")
+        try:
+            verify_reference_scope(ref, kind=f"deployment/{template_id}/{name}", owner=owner, region=region,
+                                   account=account())
+        except SecretInputError as exc:
+            raise SecretInputError(f"{reference_name(name)}: {exc}") from None
+
+
+def gateway_langfuse_references(parameters: Mapping[str, Any], *, region: str, account: Callable[[], str]) -> Dict[str, str]:
+    """Verify the Langfuse key references of an LLM Gateway; return field -> ARN.
+
+    The template grants the gateway's role read on them, so each must be a project secret
+    `LangfuseProvisioningService` created: named and tagged for the same use case."""
+    out: Dict[str, str] = {}
+    for field in _GATEWAY_LANGFUSE_REFS:
+        arn = parameters.get(field)
+        if not arn:
+            continue
+        project = _PROJECT_ARN.match(arn) if isinstance(arn, str) else None
+        if not project:
+            raise SecretInputError(f"{field}: not a Langfuse project secret of this platform")
+        out[field] = _verify_secret(
+            field, arn, name=f"langfuse-{project[1]}-keys", tags={"managed_by": "fsi-agent-kit", "use_case": project[1]},
+            region=region, account=account(), client=aws_clients.client("secretsmanager", region))
+    return out
 
 
 def _verify_secret(field: str, secret_id: str, *, name: str, tags: Mapping[str, str], region: str, account: str,

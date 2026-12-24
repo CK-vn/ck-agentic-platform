@@ -25,7 +25,7 @@ from core import aws_clients
 from core.config import settings
 from fastapi import Depends as RBACDepends
 from core.rbac import Role, require_role
-from secure import deploy_admission, deploy_inputs
+from secure import commands, deploy_admission, deploy_inputs
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/applications", tags=["applications"])
@@ -177,13 +177,17 @@ def _gate_foundry(op: str, req, request: Request, role, idempotency_key: Optiona
     from api.routes import deployments as gate
 
     _check_use_case(req)
-    server = None
-    if op == "foundry_git":
-        # Pin the approval to the commit the branch points at NOW, never the mutable branch.
-        server = {"codecommit_commit": _resolve_commit(req.codecommit_repo, req.codecommit_branch)}
+    body = req.model_dump(mode="json")
+
+    def server() -> Dict[str, Any]:
+        # Pin the approval to the commit the branch points at NOW, never the mutable branch,
+        # and to the foundation and gateway the platform has now.
+        commit = {"codecommit_commit": _resolve_commit(req.codecommit_repo, req.codecommit_branch)} if op == "foundry_git" else {}
+        return {**commit, "platform": _platform_facts(op, {"request": body})}
+
     outcome = gate.gated_deploy(
         request, role, idempotency_key, op=op, target=f"foundry-{req.use_case_name}",
-        request_body=req.model_dump(mode="json"), label=req.deployment_name,
+        request_body=body, label=req.deployment_name,
         justification=f"Deploy Foundry use case '{req.use_case_name}' as '{req.deployment_name}'",
         scope_use_case_id=req.scope_use_case_id, server_fields=server,
     )
@@ -203,8 +207,44 @@ def deploy_foundry_use_case(
     return _gate_foundry("foundry", req, request, role, idempotency_key)
 
 
-def _deploy_foundry_now(req: FoundryDeployRequest, created_by: str) -> Deployment:
-    """The deploy itself: only reachable from the admitted `application:deploy` executor."""
+def _approved_platform(lease) -> Dict[str, Any]:
+    """The foundation, gateway and references this approval was given for."""
+    platform = (lease.payload.get("server") or {}).get("platform")
+    if not isinstance(platform, dict):
+        raise HTTPException(status_code=409, detail="requires_new_approval: this approval has no platform snapshot")
+    return platform
+
+
+def _gateway_parameters(req, gateway: Optional[Dict[str, str]]) -> Dict[str, str]:
+    """Mint this deployment's virtual key on the APPROVED gateway.
+
+    No gateway in the approved plan: direct Bedrock, as approved. With one, a missing key
+    stops the deploy. Going on without it would run the agent on direct Bedrock, outside the
+    gateway's guardrails, budget and audit, which nobody approved."""
+    if not gateway:
+        return {}
+    info = LLMGatewayProvisioningService(
+        region=req.aws_region, deployments_table_name=settings.DEPLOYMENTS_TABLE_NAME, approved_gateway=gateway,
+    ).provision_virtual_key(
+        use_case_name=req.use_case_name, framework=req.framework,
+        # The deployment id does not exist yet: a stable id from name+framework, which destroy
+        # re-derives to find the same secret.
+        deployment_id=_gateway_key_id(req.model_dump()),
+    )
+    if not info or not info["virtual_key_secret_arn"]:
+        raise HTTPException(status_code=502, detail=(
+            "The approved LLM gateway did not issue a key. The deploy was stopped; it does not "
+            "fall back to direct Bedrock."))
+    logger.info("Provisioned LLM Gateway virtual key for %s: %s", req.use_case_name, info["virtual_key_secret_name"])
+    return {"LLM_GATEWAY_BASE_URL": info["gateway_endpoint"],
+            "LLM_GATEWAY_API_KEY_SECRET_ARN": info["virtual_key_secret_arn"]}
+
+
+def _deploy_foundry_now(req: FoundryDeployRequest, created_by: str, platform: Dict[str, Any]) -> Deployment:
+    """The deploy itself: only reachable from the admitted `application:deploy` executor.
+
+    `platform` is the approved snapshot (`_platform_facts`). The foundation and the gateway are
+    never read again here: a change after the last comparison cannot redirect this deploy."""
     catalog = get_foundry_catalog()
     use_case = catalog.get_use_case(req.use_case_name)
     if not use_case:
@@ -216,18 +256,15 @@ def _deploy_foundry_now(req: FoundryDeployRequest, created_by: str) -> Deploymen
     if req.deployment_pattern not in use_case.supported_patterns:
         raise HTTPException(status_code=400, detail=f"Pattern '{req.deployment_pattern}' not supported. Valid: {use_case.supported_patterns}")
 
-    # Resolve foundation-stack outputs (langfuse_host, langfuse_secret_name, vpc_id, etc.)
-    svc = get_deploy_svc()
-    try:
-        foundation_outputs = svc.resolve_dependencies(["foundation-stack"])
-    except ValueError:
-        foundation_outputs = {}
+    # Approved foundation-stack outputs (langfuse_host, langfuse_secret_name, vpc_id, etc.)
+    foundation_outputs = platform["foundation"]
+    if not foundation_outputs:
         logger.warning("No active foundation-stack deployment found — Langfuse tracing will not be linked")
 
     # Merge foundation outputs with request parameters (request params take precedence).
-    # A secret-valued output is never copied into this deployment's row or pipeline input.
+    # The snapshot holds no secret-valued output (`deploy_inputs.safe_outputs`).
     merged_params = {
-        **deploy_inputs.safe_outputs(foundation_outputs),
+        **foundation_outputs,
         **req.parameters,
         "USE_CASE_ID": req.use_case_name,
         "FRAMEWORK": req.framework,
@@ -287,35 +324,9 @@ def _deploy_foundry_now(req: FoundryDeployRequest, created_by: str) -> Deploymen
             merged_params["LANGFUSE_HOST"] = langfuse_host
             merged_params["LANGFUSE_SECRET_NAME"] = langfuse_secret_name
 
-    # Provision a per-deployment LLM Gateway virtual key if a gateway is
-    # deployed in this account. The agent's foundations layer reads the
-    # secret ARN at runtime and routes all model calls through the gateway
-    # instead of direct Bedrock. No-op if no gateway is deployed —
-    # use case keeps using direct Bedrock SDK.
-    try:
-        gw_provisioner = LLMGatewayProvisioningService(
-            region=req.aws_region,
-            deployments_table_name=settings.DEPLOYMENTS_TABLE_NAME,
-        )
-        # Deployment ID isn't created yet at this point, so we use a stable
-        # synthetic id derived from name+framework. The real deployment_id
-        # is used on destroy by re-deriving the same secret name.
-        gw_info = gw_provisioner.provision_virtual_key(
-            use_case_name=req.use_case_name,
-            framework=req.framework,
-            deployment_id=_gateway_key_id(req.model_dump()),
-        )
-        if gw_info:
-            merged_params["LLM_GATEWAY_BASE_URL"] = gw_info["gateway_endpoint"]
-            merged_params["LLM_GATEWAY_API_KEY_SECRET_ARN"] = gw_info["virtual_key_secret_arn"]
-            logger.info(
-                f"Provisioned LLM Gateway virtual key for {req.use_case_name}: "
-                f"{gw_info['virtual_key_secret_name']}"
-            )
-    except Exception as e:
-        logger.warning(
-            f"LLM Gateway provisioning failed: {e}. Falling back to direct Bedrock."
-        )
+    # The agent's foundations layer reads the key's secret ARN at runtime and routes all model
+    # calls through the gateway.
+    merged_params.update(_gateway_parameters(req, platform["gateway"]))
 
     # Create deployment using the existing deployment service
     deploy_req = DeploymentCreate(
@@ -465,7 +476,7 @@ def is_full_commit(value: object) -> bool:
     return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{40}", value) is not None
 
 
-def _deploy_foundry_from_git_now(req: FoundryDeployFromGitRequest, created_by: str,
+def _deploy_foundry_from_git_now(req: FoundryDeployFromGitRequest, created_by: str, platform: Dict[str, Any],
                                  approved_commit: Optional[str] = None) -> Deployment:
     """Deploy an FSI Foundry use case from a pre-seeded CodeCommit repository.
 
@@ -521,27 +532,7 @@ def _deploy_foundry_from_git_now(req: FoundryDeployFromGitRequest, created_by: s
     # the Quick Deploy path — both route through the gateway when one is
     # deployed in the same account; otherwise no-op).
     deploy_admission.require((deploy_admission.ACTION_DEPLOY,))  # gateway key onward: claimed lease only
-    try:
-        gw_provisioner = LLMGatewayProvisioningService(
-            region=req.aws_region,
-            deployments_table_name=settings.DEPLOYMENTS_TABLE_NAME,
-        )
-        gw_info = gw_provisioner.provision_virtual_key(
-            use_case_name=req.use_case_name,
-            framework=req.framework,
-            deployment_id=_gateway_key_id(req.model_dump()),
-        )
-        if gw_info:
-            git_params["LLM_GATEWAY_BASE_URL"] = gw_info["gateway_endpoint"]
-            git_params["LLM_GATEWAY_API_KEY_SECRET_ARN"] = gw_info["virtual_key_secret_arn"]
-            logger.info(
-                f"Provisioned LLM Gateway virtual key for {req.use_case_name}: "
-                f"{gw_info['virtual_key_secret_name']}"
-            )
-    except Exception as e:
-        logger.warning(
-            f"LLM Gateway provisioning failed: {e}. Falling back to direct Bedrock."
-        )
+    git_params.update(_gateway_parameters(req, platform["gateway"]))
 
     deploy_req = DeploymentCreate(
         deployment_name=req.deployment_name,
@@ -607,7 +598,7 @@ def _foundry_executor(model, run):
     def execute(lease) -> Dict[str, Any]:
         # No write-only inputs: the approved request is the whole request.
         req = model(**deploy_inputs.approved_request("foundry", lease.payload))
-        deployment = run(req, lease.requested_by)
+        deployment = run(req, lease.requested_by, _approved_platform(lease))
         return {"deployment_id": deployment.deployment_id, "execution_arn": deployment.execution_arn or "",
                 "_deployment": deployment}
     return execute
@@ -623,10 +614,8 @@ def _foundry_package_sources(req: Dict[str, Any]) -> list:
 
 
 def _foundation_outputs() -> Dict[str, Any]:
-    from api.routes.deployments import redacted_outputs
-
     try:
-        return redacted_outputs(get_deploy_svc().resolve_dependencies(["foundation-stack"]))
+        return deploy_inputs.safe_outputs(get_deploy_svc().resolve_dependencies(["foundation-stack"]))
     except ValueError:
         return {}
 
@@ -635,15 +624,27 @@ def _platform_facts(op: str, payload: Dict[str, Any]) -> Dict[str, Any]:
     """What a Foundry request resolves to on this platform, read-only: foundation outputs,
     the active gateway, and the ARN behind every secret reference it carries. Raises when a
     reference is out of scope or a fact cannot be read."""
-    request = deploy_inputs.approved_request(op, payload)
+    request = deploy_inputs.approved_request(
+        op, payload, sensitive=deploy_inputs.declared_sensitive([settings.FOUNDRY_IAC_PATH]))
     foundation = _foundation_outputs()
     gateway = LLMGatewayProvisioningService(
         region=request["aws_region"], deployments_table_name=settings.DEPLOYMENTS_TABLE_NAME,
     ).read_active_gateway()
-    return {"foundation": foundation, "gateway": gateway,
-            "references": deploy_inputs.foundry_references(
-                request, foundation=foundation, gateway=gateway, gateway_key_id=_gateway_key_id(request),
-                account=_get_current_account)}
+    return deploy_inputs.snapshot({
+        "foundation": foundation, "gateway": gateway,
+        "references": deploy_inputs.foundry_references(
+            request, foundation=foundation, gateway=gateway, gateway_key_id=_gateway_key_id(request),
+            account=_get_current_account)})
+
+
+def _unchanged_platform(op: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+    """The live platform facts, which must still be the ones in the approved payload."""
+    facts = _platform_facts(op, payload)
+    if facts != (payload.get("server") or {}).get("platform"):
+        raise commands.RequiresNewApproval(
+            "the foundation, the gateway or a referenced secret changed after this request; nothing "
+            "was written, a new approval is required")
+    return facts
 
 
 def _foundry_revision(payload: Dict[str, Any]) -> str:
@@ -651,7 +652,7 @@ def _foundry_revision(payload: Dict[str, Any]) -> str:
     from api.routes.deployments import bound_revision
 
     return bound_revision(payload, paths=_foundry_package_sources(payload["request"]),
-                          extra=_platform_facts("foundry", payload))
+                          extra=_unchanged_platform("foundry", payload))
 
 
 def _foundry_git_revision(payload: Dict[str, Any]) -> str:
@@ -661,13 +662,13 @@ def _foundry_git_revision(payload: Dict[str, Any]) -> str:
 
     req = payload["request"]
     current = _resolve_commit(req["codecommit_repo"], req.get("codecommit_branch") or "main")
-    return bound_revision(payload, extra={"commit": current, **_platform_facts("foundry_git", payload)})
+    return bound_revision(payload, extra={"commit": current, **_unchanged_platform("foundry_git", payload)})
 
 
 def _execute_foundry_git(lease) -> Dict[str, Any]:
     req = FoundryDeployFromGitRequest(**deploy_inputs.approved_request("foundry_git", lease.payload))
     commit = (lease.payload.get("server") or {}).get("codecommit_commit")
-    deployment = _deploy_foundry_from_git_now(req, lease.requested_by, approved_commit=commit)
+    deployment = _deploy_foundry_from_git_now(req, lease.requested_by, _approved_platform(lease), approved_commit=commit)
     return {"deployment_id": deployment.deployment_id, "execution_arn": deployment.execution_arn or "",
             "_deployment": deployment}
 
