@@ -32,7 +32,7 @@ from typing import Any, Callable, Dict, List, Literal, Optional, Tuple
 
 from pydantic import BaseModel, Field
 
-from . import commands, guardrail_audit as audit
+from . import commands, guardrail_audit as audit, litellm_pin
 from .contracts import GuardrailBinding, IntegrationBinding
 
 ACT_DEPLOY = "guardrail:deploy"
@@ -521,7 +521,7 @@ def _execute_legacy(lease: "commands.ExecutionLease") -> Dict[str, Any]:
 # template parameters (`template_parameters`) and is repackaged and redeployed by
 # `deployments.redeploy_now`, the same path an approved redeploy uses. The client supplies no
 # YAML, ARN, image or parameter: the request body is empty. The rendered config, the
-# overlay image tag (from the template's runtime files) and the startup/readiness checks come
+# overlay image tag (from the template's runtime files, upstream digest pin included) and the startup/readiness checks come
 # from the template. A pipeline start is NOT enforcement: readback (`effective_binding` with
 # `runtime_observation`) stays pending/unverified until the config, image and ECS rollout match.
 
@@ -529,14 +529,16 @@ ROLLOUT = "rollout"
 GATEWAY_TEMPLATE = "llm-gateway"
 
 
-def expected_image_tag(template_path: str, litellm_version: str) -> str:
-    """The overlay tag Terraform computes in modules/litellm/ecr.tf (`local.image_tag`)."""
-    import hashlib
+def expected_image_tag(template_path: str, litellm_version: Optional[str] = None) -> str:
+    """The overlay tag Terraform computes in modules/litellm/ecr.tf (`local.image_tag`). It covers the
+    reviewed upstream digest; a deployment that names another release has no reviewed image (PinError)."""
     from pathlib import Path
 
     runtime = Path(template_path) / "runtime"
-    files = "".join(hashlib.sha256((runtime / f).read_bytes()).hexdigest() for f in ("Dockerfile", "ck_secure_guardrails.py"))
-    return f"{litellm_version}-ck-{hashlib.sha256(files.encode()).hexdigest()[:12]}"
+    version = litellm_pin.read_pin(runtime)["version"]
+    if litellm_version and litellm_version != version:
+        raise litellm_pin.PinError("litellm_version_not_pinned", f"the deployment names another release than the reviewed {version}")
+    return litellm_pin.overlay_image_tag(runtime)
 
 
 def _deployments():
@@ -572,9 +574,10 @@ def _rollout_target(integration_id: str, expected_version: Optional[int] = None)
         raise GuardrailError(e.status_code, "deployment_not_redeployable", str(detail)) from None
     if deployment.template_id != GATEWAY_TEMPLATE or (deployment.aws_region and deployment.aws_region != binding.region):
         raise GuardrailError(409, "deployment_mismatch", "the integration's deployment record is not an llm-gateway in its region")
-    version = str((deployment.parameters or {}).get("litellm_version") or "v1.106.6")
     try:
-        tag = expected_image_tag(template.path, version)
+        tag = expected_image_tag(template.path, (deployment.parameters or {}).get("litellm_version"))
+    except litellm_pin.PinError as exc:
+        raise GuardrailError(409 if exc.code == "litellm_version_not_pinned" else 503, exc.code, str(exc)) from None
     except OSError:
         raise GuardrailError(503, "runtime_overlay_missing", "the template's runtime overlay files cannot be read") from None
     return binding, desired, deployment, template, tag

@@ -1,0 +1,10 @@
+{
+  "image": "ghcr.io/berriai/litellm-database",
+  "version": "v1.106.6",
+  "digest": "sha256:7ef0e78fe00ad5ea7ea45666cc1d1f02cb7076aee69091543bf397de52db33ce",
+  "sdk_version": "1.106.6",
+  "sdk_files_sha256": {
+    "proxy/guardrails/guardrail_hooks/bedrock_guardrails.py": "818a22ed0b26ba1a92c5dc2ddb27263a7866d076e851e1665a774f2eefd82678",
+    "integrations/custom_guardrail.py": "b7512c146d8f45323cabb19060a3671847d81b2ce56f3f0bbc1cede25dcbeca0"
+  }
+}

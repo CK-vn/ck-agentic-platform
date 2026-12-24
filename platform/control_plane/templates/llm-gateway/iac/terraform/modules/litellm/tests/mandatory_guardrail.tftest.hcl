@@ -112,6 +112,31 @@ run "binds_numeric_version_default_on_pre_and_post_call" {
   }
 }
 
+# Secure review R3: the image is built from, tagged by and triggered on the reviewed upstream digest.
+run "image_is_the_overlay_of_the_reviewed_digest_in_an_immutable_repository" {
+  command = plan
+  assert {
+    condition     = null_resource.push_image.triggers.digest == "sha256:7ef0e78fe00ad5ea7ea45666cc1d1f02cb7076aee69091543bf397de52db33ce"
+    error_message = "the reviewed upstream digest triggers the build"
+  }
+  assert {
+    condition     = jsondecode(aws_ecs_task_definition.litellm.container_definitions)[0].image == "${aws_ecr_repository.litellm.repository_url}:${null_resource.push_image.triggers.image_tag}"
+    error_message = "ECS runs exactly the tag that was pushed"
+  }
+  assert {
+    condition     = aws_ecr_repository.litellm.image_tag_mutability == "IMMUTABLE"
+    error_message = "a pushed overlay is never overwritten"
+  }
+}
+
+run "a_release_without_a_reviewed_digest_is_refused" {
+  command = plan
+  variables {
+    litellm_version = "v1.106.5"
+  }
+  expect_failures = [null_resource.push_image]
+}
+
 run "draft_is_refused" {
   command = plan
   variables {

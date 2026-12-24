@@ -65,6 +65,7 @@ def config(**kw):
 def proxy(tmp_path_factory):
     d = tmp_path_factory.mktemp("gw")
     shutil.copy(HERE / "ck_secure_guardrails.py", d / "ck_secure_guardrails.py")
+    shutil.copy(HERE / "litellm-upstream.json", d / "litellm-upstream.json")
     os.environ["CK_GUARDRAIL_MARKER"] = str(d / "marker")
     (d / "config.yaml").write_text(yaml.safe_dump(config()))
     sys.path.insert(0, str(d))
@@ -379,6 +380,7 @@ def test_native_registry_would_start_without_an_invalid_guardrail_so_startup_che
     path = tmp_path / "config.yaml"
     path.write_text(yaml.safe_dump(bad))
     shutil.copy(HERE / "ck_secure_guardrails.py", tmp_path / "ck_secure_guardrails.py")
+    shutil.copy(HERE / "litellm-upstream.json", tmp_path / "litellm-upstream.json")
     before = set(IN_MEMORY_GUARDRAIL_HANDLER.IN_MEMORY_GUARDRAILS)
     init_guardrails_v2(all_guardrails=bad["guardrails"], config_file_path=str(path))  # does not raise
     assert set(IN_MEMORY_GUARDRAIL_HANDLER.IN_MEMORY_GUARDRAILS) == before  # skipped silently
@@ -429,3 +431,41 @@ def test_class_refuses_to_construct_an_unenforceable_binding(kw, tmp_path, monke
     with pytest.raises(ValueError):
         ck.CKSecureBedrockGuardrail(**args)
     assert not (tmp_path / "marker").exists()
+
+
+# ----------------------------------------------------------------------------- SDK byte identity (review R3)
+
+
+def test_startup_requires_the_reviewed_sdk_bytes_not_just_the_version(tmp_path, monkeypatch):
+    import ck_secure_guardrails as ck
+
+    monkeypatch.setattr(ck, "MARKER", str(tmp_path / "marker"))
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump(config()))
+    pin = json.loads((HERE / "litellm-upstream.json").read_text())
+    assert ck.sdk_identity_issues(str(HERE / "litellm-upstream.json")) == []  # this venv runs the pinned bytes
+    assert ck.startup_check(str(path), apply_probe=lambda *a: None, pin_path=str(HERE / "litellm-upstream.json")) == 0
+
+    tampered = dict(pin, sdk_files_sha256={**pin["sdk_files_sha256"], "integrations/custom_guardrail.py": "0" * 64})
+    (tmp_path / "pin.json").write_text(json.dumps(tampered))
+    assert ck.sdk_identity_issues(str(tmp_path / "pin.json")) == ["sdk_file_mismatch:integrations/custom_guardrail.py"]
+    assert ck.startup_check(str(path), apply_probe=lambda *a: None, pin_path=str(tmp_path / "pin.json")) == 4
+    assert ck.startup_check(str(path), apply_probe=lambda *a: None, pin_path=str(tmp_path / "absent.json")) == 4
+
+
+def test_readiness_requires_the_reviewed_sdk_bytes_even_when_the_binding_is_loaded(tmp_path, monkeypatch):
+    import ck_secure_guardrails as ck
+
+    marker = tmp_path / "marker"
+    monkeypatch.setattr(ck, "MARKER", str(marker))
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump(config()))
+    p = config()["guardrails"][0]["litellm_params"]
+    marker.write_text(json.dumps({"guardrail_id": p["guardrailIdentifier"], "version": p["guardrailVersion"],
+                                  "revision": p["ck_binding_revision"], "mode": p["ck_mode"]}))
+    pin = json.loads((HERE / "litellm-upstream.json").read_text())
+    assert ck.ready(str(path), pin_path=str(HERE / "litellm-upstream.json")) == 0
+    pin["sdk_files_sha256"] = {f: "0" * 64 for f in pin["sdk_files_sha256"]}
+    (tmp_path / "pin.json").write_text(json.dumps(pin))
+    assert ck.ready(str(path), pin_path=str(tmp_path / "pin.json")) == 1
+    assert ck.ready(str(path), pin_path=str(tmp_path / "absent.json")) == 1

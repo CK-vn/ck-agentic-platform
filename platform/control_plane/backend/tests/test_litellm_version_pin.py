@@ -2,7 +2,7 @@
 
 Floating tags (main-latest, main-stable) made the deployed version unknowable, so nobody
 could show a gateway was past a fix such as CVE-2026-114612. The version is declared in
-four places that must agree - the template's Terraform default, the template.json default
+several places that must agree - the template's Terraform default, the template.json default
 the UI deploy path reads, the backend request default, and the Control Plane's own
 gateway module - and the template rejects anything that is not vX.Y.Z, so a drifted
 backend default would fail every deploy from the UI rather than fall back silently.
@@ -61,6 +61,9 @@ def test_template_defaults_match_backend():
 
     assert tf_default == expected
     assert json_default == expected
+    # The upstream pin (version + digest) decides the image; the deployable default must be that release.
+    pin = json.loads((gateway / "runtime" / "litellm-upstream.json").read_text())
+    assert pin["version"] == expected and pin["sdk_version"] == expected[1:]
 
 
 @pytest.mark.skipif(not INFRA_VARIABLES.is_file(), reason="infrastructure/ not in this image")

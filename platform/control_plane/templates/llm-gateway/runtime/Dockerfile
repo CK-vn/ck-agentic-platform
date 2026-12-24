@@ -1,14 +1,21 @@
 # Pinned LiteLLM release + the CK Secure mandatory guardrail module (Secure T07).
-# Built by iac/terraform/modules/litellm/ecr.tf; LITELLM_VERSION is the exact release tag
-# (variables.tf rejects floating tags). The module subclasses that release's Bedrock hook,
-# so bump both together and rerun test_secure_guardrail_enforcement.py on the new pin.
 #
-# Plain `$LITELLM_VERSION`, never the dollar-brace form: the control plane's S3 packaging
-# substitutes every dollar-brace UPPER_CASE placeholder in a template, which would rewrite
-# this file and change the image tag Terraform hashes (backend
-# test_redeploy_archive_carries_the_runtime_overlay_where_terraform_reads_it...).
+# THE PIN IS litellm-upstream.json, the single source for this build: the Terraform build
+# (iac/terraform/modules/litellm/ecr.tf), the image tag and rollout identity
+# (secure.guardrails.expected_image_tag), the offline verifier
+# (backend/scripts/verify-litellm-overlay-image.sh) and the in-container startup check all
+# read it. Both build args are required: an empty LITELLM_DIGEST makes FROM an invalid
+# reference, so a mutable tag alone can never be built. The module subclasses that exact
+# release's Bedrock hook, so a new pin means a new reviewed digest + sdk_files_sha256 and a
+# rerun of the runtime and image tests.
+#
+# Plain dollar-NAME form only, never the dollar-brace form: the control plane's S3
+# packaging substitutes every dollar-brace UPPER_CASE placeholder in a template, which
+# would rewrite this file and change the image tag Terraform hashes.
 ARG LITELLM_VERSION
-FROM ghcr.io/berriai/litellm-database:$LITELLM_VERSION
+ARG LITELLM_DIGEST
+FROM ghcr.io/berriai/litellm-database:$LITELLM_VERSION@$LITELLM_DIGEST
 # Next to config.yaml: LiteLLM resolves `ck_secure_guardrails.CKSecureBedrockGuardrail`
-# relative to the config file's directory.
-COPY ck_secure_guardrails.py /etc/litellm/ck_secure_guardrails.py
+# relative to the config file's directory. The pin goes with it: --startup checks the
+# installed SDK bytes against sdk_files_sha256 before the proxy may start.
+COPY ck_secure_guardrails.py litellm-upstream.json /etc/litellm/
