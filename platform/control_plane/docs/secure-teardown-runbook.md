@@ -225,7 +225,9 @@ expire CodeBuild logs of builds that predate the input contract.
 
 ## 8. Rolling this out
 
-Nothing here has been applied to a live account. In order:
+Nothing here has been applied to a live account, and this document does not approve a release.
+This is the whole order, for the teardown, state lease, key cleanup and build boundary changes together.
+The build boundary steps are detailed in [secure-build-boundary.md](secure-build-boundary.md), sections 5 and 6.
 
 1. Before the release, let in-flight executions finish and run the inventory (step 1).
 2. Release these **together**, as one change:
@@ -275,6 +277,30 @@ Nothing here has been applied to a live account. In order:
    IAM, need a correction: do not widen the role to get past it. The `-key-cleanup-stopped` alarm is on until the
    first sweep. Add an action to both alarms. Then destroy a throwaway Foundry deployment and check that its
    history says the key was revoked.
+8. Build roles. List the other privileged names in the account in `build_extra_protected_name_prefixes`,
+   fill `protected_identifiers` for the CloudFormation-based stack, and put the exact ARNs of the roles of
+   existing deployments into `build_legacy_iam_arns` (secure-build-boundary.md, section 6, steps 2, 3, 5).
+   The plan must show the shared project and role as moved, not destroyed and created.
+9. State. Only after step 2, with nothing running: move the state of each existing gateway and foundation
+   with `python -m cli.migrate_state` (secure-build-boundary.md, section 5). Until then redeploy and destroy
+   of that record answer `state_migration_required`. The tool holds the deployment's state lease while it
+   works; a move that stops halfway keeps it, and `cli.state_locks` will not release it. Do not remove that
+   row before the state is verified by hand.
+10. After each gateway deployment, add its distribution to `build_gateway_distribution_arns`.
+
+Leases that stay held after a lost, stopped or timed-out run are reconciled by a person (section 4).
+Records of templates the platform no longer builds are removed by hand (section 3).
+
+### Before a live canary
+
+None of these has been done:
+
+- An independent review of the exact commit, and an image built from that commit.
+- The checks with the build role in secure-build-boundary.md, section 7, in a real account. The policies were
+  only simulated; no AWS call has validated the state machine or any IAM condition.
+- A released gateway image (step 4), if the canary includes a gateway.
+- A throwaway account or name prefix with nothing else in it. Then deploy, redeploy and destroy each
+  supported template once, and do the key revocation check of step 7.
 
 ## 9. Known limits
 
