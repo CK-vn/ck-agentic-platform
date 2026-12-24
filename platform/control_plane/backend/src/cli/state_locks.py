@@ -55,6 +55,8 @@ def _execution(row: Dict[str, Any], sfn: Any) -> Optional[str]:
 def examine(row: Dict[str, Any], sfn: Any, codebuild: Any) -> Tuple[str, str]:
     """(verdict, why) for one held lease. Read-only."""
     action = row.get("holder_action")
+    if action == "recovery":  # `cli.confirm_destroyed` releases it itself; a crashed one could not
+        return UNKNOWN, "held by a recovery that did not finish; release it once you know it is not running"
     if action not in ("deploy", "destroy"):
         return OFFLINE, f"held by an offline {action}; only that procedure releases it"
     try:

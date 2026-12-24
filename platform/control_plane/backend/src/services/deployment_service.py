@@ -9,6 +9,7 @@ from datetime import datetime
 
 from botocore.exceptions import BotoCoreError, ClientError
 
+from core.safe_url import safe_https_url
 from core.security_utils import mask_arn, mask_arn_in_text
 from core.deployment_outputs import RUNTIME_ARN_OUTPUT_KEYS
 
@@ -22,6 +23,7 @@ from core.deployment_outputs import RUNTIME_ARN_OUTPUT_KEYS
 from core.use_case_scope import AGENT_USE_CASE_TAG
 from core import aws_clients
 from secure import deploy_inputs
+from services import output_ownership
 from secure.secrets import TEMPLATE_SECRET_INPUTS, SecretInputError, externalize_secret_parameters
 from models.deployment import (
     Deployment, DeploymentCreate, DeploymentStatus, StatusHistoryEntry, VALID_TRANSITIONS
@@ -371,6 +373,15 @@ class DeploymentService:
             )
             return
 
+        try:
+            output_ownership.of(self, deployment).runtime_arn(runtime_arn)
+        except Exception as e:  # not this deployment's, or unprovable: never fails the deploy
+            logger.warning(
+                "No %s tag written for deployment %s: %s", AGENT_USE_CASE_TAG,
+                getattr(deployment, "deployment_id", "?"), mask_arn_in_text(str(e)),
+            )
+            return
+
         region = (
             _region_from_arn(runtime_arn)
             or getattr(deployment, "aws_region", None)
@@ -421,13 +432,8 @@ class DeploymentService:
             # produced an agent record. We could dedupe by tag, but for v1 we
             # publish once per deployment_id and let the registry accumulate —
             # matches how MCP/A2A behave.
-            frontend_url = (
-                outputs.get("ui_url")
-                or outputs.get("app_url")
-                or outputs.get("AmplifyUrl")
-                or outputs.get("dashboard_url")
-                or ""
-            )
+            frontend_url = next((url for url in (safe_https_url(outputs.get(k)) for k in (
+                "ui_url", "app_url", "AmplifyUrl", "dashboard_url")) if url), "")
             # PRE-EXISTING BUG, fixed. This read only two of the three spellings and
             # missed `runtime_arn` - the CANONICAL output name every Foundry template
             # declares in `iac/terraform/outputs.tf`, which the buildspec copies into the
@@ -437,8 +443,14 @@ class DeploymentService:
             # `_runtime_arn_for_tagging` checks all three in preference order and rejects
             # a non-AgentCore ARN. The same fix is applied in the
             # deployment_success_hook Lambda, which is the path that actually runs.
-            runtime_arn = _runtime_arn_for_tagging(outputs) or ""
-            runtime_id  = outputs.get("agentcore_runtime_id") or ""
+            try:
+                owned = output_ownership.of(self, deployment)
+                runtime_arn = owned.runtime_arn(_runtime_arn_for_tagging(outputs))
+                runtime_id  = owned.runtime_id() if outputs.get("agentcore_runtime_id") else ""
+            except output_ownership.NotOwned as e:
+                # The record must not name another deployment's runtime.
+                logger.warning(f"Agent record for {deployment.deployment_id} carries no runtime: {e}")
+                runtime_arn = runtime_id = ""
             if frontend_url:
                 runtime = "web-app"
                 runtime_ref = frontend_url
@@ -590,6 +602,8 @@ class DeploymentService:
                 runtime_id = deployment.outputs.get("agentcore_runtime_id")
             if runtime_id:
                 try:
+                    # Never repoint another deployment's runtime.
+                    output_ownership.of(self, deployment).runtime_id()
                     # Get current runtime config (need all required fields for update)
                     runtime_detail = agentcore.get_agent_runtime(agentRuntimeId=runtime_id)
                     env_vars = runtime_detail.get("environmentVariables", {})

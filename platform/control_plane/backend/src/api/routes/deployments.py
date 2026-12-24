@@ -31,7 +31,7 @@ from models.deployment import (
     classify_provisioning_evidence,
 )
 from services.deployment_service import DeploymentService, _get_current_account
-from services import foundry_bundle, state_lock, teardown
+from services import foundry_bundle, output_ownership, state_lock, teardown
 from services.s3_delivery_service import S3DeliveryService, record_bundle, upload_bundle
 from services.template_catalog import TemplateCatalog
 from services.pipeline_service import PipelineService
@@ -43,6 +43,7 @@ from core.rbac import Role, audit_actor, require_role
 from core import aws_clients
 from core.security_utils import mask_aws_error
 from core.deployment_outputs import mask_outputs
+from core.safe_url import safe_https_url
 from secure import commands
 from secure import app_factory_gate, build_boundary, deploy_admission, deploy_inputs
 from secure import secrets as secure_secrets
@@ -1323,6 +1324,14 @@ def get_deployment_logs(deployment_id: str, _=RBACDepends(require_role(Role.VIEW
         raise HTTPException(status_code=500, detail=detail)
 
 
+def _owned_output(read: Callable[[], Any]) -> Any:
+    """A value `services.output_ownership` accepts, or 409: the build named someone else's."""
+    try:
+        return read()
+    except output_ownership.NotOwned as exc:
+        raise HTTPException(status_code=409, detail=exc.detail)
+
+
 @router.get("/{deployment_id}/runtime-logs")
 def get_runtime_logs(deployment_id: str, _=RBACDepends(require_role(Role.VIEWER))):
     """Tail AgentCore runtime APPLICATION_LOGS for a deployment.
@@ -1337,7 +1346,7 @@ def get_runtime_logs(deployment_id: str, _=RBACDepends(require_role(Role.VIEWER)
         raise HTTPException(status_code=404, detail="Deployment not found")
 
     outputs = deployment.outputs or {}
-    log_group = outputs.get("agentcore_log_group_name", "").strip()
+    log_group = _owned_output(output_ownership.of(svc, deployment).log_group)
     if not log_group:
         raise HTTPException(
             status_code=404,
@@ -1350,8 +1359,8 @@ def get_runtime_logs(deployment_id: str, _=RBACDepends(require_role(Role.VIEWER)
         return {
             "deployment_id": deployment_id,
             "log_group": log_group,
-            "fleet_dashboard_url": outputs.get("fleet_dashboard_url", ""),
-            "observability_console_url": outputs.get("agentcore_observability_console_url", ""),
+            "fleet_dashboard_url": safe_https_url(outputs.get("fleet_dashboard_url")),
+            "observability_console_url": safe_https_url(outputs.get("agentcore_observability_console_url")),
             "logs": logs,
         }
     except Exception:
@@ -1820,6 +1829,7 @@ def test_deployment(deployment_id: str, req: TestDeploymentRequest, _=RBACDepend
     if not runtime_arn:
         raise HTTPException(status_code=400, detail="No runtime ARN found in deployment outputs. The deployment may not use AgentCore.")
 
+    _owned_output(lambda: output_ownership.of(svc, deployment).runtime_arn(runtime_arn))
     region = deployment.aws_region or settings.AWS_REGION
 
     _cleanup_stale_results()
@@ -1881,8 +1891,7 @@ async def upload_test_data(deployment_id: str, file: UploadFile = FastAPIFile(..
     if not deployment:
         raise HTTPException(status_code=404, detail="Deployment not found")
 
-    outputs = deployment.outputs or {}
-    bucket = outputs.get("s3_data_bucket") or outputs.get("s3_bucket") or deployment.s3_bucket
+    bucket, owner = await asyncio.to_thread(_owned_output, output_ownership.of(svc, deployment).data_bucket)
     if not bucket:
         raise HTTPException(status_code=400, detail="No S3 bucket found for this deployment.")
 
@@ -1893,7 +1902,7 @@ async def upload_test_data(deployment_id: str, file: UploadFile = FastAPIFile(..
 
         def _put() -> None:
             s3_client = aws_clients.client("s3", deployment.aws_region or settings.AWS_REGION)
-            s3_client.put_object(Bucket=bucket, Key=s3_key, Body=contents)
+            s3_client.put_object(Bucket=bucket, Key=s3_key, Body=contents, ExpectedBucketOwner=owner)
 
         await asyncio.to_thread(_put)
         logger.info(f"Uploaded test data to s3://{bucket}/{s3_key}")
@@ -1973,6 +1982,7 @@ def run_test_script(deployment_id: str, req: RunScriptRequest, _=RBACDepends(req
     region = deployment.aws_region or settings.AWS_REGION
     outputs = deployment.outputs or {}
     runtime_arn = outputs.get("agentcore_runtime_arn") or outputs.get("runtime_arn", "")
+    _owned_output(lambda: output_ownership.of(svc, deployment).runtime_arn(runtime_arn))
 
     from pathlib import Path
     fsi_root = Path(settings.FOUNDRY_USE_CASES_PATH).parent
@@ -2091,9 +2101,7 @@ def get_deployment_source_zip(
             detail="Source download is only available for App Factory deployments",
         )
 
-    outputs = deployment.outputs or {}
-    bucket = outputs.get("source_zip_bucket") or deployment.s3_bucket
-    key = outputs.get("source_zip_key")
+    bucket, key = _owned_output(output_ownership.of(svc, deployment).source_zip)
     if not key:
         raise HTTPException(
             status_code=404,

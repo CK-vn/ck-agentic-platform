@@ -110,6 +110,8 @@ def _deployment(**kwargs) -> Deployment:
         "template_id": "foundry-kyc_banking",
         "iac_type": "terraform",
         "aws_region": "us-east-2",
+        # Every record the platform creates names its account; a runtime is tagged only there.
+        "aws_account": ACCOUNT,
     }
     base.update(kwargs)
     return Deployment(**base)

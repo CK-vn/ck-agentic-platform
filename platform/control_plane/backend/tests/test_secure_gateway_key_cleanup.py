@@ -156,12 +156,26 @@ def test_a_gateway_that_is_not_ready_is_waited_for(world, state):
 # --- repeated deliveries and overlapping workers --------------------------------------------
 
 
-def test_overlapping_sweeps_make_one_attempt(world):
+def one_secrets_manager_request_at_a_time(monkeypatch):
+    """moto only: its secret lookup iterates a dict that another thread's DeleteSecret is
+    writing (`dictionary changed size during iteration`). AWS applies each request atomically.
+    DynamoDB, where the claims are, and the gateway stay fully concurrent."""
+    from botocore.client import BaseClient
+
+    lock, send = threading.Lock(), BaseClient._make_api_call
+
+    def call(self, *args):
+        if self.meta.service_model.service_name != "secretsmanager":
+            return send(self, *args)
+        with lock:
+            return send(self, *args)
+
+    monkeypatch.setattr(BaseClient, "_make_api_call", call)
+
+
+def eight_sweeps():
     from services import gateway_key_cleanup as cleanup
 
-    ids = [deploy(world, "team-a"), deploy(world, "team-b", framework="strands")]
-    for a in ids:
-        confirm_teardown(world, a)
     gate, results = threading.Barrier(8), []
 
     def work():
@@ -170,10 +184,44 @@ def test_overlapping_sweeps_make_one_attempt(world):
 
     threads = [threading.Thread(target=work) for _ in range(8)]
     [t.start() for t in threads], [t.join() for t in threads]
+    return results
+
+
+def test_overlapping_sweeps_make_one_attempt(world, monkeypatch):
+    one_secrets_manager_request_at_a_time(monkeypatch)
+    ids = [deploy(world, "team-a"), deploy(world, "team-b", framework="strands")]
+    for a in ids:
+        confirm_teardown(world, a)
+    results = eight_sweeps()
     assert len(results) == 8 and sum(r.get("revoked", 0) for r in results) == 2
     assert not any(r.get("errors") for r in results)
     assert len(world.lite.deleted) == 2 and keys() == {} and len(world.audited) == 2
     assert [len(notes(world, a)) for a in ids] == [1, 1]
+    assert [int(key_row(world, a)["key_attempts"]) for a in ids] == [1, 1]
+
+
+def test_workers_that_all_saw_a_key_due_make_one_attempt(world, monkeypatch):
+    """Every worker is held at the claim until all eight are there, so each of them has read
+    the row as due. Only the ledger's conditional write can then keep it to one attempt."""
+    from services import gateway_key_cleanup as cleanup
+    from services import gateway_key_ledger as ledger
+
+    one_secrets_manager_request_at_a_time(monkeypatch)
+    a = deploy(world)
+    confirm_teardown(world, a)
+    assert ledger.move(cleanup._table(), a, leave="in_use", to="due", reason="teardown_confirmed")
+    all_there, claim, won = threading.Barrier(8), ledger.claim, []
+
+    def together(*args):
+        all_there.wait(timeout=30)
+        row = claim(*args)
+        won.append(row is not None)
+        return row
+
+    monkeypatch.setattr(ledger, "claim", together)
+    eight_sweeps()
+    assert sorted(won) == [False] * 7 + [True]
+    assert len(world.lite.deleted) == 1 and int(key_row(world, a)["key_attempts"]) == 1 and keys() == {}
 
 
 def test_a_second_worker_leaves_a_claimed_key_alone_until_the_claim_ends(world):

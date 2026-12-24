@@ -28,6 +28,7 @@ from core.rbac import Role, authenticated_principal, require_role
 from models.govern_control_audit import ControlAuditReceipt
 from services.govern_control_audit_service import GovernControlAuditService
 from core.safe_fetch import SafeFetchError, is_allowlistable_refusal
+from core.safe_url import safe_https_url
 from core.security_utils import mask_arn, mask_aws_error
 from models.deployment import Deployment, DeploymentCreate, DeploymentResponse, DeploymentStatus
 from secure import build_boundary, commands, deploy_admission, deploy_inputs
@@ -503,6 +504,10 @@ def federate_operator_app(
     *.app.aws via a redirect, then routes to the operator app destination.
     """
     import urllib.parse
+
+    # The browser opens this value after sign-in, and it comes from a build's outputs.
+    if not safe_https_url(req.operator_app_url):
+        raise HTTPException(status_code=400, detail="operator_app_url must be a plain https URL")
 
     federation_role_arn = os.getenv("FRONTIER_AGENTS_FEDERATION_ROLE_ARN", "")
     if not federation_role_arn:

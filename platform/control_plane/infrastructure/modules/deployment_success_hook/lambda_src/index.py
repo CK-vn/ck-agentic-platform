@@ -15,8 +15,10 @@ import logging
 import os
 import re
 import time
+import unicodedata
 import uuid
 from typing import Any, Dict, Optional
+from urllib.parse import urlsplit
 
 import boto3
 from botocore.exceptions import ClientError
@@ -79,6 +81,62 @@ def _runtime_arn_from_outputs(outputs: Dict[str, Any]) -> str:
     return ""
 
 
+_RUNTIME_ARN = re.compile(
+    r"arn:aws[a-z-]*:bedrock-agentcore:([a-z0-9-]*):(\d{12}):runtime/([A-Za-z][A-Za-z0-9_-]*)")
+#: Templates whose resources are named after the deployment; elsewhere a redeploy shares them.
+_PER_DEPLOYMENT = ("agentcore-in-a-box", "sales-recommend", "foundation-stack", "llm-gateway",
+                   "secure-agentcore-app")
+
+
+def _lineage(record: Dict[str, Any]) -> Any:
+    parameters = record.get("parameters") or {}
+    if record.get("template_id") in _PER_DEPLOYMENT:
+        return record.get("pk")
+    return (record.get("template_id"), parameters.get("USE_CASE_ID"), parameters.get("FRAMEWORK"),
+            parameters.get("project_name"))
+
+
+def _owns_runtime(deployment: Dict[str, Any], value: str) -> bool:
+    """True when `value`, a runtime ARN or id the build wrote, belongs to this record.
+
+    The backend rule is `services.output_ownership`, which this package cannot import: the ARN
+    is in the record's account and region, and no other deployment names the runtime. Anything
+    that cannot be checked is not owned.
+    """
+    runtime_id = value
+    try:
+        if value.startswith("arn:"):
+            found = _RUNTIME_ARN.fullmatch(value)
+            if not found:
+                return False
+            region, account, runtime_id = found.groups()
+            expected = deployment.get("target_account_id") or deployment.get("aws_account")
+            if not expected or expected == "unknown":
+                expected = boto3.client("sts").get_caller_identity()["Account"]
+            if region not in ("", deployment.get("aws_region") or AWS_REGION) or account != expected:
+                return False
+        kwargs: Dict[str, Any] = {"ConsistentRead": True}
+        while True:
+            page = _ddb.scan(**kwargs)
+            for other in page.get("Items", []):
+                if (other.get("sk") != "META"
+                        or other.get("deployment_id") == deployment.get("deployment_id")
+                        or (other.get("status") == "destroyed" and other.get("destroy_confirmed_at"))
+                        or _lineage(other) == _lineage(deployment)):
+                    continue
+                if any(isinstance(v, str) and (v == runtime_id or v.endswith(f"/{runtime_id}")
+                                               or f":runtime/{runtime_id}/" in v)
+                       for v in (other.get("outputs") or {}).values()):
+                    return False
+            if "LastEvaluatedKey" not in page:
+                return True
+            kwargs["ExclusiveStartKey"] = page["LastEvaluatedKey"]
+    except Exception as e:  # noqa: BLE001 - unprovable is not owned; never fails a deploy
+        log.warning("runtime ownership could not be checked for deployment %s: %s",
+                    deployment.get("deployment_id"), type(e).__name__)
+        return False
+
+
 def _tag_runtime_with_use_case(deployment: Dict[str, Any]) -> None:
     """Tag the deployed AgentCore runtime with its registered use case.
 
@@ -116,6 +174,10 @@ def _tag_runtime_with_use_case(deployment: Dict[str, Any]) -> None:
     if not arn:
         log.info("deployment %s exposes no AgentCore runtime ARN; no use-case tag written",
                  deployment.get("deployment_id"))
+        return
+    if not _owns_runtime(deployment, arn):
+        log.warning("deployment %s names a runtime it does not own; no use-case tag written",
+                    deployment.get("deployment_id"))
         return
 
     # Region from the ARN, not AWS_REGION: this Lambda runs in the control-plane region
@@ -209,6 +271,23 @@ def _wait_for_status(record_id: str, target: set, timeout_s: int = 15) -> Option
     return last
 
 
+def _safe_https_url(value: Any) -> str:
+    """Copy of `backend/src/core/safe_url.py`: a Lambda package cannot import the backend.
+    Outputs are written by the built code, so only a plain https URL becomes a link."""
+    if not isinstance(value, str) or not value[:8].lower() == "https://" or "\\" in value:
+        return ""
+    if any(unicodedata.category(c)[0] in "CZ" for c in value):
+        return ""
+    try:
+        parts = urlsplit(value)
+        parts.port  # noqa: B018 - raises on a port that is not one
+    except ValueError:
+        return ""
+    if not parts.hostname or "@" in parts.netloc:
+        return ""
+    return value
+
+
 def _publish(deployment: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     """Create an AGENT record for a DEPLOYED deployment.
 
@@ -227,13 +306,8 @@ def _publish(deployment: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     )
     outputs = deployment.get("outputs") or {}
 
-    frontend_url = (
-        outputs.get("ui_url")
-        or outputs.get("app_url")
-        or outputs.get("AmplifyUrl")
-        or outputs.get("dashboard_url")
-        or ""
-    )
+    frontend_url = next((url for url in (_safe_https_url(outputs.get(k)) for k in (
+        "ui_url", "app_url", "AmplifyUrl", "dashboard_url")) if url), "")
     # PRE-EXISTING BUG, fixed here. This read only `agent_runtime_arn` and
     # `agentcore_runtime_arn` and missed `runtime_arn` - which is the CANONICAL output
     # name every Foundry template declares in `iac/terraform/outputs.tf`, and which the
@@ -243,6 +317,11 @@ def _publish(deployment: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     # `_runtime_arn_from_outputs` checks all three in preference order.
     runtime_arn = _runtime_arn_from_outputs(outputs)
     runtime_id = outputs.get("agentcore_runtime_id") or ""
+    # The record must not name another deployment's runtime.
+    if runtime_arn and not _owns_runtime(deployment, runtime_arn):
+        runtime_arn = runtime_id = ""
+    if runtime_id and not _owns_runtime(deployment, str(runtime_id)):
+        runtime_id = ""
     if frontend_url:
         runtime, runtime_ref = "web-app", frontend_url
     elif runtime_arn:

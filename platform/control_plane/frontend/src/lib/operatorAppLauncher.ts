@@ -1,4 +1,5 @@
 import { frontierAgentsApi } from '../api/client';
+import { safeHttpsUrl } from './safeUrl';
 
 /**
  * Open the operator app for a frontier agent (DevOps / Security) without
@@ -28,18 +29,29 @@ export async function openOperatorApp(agentId: string, operatorUrl: string) {
   // a console deeplink) and the bare app URL rejects the federation
   // cookie — so the operator-app placeholder gets closed when the
   // backend returns operator_app_url="".
+  // `operatorUrl` is a build output, so it is checked before any tab exists.
+  const appUrl = safeHttpsUrl(operatorUrl);
+  if (!appUrl) return;
   const operatorWin = window.open('about:blank', '_blank');
   const federationWin = window.open('about:blank', '_blank');
+  // We need the handles to navigate them, so cut the link back to the console here.
+  if (operatorWin) operatorWin.opener = null;
+  if (federationWin) federationWin.opener = null;
 
   try {
     const { signin_url, operator_app_url } = await frontierAgentsApi.federate({
       agent_id: agentId,
-      operator_app_url: operatorUrl,
+      operator_app_url: appUrl,
     });
-    if (federationWin) federationWin.location.href = signin_url;
+    const signin = safeHttpsUrl(signin_url);
+    if (federationWin) {
+      if (signin) federationWin.location.href = signin;
+      else federationWin.close();
+    }
     if (operatorWin) {
-      if (operator_app_url) {
-        operatorWin.location.href = operator_app_url;
+      const next = safeHttpsUrl(operator_app_url);
+      if (next) {
+        operatorWin.location.href = next;
       } else {
         // Backend signaled the second tab isn't usable for this agent
         // (e.g. Security Agent — the federation tab IS the destination).
@@ -49,7 +61,7 @@ export async function openOperatorApp(agentId: string, operatorUrl: string) {
   } catch (e) {
     console.warn('Federation failed, falling back to direct app URL:', e);
     // Repurpose one placeholder for the bare URL, close the other.
-    if (operatorWin) operatorWin.location.href = operatorUrl;
+    if (operatorWin) operatorWin.location.href = appUrl;
     if (federationWin) federationWin.close();
   }
 }

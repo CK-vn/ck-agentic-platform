@@ -544,6 +544,37 @@ resource "aws_sfn_state_machine" "deployment" {
         Next       = "RecordFailureWrite"
       }
 
+      # Checked again right before the build: since ConfirmLease, an operator may have released
+      # the lease or another run taken it (a stale or redriven execution). Every way into
+      # InvokeCodeBuild goes through here. Redriving an execution that stopped inside
+      # InvokeCodeBuild itself does not, so never redrive one (docs/secure-teardown-runbook.md).
+      RecheckLease = {
+        Type     = "Task"
+        Resource = "arn:aws:states:::dynamodb:updateItem"
+        Parameters = {
+          TableName = var.deployments_table_name
+          Key = {
+            pk = { "S.$" = "States.Format('STATE#{}', $.state_lock_key)" }
+            sk = { S = "LOCK" }
+          }
+          UpdateExpression    = "SET holder_execution_arn = :execution"
+          ConditionExpression = "holder_token = :token"
+          ExpressionAttributeValues = {
+            ":token"     = { "S.$" = "$.state_lock_token" }
+            ":execution" = { "S.$" = "$$.Execution.Id" }
+          }
+        }
+        ResultPath = null
+        Next       = "InvokeCodeBuild"
+        Catch = [
+          {
+            ErrorEquals = ["States.ALL"]
+            ResultPath  = "$.error"
+            Next        = "RecordFailureBeforeBuild"
+          }
+        ]
+      }
+
       InvokeCodeBuild = {
         Type     = "Task"
         Resource = "arn:aws:states:::codebuild:startBuild"
@@ -1086,7 +1117,7 @@ resource "aws_sfn_state_machine" "deployment" {
         Type       = "Pass"
         Result     = { project = project.name, output_prefix = local.output_prefixes[build] }
         ResultPath = "$.build"
-        Next       = "InvokeCodeBuild"
+        Next       = "RecheckLease"
       }
     })
   })

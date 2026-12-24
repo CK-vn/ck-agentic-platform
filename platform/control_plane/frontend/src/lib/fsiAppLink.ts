@@ -7,6 +7,8 @@
 
 import { CognitoUserPool } from 'amazon-cognito-identity-js';
 
+import { openExternal, safeHttpsUrl } from './safeUrl';
+
 async function currentCognitoIdToken(): Promise<string | null> {
   const poolId = import.meta.env.VITE_COGNITO_USER_POOL_ID as string | undefined;
   const clientId = import.meta.env.VITE_COGNITO_CLIENT_ID as string | undefined;
@@ -53,6 +55,13 @@ async function fetchHandoffToken(audience?: VendorAdminAudience): Promise<string
   }
 }
 
+/** `url` with the handoff token added, leaving its own query and fragment as they are. */
+function withToken(url: string, token: string): string {
+  const u = new URL(url);
+  u.search = `${u.search ? `${u.search}&` : '?'}ava_token=${encodeURIComponent(token)}`;
+  return u.href;
+}
+
 /**
  * Open an FSI Foundry app URL with an SSO handoff token appended.
  * Falls back to opening the URL unmodified if:
@@ -61,18 +70,15 @@ async function fetchHandoffToken(audience?: VendorAdminAudience): Promise<string
  *  - Backend didn't mint a token (endpoint disabled or errored)
  * In the fallback case, the app's CloudFront edge will 302 to the AVA
  * login page if edge auth is enforced.
+ *
+ * The URL is a build output: anything but plain https opens nothing and mints no token.
  */
 export async function openFsiApp(url: string | undefined | null): Promise<void> {
-  if (!url) return;
+  const safe = safeHttpsUrl(url);
+  if (!safe) return;
 
   const token = await fetchHandoffToken();
-  if (!token) {
-    window.open(url, '_blank');
-    return;
-  }
-
-  const sep = url.includes('?') ? '&' : '?';
-  window.open(`${url}${sep}ava_token=${encodeURIComponent(token)}`, '_blank');
+  openExternal(token ? withToken(safe, token) : safe);
 }
 
 /**
@@ -87,10 +93,10 @@ export async function openVendorAdminConsole(
   url: string | undefined | null,
   audience: VendorAdminAudience,
 ): Promise<boolean> {
-  if (!url) return false;
+  const safe = safeHttpsUrl(url);
+  if (!safe) return false;
   const token = await fetchHandoffToken(audience);
   if (!token) return false;
-  const sep = url.includes('?') ? '&' : '?';
-  window.open(`${url}${sep}ava_token=${encodeURIComponent(token)}`, '_blank', 'noopener,noreferrer');
+  openExternal(withToken(safe, token));
   return true;
 }
