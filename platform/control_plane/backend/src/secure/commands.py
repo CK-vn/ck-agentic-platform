@@ -519,7 +519,10 @@ def payload_of(row: Dict[str, Any]) -> Dict[str, Any]:
 def public_row(row: Dict[str, Any]) -> Dict[str, Any]:
     """Queue row safe for VIEWER responses: the stored command payload is withheld."""
     out = {k: v for k, v in row.items() if k != "command_payload"}
-    names = write_only_fields(row) if row.get("command_payload") else []
+    try:
+        names = write_only_fields(row) if row.get("command_payload") else []
+    except Exception:  # noqa: BLE001 - one unreadable stored payload must not fail the whole queue
+        names = []
     if names:
         # Names only: the queue can say the run waits for the requester's resubmission.
         out["write_only_fields"] = names

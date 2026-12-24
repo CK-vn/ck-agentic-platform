@@ -15,6 +15,8 @@ import {
   type ApprovalSummary,
   type ApprovalRequestCreate,
 } from './api';
+import ApprovalReviewPanel from './ApprovalReviewPanel';
+import { reviewPromptLines } from './approvalReviewText';
 import { roleGate, type RoleGate } from '../govern/rbacGate';
 import { useCallerRole } from '../govern/useCallerRole';
 
@@ -79,7 +81,7 @@ export default function ApprovalQueueLanding() {
 
   const decide = async (r: ApprovalRequest, outcome: 'approve' | 'deny') => {
     const verb = outcome === 'approve' ? 'Approve' : 'Deny';
-    const comment = window.prompt(`${verb} request from ${r.requested_by}?\n\n${r.action} on ${r.resource_kind}:${r.resource_label}\n\nOptional comment:`);
+    const comment = window.prompt(`${verb} request from ${r.requested_by}?\n\n${r.action} on ${r.resource_kind}:${r.resource_label}\n${reviewPromptLines(r)}\n\nOptional comment:`);
     if (comment === null) return; // cancelled the prompt
     setDecidingId(r.request_id);
     try {
@@ -115,8 +117,9 @@ export default function ApprovalQueueLanding() {
     const ids = Array.from(selected);
     if (ids.length === 0) return;
     const verb = outcome === 'approve' ? 'Approve' : 'Deny';
+    const flagged = rows.filter((r) => selected.has(r.request_id) && (r.review?.warnings.length ?? 0) > 0).length;
     const comment = window.prompt(
-      `${verb} ${ids.length} request${ids.length === 1 ? '' : 's'}?\n\nAll selected pending requests will receive the same decision.\n\nOptional comment (applied to every row):`,
+      `${verb} ${ids.length} request${ids.length === 1 ? '' : 's'}?\n\n${flagged ? `${flagged} of them have warnings. ` : ''}All selected pending requests will receive the same decision.\n\nOptional comment (applied to every row):`,
     );
     if (comment === null) return;
     setBatchBusy(true);
@@ -407,6 +410,7 @@ function RequestRow({
             </div>
           );
         })()}
+        <ApprovalReviewPanel r={r} />
         {/* WHICH USE CASE THIS APPROVAL IS ABOUT, AND THE ONLY CONTROL THAT SETS IT.
             Extracted so the display and the form can each be rendered on their own in a
             gate -- see `RequestAttribution` below for why that matters. */}

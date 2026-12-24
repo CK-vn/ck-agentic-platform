@@ -21,8 +21,8 @@ from typing import Any, Dict, Optional
 from core import aws_clients
 from core import region_config
 from core.config import settings
-from models.deployment import Deployment, DeploymentCreate, DeploymentResponse, DeploymentStatus
-from secure import commands, deploy_admission
+from models.deployment import Deployment, DeploymentCreate, DeploymentStatus
+from secure import app_factory_gate, commands, deploy_admission
 from services.deployment_service import DeploymentService
 from services.pipeline_service import PipelineService
 from services.pipeline_inputs import AppFactoryPipelineInput
@@ -463,6 +463,7 @@ def create_submission(body: AppFactorySubmission, _=Depends(require_role(Role.OP
         "submission_id": submission_id,
         "catalog_id": catalog_id,
         "created_at": created_at,
+        "deploy": app_factory_gate.availability(),
     }
 
 
@@ -473,26 +474,12 @@ def deploy_submission(
     role=Depends(require_role(Role.OPERATOR)),
     idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
 ):
-    """Gate, then deploy (F1). 202 while approval is pending; nothing is written before."""
-    from api.routes import deployments as gate
-
-    item = _read_submission(submission_id)
-    outcome = gate.gated_deploy(
-        request, role, idempotency_key, op="app_factory", target=f"app-factory-{_use_case_name(item)}",
-        request_body={"submission_id": submission_id}, label=f"app-factory-{_use_case_name(item)}",
-        justification=f"Deploy App Factory submission {submission_id}",
-    )
-    if isinstance(outcome, Deployment):
-        return DeploymentResponse(**outcome.dict())
-    return outcome
-
-
-def _read_submission(submission_id: str) -> Dict[str, Any]:
-    response = get_table().get_item(Key={"pk": f"SUBMISSION#{submission_id}", "sk": "META"})
-    item = response.get("Item")
-    if not item:
-        raise HTTPException(status_code=404, detail=f"Submission {submission_id} not found")
-    return item
+    """Refused: see `secure.app_factory_gate`. Nothing is read or written, and no approval is
+    requested, because nobody could approve code that does not exist yet."""
+    try:
+        app_factory_gate.refuse()
+    except app_factory_gate.AppFactoryDeployDisabled as e:
+        raise HTTPException(status_code=e.status_code, detail=e.to_detail()) from None
 
 
 def _use_case_name(item: Dict[str, Any]) -> str:
@@ -504,30 +491,16 @@ def _use_case_name(item: Dict[str, Any]) -> str:
     return name
 
 
-def _package_sources() -> list:
-    """Every source directory `_deploy_submission_now` packages (keep in step with it)."""
-    fsi_root = Path(settings.FOUNDRY_IAC_PATH).parent.parent
-    docker_app_factory = Path("/app/applications/app_factory")
-    app_factory_dir = docker_app_factory if docker_app_factory.is_dir() else fsi_root.parent.parent / "applications" / "app_factory"
-    return [str(app_factory_dir), os.path.join(settings.FOUNDRY_IAC_PATH, "agentcore"),
-            os.path.join(settings.FOUNDRY_IAC_PATH, "shared"), settings.FOUNDRY_DOCKER_PATH, settings.FOUNDRY_SRC_PATH,
-            os.path.join(settings.FOUNDRY_USE_CASES_PATH, "customer_service", "src"), str(fsi_root / "data")]
-
-
 def _submission_revision(payload: Dict[str, Any]) -> str:
-    """Binds the approval to the submission content, the packaged sources and server config."""
-    from api.routes.deployments import bound_revision
-
-    item = _read_submission(payload["request"]["submission_id"])
-    content = {k: v for k, v in item.items() if k not in ("status", "deployment_id", "updated_at")}
-    return bound_revision(payload, paths=_package_sources(),
-                          extra={"submission": content, "table": settings.APP_FACTORY_TABLE_NAME})
+    """No revision can match: an approval stored by an earlier version stops before its claim."""
+    app_factory_gate.refuse()
 
 
 def _execute_submission(lease) -> Dict[str, Any]:
-    deployment = _deploy_submission_now(lease.payload["request"]["submission_id"], lease.requested_by)
-    return {"deployment_id": deployment.deployment_id, "execution_arn": deployment.execution_arn or "",
-            "_deployment": deployment}
+    try:
+        app_factory_gate.refuse()
+    except app_factory_gate.AppFactoryDeployDisabled as e:
+        raise commands.DefinitiveFailure(e.message, status_code=e.status_code) from None
 
 
 def _deploy_submission_now(submission_id: str, created_by: str) -> Deployment:
@@ -536,7 +509,11 @@ def _deploy_submission_now(submission_id: str, created_by: str) -> Deployment:
     Creates a deployment record (same as other deployments), packages the
     App Factory builder + reference code into a zip, and starts the Step
     Functions pipeline with a special app-factory buildspec.
+
+    Turned off (`secure.app_factory_gate`): it always refuses. The body below is the old
+    one-step build, kept as the record of what the staged flow has to replace.
     """
+    app_factory_gate.refuse()
     # Fetch the submission
     response = get_table().get_item(
         Key={"pk": f"SUBMISSION#{submission_id}", "sk": "META"}
@@ -731,6 +708,7 @@ def get_submission(submission_id: str, _=Depends(require_role(Role.VIEWER))):
             raise HTTPException(status_code=404, detail="Submission not found")
         item.pop("pk", None)
         item.pop("sk", None)
+        item["deploy"] = app_factory_gate.availability()
         return item
     except HTTPException:
         raise

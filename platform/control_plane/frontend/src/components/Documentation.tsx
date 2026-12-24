@@ -279,7 +279,7 @@ The platform enforces three roles via Cognito groups:
 
 **Application Layer:**
 - **FSI Foundry**: 25+ use cases across 7 domains, dual framework (Strands + LangGraph)
-- **App Factory**: AI-driven 5-step wizard that generates agent code + Terraform and auto-deploys to AgentCore
+- **App Factory**: 5-step wizard that captures an application idea. Generating and deploying it is turned off until generated code can be reviewed first
 - **Reference Implementations**: Deep full-stack solutions (Market Surveillance, Shopping Concierge, Case Management, Agent Safety Controls)
 - **Templates**: Infrastructure modules, code libraries, and starter applications`,
       },
@@ -4002,7 +4002,9 @@ Supported: us-east-1, us-east-2, us-west-2.`,
 
 Navigate to \`/applications/app-factory\`.
 
-App Factory is a **5-step AI-powered wizard** that generates a complete, deployable agent application from a plain-language description of your use case. No templates to copy, no boilerplate to write — the platform uses Claude to generate agent code and Terraform, then automatically deploys the result to AgentCore Runtime via the existing CI/CD pipeline.
+App Factory is a **5-step wizard** that captures an agent application from a plain-language description of your use case and saves it as a submission.
+
+> **Deployment is turned off.** The generated code would be built and deployed before anyone can review it, so the platform refuses every App Factory deploy, including requests approved earlier. Submissions can still be created and browsed. Deployment returns when generated code can be reviewed and approved first.
 
 ## 5-Step Wizard
 
@@ -4014,20 +4016,20 @@ App Factory is a **5-step AI-powered wizard** that generates a complete, deploya
 | 4 | The Data | Input data sources, expected outputs, and compliance classification |
 | 5 | Constraints | Existing systems to integrate with, security and compliance constraints |
 
-## What Gets Generated
+## What Will Be Generated
 
-After completing the wizard, the platform sends your answers to the backend which uses Claude to produce:
+When deployment returns, the platform will use Claude to turn your answers into:
 - **Agent code** — Python agent with Strands or LangGraph framework, tool definitions, and memory configuration
 - **Terraform** — infrastructure module to deploy the agent to AgentCore Runtime including IAM, ECR, and endpoint configuration
 - **System prompt** — tailored system prompt based on your workflow and constraint inputs
 
 ## Deployment
 
-Once code generation completes, you can review the generated files and click **Deploy**. The platform submits the generated Terraform and agent code to the same Step Functions + CodeBuild pipeline used by FSI Foundry deployments. The deployed application appears in **My Apps** (\`/applications/my-apps\`).
+Not available (see above). Applications deployed earlier are still listed in **My Apps** (\`/applications/my-apps\`), but cannot be redeployed.
 
 ## Use Case ID
 
-App Factory slugifies your use case name into a URL-safe, AWS-resource-safe ID (lowercase, hyphens, max 32 characters). This ID is used as the prefix for all provisioned AWS resources (S3 buckets, ECR repositories, IAM roles).`,
+App Factory slugifies your use case name into a URL-safe, AWS-resource-safe ID (lowercase, hyphens, max 32 characters). This ID will be the prefix for all provisioned AWS resources (S3 buckets, ECR repositories, IAM roles).`,
       },
     ],
   },

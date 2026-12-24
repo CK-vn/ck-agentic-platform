@@ -88,7 +88,7 @@ export default function MyApps() {
           </h3>
           <p className="text-sm text-slate-500 max-w-sm mb-5">
             Click <span className="font-semibold">App Factory</span> in the
-            sidebar to create your first deployment.
+            sidebar to describe one. Deploying it is turned off for now.
           </p>
           <button
             onClick={() => navigate('/applications/app-factory')}

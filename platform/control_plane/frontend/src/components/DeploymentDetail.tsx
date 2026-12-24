@@ -450,6 +450,13 @@ export default function DeploymentDetail() {
               </div>
             )}
 
+            {deployment.template_id?.startsWith('foundry-') && !deployment.parameters?.LLM_GATEWAY_BASE_URL && (
+              <div className="mt-3 p-3 bg-white border border-amber-200 rounded-xl text-xs text-amber-900">
+                <span className="font-semibold">Direct Bedrock access.</span> This agent was deployed without an LLM
+                gateway, so the gateway's guardrails, budget and audit log do not apply to it.
+              </div>
+            )}
+
             {/* LLM Gateway routing badge — present when the deploy handler
                 provisioned a virtual key. Lets operators see at a glance
                 whether the agent's model calls are flowing through the

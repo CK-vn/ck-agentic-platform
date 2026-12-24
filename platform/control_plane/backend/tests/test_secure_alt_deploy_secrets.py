@@ -23,6 +23,7 @@ from secure import commands
 
 RAW = "tok-typed-by-operator-Ferret7Granite"
 DYNAMIC = ("foundry", "foundry_git", "frontier")
+#: A well-formed gateway key, tagged for this very request. No request may name one.
 KEY_TAGS = {"managed_by": "ava-llm-gateway-provisioning", "use_case": UC, "framework": FRAMEWORK,
             "deployment_id": f"{UC}-{FRAMEWORK}-kyc-1"}
 KEY_NAME = f"llm-gateway-foundry-{UC}-langchain_langgr-kyc_bank"
@@ -146,24 +147,23 @@ def test_an_approved_deploy_persists_references_and_no_vault_value(world, caplog
 
 def _seed_refs(world):
     world.seed_secret(LF_NAME, {"langfuse_secret_key": "x"}, LF_TAGS)
-    arn = world.seed_secret(KEY_NAME, {"key": "x"}, KEY_TAGS)
     world.ops.clear()
-    return arn
 
 
 @pytest.mark.parametrize("op", ["foundry", "foundry_git"])
 @pytest.mark.parametrize("name", [SHARED_SECRET, LF_NAME])
 def test_a_platform_reference_is_approved_by_value_and_used(world, op, name):
-    arn = _seed_refs(world)
-    params = {"LANGFUSE_HOST": HOST, "LANGFUSE_SECRET_NAME": name, "LLM_GATEWAY_API_KEY_SECRET_ARN": arn}
+    _seed_refs(world)
+    params = {"LANGFUSE_HOST": HOST, "LANGFUSE_SECRET_NAME": name}
     r = world.post(op, params)
     assert r.status_code == 202, r.text
     assert r.json()["write_only_fields"] == []  # nothing is left for the requester to swap later
     (row,) = world.approval_rows()
     stored = json.loads(row["command_payload"])["request"]["parameters"]
-    assert stored["LANGFUSE_SECRET_NAME"] == name and stored["LLM_GATEWAY_API_KEY_SECRET_ARN"] == arn
+    assert stored["LANGFUSE_SECRET_NAME"] == name
     assert world.approve().status_code == 200
-    assert world.sfn.inputs[0]["parameters"]["LLM_GATEWAY_API_KEY_SECRET_ARN"] == arn
+    # The gateway key is this deployment's own, minted now; no request names one.
+    assert world.sfn.inputs[0]["parameters"]["LLM_GATEWAY_API_KEY_SECRET_ARN"].startswith("arn:")
 
 
 @pytest.mark.parametrize("op", ["foundry", "foundry_git"])
@@ -180,10 +180,9 @@ def _langfuse(name, host=HOST):
     return lambda world: {"LANGFUSE_SECRET_NAME": name, "LANGFUSE_HOST": host}
 
 
-def _gateway_key(name=KEY_NAME, region=REGION, base=ENDPOINT, edit=lambda arn: arn, **tags):
+def _gateway_key(edit=lambda arn: arn, **extra):
     def build(world):
-        arn = world.seed_secret(name, {"key": "x"}, {**KEY_TAGS, **tags}, region=region)
-        return {"LLM_GATEWAY_API_KEY_SECRET_ARN": edit(arn), "LLM_GATEWAY_BASE_URL": base}
+        return {"LLM_GATEWAY_API_KEY_SECRET_ARN": edit(world.seed_secret(KEY_NAME, {"key": "x"}, KEY_TAGS)), **extra}
     return build
 
 
@@ -193,16 +192,9 @@ def _gateway_key(name=KEY_NAME, region=REGION, base=ENDPOINT, edit=lambda arn: a
     pytest.param(_langfuse(LF_NAME), id="langfuse-name-does-not-exist"),
     pytest.param(_langfuse(SHARED_SECRET, "https://evil.example.net"), id="langfuse-other-host"),
     pytest.param(_langfuse(RAW), id="langfuse-raw-value"),
-    pytest.param(_gateway_key(use_case="other_case"), id="key-purpose"),
-    pytest.param(_gateway_key(deployment_id="someone-elses"), id="key-owner"),
-    pytest.param(_gateway_key(managed_by="mallory"), id="key-not-platform-made"),
-    pytest.param(_gateway_key(name="unrelated"), id="key-name"),
-    pytest.param(_gateway_key(region="eu-west-1"), id="key-region"),
-    pytest.param(_gateway_key(edit=lambda a: a.replace(ACCOUNT, "999999999999")), id="key-account"),
-    pytest.param(_gateway_key(edit=lambda a: a.replace("arn:aws:", "arn:aws-cn:")), id="key-partition"),
-    pytest.param(_gateway_key(edit=lambda a: a + "x"), id="key-other-arn"),
-    pytest.param(_gateway_key(edit=lambda a: RAW), id="key-raw-value"),
-    pytest.param(_gateway_key(base="https://evil.example.net"), id="key-other-gateway"),
+    pytest.param(_gateway_key(), id="gateway-key"),
+    pytest.param(_gateway_key(LLM_GATEWAY_BASE_URL=ENDPOINT), id="gateway-key-and-endpoint"),
+    pytest.param(_gateway_key(edit=lambda a: RAW), id="gateway-key-raw-value"),
 ])
 @pytest.mark.parametrize("op", ["foundry", "foundry_git"])
 def test_a_reference_outside_its_scope_is_refused_before_any_write(world, op, build):
@@ -223,7 +215,7 @@ def test_a_mistagged_use_case_langfuse_secret_is_refused(world):
 def test_unreadable_reference_metadata_is_refused(world, monkeypatch):
     from core import aws_clients
 
-    arn = _seed_refs(world)
+    _seed_refs(world)
     real = aws_clients.client
 
     def client(service, *a, **k):
@@ -233,16 +225,16 @@ def test_unreadable_reference_metadata_is_refused(world, monkeypatch):
         return c
 
     monkeypatch.setattr(aws_clients, "client", client)
-    assert world.post("foundry", {"LLM_GATEWAY_API_KEY_SECRET_ARN": arn}).status_code == 400
+    assert world.post("foundry", {"LANGFUSE_HOST": HOST, "LANGFUSE_SECRET_NAME": LF_NAME}).status_code == 400
     assert world.writes() == []
 
 
 # --- what a reference resolves to is part of the approval ---------------------------------
 
 
-def _recreate_key(world):
-    boto3.client("secretsmanager", region_name=REGION).delete_secret(SecretId=KEY_NAME, ForceDeleteWithoutRecovery=True)
-    world.seed_secret(KEY_NAME, {"key": "swapped"}, KEY_TAGS)
+def _recreate_reference(world):
+    boto3.client("secretsmanager", region_name=REGION).delete_secret(SecretId=LF_NAME, ForceDeleteWithoutRecovery=True)
+    world.seed_secret(LF_NAME, {"langfuse_secret_key": "swapped"}, LF_TAGS)
 
 
 def _swap_foundation_secret(world):
@@ -257,11 +249,11 @@ def _swap_gateway(world):
                           "gw-2", created_at="2026-12-20T00:00:00")
 
 
-@pytest.mark.parametrize("change", [_recreate_key, _swap_foundation_secret, _swap_gateway])
+@pytest.mark.parametrize("change", [_recreate_reference, _swap_foundation_secret, _swap_gateway])
 @pytest.mark.parametrize("op", ["foundry", "foundry_git"])
 def test_a_changed_reference_target_after_approval_has_no_effect(world, op, change):
-    arn = _seed_refs(world)
-    r = world.post(op, {"LLM_GATEWAY_API_KEY_SECRET_ARN": arn} if change is _recreate_key else {})
+    _seed_refs(world)
+    r = world.post(op, {"LANGFUSE_HOST": HOST, "LANGFUSE_SECRET_NAME": LF_NAME} if change is _recreate_reference else {})
     assert r.status_code == 202, r.text
     change(world)
     world.ops.clear()
@@ -337,7 +329,7 @@ def test_gateway_value_and_reference_together_are_refused_before_any_write(world
 # --- last line of defence ------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("template_id", ["foundry-kyc", "frontier-agents-aws-devops", "app-factory-x"])
+@pytest.mark.parametrize("template_id", ["foundry-kyc", "frontier-agents-aws-devops"])
 def test_the_service_itself_refuses_raw_secrets_for_templates_without_a_contract(world, monkeypatch, template_id):
     from models.deployment import DeploymentCreate
     from secure.secrets import SecretInputError

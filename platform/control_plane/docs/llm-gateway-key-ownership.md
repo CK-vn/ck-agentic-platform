@@ -1,0 +1,60 @@
+# LLM gateway: routing and virtual keys of Foundry deployments
+
+## Routing
+
+A Foundry deploy uses the LLM gateway, or calls Bedrock directly only when there is no gateway.
+
+| Gateway records (`llm-gateway` deployments) | Foundry deploy |
+|---|---|
+| none, or all `destroyed` | direct Bedrock, stated in the request as `model_access: direct-bedrock` |
+| exactly one, `deployed`, with endpoint and master key reference | that gateway, `model_access: llm-gateway` |
+| pending, failed, destroying or any other state | refused: `llm_gateway_not_ready` (HTTP 503, `retryable`) |
+| deployed without its outputs | refused, same error |
+| more than one that is not `destroyed` | refused, same error |
+
+The check runs at the request, before the claim and again after it. Before the claim, a gateway that
+is not ready does not use up the approval: run it again when the same gateway is ready. After the
+claim it does, and a new request is needed. A gateway that appears, changes or disappears after the
+request always needs a new approval.
+
+A request cannot set `LLM_GATEWAY_BASE_URL` or `LLM_GATEWAY_API_KEY_SECRET_ARN`.
+
+A gateway stuck in a state that can be neither redeployed nor destroyed blocks Foundry deploys until
+an operator repairs its record. That is intended: the platform cannot tell whether it is running.
+
+A gateway without a deployment record (one wired only through environment variables) is not seen by
+this check.
+
+## One key, one deployment
+
+Each deployment gets its own key. The secret is named
+`llm-gateway-foundry-<use case>-<framework>-<hash>`. The hash covers the use case, framework, full
+deployment id and gateway deployment id. These tags must all match before the platform reuses,
+revokes or deletes a key:
+
+`managed_by`, `purpose` (`foundry-virtual-key`), `use_case`, `framework`, `deployment_id`,
+`gateway_deployment_id`, `gateway_endpoint`
+
+On destroy, the key is sent only to the gateway that issued it. The secret is deleted only after that
+gateway accepts the revocation, or when that gateway is `destroyed`. Otherwise the secret is kept and
+the deployment's history says the key was not revoked.
+
+## Keys from earlier releases
+
+Earlier names used only the first 8 characters of an id that starts with the use case, so all
+deployments of a use case and framework shared one key. The platform cannot tell who still uses such
+a key. It therefore never reuses, overwrites, revokes or deletes one.
+
+- Running deployments keep working on the shared key.
+- A new deployment gets its own key.
+- Destroying an old deployment leaves the shared key and writes a note in its history.
+
+To retire a shared key, an operator:
+
+1. Lists secrets named `llm-gateway-foundry-*` that have no `purpose` tag.
+2. Finds every deployment that is not `destroyed` and has that secret in
+   `LLM_GATEWAY_API_KEY_SECRET_ARN`.
+3. Replaces those deployments: deploy again (new key), check, then destroy the old one.
+4. When none is left, revokes the key in the gateway's admin UI and deletes the secret.
+
+No migration script is shipped and none has been run.

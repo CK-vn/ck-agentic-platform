@@ -744,20 +744,21 @@ export const userApi = {
 export default client;
 
 // App Factory API
+export interface AppFactorySubmitted {
+  submission_id: string;
+  catalog_id?: string;
+  /** Whether the server would deploy this submission, and why not. */
+  deploy?: { available: boolean; code?: string; reason?: string };
+}
+
 export const appFactoryApi = {
-  submit: async (data: Record<string, string>): Promise<{ submission_id: string }> => {
-    const response = await client.post<{ submission_id: string }>(
+  submit: async (data: Record<string, string>): Promise<AppFactorySubmitted> => {
+    const response = await client.post<AppFactorySubmitted>(
       "/api/v1/app-factory/submissions",
       data,
     );
     return response.data;
   },
-
-  /** Gated (Secure F1): 202 while approval is pending, nothing written before. */
-  deploy: async (submissionId: string, idempotencyKey: string): Promise<DeployOutcome> =>
-    deployOutcome(await client.post(
-      `/api/v1/app-factory/submissions/${submissionId}/deploy`, undefined, idemHeaders(idempotencyKey),
-    )),
 
   get: async (submissionId: string): Promise<Record<string, any>> => {
     const response = await client.get<Record<string, any>>(

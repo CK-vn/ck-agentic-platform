@@ -23,7 +23,7 @@ import json
 import os
 import re
 from dataclasses import dataclass, replace
-from typing import Any, Callable, Collection, Dict, FrozenSet, Iterable, Iterator, Mapping, Optional
+from typing import Any, Callable, Collection, Dict, FrozenSet, Iterable, Iterator, Mapping
 
 from core import aws_clients
 from secure.secrets import (
@@ -43,7 +43,10 @@ class OpInputs:
     numeric: FrozenSet[str] = frozenset()
 
 
-_FOUNDRY = OpInputs(references=frozenset({f"parameters.{LANGFUSE_REF}", f"parameters.{GATEWAY_KEY_REF}"}))
+#: What the platform decides for a Foundry deploy. Routing is approved as its own fact
+#: (`server.platform`), and a key belongs to one deployment, so a request names neither.
+_PLATFORM_ROUTING = frozenset({GATEWAY_KEY_REF, "LLM_GATEWAY_BASE_URL"})
+_FOUNDRY = OpInputs(references=frozenset({f"parameters.{LANGFUSE_REF}"}))
 #: payload["op"] -> its secret inputs, as dotted request fields. An op missing here cannot
 #: be submitted at all (`check` refuses it), so a new route must declare itself.
 SCHEMAS: Dict[str, OpInputs] = {
@@ -310,6 +313,16 @@ def _named_references(parameters: Mapping[str, Any]) -> FrozenSet[str]:
     return frozenset(n for n, grammar in references.items() if _is_reference(parameters.get(n), grammar))
 
 
+def looks_secret(name: str, value: Any) -> bool:
+    """Whether a field would be refused as a raw secret, for code that displays fields."""
+    return any(_secret_fields({name: value}, "", ()))
+
+
+def names_a_secret(name: str, value: Any) -> bool:
+    """Whether a field is a reference to a platform secret rather than a secret."""
+    return _is_reference(value, _ARN_GRAMMAR) or name in _named_references({name: value})
+
+
 def _is_reference(value: Any, grammar: "re.Pattern[str]") -> bool:
     return isinstance(value, str) and bool(grammar.match(value)) and not _SECRET_VALUE.search(value)
 
@@ -390,8 +403,15 @@ def _same_url(a: Any, b: Any) -> bool:
     return bool(a) and str(a).rstrip("/") == str(b or "").rstrip("/")
 
 
-def foundry_references(request: Mapping[str, Any], *, foundation: Mapping[str, Any], gateway: Optional[Mapping[str, Any]],
-                       gateway_key_id: str, account: Any, client: Any = None) -> Dict[str, str]:
+def refuse_routing(parameters: Mapping[str, Any]) -> None:
+    """A Foundry request may not choose where model calls go: the approval states it."""
+    platform = {_normal(n) for n in _PLATFORM_ROUTING}
+    _refuse((f"parameters.{n}" for n, v in parameters.items() if v not in (None, "") and _normal(n) in platform),
+            "the platform sets the model endpoint and key of a deployment; remove these fields")
+
+
+def foundry_references(request: Mapping[str, Any], *, foundation: Mapping[str, Any], account: Any,
+                       client: Any = None) -> Dict[str, str]:
     """Verify the platform references a Foundry request carries; return field -> resolved ARN.
 
     The result belongs in the approved revision: a secret deleted and re-created under the
@@ -399,36 +419,20 @@ def foundry_references(request: Mapping[str, Any], *, foundation: Mapping[str, A
 
     * LANGFUSE_SECRET_NAME: the deployed foundation stack's own secret, or the project secret
       the platform provisioned for THIS use case, and only for that stack's Langfuse host.
-    * LLM_GATEWAY_API_KEY_SECRET_ARN: the virtual key the platform minted for THIS use case,
-      framework and deployment name, and only for the active gateway's endpoint.
 
     `account` is a callable, so a request without references makes no STS call."""
-    from services.llm_gateway_provisioning import KEY_MANAGED_BY, virtual_key_secret_name
-
     params = request.get("parameters") or {}
     use_case, region = request["use_case_name"], request["aws_region"]
     out: Dict[str, str] = {}
-    name, key_arn = params.get(LANGFUSE_REF), params.get(GATEWAY_KEY_REF)
-    if not name and not key_arn:
+    name = params.get(LANGFUSE_REF)
+    if not name:
         return out
     scope = {"region": region, "account": account(),
              "client": client or aws_clients.client("secretsmanager", region)}
-    if name:
-        host = foundation.get("langfuse_host")
-        project = {f"langfuse-{use_case}-keys": {"managed_by": "fsi-agent-kit", "use_case": use_case}}
-        allowed = {**project, **({foundation["langfuse_secret_name"]: {}} if foundation.get("langfuse_secret_name") else {})}
-        if not host or not _same_url(params.get("LANGFUSE_HOST") or host, host) or name not in allowed:
-            raise SecretInputError(f"{LANGFUSE_REF}: not this platform's Langfuse integration")
-        out[LANGFUSE_REF] = _verify_secret(LANGFUSE_REF, name, name=name, tags=allowed[name], **scope)
-    if key_arn:
-        framework = request["framework"]
-        if not isinstance(key_arn, str) or not _ARN_GRAMMAR.match(key_arn):
-            raise SecretInputError(f"{GATEWAY_KEY_REF}: not a Secrets Manager ARN")
-        endpoint = (gateway or {}).get("endpoint")
-        if not endpoint or not _same_url(params.get("LLM_GATEWAY_BASE_URL") or endpoint, endpoint):
-            raise SecretInputError(f"{GATEWAY_KEY_REF}: not this platform's active gateway")
-        out[GATEWAY_KEY_REF] = _verify_secret(
-            GATEWAY_KEY_REF, key_arn, name=virtual_key_secret_name(use_case, framework, gateway_key_id),
-            tags={"managed_by": KEY_MANAGED_BY, "use_case": use_case, "framework": framework,
-                  "deployment_id": gateway_key_id}, **scope)
+    host = foundation.get("langfuse_host")
+    project = {f"langfuse-{use_case}-keys": {"managed_by": "fsi-agent-kit", "use_case": use_case}}
+    allowed = {**project, **({foundation["langfuse_secret_name"]: {}} if foundation.get("langfuse_secret_name") else {})}
+    if not host or not _same_url(params.get("LANGFUSE_HOST") or host, host) or name not in allowed:
+        raise SecretInputError(f"{LANGFUSE_REF}: not this platform's Langfuse integration")
+    out[LANGFUSE_REF] = _verify_secret(LANGFUSE_REF, name, name=name, tags=allowed[name], **scope)
     return out
