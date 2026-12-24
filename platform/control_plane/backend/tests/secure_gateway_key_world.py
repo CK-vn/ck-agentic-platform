@@ -121,12 +121,23 @@ def world(deploy_world, monkeypatch):  # noqa: F811
     monkeypatch.setattr(settings, "GOVERN_AUDIT_TABLE_NAME", "govern-audit", raising=False)
 
     w.audit_down = False
+    held, one_put_at_a_time = set(), threading.Lock()
 
     def service():
         def append(req, created_by):
             w.audited.append((req, created_by))
             return SimpleNamespace(id="e1")
-        return SimpleNamespace(append=append, was_buffered=lambda _id: w.audit_down)
+
+        def append_once(req, *, event_id, ts, created_by):
+            """The store's conditional put: one record per (ts, id). A refused append is seen too."""
+            with one_put_at_a_time:
+                if (ts, event_id) in held:
+                    return
+                w.audited.append((req, created_by))
+                if w.audit_down:
+                    raise ConnectionError("the audit table is down")
+                held.add((ts, event_id))
+        return SimpleNamespace(append=append, was_buffered=lambda _id: w.audit_down, append_once=append_once)
 
     from secure import audit
     monkeypatch.setattr(audit, "service_provider", service)

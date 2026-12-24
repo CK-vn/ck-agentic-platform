@@ -161,6 +161,10 @@ def reopen(table: Any, deployment_id: str, outcome: str) -> bool:
                                    ":event": [event(at, "reopened by an operator")]})
 
 
-def audited(table: Any, deployment_id: str) -> None:
+def audited(table: Any, deployment_id: str, closing: int) -> None:
+    """The audit log holds the closing that had `closing` events. A later closing of a
+    reopened row has more (events are only appended), and stays unmarked until its own record
+    is written."""
     _conditional(table.update_item, Key=key(deployment_id), UpdateExpression="SET key_audited = :yes",
-                 ConditionExpression="key_state = :closed", ExpressionAttributeValues={":yes": True, ":closed": CLOSED})
+                 ConditionExpression=f"key_state = :closed AND attribute_not_exists(key_events[{int(closing)}])",
+                 ExpressionAttributeValues={":yes": True, ":closed": CLOSED})

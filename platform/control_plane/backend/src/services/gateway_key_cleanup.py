@@ -20,6 +20,7 @@ attempt is safe to repeat.
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import uuid
 from collections import Counter
@@ -157,23 +158,33 @@ def _attempt(table: Any, deployment_id: str) -> Optional[str]:
         return None
     logger.info("gateway key cleanup: %s attempt %s: %s (%s)", deployment_id, attempts, outcome, code)
     if state == ledger.CLOSED:
-        _audit(table, {**row, "key_outcome": outcome, "key_code": code})
+        _audit(table, deployment_id)
     return outcome
 
 
-def _audit(table: Any, row: Mapping[str, Any]) -> bool:
+def _audit(table: Any, deployment_id: str) -> bool:
     """Copy the end of a cleanup to the governance audit log. The key's own row already holds
-    every attempt, so a missing log delays nothing; the next sweep tries this again."""
-    ok, deployment_id = row["key_outcome"] in (keys.KEY_REVOKED, keys.KEY_ABSENT), ledger.deployment_of(row)
+    every attempt, so a missing log delays nothing; the next sweep tries this again.
+
+    Everything in the event comes from the closed row, and so does its identity: workers that
+    overlap, and a retry after one died before `key_audited` was set, write one record."""
     try:
-        audit.append_strict(audit.command_event(
+        row = ledger.read(table, deployment_id)
+        if not row or row["key_state"] != ledger.CLOSED:
+            return False
+        ok = row["key_outcome"] in (keys.KEY_REVOKED, keys.KEY_ABSENT)
+        closing = len(row["key_events"])  # reopening and every later attempt append, so each closing differs
+        identity = f"gateway-key:{deployment_id}:{row['key_finished_at']}:{closing}"
+        audit.append_strict_once(audit.command_event(
             f"secure.gateway_key.cleanup.{'succeeded' if ok else 'failed'}", source="ck-gateway-key-cleanup",
             category=AuditCategory.DEPLOYMENT, actor=ACTOR, intent_id=f"gateway-key:{deployment_id}",
             action="gateway_key:revoke", target=deployment_id, severity=AuditSeverity.LOW if ok else AuditSeverity.HIGH,
             details={"outcome": row["key_outcome"], "code": row["key_code"], "reason": row["key_reason"],
                      "attempts": int(row["key_attempts"]), "gateway_deployment_id": row["key_gateway_id"],
-                     "secret_name": row["key_secret_name"]}), created_by=ACTOR)
-        ledger.audited(table, deployment_id)
+                     "secret_name": row["key_secret_name"]}),
+            event_id=f"ae-{hashlib.sha256(identity.encode()).hexdigest()[:32]}",
+            ts=ledger.parse(row["key_finished_at"]).replace(tzinfo=None), created_by=ACTOR)
+        ledger.audited(table, deployment_id, closing)
         return True
     except Exception as exc:  # noqa: BLE001 - reported, retried, and never the reason a revocation is lost
         logger.warning("gateway key cleanup: audit of %s not recorded: %s", deployment_id, type(exc).__name__)
@@ -235,7 +246,7 @@ def _settle(table: Any, row: Dict[str, Any], record: Optional[Dict[str, Any]]) -
     deployment_id, state = ledger.deployment_of(row), row["key_state"]
     if state == ledger.CLOSED:
         recent = ledger.now() - ledger.parse(row["key_finished_at"]) < AUDIT_RETRY_LIMIT
-        told = row.get("key_audited") or not recent or _audit(table, row)
+        told = row.get("key_audited") or not recent or _audit(table, deployment_id)
         if row["key_outcome"] == UNRESOLVED:  # keeps the alarm on until an operator settles it with `--retry`
             return UNRESOLVED
         return "closed" if told else "audit_pending"

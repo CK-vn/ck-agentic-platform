@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import logging
+from datetime import datetime
 from typing import Any, Callable, Dict, Optional
 
 from models.govern_audit import AuditCategory, AuditEvent, AuditEventCreate, AuditSeverity
@@ -68,6 +69,16 @@ def append_strict(req: AuditEventCreate, *, created_by: str) -> AuditEvent:
         logger.error("strict audit append for %s was buffered, not persisted", req.action)
         raise AuditUnavailable("audit_buffered")
     return event
+
+
+def append_strict_once(req: AuditEventCreate, *, event_id: str, ts: datetime, created_by: str) -> None:
+    """`append_strict` under an identity the caller can repeat: overlapping or retried
+    publishers leave one record."""
+    try:
+        service_provider().append_once(req, event_id=event_id, ts=ts, created_by=created_by)
+    except Exception as exc:  # noqa: BLE001 - any failure means "not durable"
+        logger.error("strict audit append failed: %s", type(exc).__name__)
+        raise AuditUnavailable("audit_append_failed") from None
 
 
 #: Context fields the wrapper owns. `details` can add fields but never replace these, so a

@@ -9,7 +9,10 @@ from __future__ import annotations
 
 import json
 import threading
+from datetime import datetime
+from types import SimpleNamespace
 
+import boto3
 import pytest
 from botocore.exceptions import ConnectTimeoutError, ParamValidationError, ReadTimeoutError
 
@@ -618,3 +621,168 @@ def test_the_names_the_schedules_role_may_write_are_not_fields_of_a_deployment(w
     assert not ledger.ATTRIBUTES & (set(Deployment.model_fields) | {k for r in records(world) for k in r} | {"destroy_confirmed_at"})
     written = " ".join(b for s, o, b in world.ops if s == "dynamodb" and o in ("UpdateItem", "TransactWriteItems"))
     assert '"ALL_NEW"' not in written and '"ALL_OLD"' not in written
+
+
+# --- one closing, one record in the audit log --------------------------------------------------
+
+
+@pytest.fixture
+def store(world, monkeypatch):  # noqa: F811
+    """The real audit service on a table, in place of the world's recording stand-in."""
+    from secure import audit
+    from services.govern_audit_service import GovernAuditService
+
+    table = boto3.resource("dynamodb", region_name=REGION).create_table(
+        TableName="govern-audit", BillingMode="PAY_PER_REQUEST",
+        KeySchema=[{"AttributeName": "pk", "KeyType": "HASH"}, {"AttributeName": "sk", "KeyType": "RANGE"}],
+        AttributeDefinitions=[{"AttributeName": name, "AttributeType": "S"} for name in ("pk", "sk")])
+    for name, value in (("_mem", []), ("_table_ok", None), ("_table_failed_at", None)):
+        monkeypatch.setattr(GovernAuditService, name, value)
+    service = GovernAuditService("govern-audit", region=REGION)
+    monkeypatch.setattr(audit, "service_provider", lambda: service)
+
+    def published():
+        bodies = [json.loads(item["data"]) for item in table.scan(ConsistentRead=True)["Items"]]
+        return sorted((b for b in bodies if b["action"].startswith("secure.gateway_key.")), key=lambda b: b["action"])
+
+    return SimpleNamespace(service=service, published=published)
+
+
+class Died(BaseException):
+    """The worker's process ends here: nothing in the cleanup may catch it."""
+
+
+def due_key(world):  # noqa: F811
+    a = deploy(world)
+    confirm_teardown(world, a)
+    return a
+
+
+@pytest.mark.parametrize("point", ["before_the_record", "after_the_record"])
+def test_a_second_sweep_inside_a_publication_adds_no_record(world, store, monkeypatch, point):  # noqa: F811
+    from secure import audit
+    from services import gateway_key_cleanup as cleanup
+    from services import gateway_key_ledger as ledger
+
+    a = due_key(world)
+    owner, name = (audit, "command_event") if point == "before_the_record" else (ledger, "audited")
+    real, second = getattr(owner, name), []
+
+    def overlapped(*args, **kwargs):
+        if not second:
+            second.append(None)
+            second.append(cleanup.sweep())
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(owner, name, overlapped)
+    cleanup.sweep()
+    assert second[1] == {"closed": 1}
+    assert len(store.published()) == 1 and key_row(world, a)["key_audited"] is True
+    assert len(world.lite.deleted) == 1 and int(key_row(world, a)["key_attempts"]) == 1
+
+
+def test_overlapping_sweeps_leave_one_record_per_key_in_the_audit_table(world, store, monkeypatch):  # noqa: F811
+    one_secrets_manager_request_at_a_time(monkeypatch)
+    ids = [deploy(world, "team-a"), deploy(world, "team-b", framework="strands")]
+    for a in ids:
+        confirm_teardown(world, a)
+    assert not any(r.get("errors") for r in eight_sweeps())
+    assert sorted(json.loads(b["decision_context"])["target"] for b in store.published()) == sorted(ids)
+    assert len(world.lite.deleted) == 2 and [int(key_row(world, a)["key_attempts"]) for a in ids] == [1, 1]
+
+
+def test_a_refused_append_leaves_the_row_unmarked_and_ends_as_one_record(world, store, monkeypatch):  # noqa: F811
+    a = due_key(world)
+
+    def refused(**_):
+        raise aws_error("ProvisionedThroughputExceededException", "PutItem")
+
+    with monkeypatch.context() as down:
+        down.setattr(store.service.table, "put_item", refused)
+        assert sweep()[1]["keys"] == {"revoked": 1}
+        assert sweep()[1]["keys"] == {"audit_pending": 1}
+        assert store.published() == [] and "key_audited" not in key_row(world, a)
+        assert len(store.service._mem) == 1  # the feed still shows it, once
+    assert sweep()[1]["keys"] == {"closed": 1}
+    assert len(store.published()) == 1 and key_row(world, a)["key_audited"] is True and store.service._mem == []
+
+
+@pytest.mark.parametrize("point", ["before_the_record", "after_the_record"])
+def test_a_worker_that_dies_while_publishing_loses_and_repeats_nothing(world, store, monkeypatch, point):  # noqa: F811
+    from services import gateway_key_cleanup as cleanup
+    from services import gateway_key_ledger as ledger
+
+    a = due_key(world)
+
+    def die(*args, **kwargs):
+        raise Died
+
+    with monkeypatch.context() as dying:
+        owner, name = (store.service.table, "put_item") if point == "before_the_record" else (ledger, "audited")
+        dying.setattr(owner, name, die)
+        with pytest.raises(Died):
+            cleanup.sweep()
+    assert len(store.published()) == (0 if point == "before_the_record" else 1)
+    assert "key_audited" not in key_row(world, a)
+    assert sweep()[1]["keys"] == {"closed": 1}
+    assert len(store.published()) == 1 and key_row(world, a)["key_audited"] is True
+    assert len(world.lite.deleted) == 1
+
+
+def test_each_closing_has_its_own_record_and_only_its_own_mark(world, store, monkeypatch):  # noqa: F811
+    from cli import gateway_key_cleanup as cli
+    from services import gateway_key_cleanup as cleanup
+    from services import gateway_key_ledger as ledger
+
+    frozen = ledger.now()
+    monkeypatch.setattr(ledger, "now", lambda: frozen)  # both closings carry the same time
+    monkeypatch.setattr(cleanup, "MAX_ATTEMPTS", 1)
+    a = due_key(world)
+    world.lite.fault("/key/delete", 500)
+    assert sweep()[1]["keys"] == {"unresolved": 1}
+    first = len(key_row(world, a)["key_events"])
+
+    def refused(**_):
+        raise aws_error("ProvisionedThroughputExceededException", "PutItem")
+
+    with monkeypatch.context() as down:
+        down.setattr(store.service.table, "put_item", refused)
+        assert cli.main(["--retry", a]) == 0
+    ledger.audited(cleanup._table(), a, first)  # a worker that published the first closing, arriving late
+    assert "key_audited" not in key_row(world, a)
+    assert sweep()[1]["keys"] == {"closed": 1}
+    assert [b["action"].rsplit(".", 1)[1] for b in store.published()] == ["failed", "succeeded"]
+
+
+def test_the_record_is_written_once_and_never_rewritten(store):
+    from models.govern_audit import AuditCategory
+    from secure import audit
+
+    def publish(code):
+        req = audit.command_event("secure.gateway_key.cleanup.succeeded", source="s", category=AuditCategory.DEPLOYMENT,
+                                  actor="a", intent_id="i", action="x", target="t", details={"code": code})
+        audit.append_strict_once(req, event_id="ae-same", ts=datetime(2026, 1, 2, 3, 4, 5), created_by="a")
+
+    publish("first")
+    publish("second")
+    (only,) = store.published()
+    assert only["id"] == "ae-same" and json.loads(only["decision_context"])["code"] == "first"
+
+
+def test_publishing_drops_no_event_that_another_request_buffered(store, monkeypatch):
+    """The feed's buffer is shared by the whole process."""
+    from models.govern_audit import AuditCategory, AuditEvent
+    from secure import audit
+
+    put = store.service.table.put_item
+    other = AuditEvent(category=AuditCategory.CONFIG, actor="a", summary="s", action="someone.else")
+
+    def meanwhile(**kwargs):
+        store.service._buffer(other)
+        return put(**kwargs)
+
+    monkeypatch.setattr(store.service.table, "put_item", meanwhile)
+    req = audit.command_event("secure.gateway_key.cleanup.succeeded", source="s", category=AuditCategory.DEPLOYMENT,
+                              actor="a", intent_id="i", action="x", target="t")
+    audit.append_strict_once(req, event_id="ae-same", ts=datetime(2026, 1, 2), created_by="a")
+    assert store.service._mem == [other]
