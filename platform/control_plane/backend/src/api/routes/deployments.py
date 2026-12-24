@@ -585,6 +585,8 @@ def _refuse_new_build(template, req: DeploymentCreate) -> None:
 
 
 def _network_refusal(template_id: str, parameters: Optional[Dict[str, Any]], *, destroying: bool = False) -> Optional[Dict[str, Any]]:
+    if build_boundary.state_root(template_id) and not (parameters or {}).get("existing_vpc_id"):
+        return None                                          # neither rule applies; do not read every record
     records = teardown.all_records(get_deploy_svc())
     return (build_boundary.peer_network_refusal(template_id, records, settings.BUILD_PEER_DEPLOYMENT_IDS, destroying=destroying)
             or build_boundary.shared_vpc_refusal(template_id, parameters, records, settings.CONTROL_PLANE_VPC_ID))
