@@ -66,10 +66,13 @@ case "$tool $*" in
   "aws s3 cp s3://"*"/template.zip"*) cp "$ARCHIVE" "$4" ;;
   "aws s3api get-object "*) for last; do :; done; cp "$ARCHIVE" "$last" ;;
   "aws s3api list-object-versions"*) f="$HOME/versions/$4"; [ -f "$f" ] && cat "$f" && rm "$f" ;;
+  "aws s3api list-objects-v2"*"--prefix gateway/"*|"aws s3api list-objects-v2"*"--prefix foundation/"*)
+    [ -f "$HOME/fail-list" ] && exit 254; [ -f "$HOME/own-state" ] && echo 1 || echo 0 ;;
   "aws s3api list-objects-v2"*) [ -f "$HOME/fail-list" ] && exit 254; [ -f "$HOME/orphan-ui.json" ] && echo 1 || echo 0 ;;
   "aws s3 cp s3://"*"/ui/terraform.tfstate"*) [ -f "$HOME/fail-state-cp" ] && exit 1; [ -f "$HOME/orphan-ui.json" ] && cp "$HOME/orphan-ui.json" "$4" ;;
   "aws ecr list-images"*) f="$HOME/images/$4"; if [ -f "$f" ]; then cat "$f"; rm "$f"; else echo '[]'; fi ;;
   "terraform state pull"*) cat "$HOME/tfstate/${PWD##*/}.json" 2>/dev/null ;;
+  "terraform apply"*) printf %s "$TF_VAR_fsi_app_signing_secret" > "$HOME/edge-key" ;;
   "terraform destroy"*) echo "${PWD##*/}" >> "$HOME/destroyed"; [ -f "$HOME/fail-${PWD##*/}" ] && exit 1 ;;
   "npx cdk destroy"*) [ -f "$HOME/fail-cdk" ] && exit 1 ;;
   "aws cloudformation wait stack-delete-complete"*) [ -f "$HOME/fail-wait" ] && exit 1 ;;
@@ -153,7 +156,8 @@ class Job:
         """What the build project the state machine picks for this template says about itself
         (tests/build_authority checks both against the real plan)."""
         authority = {"llm-gateway": "gateway", "foundation-stack": "foundation"}.get(template_id, "shared")
-        return {"BUILD_AUTHORITY": authority, "BUILD_TEMPLATE_ID": "" if authority == "shared" else template_id,
+        key = {"AVA_FSI_APP_SIGNING_SECRET": "key-of-the-apps"} if authority == "shared" else {"AVA_EDGE_SIGNING_SECRET": f"key-of-{authority}"}
+        return {**key, "BUILD_AUTHORITY": authority, "BUILD_TEMPLATE_ID": "" if authority == "shared" else template_id,
                 "BUILD_IAM_PATH": f"/ck-build/{authority}/",
                 "BUILD_PERMISSIONS_BOUNDARY": f"arn:aws:iam::123456789012:policy/cp-build-{authority}-boundary"}
 

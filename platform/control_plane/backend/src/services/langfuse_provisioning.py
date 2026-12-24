@@ -24,7 +24,6 @@ from urllib.parse import urlparse
 import boto3
 import requests
 
-from core.config import settings
 from core import aws_clients, edge_signing
 
 logger = logging.getLogger(__name__)

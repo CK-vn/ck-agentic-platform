@@ -18,7 +18,8 @@ checked, and how"); the checks in section 7 have to be made on the real account.
 | frontier | `<prefix>-frontier-agents-deploy` | Frontier Agents, Terraform only | `frontier-agents/<agent>/<id>/` |
 
 The gateway enforces the guardrails and the foundation holds the shared Langfuse store, so no other
-build may touch either of them. In return those two builds run only the platform's own template, from
+build, and no role made by one, may change either of them, read their data or enter their network.
+Section 8 has the places where IAM cannot enforce that. In return those two builds run only the platform's own template, from
 the bundle the server packaged. That is checked three times: by the API before approval and again
 before the execution starts (`secure/build_boundary.py`), by the state machine when it picks the project,
 and by the build before its first tool runs. A Git repository is refused for both.
@@ -50,9 +51,16 @@ its role switched off). If a role is missed for that or any other reason, IAM re
 | Terraform state bucket | read and write objects; not the other builds' prefixes, not versions, not the bucket's settings |
 | State machines, EventBridge | nothing: `states:*` and `events:*` are denied, so no execution can be started with a chosen hash |
 | CodeBuild projects, functions, clusters, services, images, load balancers, secrets, parameters, queues, databases, stacks named `<prefix>-*` | nothing |
+| The gateway's and the foundation's databases and caches, also through a snapshot, automated ones (`rds:<cluster>-...`) included | nothing. No build at all may restore, copy, share or export an RDS snapshot: retained backups have no name in their ARN |
+| Their networks: VPCs, subnets, security groups, endpoints, routes tagged `Module = llm-gateway` or `foundation-stack` | nothing by another build: not opened, not used for an instance or a network interface |
+| Their log groups (`/aws/ecs/<name>/...` too), functions, buckets, secrets, private DNS names, file systems and listed CloudFront distributions | nothing by another build |
+| State, checksum rows and outputs of listed deployments at the old location | nothing, by any build (section 5) |
+| Edge signing keys | each build reads the key of the gate its own template deploys, a role it creates none (section 9) |
+| Account-wide log policies, traffic mirroring | nothing; `logs:PutResourcePolicy` only for the shared build |
+| Bedrock guardrails | the shared build may create them, and change or delete only those listed in `build_shared_guardrail_arns` |
 | Released and cached images | pull |
 | Log groups `/ecs/<prefix>*` of the control services, metric namespaces `<prefix>*` | nothing is written. The alarm "gateway key cleanup stopped" counts sweeps from that log. A workload of a build may not report to any namespace ending `-key-cleanup` either |
-| User pool, API, CloudFront distributions, AgentCore resources, DNS names of the control plane | nothing |
+| User pool, API, CloudFront distributions and origin access control, AgentCore resources, DNS names of the control plane | nothing |
 | Its own role, policies and boundary, and every IAM object outside `/ck-build/<build>/` | nothing |
 
 Protection is by name and ARN. **A new control-plane resource must be named with `name_prefix`.** A
@@ -120,21 +128,75 @@ destroy nothing and report success. Four checks prevent that: the API refuses th
 refuses to start the execution, the build stops if a state is still at the old location, and a destroy or
 an update of something that was deployed stops when the state holds no resource.
 
+**Do not trust the state at the old location.** Every template of the shared build could write there, and
+the checksum row too. Terraform installs the providers a state names, and changes or deletes the objects
+its ids point at, with the rights of the build that loads it. So the old location is closed first, and a
+person chooses the version and checks what it claims.
+
+### Close the old location first
+
+```bash
+python -m cli.migrate_state list          # reads only; from backend/src, before the release
+```
+
+Put the printed ids into `build_isolated_deployment_ids` (`isolated_deployment_ids` for the
+CloudFormation-based stack) **with the release of section 6, step 4**. From then on every build is denied the
+state, the checksum rows and the outputs of these deployments at the old location, whatever it may do
+elsewhere. At most 15 ids fit into the policy; with more, do them in groups and purge each group first. Note
+the time at which the change was applied to all builds, and that no build was running: it is
+`--protected-since` below. The tool cannot check that statement. An id may leave the list once its old copies
+are purged.
+
+### Choose the version, and plan
+
 The tool is for an administrator with rights on the state bucket, the lock table and the deployments
 table. The backend and the builds never run it, and no build has these rights. From `backend/src`, with
 the backend's environment (`DEPLOYMENTS_TABLE_NAME`, `STATE_MACHINE_ARN`, `AWS_REGION`):
 
 ```bash
-umask 077; mkdir move && cd move            # plan and evidence are kept; they hold no state content
-python -m cli.migrate_state plan <deployment_id> --state-bucket <prefix>-tf-state \
-  --lock-table <prefix>-tf-lock --plan <deployment_id>.json     # reads only
+umask 077; mkdir -p ../move                 # plan and evidence are kept; they hold no state content
+W="--state-bucket <prefix>-tf-state --lock-table <prefix>-tf-lock"
+python -m cli.migrate_state inspect <deployment_id> $W         # every version, newest first; reads only
+python -m cli.migrate_state plan <deployment_id> $W --plan ../move/<deployment_id>.json \
+  --protected-since <time> --version-id <version>              # reads only
 ```
 
-Have a second person read the plan: template, both keys, state serial and lineage, number of managed
-resources, and every version at the old location. Then:
+`inspect` shows for each version its time, serial, lineage, checksum, providers, modules and resource types, and
+why it would be refused, next to the times of the deployment's own status changes. A version is the
+deployment's own when its time fits one of its own deployments. A version written at another time was written
+by somebody else. There is no default choice; an older version than the newest one can be chosen, also when
+the newest is a delete marker. Resources created after that version are then not in the state: look for them.
+
+`plan` refuses, and says what it found, when:
+
+- something at the old location is as new as `--protected-since`, or there is any object that is not the state
+- the state holds a module, a resource type, a name or an instance that the template does not declare, a deposed
+  object, or a provider that is not exactly the one the template uses for it: another source, another
+  registry, an alias or a provider of a module
+- an id or ARN is of another account or names a resource of the control plane
+- the newest state does not match its checksum row, or Terraform's lock row exists. Either may have been
+  planted: look at the row, and remove it by hand if no Terraform run explains it
+
+The comparison is with `templates/<template>/iac/terraform` of the running release. If the deployment was made
+by an older release and the difference is refused, check out that reviewed release and give its directory with
+`--template-dir`. The plan holds a digest of the `.tf` files it used.
+
+**An accepted plan is not proof that the objects belong to the deployment.** A state can name somebody else's
+database under the right address, and Terraform would then change or destroy it. Nothing in a state can show
+that. The plan therefore lists every AWS object it names (`claims`), those that do not name the deployment
+first, each with `first_seen`: the time of the first version that named the same object. Have a second
+person check:
+
+1. the chosen version against the deployment's own history
+2. each claim in the account: that it exists, its creation time, and that it belongs to this deployment
+3. template, digest, both keys, serial and lineage
+
+The first Terraform plan after the move is the last look: it must not replace or destroy anything unexpected.
+Then, with the digest that `plan` printed. It is the digest of the whole plan, so that what is applied is what was
+reviewed:
 
 ```bash
-python -m cli.migrate_state apply <deployment_id>.json
+python -m cli.migrate_state apply ../move/<deployment_id>.json --reviewed <digest>
 ```
 
 1. It takes the state lease of the deployment, the row `STATE#deployment/<id>` / `LOCK` that the pipeline
@@ -148,11 +210,11 @@ python -m cli.migrate_state apply <deployment_id>.json
 
 Request a redeploy and check in the build log that the Terraform plan shows only the changes you expect.
 The first one replaces the deployment's IAM roles, because their path changes (see section 6, step 5).
-When it has succeeded, delete the old copies. They contain the gateway's secrets, and the shared build can
-read that prefix:
+When it has succeeded, delete the old copies. They contain the gateway's secrets. If untrusted templates ran
+before the old location was closed, those secrets may have been read: rotate them.
 
 ```bash
-python -m cli.migrate_state purge <deployment_id>.json          # permanent
+python -m cli.migrate_state purge ../move/<deployment_id>.json --reviewed <digest>     # permanent
 ```
 
 It deletes exactly the versions named in the plan, and only while the new location holds the same state or a
@@ -192,19 +254,27 @@ execution by hand.
 In this order. Each step is for an operator; nothing here has been run.
 
 1. Run `python -m cli.teardown_inventory` and decide what happens to every record that is not `supported`.
-   Let running executions finish.
+   Let running executions finish. Run `python -m cli.migrate_state list` and fill in
+   `build_isolated_deployment_ids` for step 4 (section 5).
 2. List what else lives in the account: another control plane, a privileged workload. Add its name prefix to
    `build_extra_protected_name_prefixes` (two at most), or better, keep it in another account.
 3. For the CloudFormation-based stack, fill in `protected_identifiers`. It has no default on purpose.
 4. Release the backend, the frontend, `modules/codebuild`, `modules/step_functions`,
    `modules/frontier_agents_pipeline` and `modules/build_authority` **together**. An old state machine does
    not set the project, and the new build refuses to run without it. The `terraform plan` must show the shared
-   project and role as moved, not as destroyed and created.
+   project and role as moved, not as destroyed and created. With the CloudFormation-based stack, update the
+   core stack first: the service stack and the pipeline need its two new signing secrets.
+   Then **redeploy each foundation and gateway** as soon as step 6 allows: until that, sign-in to
+   their consoles from this platform does not work (section 9), and what those templates close themselves is
+   still open: tags on their networks, the file system, secrets in task definitions.
 5. Existing deployments have roles outside the new path. Put their exact ARNs into `build_legacy_iam_arns`:
    builds may then delete them, and nothing more. Empty the list when they are gone.
 6. Move the state of each gateway and foundation (section 5).
-7. After each gateway deployment, add its CloudFront distribution to `build_gateway_distribution_arns`. The ARN
-   has no name in it, so until then the other builds are not kept away from it.
+7. After each gateway or foundation deployment, add its CloudFront distribution to
+   `build_gateway_distribution_arns` or `build_foundation_distribution_arns`. The ARN has no name in it, so
+   until then the other builds are not kept away from it. Before a market-surveillance deployment is
+   redeployed or destroyed, add its guardrail to `build_shared_guardrail_arns`; without that the build stops
+   at the guardrail.
 8. Make the checks in section 7.
 
 To go back, release all of the parts in step 4 in their old version together. A gateway or foundation whose
@@ -220,11 +290,14 @@ Offline, in `infrastructure/tests/build_authority`:
 - For each supported template, the actions its resources need (`required_actions.json`) are allowed. The list
   was made from the resource types in the templates and the providers' documentation. **It is hand-made, not
   recorded from a deployment.** A missing action shows up as a failed deployment, not as extra access.
-- About 85 ways to change a protected asset, 38 ways to gain rights and the access of each build to the
-  others are refused, also with `AdministratorAccess` attached to the build role, and also for a role that a
+- 120 ways to read or change a protected asset, 38 ways to gain rights and 20 to 86 ways for each build to reach
+  the others are refused, also with `AdministratorAccess` attached to the build role, and also for a role that a
   build creates.
 - The state machine definitions are checked by a local validator and followed state by state.
 - Terraform validates every supported template with the added file, and its resource graph is compared with it.
+- Plans of the Langfuse and LiteLLM modules with mock providers (`test_template_isolation.py`): no secret value in a
+  task definition, the file system open to one task only, the console behind its gate.
+- The migration tool runs against a local model of S3 and DynamoDB, with the real templates and forged states.
 
 What this does not show: the simulator covers identity policies, boundaries, resource policies and
 conditions. It does not cover service control policies, session policies, or what AWS services really send as
@@ -237,6 +310,9 @@ condition keys. In particular these need a check on a real account before anybod
 | Read or write another build's state key and lock row (`dynamodb:LeadingKeys`) | denied |
 | Use a control key (`kms:ResourceAliases`), run a task in the control cluster (`ecs:cluster`) | denied |
 | Change a control security group (`aws:ResourceTag/Name`) | denied |
+| As the shared build: restore an automated snapshot of the foundation's cluster, open one of its security groups, start an instance in its subnet (`aws:ResourceTag/Module`), read its logs | denied |
+| As the shared build: read or write `deployments/<listed id>/`, and its lock rows | denied |
+| Deploy market-surveillance and a Foundry template with vended log delivery | works |
 | Deploy, redeploy and destroy each supported template once | works |
 
 ## 8. Known limits
@@ -244,16 +320,61 @@ condition keys. In particular these need a check on a real account before anybod
 - Deployments of the shared build are not isolated from each other. A template run by it can change
   another shared deployment, and its state. Separate accounts are the real answer.
 - Other privileged workloads in the same account are not known to these policies unless named (section 6).
-- `AVA_FSI_APP_SIGNING_SECRET` is in the environment of the shared and the foundation build, because
-  templates need it to accept the platform's sign-in. A template can read it and sign such a token.
-- Control resources that have neither the prefix nor an entry in `control` are open. Bedrock guardrails have no
-  name in their ARN and are only covered by the account-level denials.
-- A build can create load on `*`-only calls and put its own instances into a shared subnet.
-- Between a gateway's first deployment and step 7 of section 6, the shared build could change its distribution.
-- Until `purge`, the shared build can read the old copy of a moved state.
+- A shared template can read the key of the FSI apps (`AVA_FSI_APP_SIGNING_SECRET`) and sign itself into every
+  app that accepts it. It does not open the consoles of Langfuse or LiteLLM (section 9).
+- Control resources that have neither the prefix nor an entry in `control` are open.
+- **An ECS service can be put into another build's network.** IAM has no condition for the subnets and security groups
+  of `ecs:CreateService` or `ecs:RunTask`. A shared template that knows the ids can start a task in the security group of
+  the gateway's or foundation's tasks and reach what that group reaches. Database, cache and file system then
+  still ask for a password or role. Only a separate account closes this.
+- **Task definitions can be read by every build** (`ecs:DescribeTaskDefinition` has no resource). No secret value may be in
+  one. The platform's own templates now use references; an older deployment has them there until it is redeployed, and its
+  old revisions keep the values: rotate those secrets.
+- The gateway and foundation builds may deregister any task definition: their templates retire their own, and IAM cannot
+  tell whose one is. Both run reviewed templates only. The shared and frontier builds may not. For that reason
+  sales-recommend keeps its old revisions (`skip_destroy`). A deployment of it from before this change stops
+  once, at `DeregisterTaskDefinition`: an administrator deregisters that revision by hand, then it is run again.
+- The shared build may call `logs:PutResourcePolicy`: AWS adds a policy for the caller when a Foundry or
+  market-surveillance template sets up log delivery. It could let an AWS service write to log groups. It cannot remove a policy.
+- Networks of a gateway or foundation from before this change have no `Module` tag. The foundation's are known by their
+  name tags. An older gateway's VPC, subnets and routes are open until its next deployment.
+- The ID-only ARNs of distributions, guardrails and other people's user pools: protected once listed, or not at all for
+  user pools that belong to nobody named here.
+- A build can create load on `*`-only calls and put its own instances into an untagged shared subnet.
+- A new gateway or foundation refuses its first build if somebody planted a state at the old location under its new id.
+  Remove the object by hand. Once it has state of its own, nothing at the old location matters.
+- The secrets in a Terraform state of the old location were readable by every shared template until it was closed.
+- Moving the file system behind its own role restarts ClickHouse once, at the foundation's next deployment.
+- Frontier Agents can no longer read the logs and functions of the gateway and foundation.
 - `STATE_EXPECTED` is not enforced for templates with their own `deploy.sh` or several stages. Their state
   keys did not change.
 - Whoever may call `codebuild:StartBuild` on these projects can override their environment. Only the state
   machine and administrators can; no build can.
 - Frontier Agents get a reviewed list of read permissions instead of AWS's managed policies. They may see less
   than AWS documents.
+
+## 9. Edge sign-in: one key per gate
+
+The backend signs short-lived tokens for the edge functions in front of three kinds of pages. A template needs the key
+of the gate it deploys, so whoever controls the template can sign for that gate. Therefore each has its own:
+
+| Audience | Gate | Backend setting | Build that gets it, as |
+| --- | --- | --- | --- |
+| `fsi-app` | every FSI app | `FSI_APP_SIGNING_SECRET` | shared, `AVA_FSI_APP_SIGNING_SECRET` |
+| `langfuse-admin` | Langfuse console, and the backend's calls to it | `LANGFUSE_EDGE_SIGNING_SECRET` | foundation, `AVA_EDGE_SIGNING_SECRET` |
+| `litellm-admin` | LiteLLM console | `LITELLM_EDGE_SIGNING_SECRET` | gateway, `AVA_EDGE_SIGNING_SECRET` |
+
+The keys are in Secrets Manager as `ck-edge-signing/<prefix>/<audience>`. The CloudFormation-based stack keeps its
+older name for the first one. CodeBuild and ECS get references, never values.
+
+What fails closed: Terraform refuses two builds with the same key. The backend answers 503 for a console whose key is
+missing or equal to another. The gateway and foundation builds refuse to deploy without a key, because their
+templates would leave the gate out; destroy still works.
+
+**What changes at the rollout.** The key of the FSI apps stays the same, so the apps are not affected. Until now the
+gateway build got no key at all, so an existing LiteLLM console has **no gate** in front of its own login. An existing
+Langfuse gate still has the apps' key: it refuses the backend's new tokens and calls, and still accepts a token any
+shared template signs. Both end with the next deployment of that gateway or foundation. Do it in the same
+maintenance window, and check that each console opens from the platform and refuses a direct visit.
+
+To rotate a key: replace it, release the backend, redeploy what uses it.

@@ -38,13 +38,13 @@ def _b64u(b: bytes) -> str:
     return base64.urlsafe_b64encode(b).rstrip(b"=").decode()
 
 
-def _token(aud: str | None, exp_in: int = 600) -> str:
+def _token(aud: str | None, exp_in: int = 600, key: str = SIGNING) -> str:
     payload = {"sub": "s", "email": "e@example.com", "iat": int(time.time()), "exp": int(time.time()) + exp_in}
     if aud is not None:
         payload["aud"] = aud
     h = _b64u(json.dumps({"alg": "HS256", "typ": "AVA"}).encode())
     p = _b64u(json.dumps(payload).encode())
-    sig = _b64u(hmac.new(SIGNING.encode(), f"{h}.{p}".encode(), hashlib.sha256).digest())
+    sig = _b64u(hmac.new(key.encode(), f"{h}.{p}".encode(), hashlib.sha256).digest())
     return f"{h}.{p}.{sig}"
 
 
@@ -174,3 +174,15 @@ def test_langfuse_edge_admin_passes_to_langfuse_login_without_auto_login(tmp_pat
     assert out["uri"] == "/project"
     # No NextAuth session injected: the request reaches Langfuse with only what the browser sent.
     assert out["headers"]["cookie"][0]["value"] == "ava_session=" + tok
+
+
+# --- the key a template build holds -------------------------------------------------
+
+@needs_node
+def test_neither_console_opens_for_a_token_a_template_build_can_sign(tmp_path):
+    """A build signs what it likes with the apps' key, the right audience included."""
+    forged = {aud: _token(aud, key="key-of-the-apps") for aud in ("litellm-admin", "langfuse-admin")}
+    out = _run(_cf_harness(_cf_event("/ui/", qs={"ava_token": forged["litellm-admin"]})), tmp_path, "cf.mjs")
+    assert out["statusCode"] == 302 and out["headers"]["location"]["value"] == "https://ava.example/login" and "cookies" not in out
+    out = _run(_lf_harness(_lf_request("/", cookie="ava_session=" + forged["langfuse-admin"])), tmp_path, "lf.js")
+    assert out["status"] == "302" and out["headers"]["location"][0]["value"].startswith("https://ava.example/login")

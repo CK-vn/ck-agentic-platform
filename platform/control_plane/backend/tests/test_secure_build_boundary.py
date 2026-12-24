@@ -320,8 +320,39 @@ def test_a_state_still_at_the_old_location_stops_the_build(tmp_path, template_id
     # The stub answers 1 object for the listing when this file exists.
     job, p = build(tmp_path, template_id, action, before=lambda j: (j.root / "orphan-ui.json").write_text("{}"))
     assert_nothing_ran(job, p, "still at its old location")
-    (listing,) = job.calls("aws", "s3api", "list-objects-v2")
-    assert listing[listing.index("--prefix") + 1] == "deployments/d-1/terraform.tfstate"
+    listed = [c[c.index("--prefix") + 1] for c in job.calls("aws", "s3api", "list-objects-v2")]
+    assert listed == [f"{'gateway' if template_id == 'llm-gateway' else 'foundation'}/d-1/terraform.tfstate", "deployments/d-1/terraform.tfstate"]
+
+
+@pytest.mark.parametrize("template_id", ["llm-gateway", "foundation-stack"])
+def test_an_object_planted_at_the_old_location_does_not_stop_a_build_with_its_own_state(tmp_path, template_id):
+    """Every template of the shared build could write there (review finding B1)."""
+    def planted(job):
+        (job.root / "orphan-ui.json").write_text("{}")
+        (job.root / "own-state").touch()
+        state(job, "terraform", ("aws_ecs_cluster", "litellm", {}))
+
+    job, p = build(tmp_path, template_id, sent={"state_expected": "true"}, before=planted)
+    assert p.returncode == 0 and job.calls("terraform", "apply"), p.stderr
+    assert not any("deployments/d-1" in a for c in job.calls("terraform", "init") for a in c)
+
+
+@pytest.mark.parametrize("template_id, key", [("llm-gateway", "key-of-gateway"), ("foundation-stack", "key-of-foundation"), ("sales-recommend", "key-of-the-apps")])
+def test_a_template_gets_the_key_of_its_own_gate_in_the_environment_only(tmp_path, template_id, key):
+    job, p = build(tmp_path, template_id)
+    assert p.returncode == 0 and (job.root / "edge-key").read_text() == key
+    assert key not in job.log.read_text() + p.stdout + p.stderr
+
+
+@pytest.mark.parametrize("template_id", ["llm-gateway", "foundation-stack"])
+def test_a_console_is_not_deployed_without_a_key_and_can_still_be_removed(tmp_path, template_id):
+    # Not even with the apps' key at hand, which every shared build has.
+    without = {"AVA_EDGE_SIGNING_SECRET": "", "AVA_FSI_APP_SIGNING_SECRET": "key-of-the-apps"}
+    job, p = build(tmp_path / "a", template_id, **without)
+    assert_nothing_ran(job, p, "no signing key for its edge gate")
+    has_state = lambda j: state(j, "terraform", ("aws_ecs_cluster", "litellm", {}))  # noqa: E731
+    job, p = build(tmp_path / "b", template_id, action="destroy", sent={"state_expected": "true"}, before=has_state, **without)
+    assert p.returncode == 0 and destroyed_stages(job) == ["terraform"], p.stderr
 
 
 def test_a_state_listing_that_fails_stops_the_build(tmp_path):

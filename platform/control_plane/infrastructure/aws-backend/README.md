@@ -31,6 +31,10 @@ initial password invitation and requires a new password on first sign-in. Ordina
 corporate-email signups use the repository's domain check, become viewers, and
 produce login audit events in DynamoDB.
 
+The keys that sign for the Langfuse and LiteLLM consoles are two secrets of the core stack
+(`LangfuseSigningSecretArn`, `LitellmSigningSecretArn`). An existing installation has to update the core
+stack before the service stack and the pipeline, which take them as inputs.
+
 ## Rebuilding infrastructure and code
 
 `generate.py` derives the standard table schemas from the existing DynamoDB
