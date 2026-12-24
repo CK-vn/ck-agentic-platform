@@ -108,7 +108,7 @@ assert_timestamp() {
 assert_in_range() {
     # $1=jq path  $2=min  $3=max  $4=label
     local val=$(echo "$PARSED" | jq -r "$1" 2>/dev/null)
-    python3 -c "v=float('$val'); exit(0 if $2<=v<=$3 else 1)" 2>/dev/null \
+    python3 -c 'import sys; v, low, high = map(float, sys.argv[1:]); sys.exit(0 if low <= v <= high else 1)' "$val" "$2" "$3" 2>/dev/null \
         && ok "$4 ($val)" || fail "$4 (got $val, need $2..$3)"
 }
 assert_enum() {

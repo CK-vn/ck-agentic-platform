@@ -124,9 +124,9 @@ echo ""
 # Parse the response: success if it contains "seeded" or "already_seeded".
 # Failure if it contains "errorMessage" (Lambda's convention for handled
 # exceptions).
-python3 - <<PY || { echo "ERROR: seeder returned failure — see response above."; exit 1; }
+python3 - "$SEED_RESPONSE" <<'PY' || { echo "ERROR: seeder returned failure — see response above."; exit 1; }
 import json, sys
-with open("$SEED_RESPONSE") as f:
+with open(sys.argv[1]) as f:
     body = json.load(f)
 if "errorMessage" in body:
     print(f"Seeder raised: {body.get('errorType')}: {body.get('errorMessage')}")

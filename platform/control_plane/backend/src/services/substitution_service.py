@@ -1,5 +1,9 @@
 """
-Variable substitution service for templates
+Variable substitution for generated project DOWNLOADS.
+
+Text substitution puts a value into whatever language the file is written in, so it is
+limited to values with no meaning in any of them. Deployments do not use it: their values
+travel in `deploy.auto.tfvars.json` (see `S3DeliveryService.deliver_template`).
 """
 
 import re
@@ -8,6 +12,21 @@ from typing import Dict, Any
 import logging
 
 logger = logging.getLogger(__name__)
+
+#: No quote, whitespace, `$`, backtick, backslash, bracket, `;`, `&`, `|`, `#` or leading dash:
+#: nothing that ends a string, starts an expression or becomes an option in shell, Python,
+#: HCL, YAML, JSON or TypeScript.
+_SAFE_TEXT = re.compile(r"(?:[A-Za-z0-9][A-Za-z0-9._:/@+=,-]*)?")
+
+
+def _is_safe(value: Any) -> bool:
+    if isinstance(value, dict):
+        return all(_is_safe(k) and _is_safe(v) for k, v in value.items())
+    if isinstance(value, (list, tuple)):
+        return all(_is_safe(v) for v in value)
+    if value is None or isinstance(value, (bool, int, float)):
+        return True
+    return _SAFE_TEXT.fullmatch(str(value)) is not None
 
 
 class SubstitutionService:
@@ -38,6 +57,10 @@ class SubstitutionService:
 
         Returns:
             Dictionary of file paths to processed contents (bytes)
+
+        Raises:
+            ValueError: a file uses a variable whose value could change the meaning of the
+                file. Names the variable, never the value.
         """
         logger.info(f"Substituting variables in {len(template_files)} files")
         logger.debug(f"Variables: {list(variables.keys())}")
@@ -54,6 +77,12 @@ class SubstitutionService:
             try:
                 # Decode to string
                 text_content = content.decode('utf-8')
+
+                unsafe = sorted(name for name in self.extract_variables(text_content)
+                                if not _is_safe(variables.get(name)))
+                if unsafe:
+                    raise ValueError(
+                        f"{', '.join(unsafe)}: only letters, digits and ._:/@+=,- can be written into a project file")
 
                 # Substitute variables
                 processed_content = self.substitute(text_content, variables)

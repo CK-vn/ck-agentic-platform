@@ -224,11 +224,16 @@ resource "null_resource" "coredns_restart" {
   }
 
   provisioner "local-exec" {
+    # Values go in the environment. The command is constant text, so no variable can change it.
+    environment = {
+      CLUSTER = aws_eks_cluster.langfuse.name
+      REGION  = data.aws_region.current.region
+    }
     command = <<-EOT
-      aws eks update-kubeconfig --name ${aws_eks_cluster.langfuse.name} --region ${data.aws_region.current.region} --kubeconfig /tmp/kubeconfig-${aws_eks_cluster.langfuse.name}
-      kubectl --kubeconfig /tmp/kubeconfig-${aws_eks_cluster.langfuse.name} rollout restart deployment coredns -n kube-system
-      kubectl --kubeconfig /tmp/kubeconfig-${aws_eks_cluster.langfuse.name} rollout status deployment coredns -n kube-system --timeout=300s
-      rm -f /tmp/kubeconfig-${aws_eks_cluster.langfuse.name}
+      aws eks update-kubeconfig --name "$CLUSTER" --region "$REGION" --kubeconfig "/tmp/kubeconfig-$CLUSTER"
+      kubectl --kubeconfig "/tmp/kubeconfig-$CLUSTER" rollout restart deployment coredns -n kube-system
+      kubectl --kubeconfig "/tmp/kubeconfig-$CLUSTER" rollout status deployment coredns -n kube-system --timeout=300s
+      rm -f "/tmp/kubeconfig-$CLUSTER"
     EOT
   }
 

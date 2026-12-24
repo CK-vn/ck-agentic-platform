@@ -70,12 +70,12 @@ _SECRET_VALUE = re.compile(
     r"|\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\."
     r"|://[^/\s:@]+:[^/\s@]+@"
 )
-_NUMERIC_VALUE = re.compile(r"^(?:-?\d{1,18}(?:\.\d{1,9})?|true|false)$", re.IGNORECASE)
+_NUMERIC_VALUE = re.compile(r"^(?:-?\d{1,18}(?:\.\d{1,9})?|true|false)\Z", re.IGNORECASE)
 _NUMERIC_TYPES = frozenset({"number", "integer", "bool", "boolean"})
-_PRINTABLE_FIELD = re.compile(r"^[A-Za-z0-9_.\-\[\]]{1,120}$")
-_NAME_GRAMMAR = re.compile(r"^[A-Za-z0-9/_+=.@-]{1,512}$")
-_ARN_GRAMMAR = re.compile(r"^arn:aws[a-z-]*:secretsmanager:[a-z0-9-]+:\d{12}:secret:[A-Za-z0-9/_+=.@-]+$")
-_PROJECT_ARN = re.compile(r"^arn:aws[a-z-]*:secretsmanager:[a-z0-9-]+:\d{12}:secret:langfuse-([A-Za-z0-9_-]+)-keys-[A-Za-z0-9]{6}$")
+_PRINTABLE_FIELD = re.compile(r"^[A-Za-z0-9_.\-\[\]]{1,120}\Z")
+_NAME_GRAMMAR = re.compile(r"^[A-Za-z0-9/_+=.@-]{1,512}\Z")
+_ARN_GRAMMAR = re.compile(r"^arn:aws[a-z-]*:secretsmanager:[a-z0-9-]+:\d{12}:secret:[A-Za-z0-9/_+=.@-]+\Z")
+_PROJECT_ARN = re.compile(r"^arn:aws[a-z-]*:secretsmanager:[a-z0-9-]+:\d{12}:secret:langfuse-([A-Za-z0-9_-]+)-keys-[A-Za-z0-9]{6}\Z")
 #: Platform outputs that name a secret (`foundation-stack` publishes this one).
 _REFERENCE_OUTPUTS = frozenset({"langfuse_secret_name"})
 
@@ -198,10 +198,38 @@ def _refuse(fields: Iterator[str], what: str) -> None:
         raise SecretInputError(f"{what}: {', '.join(names)}")
 
 
+#: Request values the shared build uses as identifiers: state keys, image tags, resource
+#: names, tool options. They have a grammar because no quoting makes `../x` a safe state key.
+#: The build checks the same grammar itself (`modules/codebuild/buildspec.yml`). Every other
+#: value is free text and travels as data.
+_IDENTIFIERS = frozenset({"USE_CASE_ID", "FRAMEWORK", "DEPLOYMENT_PATTERN"})
+_IDENTIFIER = re.compile(r"(?:[A-Za-z0-9_][A-Za-z0-9_-]{0,63})?")
+_FLAGS = frozenset({"ENABLE_TRACING", "ENABLE_AGENTCORE_OBSERVABILITY", "ENABLE_XRAY_TRANSACTION_SEARCH",
+                    "CREATE_FLEET_DASHBOARD"})
+
+
+def _bad_identifiers(request: Mapping[str, Any]) -> Iterator[str]:
+    parameters = request.get("parameters")
+    parameters = parameters if isinstance(parameters, Mapping) else {}
+    regions = {"aws_region": request.get("aws_region"),
+               **{f"parameters.{n}": parameters.get(n) for n in ("aws_region", "AWS_REGION")}}
+    for name, value in regions.items():
+        if value not in (None, "") and not (isinstance(value, str) and _REGION.match(value)):
+            yield name
+    for name in _IDENTIFIERS & set(parameters):
+        if parameters[name] is not None and not _IDENTIFIER.fullmatch(str(parameters[name])):
+            yield f"parameters.{name}"
+    for name in _FLAGS & set(parameters):
+        if not (parameters[name] is None or isinstance(parameters[name], bool) or parameters[name] in ("true", "false", "")):
+            yield f"parameters.{name}"
+
+
 def check_request(schema: OpInputs, request: Mapping[str, Any]) -> None:
-    """Refuse a secret `schema` has no place for. Pure: makes no AWS call."""
+    """Refuse a secret `schema` has no place for, and an identifier outside its grammar.
+    Pure: makes no AWS call."""
     _refuse(_secret_fields(request, "", schema.raw | schema.references, schema),
             "this deployment has no secure input for these sensitive fields")
+    _refuse(_bad_identifiers(request), "not a valid region, identifier or true/false value")
 
 
 def check(op: str, request: Mapping[str, Any], *, sensitive: FrozenSet[str] = frozenset()) -> None:
@@ -215,7 +243,7 @@ def check(op: str, request: Mapping[str, Any], *, sensitive: FrozenSet[str] = fr
 #: Terraform, CDK and CloudFormation all take longer text; no Frontier parameter needs it.
 _MAX_TEXT = 1024
 _CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
-_REGION = re.compile(r"^[a-z]{2}(?:-[a-z]+){1,3}-\d{1,2}$")
+_REGION = re.compile(r"^[a-z]{2}(?:-[a-z]+){1,3}-\d{1,2}\Z")
 
 
 def check_text_parameters(parameters: Mapping[str, Any], declared: Collection[str]) -> None:

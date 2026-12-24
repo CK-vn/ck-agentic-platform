@@ -320,6 +320,8 @@ def build_context_prompt(answers: dict) -> str:
     # Match backend sanitization (app_factory.py:deploy_submission):
     # strip() first so leading/trailing whitespace doesn't become underscores.
     use_case_name = answers["use_case_name"].strip().replace("-", "_").replace(" ", "_").lower().strip("_")
+    if not re.fullmatch(r"[a-z0-9_]{1,64}", use_case_name):
+        raise SystemExit("use_case_name may contain only letters, digits, spaces, '-' and '_'")
 
     return f"""Generate a complete use case for the following business requirements.
 
@@ -698,6 +700,8 @@ async def run_builder(answers: dict, dry_run: bool = False, verbose: bool = Fals
     # Without the strip, "  Wire Transfer " → "__wire_transfer_" and paths
     # diverge from the backend's USE_CASE_ID which IS stripped.
     use_case_name = answers["use_case_name"].strip().replace("-", "_").replace(" ", "_").lower().strip("_")
+    if not re.fullmatch(r"[a-z0-9_]{1,64}", use_case_name):
+        raise SystemExit("use_case_name may contain only letters, digits, spaces, '-' and '_'")
     prompt = build_context_prompt(answers)
 
     print(f"\n{BOLD}{'='*60}{RESET}")
@@ -804,7 +808,8 @@ async def run_builder(answers: dict, dry_run: bool = False, verbose: bool = Fals
             print(f"\n{BOLD}Running final validation...{RESET}")
             result = subprocess.run(
                 [sys.executable, "-c",
-                 f"from use_cases.{use_case_name}.src.strands import *; print('Import OK')"],
+                 "import importlib, sys; importlib.import_module(sys.argv[1]); print('Import OK')",
+                 f"use_cases.{use_case_name}.src.strands"],
                 cwd=str(FSI_FOUNDRY),
                 env={**os.environ, "PYTHONPATH": str(FOUNDATIONS_SRC)},
                 capture_output=True, text=True,

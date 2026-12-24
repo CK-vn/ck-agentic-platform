@@ -70,7 +70,7 @@ resource "aws_cloudfront_function" "basic_auth" {
           statusCode: 401,
           statusDescription: 'Unauthorized',
           headers: {
-            'www-authenticate': { value: 'Basic realm="${var.project}"' }
+            'www-authenticate': { value: ${jsonencode("Basic realm=\"${var.project}\"")} }
           }
         };
       }

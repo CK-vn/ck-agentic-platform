@@ -4,6 +4,7 @@ import uuid
 import logging
 import json
 import os
+import re
 import io
 import zipfile
 from datetime import datetime, timezone
@@ -495,7 +496,12 @@ def _read_submission(submission_id: str) -> Dict[str, Any]:
 
 
 def _use_case_name(item: Dict[str, Any]) -> str:
-    return item["use_case_name"].strip().replace("-", "_").replace(" ", "_").lower().strip("_")
+    """The generated package's name. It becomes a Python module, a directory, a Terraform state
+    key and an image build argument, so only an identifier is accepted: nothing is stripped out."""
+    name = str(item["use_case_name"]).strip().replace("-", "_").replace(" ", "_").lower().strip("_")
+    if not re.fullmatch(r"[a-z0-9_]{1,64}", name):
+        raise HTTPException(status_code=400, detail="use_case_name may contain only letters, digits, spaces, '-' and '_'")
+    return name
 
 
 def _package_sources() -> list:
@@ -539,7 +545,7 @@ def _deploy_submission_now(submission_id: str, created_by: str) -> Deployment:
     if not item:
         raise HTTPException(status_code=404, detail=f"Submission {submission_id} not found")
 
-    use_case_name = item["use_case_name"].strip().replace("-", "_").replace(" ", "_").lower().strip("_")
+    use_case_name = _use_case_name(item)
 
     # Create a deployment record (same table as all other deployments)
     deploy_req = DeploymentCreate(
