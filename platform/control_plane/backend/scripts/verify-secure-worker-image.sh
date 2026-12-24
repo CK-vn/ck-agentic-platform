@@ -68,8 +68,9 @@ if ! "$DOCKER" start -a "$c"; then echo "FAILED: the package probe failed inside
 
 # 2. Both handlers through the real Lambda entrypoint (the base image's runtime interface emulator resolves `secure.worker.<name>` itself).
 # The base image's runtime interface emulator (a Go binary) intermittently dies with a Go runtime `fatal error` under amd64 emulation, before or while a
-# handler runs. That says nothing about the handler, so ONLY that crash (a line starting `fatal error:` AND the emulator's own package in the trace, and
-# no `FAIL ` line from the smoke) is retried, up to 3 attempts, and every retry is printed. A handler that answers wrongly prints `FAIL ` and fails at once.
+# handler runs. That says nothing about the handler, so ONLY that crash (a Go crash dump in the container log: a line starting `fatal error:` AND a
+# `goroutine N` header, which the emulator, the only Go program there, prints and a Python handler does not; and no `FAIL ` line from the smoke) is
+# retried, up to 3 attempts, and every retry is printed. A handler that answers wrongly prints `FAIL ` and fails at once.
 # The whole log is matched with here-strings: under `pipefail` a `printf | grep -q` fails on a long dump, when grep exits before printf is done.
 run_smoke() {  # <handler command> <smoke mode>
   local cmd="$1" mode="$2" name out rc attempt logs crash
@@ -90,7 +91,7 @@ run_smoke() {  # <handler command> <smoke mode>
     logs="$("$DOCKER" logs "$name" 2>&1 || true)"
     "$DOCKER" rm -f "$name" >/dev/null; containers=""
     crash="$(grep -a -m1 '^fatal error:' <<<"$logs" || true)"
-    if grep -q '^FAIL ' <<<"$out" || [ -z "$crash" ] || ! grep -aq 'LambdaRuntimeInterfaceEmulator' <<<"$logs"; then
+    if grep -q '^FAIL ' <<<"$out" || [ -z "$crash" ] || ! grep -aqE '^goroutine [0-9]+ ' <<<"$logs"; then
       echo "FAILED: $cmd did not behave through the Lambda entrypoint ($mode)" >&2
       printf '%s\n' "$logs" | tail -40 >&2
       exit 1

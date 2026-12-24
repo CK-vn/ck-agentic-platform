@@ -264,11 +264,18 @@ def test_the_image_gate_refuses_a_ref_without_the_lock(tmp_path):
     assert r.returncode == 2 and "requires the hashed lock" in r.stderr
 
 
-# The first lines of a real emulator crash seen verifying 8a50c0e under amd64 emulation, and the frame that names the emulator.
+# The first lines of two real emulator crashes seen verifying 8a50c0e under amd64 emulation. The second names no emulator package at all.
 _EMULATOR_CRASH = """fatal error: 23 Dec 2026 22:27:24,710 [INFO] (rapid) INIT START(type: on-demand, phase: init)
 select on synctest channel from outside bubble
 
+goroutine 8 [running]:
 golang.a2z.com/LambdaRuntimeInterfaceEmulator/internal/lambda/rapidcore.initContext.Wait(...)
+"""
+_EMULATOR_ROUTER_CRASH = """fatal error: concurrent map writes
+
+goroutine 10 [running]:
+internal/runtime/maps.fatal({0x84cfd0?, 0xcb0638?})
+github.com/go-chi/chi/v5.(*Mux).routeHTTP(0x71dd2f00060, {0xce98e0, 0x71dd308e000}, 0x71dd308a140)
 """
 
 
@@ -286,9 +293,10 @@ def _failing_exec(tmp_path: Path, failures: int, logs: str, answer: str = "") ->
     return env
 
 
-@pytest.mark.parametrize("trailing", ["", "goroutine frame\n" * 40000], ids=["short-log", "long-log"])
-def test_one_emulator_crash_is_retried_and_reported(tmp_path, trailing):
-    r = _gate(IMAGE_SCRIPT, _failing_exec(tmp_path, 1, _EMULATOR_CRASH + trailing))
+@pytest.mark.parametrize("logs", [_EMULATOR_CRASH, _EMULATOR_CRASH + "goroutine frame\n" * 40000, _EMULATOR_ROUTER_CRASH],
+                         ids=["short-log", "long-log", "router-crash"])
+def test_one_emulator_crash_is_retried_and_reported(tmp_path, logs):
+    r = _gate(IMAGE_SCRIPT, _failing_exec(tmp_path, 1, logs))
     assert r.returncode == 0, r.stderr[-2000:]
     assert "RETRY 1/3: the runtime interface emulator itself crashed" in r.stderr
 
@@ -302,7 +310,7 @@ def test_an_emulator_that_keeps_crashing_fails_the_gate(tmp_path):
     (_EMULATOR_CRASH, "FAIL x: got 1, want 2"),
     ("[ERROR] fatal error: could not read the job store\n", ""),
     ("fatal error: the handler printed this line itself\n", ""),
-], ids=["wrong-answer", "handler-log-mentions-it", "no-emulator-frame"])
+], ids=["wrong-answer", "handler-log-mentions-it", "no-go-crash-dump"])
 def test_anything_else_that_fails_the_smoke_is_never_retried(tmp_path, logs, answer):
     r = _gate(IMAGE_SCRIPT, _failing_exec(tmp_path, 1, logs, answer))
     assert r.returncode == 1 and "RETRY" not in r.stderr and "did not behave through the Lambda entrypoint" in r.stderr
