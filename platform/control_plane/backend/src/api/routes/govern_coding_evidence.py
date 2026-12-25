@@ -18,6 +18,7 @@ from starlette.concurrency import run_in_threadpool
 from api.routes.govern_coding import (
     PilotUser, _CodingRoute, _bearer, get_service, require_device, require_pilot_developer, require_pilot_operator,
 )
+from core import region_scope
 from services.govern_coding_gateway import CodingBinding, get_coding_gateway
 from services.govern_coding_github import github_check_summary
 from services.govern_coding_kiro import read_kiro_enterprise_policy
@@ -29,6 +30,8 @@ from services.govern_coding_service import CodingError, CodingService, now_epoch
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/govern/coding", tags=["govern-coding"], route_class=_CodingRoute)
+# Session records live in the control plane. Vendor evidence is scoped to the session key or pilot profile.
+REGION_SCOPE = region_scope.declare("govern_coding_evidence", region_scope.CONTROL_PLANE, prefix="/govern/coding")
 _MAX_MCP_BODY = 32 * 1024
 
 # SYNC ON PURPOSE: the blocking database and gateway reads run in FastAPI's threadpool.
