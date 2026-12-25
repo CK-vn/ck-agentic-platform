@@ -261,6 +261,15 @@ class GatewayAdmin:
             page += 1
         return partial(rows, self._meta(last_success_at=self._clock()), "page_limit", next_cursor=str(page))
 
+    def keys_by_alias(self, alias: str) -> List[Dict[str, Any]]:
+        """Live keys carrying exactly `alias`, for reconciling an issuance whose answer was lost.
+        Raises VendorFailure: an unreadable or truncated answer is never "no such key"."""
+        body = self._call("GET", "/key/list", key_alias=alias, page=1, size=self._cfg.size, return_full_object="true")
+        keys = body.get("keys") if isinstance(body, dict) else None
+        if not isinstance(keys, list) or body.get("total_pages") not in (0, 1) or not all(isinstance(k, dict) for k in keys):
+            raise VendorFailure("bad_response")
+        return [k for k in keys if k.get("key_alias") == alias]  # the gateway's filter is not trusted to be exact
+
     def key_info(self, key_id: str) -> Optional[Dict[str, Any]]:
         """The key's info row, `None` when LiteLLM has never heard of it. Raises VendorFailure."""
         if not KEY_ID.match(key_id or ""):
