@@ -57,12 +57,17 @@ class Api:
         self._opener = urllib.request.build_opener(*handlers)
 
     def post(self, path: str, body: dict, redact: tuple = (), timeout: float | None = None) -> dict:
-        request = urllib.request.Request(
-            f"{self.root}/govern/coding{path}", data=json.dumps(body).encode(), method="POST",
-            headers={"Content-Type": "application/json", "Accept": "application/json", "User-Agent": USER_AGENT})
+        return self.send(f"{self.root}/govern/coding{path}", f"POST /govern/coding{path}", body,
+                         redact=redact, timeout=timeout)
+
+    def send(self, url: str, where: str, body: dict, headers: dict | None = None,
+             redact: tuple = (), timeout: float | None = None) -> dict:
+        """POST JSON with this client's bearer. `where` names the call in errors."""
+        request = urllib.request.Request(url, data=json.dumps(body).encode(), method="POST", headers={
+            "Content-Type": "application/json", "Accept": "application/json", "User-Agent": USER_AGENT,
+            **(headers or {})})
         if self._token:
             request.add_header("Authorization", f"Bearer {self._token}")
-        where = f"POST /govern/coding{path}"
         try:
             with self._opener.open(request, timeout=timeout or self._timeout) as response:
                 raw = response.read(1_000_000)

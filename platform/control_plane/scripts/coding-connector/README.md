@@ -12,6 +12,7 @@ in a governed session. It needs macOS and Python 3.9 or later, with no packages 
 ./ck-coding run claude
 ./ck-coding run codex -- exec "explain this repository"
 ./ck-coding run kiro
+./ck-coding verify-mcp                                 # check the MCP gateway; does not start Kiro
 ./ck-coding forget                                     # local only; an operator revokes on the server
 ```
 
@@ -19,6 +20,23 @@ Create the enrollment code in the control plane while signed in. The code is rea
 or stdin, never from an argument. `--api-url` must be https (http is accepted for loopback);
 `/api/v1` is appended when missing. State is in `~/.ck-coding-connector/`
 (`CK_CODING_STATE_DIR` overrides it).
+
+## Verify the MCP gateway
+
+On an enrolled Mac with Kiro CLI installed, `./ck-coding verify-mcp` opens a Kiro session, calls the
+issued MCP gateway directly with that session's grant, and closes the session. It passes (exit 0)
+when `onboarding_standard` is allowed and the unregistered `ck_verify_unregistered_tool` is refused
+with `tool_not_allowed`:
+
+```
+session <id>
+PASS onboarding_standard: allowed (tool_executed)
+PASS ck_verify_unregistered_tool: denied (tool_not_allowed)
+```
+
+It prints no credential or tool content, and both calls appear in the session's evidence. A pass
+shows that the gateway enforces those two decisions. It does not show that Kiro loads the server,
+or limit Kiro's other tools.
 
 ## What a session changes
 

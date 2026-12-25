@@ -13,7 +13,7 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import adapters, session as sessions
+from . import adapters, session as sessions, verify
 from .api import Api, api_root, parse_session, require_id, require_str
 from .errors import ConnectorError
 from .keychain import Keychain
@@ -155,12 +155,8 @@ def close_session(api: Api, session_id: str) -> None:
         pass  # the terminal is gone
 
 
-def cmd_run(args, keychain) -> int:
-    harness = CLIENTS[args.client]
-    extra = args.client_args[1:] if args.client_args[:1] == ["--"] else args.client_args
-    env = dict(os.environ)
-    adapters.check_args(harness, extra)
-    adapters.check_managed(harness)
+def connect(harness: str, env: dict, keychain) -> tuple:
+    """Everything needed before asking for a session. Sends a heartbeat."""
     found = client_version(harness, env)
     if not found:
         raise ConnectorError(f"'{adapters.BINARIES[harness]}' is not on PATH.")
@@ -171,16 +167,43 @@ def cmd_run(args, keychain) -> int:
     api = device_api(config, keychain)
     harnesses = installed(env)
     heartbeat(api, config, harnesses)
-    root = state_dir() / "sessions"
-    sessions.sweep(root)
+    return binary, version, config, api, harnesses
 
+
+def session_request(api: Api, config: dict, harness: str, version: str):
     def request():
         reply = api.post("/sessions", {
             "device_id": config["device_id"], "harness": harness, "version": version})
         return reply, require_id(reply, "session_id")
+    return request
 
-    with sessions.interruptible_close(lambda session_id: close_session(api, session_id)) as issue:
-        issued = parse_session(issue(request), harness)
+
+def closing(api: Api):
+    return sessions.interruptible_close(lambda session_id: close_session(api, session_id))
+
+
+def cmd_verify_mcp(args, keychain) -> int:
+    harness = "kiro-cli"
+    _, version, config, api, _ = connect(harness, dict(os.environ), keychain)
+    with closing(api) as issue:
+        issued = parse_session(issue(session_request(api, config, harness, version)), harness)
+        print(f"session {issued['session_id']}")
+        gateway = issued["mcp_gateway"]
+        passed = verify.run_checks(gateway["url"], gateway["token"])
+    return 0 if passed else 1
+
+
+def cmd_run(args, keychain) -> int:
+    harness = CLIENTS[args.client]
+    extra = args.client_args[1:] if args.client_args[:1] == ["--"] else args.client_args
+    env = dict(os.environ)
+    adapters.check_args(harness, extra)
+    adapters.check_managed(harness)
+    binary, version, config, api, harnesses = connect(harness, env, keychain)
+    root = state_dir() / "sessions"
+    sessions.sweep(root)
+    with closing(api) as issue:
+        issued = parse_session(issue(session_request(api, config, harness, version)), harness)
         home = sessions.new_home(root)
         try:
             plan = adapters.PLANNERS[harness](binary, issued, home, extra, env)
@@ -220,7 +243,9 @@ def parser() -> argparse.ArgumentParser:
     enroll.set_defaults(func=cmd_enroll)
     for name, func, text in (("heartbeat", cmd_heartbeat, "report installed client versions"),
                              ("status", cmd_status, "show the local enrollment"),
-                             ("forget", cmd_forget, "delete the local credential")):
+                             ("forget", cmd_forget, "delete the local credential"),
+                             ("verify-mcp", cmd_verify_mcp,
+                              "check the MCP gateway with a Kiro session; does not start Kiro")):
         commands.add_parser(name, help=text).set_defaults(func=func)
     launch = commands.add_parser("run", help="start a governed client session")
     launch.add_argument("client", choices=sorted(CLIENTS))

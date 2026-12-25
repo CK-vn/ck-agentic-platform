@@ -45,6 +45,9 @@ class Handler(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         self.server.seen.append((self.path, self.headers.get("Authorization"), body))
         status, reply = self.server.replies.get(self.path.rsplit("/", 1)[-1], (200, {}))
+        if callable(reply):
+            reply = reply(body)
+        self.server.headers_seen.append(dict(self.headers))
         self.send_response(status)
         if 300 <= status < 400:
             self.send_header("Location", "/elsewhere")
@@ -59,6 +62,7 @@ class ControlPlane(ThreadingHTTPServer):
     def __init__(self):
         super().__init__(("127.0.0.1", 0), Handler)
         self.seen = []
+        self.headers_seen = []
         self.replies = {}
         threading.Thread(target=self.serve_forever, daemon=True).start()
 
@@ -372,6 +376,90 @@ sys.exit(int(os.environ.get("FAKE_EXIT", "0")))
         self.enroll()
         self.assertEqual(self.cli("forget")[0], 0)
         self.assertEqual(self.keychain.items, {})
+
+
+def mcp_stub(decisions):
+    """Answer like the gateway: a decision as JSON text inside a tool result."""
+    def reply(message):
+        if "id" not in message:
+            return {}
+        if message["method"] == "initialize":
+            result = {"protocolVersion": message["params"]["protocolVersion"], "capabilities": {"tools": {}}}
+        else:
+            state, reason = decisions[message["params"]["name"]]
+            output = {"state": state, "reason": reason, "result": {"secret_content": "TOOL-CONTENT"}}
+            result = {"content": [{"type": "text", "text": json.dumps(output)}], "isError": state != "allowed"}
+        return {"jsonrpc": "2.0", "id": message["id"], "result": result}
+    return reply
+
+
+GOOD = {"onboarding_standard": ("allowed", "tool_executed"),
+        "ck_verify_unregistered_tool": ("denied", "tool_not_allowed")}
+
+
+class VerifyMcp(unittest.TestCase):
+    setUp_base = EndToEnd.setUp
+    cli = EndToEnd.cli
+    enroll = EndToEnd.enroll
+    closes = EndToEnd.closes
+
+    def setUp(self):
+        self.setUp_base()
+        self.server.replies["sessions"] = (200, issued(
+            model_gateway=None, mcp_gateway={"url": f"{self.server.url}/s/mcp", "token": MCP_TOKEN}))
+        self.enroll()
+
+    def verify(self, status=200, reply=None):
+        self.server.replies["mcp"] = (status, reply if reply is not None else mcp_stub(GOOD))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()) as err, \
+                mock.patch.object(adapters, "MANAGED_FILES", {}):
+            code = cli.main(["verify-mcp"], keychain=self.keychain)
+        for hidden in (*SECRETS, "TOOL-CONTENT"):
+            self.assertNotIn(hidden, out.getvalue() + err.getvalue())
+        return code, out.getvalue(), err.getvalue()
+
+    def test_allowed_and_refused_calls_pass(self):
+        code, out, err = self.verify()
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(out.splitlines(), [
+            "session sess-1", "PASS onboarding_standard: allowed (tool_executed)",
+            "PASS ck_verify_unregistered_tool: denied (tool_not_allowed)"])
+        calls = [(i, s) for i, s in enumerate(self.server.seen) if s[0] == "/s/mcp"]
+        self.assertEqual([s[2]["method"] for _, s in calls],
+                         ["initialize", "notifications/initialized", "tools/call", "tools/call"])
+        for index, (_, auth, body) in calls:
+            self.assertEqual((auth, body["jsonrpc"]), (f"Bearer {MCP_TOKEN}", "2.0"))
+            headers = self.server.headers_seen[index]
+            self.assertEqual(headers["Content-Type"], "application/json")
+            self.assertNotIn("Origin", headers)
+        self.assertEqual(len(self.closes()), 1)
+        self.assertFalse(self.record.exists(), "Kiro must not be started")
+
+    def test_wrong_decisions_fail_and_close(self):
+        wrong = {"onboarding_standard": ("denied", "tool_not_allowed"),
+                 "ck_verify_unregistered_tool": ("allowed", MCP_TOKEN)}
+        code, out, _ = self.verify(reply=mcp_stub(wrong))
+        self.assertEqual(code, 1)
+        self.assertIn("FAIL ck_verify_unregistered_tool: allowed (unrecognised)", out)
+        self.assertEqual(out.count("FAIL"), 2)
+        self.assertEqual(len(self.closes()), 1)
+
+    def test_transport_and_protocol_failures_close(self):
+        for status, reply in ((307, {}), (401, {"detail": {"code": "mcp_token_invalid"}}),
+                              (200, {"jsonrpc": "2.0", "id": 1, "error": {"code": -32600, "message": MCP_TOKEN}}),
+                              (200, {"jsonrpc": "2.0", "id": 99, "result": {}})):
+            code, out, err = self.verify(status, reply)
+            self.assertEqual((code, out), (1, "session sess-1\n"), status)
+            self.assertIn("MCP initialize", err)
+        self.assertEqual(len(self.closes()), 4)
+        self.assertNotIn("/elsewhere", [s[0] for s in self.server.seen])
+
+    def test_plain_http_gateway_is_refused_and_closed(self):
+        self.server.replies["sessions"] = (200, issued(mcp_gateway={"url": "http://mcp.example/x", "token": MCP_TOKEN}))
+        code, out, _ = self.verify()
+        self.assertEqual((code, out), (1, ""))
+        self.assertEqual(len(self.closes()), 1)
 
 
 @unittest.skipUnless(sys.platform == "darwin" and os.environ.get("CK_CODING_LIVE_KEYCHAIN") == "1",
