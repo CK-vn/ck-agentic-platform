@@ -2,7 +2,6 @@
  * Agentic Coding pilot: human-authenticated reads and writes under /govern/coding.
  *
  * Tenant and owner are resolved by the server from the login. Nothing here sends either.
- * Item fields beyond the agreed minimum are PROPOSED and therefore optional.
  *
  * A body that does not have the agreed shape is an error, never an empty list: a distribution that
  * masks 403/404 as `index.html` with status 200 would otherwise read as "no devices".
@@ -16,24 +15,28 @@ export type HarnessId = 'claude-code' | 'codex-cli' | 'kiro-cli';
 export interface PilotDevice {
   device_id: string;
   device_name?: string;
-  status?: string;
-  enrolled_at?: string;
+  owner?: string;
+  created_at?: string;
   expires_at?: string;
-  last_seen_at?: string;
+  last_seen_at?: string | null;
   harnesses?: { harness: string; version?: string }[];
-  applied_policy_version?: string | number;
+  applied_policy_version?: number | null;
 }
 
 export interface PilotSession {
   session_id: string;
   device_id?: string;
+  owner?: string;
   harness?: string;
   version?: string;
+  /** issuing | active | issue_failed | revoke_pending | revoked | revoke_failed */
   state?: string;
-  revoke_state?: string;
-  policy_version?: string | number;
+  policy_id?: string;
+  policy_version?: number | null;
+  /** `gateway`, or `native` for Kiro inference that does not pass through the gateway. */
   model_route?: string;
   created_at?: string;
+  revoked_at?: string | null;
 }
 
 export interface PilotEvent {
@@ -42,9 +45,44 @@ export interface PilotEvent {
   observed_at?: string;
   source?: string;
   request_id?: string;
-  policy_version?: string | number;
-  decision?: string;
-  detail?: string;
+  policy_version?: number;
+  data?: {
+    decision?: string;
+    state?: string;
+    reason?: string;
+    model?: string;
+    tool?: string;
+    http_status?: number;
+  };
+}
+
+export interface PilotUsageRow {
+  model?: string | null;
+  attempt_id?: string | null;
+  logical_request_id?: string | null;
+  cost_usd?: number | null;
+  input_tokens?: number | null;
+  output_tokens?: number | null;
+  total_tokens?: number | null;
+  started_at?: string | null;
+  ended_at?: string | null;
+}
+
+export interface PilotUsage {
+  /** live | empty | partial | stale | unavailable | not_configured */
+  state: string;
+  reason?: string | null;
+  items: PilotUsageRow[];
+  next_cursor?: string;
+  fetched_at?: string | null;
+}
+
+export interface PilotApproval {
+  id: string;
+  tool?: string;
+  /** pending | approved | denied | consumed | expired */
+  state?: string;
+  expires_at_epoch?: number;
 }
 
 export interface Enrollment {
@@ -102,6 +140,36 @@ export const codingPilotApi = {
     const items = asItems<PilotEvent>(data);
     const next = (data as Body).next_cursor;
     return { items, next_cursor: typeof next === 'string' && next ? next : undefined };
+  },
+
+  getUsage: async (sessionId: string, cursor?: string): Promise<PilotUsage> => {
+    const url = `${BASE}/sessions/${encodeURIComponent(sessionId)}/usage`;
+    const { data } = await client.get(url, cursor ? { params: { cursor } } : undefined);
+    const items = asItems<PilotUsageRow>(data);
+    const body = data as Body;
+    if (typeof body.state !== 'string') throw new UnexpectedResponseError('a usage state');
+    return {
+      state: body.state,
+      reason: typeof body.reason === 'string' ? body.reason : null,
+      items,
+      next_cursor: typeof body.next_cursor === 'string' && body.next_cursor ? body.next_cursor : undefined,
+      fetched_at: typeof body.fetched_at === 'string' ? body.fetched_at : null,
+    };
+  },
+
+  listApprovals: async (sessionId: string): Promise<PilotApproval[]> => {
+    const { data } = await client.get(`${BASE}/sessions/${encodeURIComponent(sessionId)}/approvals`);
+    return asItems<PilotApproval>(data, 'id');
+  },
+
+  decideApproval: async (sessionId: string, approvalId: string, decision: 'approve' | 'deny'): Promise<{ state: string }> => {
+    const { data } = await client.post(
+      `${BASE}/sessions/${encodeURIComponent(sessionId)}/approvals/${encodeURIComponent(approvalId)}`,
+      { decision },
+    );
+    const state = asObject(data, 'an approval state').state;
+    if (typeof state !== 'string') throw new UnexpectedResponseError('an approval state');
+    return { state };
   },
 
   revokeSession: async (sessionId: string): Promise<{ state: string }> => {

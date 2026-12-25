@@ -4,9 +4,12 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import client from '../api/client';
 import { codingPilotApi } from '../api/codingPilot';
 import {
-  describeFailure, policyMatch, revokeEvidence, sessionRevoke,
+  describeFailure, measure, policyMatch, revokeEvidence, sessionRevoke, usageNotice,
 } from '../components/govern/coding-pilot/codingPilotModel';
-import { DevicesView, SessionDetailView } from '../components/govern/coding-pilot/CodingPilotViews';
+import { DevicesView } from '../components/govern/coding-pilot/CodingPilotViews';
+import { RevokeView } from '../components/govern/coding-pilot/RevokePanel';
+import { UsageView } from '../components/govern/coding-pilot/UsagePanel';
+import { ApprovalsView } from '../components/govern/coding-pilot/ApprovalsPanel';
 
 const answer = (data: unknown) => Promise.resolve({ data }) as never;
 const noop = () => {};
@@ -30,6 +33,12 @@ describe('coding pilot API', () => {
     expect(post).toHaveBeenCalledWith('/api/v1/govern/coding/enrollments', { device_name: 'laptop' });
   });
 
+  it('sends an approval decision with nothing but the decision', async () => {
+    const post = vi.spyOn(client, 'post').mockReturnValue(answer({ state: 'approved' }));
+    await codingPilotApi.decideApproval('s1', 'abc', 'approve');
+    expect(post).toHaveBeenCalledWith('/api/v1/govern/coding/sessions/s1/approvals/abc', { decision: 'approve' });
+  });
+
   it('passes the events cursor and encodes the session id', async () => {
     const get = vi.spyOn(client, 'get').mockReturnValue(answer({ items: [], next_cursor: null }));
     await expect(codingPilotApi.listEvents('a/b', 'n1')).resolves.toEqual({ items: [], next_cursor: undefined });
@@ -38,18 +47,23 @@ describe('coding pilot API', () => {
 });
 
 describe('coding pilot rules', () => {
-  it('confirms a revoke only on a literal confirmation', () => {
-    expect(sessionRevoke({ session_id: 's', revoke_state: 'confirmed' }).state).toBe('confirmed');
-    expect(sessionRevoke({ session_id: 's', state: 'revoked' }).state).toBe('unknown');
-    expect(sessionRevoke({ session_id: 's', state: 'active' }, 'pending').state).toBe('pending');
-    expect(sessionRevoke({ session_id: 's', revoke_state: 'failed' }, 'pending').state).toBe('failed');
-    expect(sessionRevoke({ session_id: 's', state: 'active' }).state).toBe('none');
+  it('reads revocation from the session state', () => {
+    const state = (s?: string, posted?: string) => sessionRevoke({ session_id: 's', state: s }, posted).state;
+    expect(state('active')).toBe('none');
+    expect(state('revoke_pending')).toBe('pending');
+    expect(state('revoke_failed')).toBe('failed');
+    expect(state('revoked', 'revoke_pending')).toBe('confirmed');
+    expect(state('active', 'revoke_pending')).toBe('pending');
+    expect(state('revoke_pending', 'revoked')).toBe('confirmed');
+    expect(state('something_else')).toBe('unknown');
   });
 
   it('names gateway, unsupported and authorization failures apart', () => {
     const titles = [403, 404, 503].map(status => describeFailure({ status, message: 'm' }).title);
     expect(new Set(titles).size).toBe(3);
     expect(titles[2]).toContain('Gateway');
+    expect(describeFailure({ status: 409, detail: { code: 'different_approver_required' } }).message)
+      .toContain('different operator account');
   });
 
   it('compares policy versions only when both are reported', () => {
@@ -59,11 +73,19 @@ describe('coding pilot rules', () => {
   });
 
   it('counts a denial as revoke evidence only after a revoke record', () => {
-    const denyAt = (hour: string) => ({ type: 'model_request', decision: 'deny', observed_at: `2026-12-25T${hour}:00:00Z` });
-    const revoke = { type: 'revoke', observed_at: '2026-12-25T09:00:00Z' };
+    const denyAt = (hour: string) => ({ type: 'mcp_tool_decision', data: { decision: 'denied' }, observed_at: `2026-12-25T${hour}:00:00Z` });
+    const revoke = { type: 'revoke_result', data: { state: 'revoked' }, observed_at: '2026-12-25T09:00:00Z' };
     const after = denyAt('10');
     expect(revokeEvidence([denyAt('08'), revoke, after])).toEqual([revoke, after]);
     expect(revokeEvidence([denyAt('08')])).toEqual([]);
+  });
+
+  it('never turns unmeasured usage into zero', () => {
+    expect(measure(0, '$')).toBe('$0');
+    expect(measure(null, '$')).toBe('Not reported');
+    expect(usageNotice('unavailable', 'gateway_unavailable')?.text).toContain('unknown, not zero');
+    expect(usageNotice('not_configured', 'native_model_route')?.text).toContain('native route');
+    expect(usageNotice('live')).toBeNull();
   });
 });
 
@@ -76,15 +98,50 @@ describe('coding pilot views', () => {
     expect(html).not.toContain('No devices are enrolled');
   });
 
-  it('does not show a pending revoke as confirmed or as proven', () => {
-    const html = renderToStaticMarkup(createElement(SessionDetailView, {
-      session: { session_id: 's1', policy_version: 3, revoke_state: 'pending' },
-      events: { status: 'ok', data: { items: [] }, readAt: '2026-12-25T00:00:00Z' },
-      revoking: false, revokeFailure: null, onRevoke: noop, onMore: noop, moreFailure: null,
+  const revokeHtml = (state: string, roleLevel: number | null, model_route = 'gateway') =>
+    renderToStaticMarkup(createElement(RevokeView, {
+      session: { session_id: 's1', state, model_route }, events: [], roleLevel,
+      busy: false, failure: null, onRevoke: noop,
     }));
+
+  it('does not show a pending revoke as confirmed or as proven', () => {
+    const html = revokeHtml('revoke_pending', 1);
     expect(html).toContain('Revoke pending');
     expect(html).not.toContain('Revoke confirmed');
     expect(html).toContain('has not been observed');
   });
 
+  it('does not claim a gateway key was revoked for a native Kiro session', () => {
+    const html = revokeHtml('revoked', 1, 'native');
+    expect(html).toContain('native model access is not issued here');
+    expect(html).not.toContain('gateway key as revoked');
+  });
+
+  it('disables revoke for a read-only or unknown caller and says why', () => {
+    expect(revokeHtml('active', 0)).toMatch(/<button[^>]* disabled=""[^>]*>Revoke session/);
+    expect(revokeHtml('active', 0)).toContain('needs the operator role');
+    expect(revokeHtml('active', null)).toContain('could not be read');
+    expect(revokeHtml('active', 1)).not.toMatch(/<button[^>]* disabled=""/);
+  });
+
+  const approvalsHtml = (roleLevel: number) => renderToStaticMarkup(createElement(ApprovalsView, {
+    session: { session_id: 's1', state: 'active' },
+    read: { status: 'ok', readAt: '2026-12-25T00:00:00Z', data: [{ id: 'a'.repeat(64), tool: 'draft_pr_preview', state: 'pending' }] },
+    roleLevel, busy: null, failure: null, onDecide: noop,
+  }));
+
+  it('labels the synthetic tool and gates the decision on the operator role', () => {
+    expect(approvalsHtml(1)).toContain('no pull request is created');
+    expect(approvalsHtml(1)).not.toMatch(/<button[^>]* disabled=""/);
+    expect(approvalsHtml(0).match(/<button[^>]* disabled=""/g)).toHaveLength(2);
+  });
+
+  it('shows Kiro usage as not measured rather than as an empty table', () => {
+    const html = renderToStaticMarkup(createElement(UsageView, {
+      read: { status: 'ok', readAt: '2026-12-25T00:00:00Z', data: { state: 'not_configured', reason: 'native_model_route', items: [] } },
+      onMore: noop, moreFailure: null,
+    }));
+    expect(html).toContain('not the same as zero usage');
+    expect(html).not.toContain('<table');
+  });
 });

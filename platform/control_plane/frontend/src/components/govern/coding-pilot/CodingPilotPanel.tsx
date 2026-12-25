@@ -2,6 +2,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { codingPilotApi, type Enrollment, type PilotDevice, type PilotEvent, type PilotSession } from '../../../api/codingPilot';
 import { Button } from '../../ui/button';
+import { useCallerRole } from '../useCallerRole';
+import { ApprovalsPanel } from './ApprovalsPanel';
+import { RevokePanel } from './RevokePanel';
+import { UsagePanel } from './UsagePanel';
 import { describeFailure, sessionRevoke, type Failure, type Read } from './codingPilotModel';
 import { DevicesView, EnrollmentView, SessionDetailView, SessionsView } from './CodingPilotViews';
 
@@ -30,8 +34,10 @@ export default function CodingPilotPanel() {
   const [enrollFailure, setEnrollFailure] = useState<Failure | null>(null);
 
   const [posted, setPosted] = useState<Record<string, string>>({});
-  const [revoking, setRevoking] = useState<string | null>(null);
-  const [revokeFailure, setRevokeFailure] = useState<{ id: string; failure: Failure } | null>(null);
+  // Bumped whenever the selected session's usage and approvals should be read again.
+  const [version, setVersion] = useState(0);
+  const { roleLevel, read: roleRead } = useCallerRole();
+  const callerRole = roleRead ? roleLevel : null;
 
   // A response for a previously selected session must not land under the current one.
   const selectedRef = useRef<string | null>(null);
@@ -62,6 +68,7 @@ export default function CodingPilotPanel() {
   };
 
   const refresh = () => {
+    setVersion(v => v + 1);
     void loadLists();
     if (selectedRef.current) void loadEvents(selectedRef.current);
   };
@@ -89,21 +96,6 @@ export default function CodingPilotPanel() {
       setEnrollFailure(describeFailure(error));
     } finally {
       setCreating(false);
-    }
-  };
-
-  const revoke = async (id: string) => {
-    setRevoking(id);
-    setRevokeFailure(null);
-    try {
-      const { state } = await codingPilotApi.revokeSession(id);
-      setPosted(prev => ({ ...prev, [id]: state }));
-    } catch (error) {
-      setRevokeFailure({ id, failure: describeFailure(error) });
-    } finally {
-      setRevoking(null);
-      await loadLists();
-      if (selectedRef.current === id) await loadEvents(id);
     }
   };
 
@@ -146,13 +138,27 @@ export default function CodingPilotPanel() {
           session={session}
           device={device}
           events={events}
-          posted={posted[session.session_id]}
-          revoking={revoking === session.session_id}
-          revokeFailure={revokeFailure?.id === session.session_id ? revokeFailure.failure : null}
-          onRevoke={() => void revoke(session.session_id)}
           onMore={() => void loadMore()}
           moreFailure={moreFailure}
-        />
+        >
+          <RevokePanel
+            key={`revoke-${session.session_id}`}
+            session={session}
+            events={events.status === 'ok' ? events.data.items : null}
+            posted={posted[session.session_id]}
+            roleLevel={callerRole}
+            onPosted={state => setPosted(prev => ({ ...prev, [session.session_id]: state }))}
+            onSettled={refresh}
+          />
+          <UsagePanel key={`usage-${session.session_id}`} sessionId={session.session_id} version={version} />
+          <ApprovalsPanel
+            key={`approvals-${session.session_id}`}
+            session={session}
+            version={version}
+            roleLevel={callerRole}
+            onDecided={refresh}
+          />
+        </SessionDetailView>
       )}
     </div>
   );
