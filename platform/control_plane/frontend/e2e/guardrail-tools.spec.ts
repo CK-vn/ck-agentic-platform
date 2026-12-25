@@ -109,6 +109,7 @@ test('an unsaved-draft test asks for approval first, creates nothing, and runs o
     const req = route.request();
     const path = new URL(req.url()).pathname;
     if (path === '/api/v1/users/me') return route.fulfill({ json: { email: 'alice@example.com', role: 'operator', role_level: 1, can_deploy: true } });
+    if (path.endsWith('/validation-runs')) return route.fulfill({ json: { state: 'live', source: SOURCE, data: [] } });
     if (path === '/api/v1/guardrails/tools/evaluate-cases') {
       posts.push(req);
       if (!approved) return route.fulfill({ status: 202, json: { approval_request_id: 'cmd-77', status: 'pending', message: 'Waiting for approval. Nothing has been changed in AWS.' } });
@@ -121,9 +122,9 @@ test('an unsaved-draft test asks for approval first, creates nothing, and runs o
     return route.fulfill({ json: [] });
   });
   await page.goto('/secure/guardrails/tools?tool=grounding');
-  await page.getByLabel('Case 1 source').fill('The fee is 2%.');
-  await page.getByLabel('Case 1 question').fill('What is the fee?');
-  await page.getByLabel('Case 1 response').fill('The fee is 9%.');
+  await page.getByLabel('Case 1 source', { exact: true }).fill('The fee is 2%.');
+  await page.getByLabel('Case 1 question', { exact: true }).fill('What is the fee?');
+  await page.getByLabel('Case 1 response', { exact: true }).fill('The fee is 9%.');
   await page.getByRole('button', { name: /Request a test of 1 case/ }).click();
   await expect(page.getByTestId('draft-test-pending')).toContainText('Nothing has been created in AWS');
   await expect(page.getByTestId('run-result')).toHaveCount(0);

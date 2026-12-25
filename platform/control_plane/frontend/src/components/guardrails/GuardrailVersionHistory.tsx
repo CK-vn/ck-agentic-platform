@@ -13,7 +13,9 @@ import {
 } from '../../api/guardrailTools';
 import type { SourceResult } from '../../api/secure';
 import { SourceState } from '../secure/SourceState';
+import GuardrailPublishPanel from './GuardrailPublishPanel';
 import GuardrailTargetSelect from './GuardrailTargetSelect';
+import { readyVersions } from './guardrailIdentity';
 
 export default function GuardrailVersionHistory() {
   const [templateId, setTemplateId] = useState<string>();
@@ -21,16 +23,26 @@ export default function GuardrailVersionHistory() {
   const [error, setError] = useState<string | null>(null);
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
+  const [reads, setReads] = useState(0);
+  // From the last read that worked. A later failed read must not remove the publish panel and
+  // with it the message that a version was just published.
+  const [hasVersion, setHasVersion] = useState<boolean | null>(null);
+
+  useEffect(() => { setResult(null); setSnapshot(null); setHasVersion(null); }, [templateId]);
 
   useEffect(() => {
-    setResult(null); setError(null); setSnapshot(null);
+    setError(null);
     if (!templateId) return;
     let live = true;
     guardrailToolsApi.versions(templateId)
-      .then((r) => live && setResult(r))
-      .catch((e) => live && setError(toolErrorMessage(e)));
+      .then((r) => {
+        if (!live) return;
+        setResult(r);
+        if (r.data) setHasVersion(readyVersions(r.data.versions).length > 0);
+      })
+      .catch((e) => { if (live) { setResult(null); setError(toolErrorMessage(e)); } });
     return () => { live = false; };
-  }, [templateId]);
+  }, [templateId, reads]);
 
   const view = async (version: string) => {
     if (!templateId) return;
@@ -60,6 +72,14 @@ export default function GuardrailVersionHistory() {
       <GuardrailTargetSelect onChange={setTemplateId} />
       {!templateId && <p className="text-sm text-slate-600">Choose a guardrail to read its versions from AWS.</p>}
       {error && <p role="alert" className="text-sm text-red-700">{error}</p>}
+      {/* key: a request belongs to one template. */}
+      {templateId && hasVersion !== null && (
+        <GuardrailPublishPanel key={templateId} templateId={templateId} hasVersion={hasVersion}
+          onSettled={() => setReads((n) => n + 1)} />
+      )}
+      {templateId && (
+        <button type="button" className="text-sm text-blue-700 underline" onClick={() => setReads((n) => n + 1)}>Read the versions again</button>
+      )}
       {result && (
         <SourceState state={result.state} source={result.source} title="Versions">
           {result.data && (
@@ -69,7 +89,7 @@ export default function GuardrailVersionHistory() {
                 <tbody>
                   {result.data.versions.map((v) => (
                     <tr key={v.version} className="border-t border-slate-100">
-                      <td className="py-1 font-mono">{v.version}</td>
+                      <td className="py-1"><span className="font-mono">{v.version}</span>{v.version === 'DRAFT' ? ' (can change, not for use)' : ''}</td>
                       <td>{v.status ?? '—'}</td>
                       <td>{v.updated_at ?? '—'}</td>
                       <td>{v.description ?? '—'}</td>

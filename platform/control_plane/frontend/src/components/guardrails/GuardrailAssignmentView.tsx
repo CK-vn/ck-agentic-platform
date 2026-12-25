@@ -15,6 +15,7 @@
  *    stays pending until the gateway config, the running image and the ECS rollout match.
  */
 import { useEffect, useRef, useState } from 'react';
+import { Link } from 'react-router-dom';
 import { newIdempotencyKey } from '../../api/client';
 import { guardrailToolsApi, toolErrorMessage, type VersionRow } from '../../api/guardrailTools';
 import { isMeasured, type SourceResult } from '../../api/secure';
@@ -22,6 +23,7 @@ import { STATE_TEXT, secureGuardrailsApi, type EffectiveBinding } from '../../ap
 import { useSecureIntegration } from '../../hooks/useSecureIntegration';
 import IntegrationSelector from '../secure/IntegrationSelector';
 import GuardrailTargetSelect from './GuardrailTargetSelect';
+import { readyVersions, versionsHref } from './guardrailIdentity';
 
 export default function GuardrailAssignmentView() {
   const { result: list, list: integrations, selected, select } = useSecureIntegration();
@@ -29,6 +31,7 @@ export default function GuardrailAssignmentView() {
   const [reload, setReload] = useState(0);
   const [templateId, setTemplateId] = useState<string>();
   const [versions, setVersions] = useState<VersionRow[] | null>(null);
+  const [versionsError, setVersionsError] = useState<string | null>(null);
   const [version, setVersion] = useState<number | null>(null);
   const [mode, setMode] = useState<'enforce' | 'observe'>('enforce');
   const [notice, setNotice] = useState<string | null>(null);
@@ -47,13 +50,17 @@ export default function GuardrailAssignmentView() {
   }, [selected, reload]);
 
   useEffect(() => {
-    setVersions(null); setVersion(null);
+    setVersions(null); setVersion(null); setVersionsError(null);
     if (!templateId) return;
+    let live = true;
     guardrailToolsApi.versions(templateId).then((r) => {
-      const published = isMeasured(r) ? r.data.versions.filter((v) => /^\d+$/.test(v.version)) : [];
+      if (!live) return;
+      if (!isMeasured(r)) { setVersionsError(r.source.reason ?? r.state); return; }  // not "none published"
+      const published = readyVersions(r.data.versions);
       setVersions(published);
-      setVersion(published.length ? Number(published[published.length - 1].version) : null);
-    }, () => setVersions([]));
+      setVersion(published.length ? Number(published[0].version) : null);
+    }, (e) => live && setVersionsError(toolErrorMessage(e)));
+    return () => { live = false; };
   }, [templateId]);
 
   const submit = async () => {
@@ -150,7 +157,12 @@ export default function GuardrailAssignmentView() {
       {selected && (
         <div className="border-t border-slate-100 pt-4 space-y-3">
           <GuardrailTargetSelect onChange={(id) => setTemplateId(id)} label="Guardrail to bind" />
-          {versions && versions.length === 0 && <p className="text-sm text-slate-600">This guardrail has no published version. Publish one first; DRAFT is never bound.</p>}
+          {versionsError && <p role="alert" className="text-sm text-red-700">Versions could not be read: {versionsError}</p>}
+          {templateId && versions && versions.length === 0 && (
+            <p className="text-sm text-slate-600">
+              This guardrail has no published version, and DRAFT is never bound. <Link to={versionsHref(templateId)} className="underline">Publish a version</Link> first.
+            </p>
+          )}
           {versions && versions.length > 0 && (
             <div className="flex flex-wrap gap-3 items-end">
               <label className="block">

@@ -149,6 +149,12 @@ client.interceptors.request.use((config) => {
 let reloadedFor401 = false;
 
 // Response interceptor for error handling
+/** Refusals that need someone to act, in words that say who. Other codes show the server's message. */
+const REFUSAL_TEXT: Record<string, string> = {
+  langfuse_project_not_ready: 'Langfuse has no project for this use case. A Langfuse admin must create the project, '
+    + 'and an operator must store its keys, before this can be deployed.',
+};
+
 client.interceptors.response.use(
   (response) => response,
   (error: AxiosError<ApiError>) => {
@@ -181,8 +187,10 @@ client.interceptors.response.use(
     // `new Error(detail)` rendered it as "[object Object]". The status and the structured
     // detail stay attached so callers can branch on `detail.code` without parsing text.
     const detail = error.response?.data?.detail as unknown;
+    const code = detail && typeof detail === "object" ? String((detail as { code?: unknown }).code) : "";
     const errorMessage =
       typeof detail === "string" ? detail
+      : Object.hasOwn(REFUSAL_TEXT, code) ? REFUSAL_TEXT[code]
       : detail && typeof detail === "object" && "message" in detail ? String((detail as { message: unknown }).message)
       : detail ? JSON.stringify(detail)
       : error.message;
@@ -4491,7 +4499,10 @@ export const governAuditApi = {
    * remains so. This is a single operator-supplied spot check.
    */
   checkGuardrail: async (req: {
+    /** The template's ID here, not the Bedrock guardrail ID. */
     template_id: string;
+    /** A published version number. DRAFT is refused. */
+    version?: string;
     text: string;
     source?: 'INPUT' | 'OUTPUT';
     agent?: string;

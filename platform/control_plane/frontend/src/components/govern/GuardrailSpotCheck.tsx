@@ -53,12 +53,16 @@
  * sees the reason here instead of discovering it from a 403.
  */
 
-import { useCallback, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { Link } from 'react-router-dom';
 
 import {
   governAuditApi,
   type AwsGuardrailCheckResult,
 } from '../../api/client';
+import { guardrailToolsApi, toolErrorMessage } from '../../api/guardrailTools';
+import { isMeasured } from '../../api/secure';
+import { optionLabel, readyVersions, versionsHref } from '../guardrails/guardrailIdentity';
 import { Icon } from './icons';
 import { roleGate } from './rbacGate';
 import { useCallerRole } from './useCallerRole';
@@ -67,17 +71,19 @@ import { useCallerRole } from './useCallerRole';
 export interface CheckableTemplate {
   template_id: string;
   name: string;
-  /** Null/absent when the template has no published Bedrock guardrail. */
+  /** Null/absent when nothing exists in Bedrock yet. Present does NOT mean a version is published. */
   guardrail_id?: string | null;
+  guardrail_version?: string | null;
   status?: string;
 }
 
 /**
  * Templates this check can be run against.
  *
- * A template with no `guardrail_id` has nothing published in Bedrock, and the endpoint
- * answers 503 for it. Offering it would spend a round trip to be told what we already
- * know, so it is filtered out here rather than surfaced and refused.
+ * A template with no `guardrail_id` does not exist in Bedrock, and the endpoint answers 409
+ * `no_bedrock_guardrail` for it, so it is filtered out here. A template that has the ID but only
+ * a DRAFT stays selectable: its published versions are read after it is chosen, and the form
+ * then says that a version must be published first.
  */
 export function checkableTemplates<T extends CheckableTemplate>(templates: readonly T[] | null | undefined): T[] {
   return (templates ?? []).filter(t => !!t.template_id && !!t.guardrail_id);
@@ -131,6 +137,9 @@ export default function GuardrailSpotCheck({
 }) {
   const options = useMemo(() => checkableTemplates(templates ?? []), [templates]);
   const [templateId, setTemplateId] = useState('');
+  // null = not read yet. The check runs on exactly the version chosen here.
+  const [versions, setVersions] = useState<string[] | null>(null);
+  const [version, setVersion] = useState('');
   const [text, setText] = useState('');
   const [source, setSource] = useState<'INPUT' | 'OUTPUT'>('OUTPUT');
   const [busy, setBusy] = useState(false);
@@ -143,31 +152,45 @@ export default function GuardrailSpotCheck({
   const gate = roleGate(roleRead ? roleLevel : null, 'OPERATOR', 'Running a guardrail spot check');
   const roleBlocked = !gate.allowed;
 
+  useEffect(() => {
+    setVersions(null); setVersion(''); setResult(null); setError(null);
+    if (!templateId) return;
+    let live = true;
+    guardrailToolsApi.versions(templateId).then((r) => {
+      if (!live) return;
+      if (!isMeasured(r)) { setError(`The versions could not be read: ${r.source.reason ?? r.state}`); return; }
+      const ready = readyVersions(r.data.versions).map((v) => v.version);
+      setVersions(ready);
+      setVersion(ready[0] ?? '');
+    }, (e) => live && setError(`The versions could not be read: ${toolErrorMessage(e)}`));
+    return () => { live = false; };
+  }, [templateId]);
+
   const run = useCallback(async () => {
     setBusy(true);
     setError(null);
     setResult(null);
     try {
-      setResult(await governAuditApi.checkGuardrail({ template_id: templateId, text, source }));
+      setResult(await governAuditApi.checkGuardrail({ template_id: templateId, version, text, source }));
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'The guardrail check failed.');
+      setError(toolErrorMessage(e));
     } finally {
       setBusy(false);
     }
-  }, [templateId, text, source]);
+  }, [templateId, version, text, source]);
 
   const verdict = checkVerdict(result);
   // The role blocker is an EXTRA conjunct, never a replacement: `canRunCheck` still owns
   // every condition it owned before (busy, no template, whitespace-only text), and its own
   // tests still grade it in isolation.
-  const ready = canRunCheck(templateId, text, busy) && !roleBlocked;
+  const ready = canRunCheck(templateId, text, busy) && version !== '' && !roleBlocked;
 
   if (options.length === 0) {
     return (
       <div className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-[11px] text-slate-600">
         <span className="font-medium text-slate-700">No checkable guardrail.</span>{' '}
-        A spot check needs a template with a PUBLISHED Bedrock guardrail; none of the
-        templates read here has one, so there is nothing to send text through.
+        None of the templates read here exists in Bedrock yet, so there is nothing to send
+        text through.
       </div>
     );
   }
@@ -206,13 +229,24 @@ export default function GuardrailSpotCheck({
         <select
           value={templateId}
           onChange={e => setTemplateId(e.target.value)}
+          aria-label="Guardrail"
           className="text-xs border border-slate-200 rounded-lg px-2 py-1.5 bg-white text-slate-700"
         >
           <option value="">— select a guardrail —</option>
           {options.map(t => (
-            <option key={t.template_id} value={t.template_id}>{t.name}</option>
+            <option key={t.template_id} value={t.template_id}>{optionLabel(t)}</option>
           ))}
         </select>
+        {versions && versions.length > 0 && (
+          <select
+            value={version}
+            onChange={e => { setVersion(e.target.value); setResult(null); }}
+            aria-label="Published version"
+            className="text-xs border border-slate-200 rounded-lg px-2 py-1.5 bg-white text-slate-700"
+          >
+            {versions.map(v => <option key={v} value={v}>version {v}</option>)}
+          </select>
+        )}
         <select
           value={source}
           onChange={e => setSource(e.target.value as 'INPUT' | 'OUTPUT')}
@@ -223,6 +257,13 @@ export default function GuardrailSpotCheck({
           <option value="INPUT">as user INPUT</option>
         </select>
       </div>
+
+      {versions?.length === 0 && (
+        <div role="status" data-testid="spot-check-draft-only" className="rounded border border-amber-200 bg-amber-50/70 px-2.5 py-2 text-[11px] text-amber-900 mb-2">
+          This guardrail exists in Bedrock but has only a DRAFT. A check needs a published version
+          number. <Link to={versionsHref(templateId)} className="underline">Publish a version</Link>
+        </div>
+      )}
 
       <textarea
         value={text}

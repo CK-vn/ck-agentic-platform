@@ -23,6 +23,7 @@
  * so this surface degrades exactly the way every other Govern surface already does.
  */
 import { useState, useEffect, useMemo, useRef } from 'react';
+import { Link } from 'react-router-dom';
 import { guardrailsApi, newIdempotencyKey } from '../../api/client';
 import { secureGuardrailsApi } from '../../api/secureGuardrails';
 import type { AwsGuardrailStoreStatus } from '../../api/client';
@@ -33,6 +34,7 @@ import type { GuardrailTemplateStoreRead } from '../govern/useGuardrailMetrics';
 import { NOT_MEASURED, NotMeasuredChip } from '../govern/KpiProvenance';
 import { LiveDataBadge } from '../govern/DataSourceIndicator';
 import { Icon } from '../govern/icons';
+import { isVersionNumber, versionsHref, versionText } from './guardrailIdentity';
 
 interface Props {
   onCreateNew: () => void;
@@ -514,29 +516,34 @@ export default function GuardrailTemplateList({ onCreateNew }: Props) {
                         <span key={f} className="px-2 py-0.5 text-[10px] font-medium bg-slate-100 text-slate-600 rounded-full">{f}</span>
                       ))}
                     </div>
-                    {template.guardrail_id && (
-                      <>
-                        <span>·</span>
-                        <button
-                          onClick={(e) => { e.stopPropagation(); copyId(template.guardrail_id!); }}
-                          className="inline-flex items-center gap-1 text-[10px] font-mono text-blue-600 hover:text-blue-800 transition-colors"
-                        >
-                          <svg className="w-3 h-3" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
-                            <path strokeLinecap="round" strokeLinejoin="round" d="M15.666 3.888A2.25 2.25 0 0013.5 2.25h-3c-1.03 0-1.9.693-2.166 1.638m7.332 0c.055.194.084.4.084.612v0a.75.75 0 01-.75.75H9.75a.75.75 0 01-.75-.75v0c0-.212.03-.418.084-.612m7.332 0c.646.049 1.288.11 1.927.184 1.1.128 1.907 1.077 1.907 2.185V19.5a2.25 2.25 0 01-2.25 2.25H6.75A2.25 2.25 0 014.5 19.5V6.257c0-1.108.806-2.057 1.907-2.185a48.208 48.208 0 011.927-.184" />
-                          </svg>
-                          {copiedId === template.guardrail_id ? 'Copied!' : template.guardrail_id}
-                        </button>
-                      </>
-                    )}
                     <span>·</span>
                     <span>Created {new Date(template.created_at).toLocaleDateString()}</span>
-                    {template.guardrail_version && (
-                      <>
-                        <span>·</span>
-                        <span>v{template.guardrail_version}</span>
-                      </>
-                    )}
                   </div>
+                  {/* Two different IDs. CK screens and routes take the template ID, AWS the other one. */}
+                  <dl className="mt-1.5 flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-slate-500" data-testid="guardrail-ids">
+                    {([['Template ID', template.template_id], ['Bedrock guardrail ID', template.guardrail_id]] as const).map(([label, id]) => (
+                      <div key={label} className="flex gap-1">
+                        <dt>{label}:</dt>
+                        <dd>
+                          {id ? (
+                            <button type="button" title={`Copy the ${label}`} onClick={(e) => { e.stopPropagation(); copyId(id); }}
+                              className="font-mono text-blue-600 hover:text-blue-800">{copiedId === id ? 'Copied!' : id}</button>
+                          ) : 'none'}
+                        </dd>
+                      </div>
+                    ))}
+                    <div className="flex gap-1">
+                      <dt>Version:</dt>
+                      <dd>
+                        {versionText(template)}{' '}
+                        {template.guardrail_id && (
+                          <Link to={versionsHref(template.template_id)} className="text-blue-600 underline">
+                            {isVersionNumber(template.guardrail_version) ? 'See versions' : 'Publish a version'}
+                          </Link>
+                        )}
+                      </dd>
+                    </div>
+                  </dl>
                 </div>
 
                 {/* Actions */}
