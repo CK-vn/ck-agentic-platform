@@ -563,3 +563,13 @@ Access and ownership:
   not refuse a gateway in the control plane's VPC; IAM stops its build partway. Do not ask for one.
 - Market surveillance now has one fixed project name. A record made under another name
   refuses redeploy and needs a manual move.
+
+Guardrail versions of deployed apps:
+
+- Guardrail checks, gateway bindings and the version selector of the app deploy form use published version numbers
+  only. **That does not hold for every deployed app.** The application API still accepts a guardrail without a version:
+  with `guardrail_id` the build then gets `DRAFT`, and with `parameters.GUARDRAIL_ID` it gets an empty version, which the
+  agent code reads as `DRAFT`. This holds for the catalog and the Git route. An explicit `DRAFT` is accepted too, and the
+  harness form fills it in by default. A DRAFT can change at any time, without a deployment.
+- **The approver is not told.** When the version is missing, the approval shows the guardrail ID and nothing about
+  `DRAFT`. Until the API refuses it, approve no app deploy that names a guardrail without a version number.

@@ -489,18 +489,36 @@ def publish_guardrail(
 ):
     """Publish a new numeric version, behind the approval gate (`guardrail:update`, op
     legacy_publish). The revision binds the live DRAFT being published. Binding the new version
-    to a gateway is a separate `guardrail:deploy` command."""
+    to a gateway is a separate `guardrail:deploy` command.
+
+    Approving in the queue already publishes, which changes the facts the revision is made of.
+    So the same key first looks for the caller's own publish that has started: its stored result,
+    or its unknown outcome, is the answer. A request that has not run must still match."""
     from secure import guardrails as sg
 
     template = _tracked(get_service(), template_id)
     key = _idem(idempotency_key)
     payload = {"op": sg.LEGACY_PUBLISH, "template_id": template_id}
+    actor = _actor(request, role)
+    started = _started_intent(actor, gate.ACT_UPDATE, template_id, key, payload)
+    if started:
+        return _run_intent(started)
     try:
         revision = sg.legacy_revision(payload)
     except ToolError as e:
         raise _tool_http(e)
-    return _submit(request, role, gate.ACT_UPDATE, template_id, revision, key, payload,
-                   label=f"publish guardrail {template.name}", justification="publish a new guardrail version")
+    try:
+        return _submit(request, role, gate.ACT_UPDATE, template_id, revision, key, payload,
+                       label=f"publish guardrail {template.name}", justification="publish a new guardrail version")
+    except HTTPException as e:
+        # An approval may have run it since the look above; then that run is the answer.
+        code = e.detail.get("code") if isinstance(e.detail, dict) else None
+        if code not in (commands.IdempotencyConflict.code, commands.AlreadyClaimed.code, commands.RevisionMismatch.code):
+            raise
+        started = _started_intent(actor, gate.ACT_UPDATE, template_id, key, payload)
+        if not started:
+            raise
+    return _run_intent(started)
 
 
 def _tracked_any(svc: GuardrailService, template_id: str):
@@ -751,6 +769,24 @@ def _idem(key: Optional[str]) -> str:
         raise HTTPException(status_code=400, detail={"code": "idempotency_key_required",
                                                       "message": "send an Idempotency-Key header (8-128 chars of A-Z a-z 0-9 . _ : -)"})
     return key
+
+
+def _started_intent(actor: "commands.Actor", action: str, target: str, key: str,
+                    payload: Dict[str, Any]) -> Optional["commands.CommandIntent"]:
+    """This caller's own request with this key and exactly this payload, once its run has started
+    or ended. None otherwise: the normal path then checks the revision and any conflict."""
+    try:
+        intent = commands.get_intent(commands.intent_id_for(actor.principal, action, target, key))
+        if intent.execution_state == commands.EXEC_NONE:
+            return None
+        commands.require_comparable_identity(intent.row)
+    except commands.NotFound:
+        return None
+    except commands.CommandError as e:
+        raise _gate_http(e)
+    same = (intent.action, intent.target, intent.requested_by, commands.payload_of(intent.row)) == (
+        action, target, commands.normalize_principal(actor.principal), payload)
+    return intent if same else None
 
 
 def _submit(request: Request, role, action: str, target: str, revision: str, key: str, payload: Dict[str, Any], *,

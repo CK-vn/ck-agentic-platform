@@ -1,10 +1,13 @@
 /**
- * Publishing a guardrail version: ask, wait for approval, then run it once.
+ * Publishing a guardrail version: ask, wait for approval, then read the result.
  *
- * The server keeps one request per Idempotency-Key. Sending the same key again shows the state of
- * that request and, once it is approved, publishes. So the key is kept in this browser until the
- * request is over: an approval can take hours, and a reload must not start a second request. The
- * key is no secret and proves nothing about who sends it; the server checks the signed-in user.
+ * Approving the request in the queue already publishes. The server keeps one request per
+ * Idempotency-Key, and sending the same key again answers with the state or the stored result of
+ * that request (it runs the request only if it was approved and has not run). So the key is kept in
+ * this browser until the server says how the request ended, or the user asks for a new one: an
+ * approval can take hours, and a reload must not start a second request. What the browser remembers
+ * is never evidence of what was published. The key is no secret and proves nothing about who sends
+ * it; the server checks the signed-in user.
  */
 import { newIdempotencyKey, toolErrorMessage } from '../../api/guardrailTools';
 import { secureGuardrailsApi } from '../../api/secureGuardrails';
@@ -12,14 +15,16 @@ import { isVersionNumber } from './guardrailIdentity';
 
 export type PublishState =
   | { kind: 'idle' }
+  /** Remembered by this browser, not asked again since. The request may have ended meanwhile. */
+  | { kind: 'sent'; requestId?: string }
   | { kind: 'waiting'; requestId?: string; requiredRole?: string; quorum?: number; expiresAt?: string }
   | { kind: 'published'; version: string }
   | { kind: 'refused'; message: string }
-  | { kind: 'changed' }
+  | { kind: 'changed'; requestId?: string }
   | { kind: 'unknown'; requestId?: string }
-  | { kind: 'error'; message: string };
+  | { kind: 'error'; message: string; requestId?: string };
 
-interface Saved { key: string; requestId?: string; expiresAt?: string; unknown?: boolean }
+interface Saved { key: string; requestId?: string; unknown?: boolean }
 type Store = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>;
 
 const slot = (templateId: string) => `ck.guardrail.publish.${templateId}`;
@@ -37,22 +42,24 @@ const save = (store: Store, templateId: string, v: Saved) => {
 /** What this browser remembers. It sends nothing: opening a page must never publish. */
 export function savedPublish(store: Store, templateId: string): PublishState {
   const v = load(store, templateId);
-  if (!v?.requestId) return { kind: 'idle' };
-  return v.unknown ? { kind: 'unknown', requestId: v.requestId } : { kind: 'waiting', requestId: v.requestId, expiresAt: v.expiresAt };
+  if (!v) return { kind: 'idle' };
+  return { kind: v.unknown ? 'unknown' : 'sent', requestId: v.requestId };
 }
 
-/** Forget the request, so that the next one is a new one. */
+/** Forget the request, so that the next one is a new one. After an unknown outcome only the user may decide that. */
 export const forgetPublish = (store: Store, templateId: string) => { try { store.removeItem(slot(templateId)); } catch { /* same */ } };
 
 const STATUS_TEXT: Record<string, string> = {
   denied: 'The request was denied. Nothing was published.',
   expired: 'The request expired before it was approved. Nothing was published.',
   cancelled: 'The request was cancelled. Nothing was published.',
+  failed: 'The request was approved, but publishing failed. No version was published.',
 };
 
-/** Send the request, or send the same one again. Only the server decides whether it may run. */
+/** Send the request, or ask about the one already sent. Only the server decides whether it may run. */
 export async function sendPublish(store: Store, templateId: string): Promise<PublishState> {
-  const saved: Saved = load(store, templateId) ?? { key: newIdempotencyKey() };
+  const known = load(store, templateId);
+  const saved: Saved = known ?? { key: newIdempotencyKey() };
   save(store, templateId, saved); // before sending, so that a lost answer is retried with the same key
   try {
     const out = await secureGuardrailsApi.publish(templateId, saved.key);
@@ -61,44 +68,47 @@ export async function sendPublish(store: Store, templateId: string): Promise<Pub
         forgetPublish(store, templateId);
         return { kind: 'refused', message: STATUS_TEXT.expired };
       }
-      save(store, templateId, { key: saved.key, requestId: out.approvalRequestId, expiresAt: out.expiresAt });
+      save(store, templateId, { key: saved.key, requestId: out.approvalRequestId });
       return { kind: 'waiting', requestId: out.approvalRequestId, requiredRole: out.requiredRole, quorum: out.quorum, expiresAt: out.expiresAt };
     }
     const version = String(out.result.guardrail_version ?? '');
     if (!isVersionNumber(version)) {
-      save(store, templateId, { ...saved, requestId: out.approvalRequestId, unknown: true });
-      return { kind: 'unknown', requestId: out.approvalRequestId };
+      const requestId = saved.requestId ?? out.approvalRequestId;
+      save(store, templateId, { ...saved, requestId, unknown: true });
+      return { kind: 'unknown', requestId };
     }
     forgetPublish(store, templateId);
     return { kind: 'published', version };
   } catch (e) {
-    return failure(store, templateId, saved, e);
+    return failure(store, templateId, saved, known !== null, e);
   }
 }
 
-function failure(store: Store, templateId: string, saved: Saved, e: unknown): PublishState {
+function failure(store: Store, templateId: string, saved: Saved, sentBefore: boolean, e: unknown): PublishState {
   const { status, detail } = e as { status?: number; detail?: unknown };
   const d = (detail && typeof detail === 'object' ? detail : {}) as Record<string, unknown>;
   const code = String(d.code ?? '');
   const requestId = (d.approval_request_id ?? d.intent_id ?? saved.requestId) as string | undefined;
   const execution = String(d.execution_state ?? 'none');
-  if (code === 'command_outcome_unknown' || code === 'reconcile_required'
+  if (['command_outcome_unknown', 'reconcile_required', 'already_claimed'].includes(code)
     || (code === 'intent_not_executable' && (execution === 'unknown' || execution === 'claimed'))) {
-    save(store, templateId, { ...saved, requestId: requestId ?? 'unknown', unknown: true });
+    save(store, templateId, { ...saved, requestId, unknown: true });
     return { kind: 'unknown', requestId };
   }
+  const ended = code === 'expired' ? 'expired' : execution === 'failed' ? 'failed' : String(d.status);
+  if (code === 'expired' || (code === 'intent_not_executable' && STATUS_TEXT[ended])) {
+    forgetPublish(store, templateId);
+    return { kind: 'refused', message: STATUS_TEXT[ended] };
+  }
   if (['idempotency_conflict', 'revision_mismatch', 'policy_changed', 'requires_new_approval'].includes(code)) {
-    forgetPublish(store, templateId);
-    return { kind: 'changed' };
+    save(store, templateId, { ...saved, requestId }); // kept until the user makes a new request
+    return { kind: saved.unknown ? 'unknown' : 'changed', requestId }; // a conflict does not settle an unknown run
   }
-  if (code === 'intent_not_executable' || code === 'expired') {
-    forgetPublish(store, templateId);
-    return { kind: 'refused', message: STATUS_TEXT[code === 'expired' ? 'expired' : String(d.status)] ?? toolErrorMessage(e) };
-  }
-  // A 4xx is an answer: this request cannot go ahead. Anything else may pass, so the key is kept.
-  if (status !== undefined && status >= 400 && status < 500 && status !== 401 && status !== 408 && status !== 429 && code !== 'concurrent_update') {
+  // A 4xx to a first request is its answer. Anything else may pass, or concerns a request that
+  // the server may already hold, so the key is kept.
+  if (!sentBefore && status !== undefined && status >= 400 && status < 500 && status !== 401 && status !== 408 && status !== 429 && code !== 'concurrent_update') {
     forgetPublish(store, templateId);
     return { kind: 'refused', message: toolErrorMessage(e) };
   }
-  return { kind: 'error', message: toolErrorMessage(e) };
+  return { kind: 'error', message: toolErrorMessage(e), requestId };
 }

@@ -8,9 +8,9 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from secure_guardrail_fakes import client_error
-from secure_guardrail_world import ACCOUNT, REGION, RICH, _auth, build_world, track
+from secure_guardrail_world import ACCOUNT, REGION, RICH, TOKENS, _auth, build_world, track
 
-from api.routes import govern_audit, secure_validation as sv
+from api.routes import approval_requests, govern_audit, guardrails as route, secure_validation as sv
 from core import rbac
 from secure import commands, guardrails as sg
 from services.govern_guardrail_check_service import GovernGuardrailCheckService
@@ -41,10 +41,11 @@ def world(monkeypatch):
     monkeypatch.setattr(govern_audit, "get_check_service", lambda: check)
     monkeypatch.setattr(sg, "service_provider", lambda: w.svc)
     monkeypatch.setattr(sv, "_runtime_client", lambda region: w.apply)
-    import api.routes.guardrails as route
+    monkeypatch.setattr(approval_requests, "_invalidate_model_spine", lambda *a, **k: None)
+    monkeypatch.setitem(TOKENS, "tok-other", {"sub": "o-2", "email": "other@example.com", "cognito:groups": ["operator"]})
 
     app = FastAPI()
-    for r in (route.router, sv.router, govern_audit.router):
+    for r in (route.router, sv.router, govern_audit.router, approval_requests.router):
         app.include_router(r)
     w.http = TestClient(app)
     return w
@@ -59,7 +60,13 @@ def publish(w, key="publish-key-01", tok="tok-operator", template_id=None):
                        headers={**_auth(tok), "Idempotency-Key": key})
 
 
+def approve(w, r):
+    """The button in the Approval Queue. Unlike `vote`, this also runs the approved publish."""
+    return w.http.post(f"/approval-requests/{r.json()['approval_request_id']}/approve", json={}, headers=_auth("tok-admin"))
+
+
 def vote(intent_id, outcome="approved"):
+    """The decision alone, as when the run after it could not start."""
     commands.cast_vote(commands.Actor("admin@example.com", rbac.Role.ADMIN), intent_id, outcome)
 
 
@@ -180,15 +187,137 @@ def test_draft_to_published_to_checked(world):
     assert publish(world).json()["approval_request_id"] == r.json()["approval_request_id"]  # still the one request
     assert world.bedrock.writes() == [] and check(world, tid).status_code == 409
     vote(r.json()["approval_request_id"])
-    assert world.bedrock.writes() == []  # an approval alone publishes nothing
+    assert world.bedrock.writes() == []  # only the decision was recorded: the requester's next call runs it
     done = publish(world)
     assert done.status_code == 200 and done.json()["result"]["guardrail_version"] == "1"
     versions = world.http.get(f"/guardrails/{tid}/versions", headers=_auth("tok-viewer")).json()["data"]["versions"]
     assert [v["version"] for v in versions] == ["DRAFT", "1"]
     assert check(world, tid).json()["guardrail_version"] == "1"
-    again = publish(world)  # the row moved on: a conflict, never a second version
-    assert again.status_code == 409 and again.json()["detail"]["code"] == "idempotency_conflict"
+    assert_replayed(world, publish(world), done.json()["approval_request_id"])  # that answer was lost: ask again
+
+
+def assert_replayed(w, r, request_id):
+    """The stored result, with one version and one request however often it is asked."""
+    assert r.status_code == 200, r.text
+    assert (r.json()["approval_request_id"], r.json()["replayed"]) == (request_id, True)
+    assert r.json()["result"]["guardrail_version"] == "1"
+    assert [c[0] for c in w.bedrock.writes()] == ["create_guardrail_version"]
+    assert list(w.gate.table.rows) == [request_id]
+
+
+def test_approving_in_the_queue_publishes_and_the_requester_gets_that_version(world):
+    asked = publish(world)
+    approved = approve(world, asked)
+    assert approved.status_code == 200 and approved.json()["execution_state"] == "succeeded"
     assert [c[0] for c in world.bedrock.writes()] == ["create_guardrail_version"]
+    for _ in range(2):
+        assert_replayed(world, publish(world), asked.json()["approval_request_id"])
+    world.bedrock.guardrails[BEDROCK_ID]["DRAFT"]["description"] = "edited later"
+    assert_replayed(world, publish(world), asked.json()["approval_request_id"])
+
+
+def test_an_unknown_outcome_in_the_queue_stays_unknown_until_it_is_reconciled(world):
+    asked = publish(world)
+    rid = asked.json()["approval_request_id"]
+    world.bedrock.fail["create_guardrail_version"] = client_error("InternalServerException", "CreateGuardrailVersion")
+    assert approve(world, asked).status_code == 502
+    del world.bedrock.fail["create_guardrail_version"]
+    world.bedrock.guardrails[BEDROCK_ID]["DRAFT"]["description"] = "edited later"
+    for _ in range(2):
+        r = publish(world)
+        d = r.json()["detail"]
+        assert (r.status_code, d["code"], d["status"], d["execution_state"], d["approval_request_id"]) == (
+            409, "intent_not_executable", "approved", "unknown", rid)
+    commands.reconcile_execution(commands.Actor("admin@example.com", rbac.Role.ADMIN), rid, "failed", detail="not in AWS")
+    assert publish(world).json()["detail"]["execution_state"] == "failed"
+    assert len(world.bedrock.writes()) == 1 and list(world.gate.table.rows) == [rid]
+
+
+def test_a_publish_that_is_still_running_is_reported_and_not_started_again(world):
+    rid = publish(world).json()["approval_request_id"]
+    vote(rid)
+    world.gate.table.rows[rid]["execution_state"] = "claimed"
+    world.bedrock.guardrails[BEDROCK_ID]["DRAFT"]["description"] = "the run is changing it"
+    d = publish(world).json()["detail"]
+    assert (d["code"], d["execution_state"]) == ("intent_not_executable", "claimed")
+    assert world.bedrock.writes() == []
+
+
+def test_an_approval_that_runs_during_the_call_is_replayed(world, monkeypatch):
+    asked = publish(world)
+    real, ran = sg.legacy_revision, []
+
+    def approved_meanwhile(payload):
+        if not ran:
+            ran.append(1)
+            assert approve(world, asked).status_code == 200
+        return real(payload)
+    monkeypatch.setattr(sg, "legacy_revision", approved_meanwhile)
+    assert_replayed(world, publish(world), asked.json()["approval_request_id"])
+
+
+def test_another_caller_with_the_same_key_gets_a_request_of_their_own(world):
+    asked = publish(world)
+    approve(world, asked)
+    r = publish(world, tok="tok-other")
+    assert r.status_code == 202 and r.json()["approval_request_id"] != asked.json()["approval_request_id"]
+    assert "result" not in r.json() and len(world.bedrock.writes()) == 1
+
+
+def test_another_template_with_the_same_key_gets_a_request_of_its_own(world):
+    asked = publish(world)
+    approve(world, asked)
+    world.bedrock.seed(RICH, gid=OTHER_ID)
+    other = track(world, gid=OTHER_ID, name="Second guard")
+    r = publish(world, template_id=other.template_id)
+    assert r.status_code == 202 and r.json()["approval_request_id"] != asked.json()["approval_request_id"]
+
+
+def test_a_key_used_for_an_update_never_answers_for_a_publish(world):
+    """Same caller, action, template and key, so the same stored request, but another payload."""
+    asked = world.http.put(f"/guardrails/{world.template.template_id}", json={"description": "new text"},
+                           headers={**_auth("tok-operator"), "Idempotency-Key": "publish-key-01"})
+    assert asked.status_code == 202, asked.text
+    approve(world, asked)
+    assert commands.get_intent(asked.json()["approval_request_id"]).execution_state == "unknown"  # it ran
+    writes = len(world.bedrock.writes())
+    r = publish(world)
+    assert (r.status_code, r.json()["detail"]["code"]) == (409, "idempotency_conflict")
+    assert r.json()["detail"]["intent_id"] == asked.json()["approval_request_id"]
+    assert len(world.bedrock.writes()) == writes
+
+
+def test_an_approval_that_claims_the_run_during_the_call_is_replayed(world, monkeypatch):
+    """Approved but not run when read, taken by the other caller before this one can claim it."""
+    rid = publish(world).json()["approval_request_id"]
+    vote(rid)
+    real = commands.dispatch
+
+    def taken(intent_id, **kw):
+        real(intent_id, **kw)
+        return real(intent_id, **kw)
+    monkeypatch.setattr(commands, "dispatch", taken)
+    assert_replayed(world, publish(world), rid)
+
+
+@pytest.mark.parametrize("field,value", [
+    ("requested_by", "other@example.com"), ("command_action", "guardrail:delete"), ("resource_id", "another-template")])
+def test_a_stored_row_that_is_not_this_callers_publish_is_not_replayed(world, field, value):
+    asked = publish(world)
+    approve(world, asked)
+    world.gate.table.rows[asked.json()["approval_request_id"]][field] = value
+    r = publish(world)
+    assert (r.status_code, r.json()["detail"]["code"]) == (409, "idempotency_conflict")
+
+
+def test_a_pending_request_for_an_older_draft_is_refused_and_its_approval_publishes_nothing(world):
+    asked = publish(world)
+    world.bedrock.guardrails[BEDROCK_ID]["DRAFT"]["description"] = "edited in the AWS console"
+    assert publish(world).json()["detail"]["code"] == "idempotency_conflict"
+    assert approve(world, asked).status_code == 502
+    r = publish(world)
+    assert (r.status_code, r.json()["detail"]["code"]) == (409, "idempotency_conflict")
+    assert world.bedrock.writes() == []
 
 
 def test_a_denied_publish_says_denied_and_publishes_nothing(world):
@@ -213,7 +342,8 @@ def test_a_publish_with_an_unknown_outcome_is_never_repeated(world):
     r = publish(world)
     assert r.status_code == 502 and r.json()["detail"]["code"] == "command_outcome_unknown"
     del world.bedrock.fail["create_guardrail_version"]
-    assert publish(world).status_code == 409
+    d = publish(world).json()["detail"]
+    assert (d["code"], d["execution_state"]) == ("intent_not_executable", "unknown")
     assert len(world.bedrock.writes()) == 1
 
 
