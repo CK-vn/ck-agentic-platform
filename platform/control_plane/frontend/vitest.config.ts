@@ -1,6 +1,9 @@
+import path from 'path'
 import { defineConfig } from 'vitest/config'
 
 export default defineConfig({
+  // Mirrors vite.config.ts, so a test can render a component that imports from `@/`.
+  resolve: { alias: { '@': path.resolve(__dirname, './src') } },
   test: {
     include: ['src/**/*.test.ts'],
     /**

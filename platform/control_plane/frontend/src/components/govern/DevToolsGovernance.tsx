@@ -38,6 +38,7 @@ import ValidationPanelUI from './ValidationPanelUI';
 import GovernPostureScore from './GovernPostureScore';
 import AiToolProvenancePanel from './AiToolProvenancePanel';
 import { useDataSources } from './DataSourceContext';
+import CodingPilotPanel from './coding-pilot/CodingPilotPanel';
 import { PolicyDriftContent } from './PolicyDriftDashboard';
 import { roleGate } from './rbacGate';
 import { useCallerRole } from './useCallerRole';
@@ -85,7 +86,7 @@ import {
   type CodingAgentUsageResponse,
 } from '../../api/client';
 
-type ViewTab = 'dashboard' | 'inventory' | 'policies' | 'detection' | 'analytics' | 'workflows' | 'compliance' | 'policy-drift';
+type ViewTab = 'dashboard' | 'inventory' | 'policies' | 'detection' | 'analytics' | 'workflows' | 'compliance' | 'policy-drift' | 'pilot';
 
 const TABS: { id: ViewTab; label: string; icon: IconName }[] = [
   { id: 'dashboard', label: 'Dashboard', icon: 'squares-2x2' },
@@ -96,6 +97,7 @@ const TABS: { id: ViewTab; label: string; icon: IconName }[] = [
   { id: 'analytics', label: 'Analytics', icon: 'chart-bar' },
   { id: 'workflows', label: 'AI-DLC Workflows', icon: 'arrow-path' },
   { id: 'compliance', label: 'Compliance', icon: 'clipboard-document-check' },
+  { id: 'pilot', label: 'Devices & Sessions', icon: 'computer-desktop' },
 ];
 
 /**
@@ -1316,7 +1318,8 @@ export default function DevToolsGovernance() {
     <GovernPageLayout
       title="Agentic Coding Governance"
       description="Govern AI-powered coding assistants — track API routing, code context exposure, and enforce developer tool policies."
-      badge={pageBadge}
+      // The page badge describes the usage read, which says nothing about pilot records.
+      badge={activeTab === 'pilot' ? undefined : pageBadge}
       actions={<Link to="/govern/shadow-ai" className="text-sm text-blue-600 hover:text-blue-800 font-medium">Shadow AI →</Link>}
     >
       {/* How to Use Guide */}
@@ -1341,6 +1344,8 @@ export default function DevToolsGovernance() {
           </button>
         ))}
       </div>
+
+      {activeTab === 'pilot' && <CodingPilotPanel />}
 
       {/* ════════════════════════════════ DASHBOARD TAB ════════════════════════════════ */}
       {activeTab === 'dashboard' && (
@@ -7317,12 +7322,14 @@ export default function DevToolsGovernance() {
         </div>
       )}
 
-      {/* Data Source Info Panel */}
-      <DataSourceInfo
-        pageId="dev-tools"
-        pageTitle="Developer AI Tools"
-        sources={getPageDataSources('dev-tools')}
-      />
+      {/* Data Source Info Panel. It describes the other tabs' sources, not pilot records. */}
+      {activeTab !== 'pilot' && (
+        <DataSourceInfo
+          pageId="dev-tools"
+          pageTitle="Developer AI Tools"
+          sources={getPageDataSources('dev-tools')}
+        />
+      )}
     </GovernPageLayout>
   );
 }
