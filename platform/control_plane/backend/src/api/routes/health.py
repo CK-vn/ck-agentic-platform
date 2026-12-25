@@ -105,7 +105,7 @@ async def threadpool_status():
     route handler in this process.
 
     Exists because saturation was previously only observable AFTER THE FACT, as a
-    timeout. 770 of 828 route handlers are plain `def` and therefore run in anyio's
+    timeout. 771 of 829 route handlers are plain `def` and therefore run in anyio's
     default thread limiter, whose capacity (40 unless BACKEND_THREADPOOL_SIZE says
     otherwise) is the whole backend's ceiling - uvicorn runs a single worker.
 

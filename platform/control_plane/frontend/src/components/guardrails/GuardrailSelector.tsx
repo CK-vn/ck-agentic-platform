@@ -1,7 +1,9 @@
 import { useState, useEffect, useMemo } from 'react';
+import { Link } from 'react-router-dom';
 import { guardrailsApi } from '../../api/client';
 import type { GuardrailTemplate } from '../../types';
 import { FSI_TEMPLATES } from './FSIGuardrailTemplates';
+import { isVersionNumber, versionsHref, versionText } from './guardrailIdentity';
 
 interface Props {
   value?: string;
@@ -112,14 +114,13 @@ export default function GuardrailSelector({ value, onChange, useCaseId }: Props)
               </div>
               <p className="text-sm font-medium text-emerald-900 mt-1">{recommendedFSITemplate.name}</p>
               <p className="text-xs text-emerald-700 mt-0.5">{recommendedFSITemplate.description}</p>
-              <button
-                onClick={() => {
-                  onChange(recommendedFSITemplate.id, '1');
-                }}
-                className="mt-2 px-3 py-1.5 bg-emerald-600 text-white text-xs font-medium rounded-lg hover:bg-emerald-700"
+              {/* A library entry is only a design. It has no Bedrock guardrail until someone creates one. */}
+              <Link
+                to="/secure/guardrails/fsi-library"
+                className="mt-2 inline-block px-3 py-1.5 bg-emerald-600 text-white text-xs font-medium rounded-lg hover:bg-emerald-700"
               >
-                Apply This Template
-              </button>
+                Create it from the FSI library
+              </Link>
             </div>
           </div>
         </div>
@@ -136,7 +137,7 @@ export default function GuardrailSelector({ value, onChange, useCaseId }: Props)
             </div>
             <div>
               <p className="text-sm font-medium text-slate-800">{selected.name}</p>
-              <p className="text-[10px] text-slate-500 font-mono">{selected.guardrail_id}</p>
+              <p className="text-[10px] text-slate-500">Bedrock guardrail ID <span className="font-mono">{selected.guardrail_id}</span>, {versionText(selected)}</p>
             </div>
           </div>
           <button onClick={() => setExpanded(true)} className="text-xs text-blue-600 hover:text-blue-800">Change</button>
@@ -169,12 +170,20 @@ export default function GuardrailSelector({ value, onChange, useCaseId }: Props)
                 showFSITemplates ? 'bg-blue-100 text-blue-700' : 'text-slate-500 hover:bg-slate-50'
               }`}
             >
-              FSI Templates ({compatibleFSITemplates.length})
+              FSI library, not created yet ({compatibleFSITemplates.length})
             </button>
           </div>
 
           {!showFSITemplates ? (
-            templates.length > 0 ? templates.map((t) => (
+            templates.length > 0 ? templates.map((t) => !t.guardrail_id || !isVersionNumber(t.guardrail_version) ? (
+              <div key={t.template_id} className="px-4 py-3 border-b border-slate-50 last:border-0" data-testid="guardrail-not-ready">
+                <p className="text-sm font-medium text-slate-500">{t.name}</p>
+                <p className="text-xs text-amber-900 mt-0.5">
+                  Cannot be selected: {versionText(t)}.{' '}
+                  {t.guardrail_id && <Link to={versionsHref(t.template_id)} className="underline">Publish a version</Link>}
+                </p>
+              </div>
+            ) : (
               <button
                 key={t.template_id}
                 onClick={() => {
@@ -191,6 +200,7 @@ export default function GuardrailSelector({ value, onChange, useCaseId }: Props)
                     ))}
                   </div>
                 </div>
+                <p className="text-[10px] text-slate-500 mt-0.5">Bedrock guardrail ID <span className="font-mono">{t.guardrail_id}</span>, {versionText(t)}</p>
                 {t.description && <p className="text-xs text-slate-500 mt-0.5 truncate">{t.description}</p>}
               </button>
             )) : (
@@ -200,13 +210,10 @@ export default function GuardrailSelector({ value, onChange, useCaseId }: Props)
             )
           ) : (
             compatibleFSITemplates.map((t) => (
-              <button
+              <Link
                 key={t.id}
-                onClick={() => {
-                  onChange(t.id, '1');
-                  setExpanded(false);
-                }}
-                className={`w-full px-4 py-3 text-left hover:bg-slate-50 transition-colors border-b border-slate-50 last:border-0 ${
+                to="/secure/guardrails/fsi-library"
+                className={`block w-full px-4 py-3 text-left hover:bg-slate-50 transition-colors border-b border-slate-50 last:border-0 ${
                   recommendedFSITemplate?.id === t.id ? 'bg-emerald-50/50' : ''
                 }`}
               >
@@ -225,7 +232,7 @@ export default function GuardrailSelector({ value, onChange, useCaseId }: Props)
                   )}
                 </div>
                 <p className="text-xs text-slate-500 mt-0.5 truncate ml-7">{t.description}</p>
-              </button>
+              </Link>
             ))
           )}
         </div>

@@ -2,7 +2,7 @@
 
 ── WHY THIS FILE EXISTS ──────────────────────────────────────────────────────────────
 
-770 of this app's 828 route handlers are plain `def` (see
+771 of this app's 829 route handlers are plain `def` (see
 tests/test_api_route_handlers_are_sync.py for the rule and the measurements behind it).
 
 That pair is a CENSUS of the current tree, not a count of how many were converted, and
@@ -27,6 +27,8 @@ at 57. The 49 are all new routes: secure_validation 16, guardrails +15, llm_gate
 approval_requests +3, approval_policies +1 and deployments +1 (measured as decorator counts per file, main at 7c1f77c
 against this tree). The census was stale from the moment those routes landed because the gate could not run without
 CLAUDE.md, which .gitignore keeps out of a checkout (CI creates it).
+
+Then 753 of 810 -> 754 of 811: one plain `def` route, GET /fsi/vendor-consoles.
 
 Predicate, run 2026-10-26 over `src/` and re-run unchanged on 2026-11-24:
 

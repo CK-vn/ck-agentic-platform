@@ -344,7 +344,10 @@ The build boundary steps are detailed in [secure-build-boundary.md](secure-build
 3. Release these **together**, as one change. With the CloudFormation-based stack the order is: the
    **core stack** (the others need its two new signing secrets), then `aws-backend/pipeline/`, then
    the service stack, with the pipeline's outputs `state_machine_arn` as `DeploymentStateMachineArn`
-   and `build_peer_deployment_ids` as `BuildPeerDeploymentIds`.
+   and `build_peer_deployment_ids` as `BuildPeerDeploymentIds`. For a coordinated release, pass
+   the new verified backend digest as `ImageUri`. For a configuration-only service update, pass
+   the current ECS backend digest as described in the
+   [CloudFormation update procedure](../../docs/architecture/github-actions-cicd.md#updating-the-backend-cloudformation-stack).
 
    | Part | Source |
    |---|---|
@@ -353,12 +356,13 @@ The build boundary steps are detailed in [secure-build-boundary.md](secure-build
    | Deployment state machine (passes `ARCHIVE_SHA256`, holds and releases the state lease) | `infrastructure/modules/step_functions/main.tf` |
    | Frontier build commands and state machine | `infrastructure/modules/frontier_agents_pipeline/` |
    | Build roles and boundaries, all callers of the modules above | `infrastructure/modules/build_authority/`, `infrastructure/main.tf`, `infrastructure/aws-backend/pipeline/main.tf` |
-   | Gateway key cleanup: schedule, task and its role | `infrastructure/modules/ecs/key_cleanup.tf` |
+   | Gateway key cleanup: schedule, task and its role | `infrastructure/modules/ecs/key_cleanup.tf`, or the service stack of `infrastructure/aws-backend/` |
    | Success hook (checks runtime ownership, and needs `dynamodb:Scan` for it) | `infrastructure/modules/deployment_success_hook/` |
 
    The build refuses an S3 archive without a matching `ARCHIVE_SHA256`, so an old backend with
    the new build, or the new backend with an old state machine, fails every archive build
-   before anything runs. Roll back all of them together too. The new state machine refuses an
+   before anything runs. Roll these two back together too, in the order of "Rolling back" below.
+   The new state machine refuses an
    execution without a state lease, so an old backend with it starts nothing.
 
    An execution started before the rollout holds no lease, and nothing stops a new run on the
@@ -368,12 +372,15 @@ The build boundary steps are detailed in [secure-build-boundary.md](secure-build
    actions that per-deployment keys use (`CreateSecret`, `TagResource`, `DescribeSecret`,
    `GetSecretValue`, `DeleteSecret`). The build roles changed completely; their own rollout is
    secure-build-boundary.md, section 6, and has to be done with this one.
-   `infrastructure/aws-backend/service.json` and `infrastructure/environments/dev` grant none of
-   those actions for `llm-gateway-foundry-*` secrets (they did not before this change either), so
-   no key is issued from there, and they have no cleanup. Whoever adds the grants must add the
-   cleanup schedule and its role too, or keys of destroyed deployments stay valid.
-   The identity that applies `infrastructure/` needs to create IAM roles, an EventBridge Scheduler
-   schedule, an ECS task definition, a security group, a log group and CloudWatch alarms.
+   The service stack of `infrastructure/aws-backend/` grants them narrowly
+   (llm-gateway-key-ownership.md) and ships the cleanup in the same update.
+   `infrastructure/environments/dev` grants none of them and has no cleanup, so no key is issued
+   from there. Whoever adds the grants there must add the cleanup schedule and its role too, or keys
+   of destroyed deployments stay valid.
+   The identity that applies `infrastructure/`, or updates the service stack, needs to create IAM
+   roles and policies, an EventBridge Scheduler schedule, an ECS task definition, a security group,
+   a log group, metric filters and CloudWatch alarms. Do not undo a problem by rolling the whole
+   service stack back: see "Rolling back" below.
 5. To deploy or redeploy a gateway, an administrator also has to release its image first:
    the release repository stack, the release script, then the reviewed
    `litellm-overlay-release.json` (see "Releasing the gateway image" in
@@ -385,7 +392,8 @@ The build boundary steps are detailed in [secure-build-boundary.md](secure-build
    applied in another region than requested.
 7. Approvals still pending from before the rollout were requested without these checks; read
    the inventory before approving them, or reject them and request again.
-8. Check the cleanup task. Without the state machine from step 3 nothing writes
+8. Check the cleanup task. In the CloudFormation installation leave `BuildPeerDeploymentIds` empty,
+   so that no Foundry deploy starts, until this step has passed. Without the state machine from step 3 nothing writes
    `destroy_confirmed_at`, and no key of a destroyed deployment is ever revoked. After the first
    scheduled run, `/ecs/<name prefix>-key-cleanup` must hold a line with `"ok": true`. An
    `AccessDenied` there means the role's conditions, which were tested only against a model of
@@ -425,7 +433,8 @@ The build boundary steps are detailed in [secure-build-boundary.md](secure-build
     `build_peer_networks` under its deployment id, and its distribution in
     `build_gateway_distribution_arns` or `build_foundation_distribution_arns`. With the
     CloudFormation-based stack apply `aws-backend/pipeline/` first, then update the service stack's
-    `BuildPeerDeploymentIds`. **Until then every catalog and customer template is refused**, and while
+    `BuildPeerDeploymentIds` and explicitly pass the current ECS backend digest as `ImageUri`.
+    **Until then every catalog and customer template is refused**, and while
     no gateway or foundation is listed at all, none is built either. Let shared executions finish
     before you request a gateway or foundation: a build already running is not kept out of the new
     network. Before a market-surveillance deployment is redeployed or destroyed, add its guardrail to
@@ -461,6 +470,56 @@ None of these has been done:
 - Adding a password to an existing cache, and retiring a gateway from a shared VPC (section 3).
 - A throwaway account or name prefix with nothing else in it. Then deploy, redeploy and destroy each
   supported template once, and do the key revocation check of step 8.
+
+### Traced Foundry deploys stay blocked until the use case has its own Langfuse keys
+
+With this release a deploy that traces to Langfuse no longer falls back to the foundation stack's
+secret. A Langfuse administrator creates the project and keys, and an operator stores them, as in
+`infrastructure/aws-backend/README.md`, "Langfuse project keys". Until then such a deploy is
+refused with 503 `langfuse_project_not_ready` and nothing is written.
+
+### Rolling back
+
+Two shortcuts are unsafe. Rolling the whole service stack back removes the issuing grants **and the
+cleanup**: keys already issued stay valid and nothing revokes them. A backend from before the
+Langfuse change gives traced deployments the foundation's shared secret again. So, in this order:
+
+1. **Stop new keys and new builds.** In the CloudFormation installation, set only the service stack's
+   `BuildPeerDeploymentIds` to empty and set `ImageUri` to the current ECS backend digest.
+   Reuse the other service parameters. Leave the list in
+   `aws-backend/pipeline/` as it is: it keeps other builds out of the gateway and foundation networks.
+   The API then refuses every Foundry, catalog and customer build (`peer_networks_not_listed`), also
+   one that is already approved, before it issues a key. This also refuses their **redeploys, and their
+   destroys while a gateway or foundation is live**.
+   The Terraform installation has no such switch: its list also builds the IAM policies, so never empty
+   it. Reject the open requests there and approve none.
+2. Wait until the ECS service runs only tasks with that setting and no execution or build is running.
+3. **Keep the cleanup**: its schedule, task, role and both alarms. Look for `"ok": true` in its log.
+4. **Replace the backend image, if that is what has to go.** When rolling back both tasks, explicitly set the service stack's `ImageUri` to the verified rollback
+   digest. The earlier image must hold `cli/gateway_key_cleanup.py`; `e4860da` is the oldest release on
+   `main` that does and that also knows the check of step 1. While that image runs, keep step 1 in force: it is all that
+   stops a traced deploy from getting the shared Langfuse secret. Do not run `--retry` with it: that
+   version can lose a missing audit entry.
+5. To revert source, keep the Langfuse refusal (`45f02a3`) and the key commits (`a76c319`, `8bc12a8`)
+   and revert the others. If the Langfuse commit has to go, step 1 stays in force until it is back.
+6. **Remove the cleanup last, and only when no key is left.** This lists every key that is not
+   proven gone; it reads only, and the answer must be empty:
+
+   ```bash
+   aws dynamodb scan --table-name <deployments table> --consistent-read \
+     --filter-expression 'sk = :k AND NOT (key_state = :c AND key_outcome IN (:r, :a))' \
+     --expression-attribute-values '{":k":{"S":"GWKEY"},":c":{"S":"closed"},":r":{"S":"revoked"},":a":{"S":"absent"}}' \
+     --projection-expression 'pk, key_state, key_outcome'
+   ```
+
+   `in_use` belongs to a deployment that still runs: destroy it through the platform (set the ids of
+   step 1 again for that, and approve nothing else), then let the sweep revoke the key. `kept` and
+   `unresolved` need an operator (llm-gateway-key-ownership.md). Keys from earlier releases have no
+   row: go through "Keys from earlier releases" there too. Only then deploy the older service template.
+
+What a rollback does not undo: a key works until it is revoked. Agents that are already deployed keep
+the Langfuse secret name they were built with. A published guardrail version stays in AWS.
+None of this was tried in an account.
 
 ## 9. Known limits
 

@@ -3,7 +3,7 @@
 Real routes, real approval store code, real `DeploymentService`, real provisioning
 services and real boto3 request serialization against moto (DynamoDB, S3, Secrets
 Manager, STS). Fakes exist only at the edges moto cannot serve: Step Functions, Cloud
-Control, CodeCommit, and the Langfuse / LiteLLM HTTP calls. Every AWS operation is
+Control, CodeCommit, and the LiteLLM HTTP calls. Every AWS operation is
 recorded by a botocore hook, so "no write" means no write request was ever sent.
 """
 
@@ -153,19 +153,7 @@ class World:
 
     def _vendor_edges(self, monkeypatch):
         from core import safe_fetch
-        from services import langfuse_provisioning
 
-        def session_request(_self, method, url, **kw):
-            if "projectApiKeys" in url:
-                return _http({"result": {"data": {"json": {"publicKey": "pk-lf-public", "secretKey": LF_KEY}}}})
-            if "projects.create" in url:
-                return _http({"result": {"data": {"json": {"id": "proj-1"}}}})
-            return _http({"csrfToken": "c", "user": {"id": "u"}})
-
-        class Session:
-            request = session_request
-
-        monkeypatch.setattr(langfuse_provisioning, "requests", SimpleNamespace(Session=Session, Response=object))
         monkeypatch.setattr(safe_fetch, "fetch_internal", lambda url, **kw: _http({"key": VIRTUAL}))
 
     # --- state -----------------------------------------------------------------------
@@ -184,8 +172,19 @@ class World:
                        created_at=created_at)
         self.deployments.put_item(Item=DeploymentService("deployments", REGION)._to_item(d))
 
-    def seed_platform(self):
-        """One foundation stack and one gateway, as the platform's own deploys leave them."""
+    def seed_project(self, use_case=UC, value=None, tags=None):
+        """The dedicated Langfuse keys of `use_case`, as an operator stores them."""
+        return self.seed_secret(
+            f"langfuse-{use_case}-keys",
+            value if value is not None else {"langfuse_public_key": "pk-lf-project", "langfuse_secret_key": LF_KEY},
+            {"managed_by": "fsi-agent-kit", "use_case": use_case} if tags is None else tags)
+
+    def seed_platform(self, projects=(UC, "tpl-1")):
+        """One foundation stack and one gateway, as the platform's own deploys leave them.
+        `projects`: the use cases that have Langfuse keys of their own ("tpl-1" is the name of
+        the catalog-template deployment)."""
+        for use_case in projects:
+            self.seed_project(use_case)
         self.seed_secret(SHARED_SECRET, {"langfuse_secret_key": SHARED_KEY, "langfuse_public_key": "pk-lf-shared"})
         self.seed_deployment("foundation-stack", {"langfuse_host": HOST, "langfuse_secret_name": SHARED_SECRET,
                                                   "vpc_id": "vpc-1"}, "fdn-1")

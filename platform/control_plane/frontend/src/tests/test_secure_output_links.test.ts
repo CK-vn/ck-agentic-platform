@@ -85,7 +85,7 @@ describe('build output links (mocked browser)', () => {
     federate.mockRejectedValue(new Error('down'));
 
     await openFsiApp(url);
-    expect(await openVendorAdminConsole(url, 'langfuse-admin')).toBe(false);
+    expect(await openVendorAdminConsole(url, 'langfuse-admin')).toBe('bad_url');
     await openOperatorApp('aws-devops', url);
 
     expect(opened).toEqual([]);

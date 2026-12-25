@@ -2,7 +2,7 @@ import { useState, useEffect, useRef } from 'react';
 import { Link, useSearchParams, useNavigate } from 'react-router-dom';
 import { deploymentsApi, deployErrorMessage, submissionKey, type SubmissionKey, type DeployApprovalPending } from '../api/client';
 import ApprovalPendingNotice from './deployments/ApprovalPendingNotice';
-import { openVendorAdminConsole } from '../lib/fsiAppLink';
+import VendorConsoles from './secure/VendorConsoles';
 import { safeHttpsUrl } from '../lib/safeUrl';
 import { useCallerRole } from './govern/useCallerRole';
 import { ROLE } from './govern/rbacGate';
@@ -22,7 +22,6 @@ export default function Observability() {
   // edge. An ADMIN opens Langfuse in a new tab and signs in personally.
   const { roleLevel } = useCallerRole();
   const isAdmin = roleLevel !== null && roleLevel >= ROLE.ADMIN;
-  const [consoleError, setConsoleError] = useState<string | null>(null);
   const [showDeployForm, setShowDeployForm] = useState(false);
   const [deploying, setDeploying] = useState(false);
   const [deployError, setDeployError] = useState('');
@@ -51,12 +50,6 @@ export default function Observability() {
     };
     fetchFoundation();
   }, []);
-
-  const openConsole = async () => {
-    setConsoleError(null);
-    const ok = await openVendorAdminConsole(foundationDeployment?.outputs?.langfuse_host, 'langfuse-admin');
-    if (!ok) setConsoleError('Could not open Langfuse. Admin role and SSO are required.');
-  };
 
   // Probe Langfuse URL: if unreachable, treat server as not deployed even if
   // the deployment record still exists (handles the case where ECS was torn
@@ -164,7 +157,7 @@ export default function Observability() {
                           <h3 className="text-base font-semibold text-slate-900">Langfuse Server</h3>
                           <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-medium bg-emerald-100 text-emerald-700">
                             <span className="w-1.5 h-1.5 rounded-full bg-emerald-500"></span>
-                            Active
+                            {serverReachable ? 'Address answers' : 'Checking address'}
                           </span>
                         </div>
                         <p className="text-sm text-slate-500 truncate">{foundationDeployment.outputs.langfuse_host}</p>
@@ -174,18 +167,6 @@ export default function Observability() {
                         </div>
                       </div>
                     </div>
-                    {isAdmin && (
-                      <button
-                        type="button"
-                        onClick={openConsole}
-                        className="inline-flex items-center gap-2 px-5 py-2.5 bg-violet-600 hover:bg-violet-700 text-white text-sm font-medium rounded-lg transition-colors flex-shrink-0"
-                      >
-                        Open Langfuse
-                        <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
-                          <path strokeLinecap="round" strokeLinejoin="round" d="M13.5 6H5.25A2.25 2.25 0 003 8.25v10.5A2.25 2.25 0 005.25 21h10.5A2.25 2.25 0 0018 18.75V10.5m-10.5 6L21 3m0 0h-5.25M21 3v5.25" />
-                        </svg>
-                      </button>
-                    )}
                   </div>
                 </div>
 
@@ -197,10 +178,9 @@ export default function Observability() {
                   </p>
                   <p className="text-sm text-slate-500 mt-2">
                     {isAdmin
-                      ? 'Administrators can open Langfuse in a new tab and sign in there with their own account.'
-                      : 'Opening Langfuse requires the admin role and a personal sign-in.'}
+                      ? "Until then, use Langfuse's own website below."
+                      : "Langfuse's own website is for administrators, who sign in there with their own account."}
                   </p>
-                  {consoleError && <p className="text-xs text-red-600 mt-2">{consoleError}</p>}
                 </div>
               </>
             ) : (
@@ -296,6 +276,8 @@ export default function Observability() {
                 </div>
               </div>
             )}
+
+            {isAdmin && <VendorConsoles kind="langfuse" />}
 
             <div className="grid grid-cols-1 md:grid-cols-3 gap-5">
               <div className="card">

@@ -150,14 +150,15 @@ def finish(table: Any, deployment_id: str, token: str, *, state: str, outcome: s
 
 
 def reopen(table: Any, deployment_id: str, outcome: str) -> bool:
-    """Give a row that ended with `outcome` a new set of attempts."""
+    """Give a row that ended with `outcome` a new set of attempts. Only once the audit log holds
+    that ending (`key_audited`): reopening forgets the mark, so no sweep would write it later."""
     at = now()
     return _conditional(
         table.update_item, Key=key(deployment_id),
         UpdateExpression="SET key_state = :due, key_attempts = :zero, key_next_attempt_at = :now, "
                          "key_events = list_append(key_events, :event) REMOVE key_audited",
-        ConditionExpression="key_state = :closed AND key_outcome = :outcome",
-        ExpressionAttributeValues={":due": DUE, ":closed": CLOSED, ":zero": 0, ":now": stamp(at), ":outcome": outcome,
+        ConditionExpression="key_state = :closed AND key_outcome = :outcome AND key_audited = :yes",
+        ExpressionAttributeValues={":due": DUE, ":closed": CLOSED, ":zero": 0, ":now": stamp(at), ":outcome": outcome, ":yes": True,
                                    ":event": [event(at, "reopened by an operator")]})
 
 

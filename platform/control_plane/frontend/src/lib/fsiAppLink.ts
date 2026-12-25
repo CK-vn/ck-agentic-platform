@@ -33,9 +33,14 @@ async function currentCognitoIdToken(): Promise<string | null> {
  */
 export type VendorAdminAudience = 'litellm-admin' | 'langfuse-admin';
 
-async function fetchHandoffToken(audience?: VendorAdminAudience): Promise<string | null> {
+/** What happened to a click on a vendor console. Only `opened` opened a tab. */
+export type ConsoleOutcome = 'opened' | 'bad_url' | 'no_session' | 'not_admin' | 'not_configured' | 'unavailable';
+
+type Handoff = { token: string } | { token: null; why: Exclude<ConsoleOutcome, 'opened' | 'bad_url'> };
+
+async function fetchHandoffToken(audience?: VendorAdminAudience): Promise<Handoff> {
   const idToken = await currentCognitoIdToken();
-  if (!idToken) return null;
+  if (!idToken) return { token: null, why: 'no_session' };
 
   const apiBase = (import.meta.env.VITE_API_URL as string | undefined) ?? '';
   try {
@@ -47,11 +52,14 @@ async function fetchHandoffToken(audience?: VendorAdminAudience): Promise<string
       },
       body: audience ? JSON.stringify({ audience }) : undefined,
     });
-    if (!resp.ok) return null;
+    if (!resp.ok) {
+      const why = ({ 401: 'no_session', 403: 'not_admin', 503: 'not_configured' } as const)[resp.status as 401 | 403 | 503];
+      return { token: null, why: why ?? 'unavailable' };
+    }
     const body = await resp.json();
-    return body.token ?? null;
+    return body.token ? { token: body.token } : { token: null, why: 'unavailable' };
   } catch {
-    return null;
+    return { token: null, why: 'unavailable' };
   }
 }
 
@@ -77,7 +85,7 @@ export async function openFsiApp(url: string | undefined | null): Promise<void> 
   const safe = safeHttpsUrl(url);
   if (!safe) return;
 
-  const token = await fetchHandoffToken();
+  const { token } = await fetchHandoffToken();
   openExternal(token ? withToken(safe, token) : safe);
 }
 
@@ -85,18 +93,21 @@ export async function openFsiApp(url: string | undefined | null): Promise<void> 
  * Open a Secure vendor admin console (LiteLLM / Langfuse) in a new tab for an ADMIN.
  *
  * Unlike openFsiApp this never falls back to the bare URL and never embeds: if the
- * backend refuses the admin-audience token (viewer/operator, or SSO not configured) it
- * returns false and opens nothing. Past the edge gate the admin signs in to the vendor
- * console personally.
+ * backend refuses the admin-audience token it opens nothing and says why. Past the edge
+ * gate the admin signs in to the vendor console personally.
+ *
+ * `opened` means that a tab was opened, not that the console's gate accepted the token: that
+ * redirect is on another site and cannot be read here. Check the console's state first
+ * (`api/vendorConsoles.ts`).
  */
 export async function openVendorAdminConsole(
   url: string | undefined | null,
   audience: VendorAdminAudience,
-): Promise<boolean> {
+): Promise<ConsoleOutcome> {
   const safe = safeHttpsUrl(url);
-  if (!safe) return false;
-  const token = await fetchHandoffToken(audience);
-  if (!token) return false;
-  openExternal(withToken(safe, token));
-  return true;
+  if (!safe) return 'bad_url';
+  const handoff = await fetchHandoffToken(audience);
+  if (handoff.token === null) return handoff.why;
+  openExternal(withToken(safe, handoff.token));
+  return 'opened';
 }

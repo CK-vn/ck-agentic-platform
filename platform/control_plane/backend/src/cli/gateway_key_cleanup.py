@@ -5,7 +5,8 @@
 
 Prints one JSON object of counts, never a key. Exit 0: the sweep completed (keys may still be
 waiting for their next attempt). Exit 1: it could not read the table, a row failed, or `--retry`
-found nothing to retry. See docs/llm-gateway-key-ownership.md.
+found nothing to retry or could not first write the key's last ending to the audit log. See
+docs/llm-gateway-key-ownership.md.
 """
 
 from __future__ import annotations
@@ -17,7 +18,6 @@ import sys
 from typing import List, Optional
 
 from services import gateway_key_cleanup as cleanup
-from services import gateway_key_ledger as ledger
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -25,9 +25,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--retry", metavar="DEPLOYMENT_ID", help="give one key that ended `unresolved` new attempts")
     args = parser.parse_args(argv)
     try:
-        if args.retry and not ledger.reopen(cleanup._table(), args.retry, cleanup.UNRESOLVED):
-            print(json.dumps({"event": "gateway_key_cleanup", "ok": False, "error": "no_unresolved_key"}))
-            return 1
+        if args.retry:
+            answer = cleanup.retry(args.retry)
+            if answer != cleanup.REOPENED:
+                print(json.dumps({"event": "gateway_key_cleanup", "ok": False, "error": answer}))
+                return 1
         summary = cleanup.sweep()
     except Exception as exc:  # noqa: BLE001 - the type only: AWS messages carry ARNs
         print(json.dumps({"event": "gateway_key_cleanup", "ok": False, "error": type(exc).__name__}))

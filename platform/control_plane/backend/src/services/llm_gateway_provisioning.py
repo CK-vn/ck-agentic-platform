@@ -3,7 +3,7 @@ LLM Gateway Virtual-Key Provisioning Service.
 
 Mints a per-deployment LiteLLM virtual key for each Foundry use case
 deploy so every agent gets its own attributable spend, budget, and
-audit trail. Mirrors the LangfuseProvisioningService shape — Control
+audit trail. The Control
 Plane calls provision_virtual_key(...) before kicking the pipeline,
 stores the resulting Secrets Manager secret ARN, and the AgentCore
 runtime resolves the key from that ARN at runtime via

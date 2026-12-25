@@ -1,3 +1,4 @@
+import { bedrockReferenceProblem } from '../guardrails/guardrailIdentity';
 import { useEffect, useState, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { llmGatewayApi, type GatewayInstance } from '../../api/llmGateway';
@@ -64,6 +65,8 @@ export default function GatewayOverview({ onSelect }: Props) {
     })();
   }, []);
 
+  const guardrailProblem = bedrockReferenceProblem(guardrailId, guardrailVersion);
+
   const toggleModel = (m: string) =>
     setModels((prev) => (prev.includes(m) ? prev.filter((x) => x !== m) : [...prev, m]));
 
@@ -94,8 +97,8 @@ export default function GatewayOverview({ onSelect }: Props) {
         master_key: masterKey,
         enabled_models: models,
       };
-      if (guardrailId) {
-        parameters.attach_guardrail_id = guardrailId;
+      if (guardrailId.trim()) {
+        parameters.attach_guardrail_id = guardrailId.trim();
         // A published numeric version only (Secure T07); the template refuses DRAFT.
         parameters.attach_guardrail_version = guardrailVersion;
       }
@@ -194,20 +197,21 @@ export default function GatewayOverview({ onSelect }: Props) {
 
                 <div>
                   <label className="block text-xs font-medium text-slate-600 mb-1">
-                    Attach Bedrock Guardrail <span className="text-slate-400 font-normal">(optional)</span>
+                    Bedrock guardrail ID <span className="text-slate-400 font-normal">(optional)</span>
                   </label>
                   <input
                     value={guardrailId}
                     onChange={(e) => setGuardrailId(e.target.value)}
                     className="w-full px-3 py-2 border border-slate-200 rounded-lg text-sm font-mono"
-                    placeholder="g-… (leave empty to skip)"
+                    placeholder="AWS's ID, not the template ID (leave empty to skip)"
+                    aria-label="Bedrock guardrail ID"
                   />
                   {guardrailId && (
                     <input
                       value={guardrailVersion}
                       onChange={(e) => setGuardrailVersion(e.target.value.replace(/[^0-9]/g, ''))}
                       className="w-full px-3 py-2 border border-slate-200 rounded-lg text-sm font-mono mt-2"
-                      placeholder="Published version number (DRAFT is not allowed)"
+                      placeholder="Published version number, not DRAFT"
                       inputMode="numeric"
                       aria-label="Guardrail version"
                     />
@@ -251,10 +255,11 @@ export default function GatewayOverview({ onSelect }: Props) {
 
                 {pending && <ApprovalPendingNotice pending={pending} />}
                 {error && <p className="text-xs text-red-600">{error}</p>}
+                {guardrailProblem && <p role="alert" className="text-xs text-amber-900">{guardrailProblem}</p>}
 
                 <div className="flex gap-2 pt-1">
                   <button
-                    disabled={deploying || !masterKey}
+                    disabled={deploying || !masterKey || guardrailProblem !== null}
                     onClick={deploy}
                     className="flex-1 px-3 py-2 bg-rose-600 hover:bg-rose-700 disabled:opacity-50 text-white text-sm font-medium rounded-lg"
                   >

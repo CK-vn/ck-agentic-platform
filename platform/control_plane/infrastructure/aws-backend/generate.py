@@ -458,5 +458,69 @@ for method in ('GET', 'DELETE'):
     )
     r[f'CodingMcp{method.title()}Route'] = {**route, 'Condition': 'HasCodingMcp'}
 r['Stage']=resource('ApiGatewayV2::Stage',ApiId=ref('HttpApi'),StageName='$default',AutoDeploy=True,DefaultRouteSettings={'ThrottlingBurstLimit':100,'ThrottlingRateLimit':50})
+# ---- Foundry gateway keys: the cleanup that revokes them, and the backend's grant to issue them ----
+# The CloudFormation form of modules/ecs/key_cleanup.tf; tests/test_secure_gateway_key_cleanup_role.py holds both to the
+# same statements. The cleanup is unconditional. The issuance policy DependsOn it, so the backend is never granted a key
+# that nothing would revoke. Secure maintenance does other duties and has no access to these keys.
+with (CP/'infrastructure/modules/ecs/key_cleanup.tf').open() as f: cleanup_tf=clean(hcl2.load(f))
+# What the task may write on a key's row: one list for both installations.
+KEY_ATTRIBUTES=next(block['key_cleanup_attributes'] for block in cleanup_tf['locals'] if 'key_cleanup_attributes' in block)
+CLEANUP=PREFIX+'-key-cleanup'
+arn=lambda rest: sub('arn:${AWS::Partition}:'+rest)
+secret_arn=lambda name: arn('secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:'+name)
+ISSUED=secret_arn('llm-gateway-foundry-*')  # services/llm_gateway_provisioning.virtual_key_secret_name
+MANAGER,PURPOSE='ava-llm-gateway-provisioning','foundry-virtual-key'
+OWNER_TAGS=['use_case','framework','deployment_id','gateway_deployment_id','gateway_endpoint']
+KEY_TAG_KEYS=['managed_by','purpose']+OWNER_TAGS
+SAME_ACCOUNT={'aws:SourceAccount':ref('AWS::AccountId')}
+assumed_by=lambda service,condition: policy([{'Effect':'Allow','Action':'sts:AssumeRole','Principal':{'Service':service},'Condition':condition}])
+tagged=lambda actions,resources,tags: {**stmt(actions,resources),'Condition':{'StringEquals':tags}}
+r['KeyCleanupLogs']=resource('Logs::LogGroup',LogGroupName='/ecs/'+CLEANUP,RetentionInDays=90)
+r['KeyCleanupRole']=resource('IAM::Role',AssumeRolePolicyDocument=assumed_by('ecs-tasks.amazonaws.com',{'StringEquals':SAME_ACCOUNT,'ArnLike':{'aws:SourceArn':arn('ecs:${AWS::Region}:${AWS::AccountId}:*')}}),Policies=[{'PolicyName':'gateway-key-cleanup','PolicyDocument':policy([
+    # A Scan cannot be limited to some rows: the role reads every row of this table, which holds references, not values.
+    {'Sid':'ReadDeployments',**stmt(['dynamodb:Scan','dynamodb:GetItem'],tbl('deployments'))},
+    # UpdateItem only, and only the key row's own attributes. ForAllValues is true for an absent key, hence Null.
+    {'Sid':'WriteKeyRows',**stmt('dynamodb:UpdateItem',tbl('deployments')),'Condition':{
+        'ForAllValues:StringLike':{'dynamodb:LeadingKeys':['DEPLOY#*']},
+        'ForAllValues:StringEquals':{'dynamodb:Attributes':['pk','sk','status_history']+KEY_ATTRIBUTES},
+        'Null':{'dynamodb:LeadingKeys':'false','dynamodb:Attributes':'false'},
+        'StringEqualsIfExists':{'dynamodb:ReturnValues':['NONE','UPDATED_OLD','UPDATED_NEW']}}},
+    # No tag condition: a key without this platform's tags must be seen to be left alone.
+    {'Sid':'DescribeGatewayKeys',**stmt('secretsmanager:DescribeSecret',ISSUED)},
+    {'Sid':'ReadAndDeleteOwnGatewayKeys',**tagged(['secretsmanager:GetSecretValue','secretsmanager:DeleteSecret'],ISSUED,{'aws:ResourceTag/managed_by':MANAGER})},
+    {'Sid':'ReadGatewayMasterKey',**tagged('secretsmanager:GetSecretValue',secret_arn('ck-secure-input/deployment/llm-gateway/master_key/*'),{'aws:ResourceTag/ck-secure:managed-by':'control-plane','aws:ResourceTag/ck-secure:kind':'deployment/llm-gateway/master_key'})},
+    {'Sid':'ReadLegacyGatewayMasterKey',**tagged('secretsmanager:GetSecretValue',secret_arn('*-litellm-????-secrets-??????'),{'aws:ResourceTag/Module':'llm-gateway'})},
+    {'Sid':'AskStepFunctions',**stmt('states:DescribeExecution',arn('states:${AWS::Region}:${AWS::AccountId}:execution:'+PREFIX+'-deployment:*'))},
+    {'Sid':'AppendGovernanceAudit',**stmt('dynamodb:PutItem',tbl('govern-audit'))},
+])}])
+r['KeyCleanupSg']=resource('EC2::SecurityGroup',GroupDescription='Gateway key cleanup task: no inbound traffic',VpcId=ref('VpcId'),SecurityGroupEgress=[{'IpProtocol':'tcp','FromPort':443,'ToPort':443,'CidrIp':'0.0.0.0/0','Description':'AWS APIs and the gateway, HTTPS only'}],Tags=[{'Key':'Name','Value':CLEANUP+'-sg'}])
+cleanup_env={'ENVIRONMENT':'production','AWS_REGION':ref('AWS::Region'),'AWS_DEFAULT_REGION':ref('AWS::Region'),**pick('DEPLOYMENTS_TABLE_NAME','GOVERN_AUDIT_TABLE_NAME')}
+r['KeyCleanupTask']=resource('ECS::TaskDefinition',Family=CLEANUP,RequiresCompatibilities=['FARGATE'],NetworkMode='awsvpc',Cpu='256',Memory='1024',ExecutionRoleArn=get('ExecutionRole'),TaskRoleArn=get('KeyCleanupRole'),RuntimePlatform={'CpuArchitecture':'X86_64','OperatingSystemFamily':'LINUX'},ContainerDefinitions=[{'Name':'key-cleanup','Image':ref('ImageUri'),'Essential':True,'Command':['python','-m','cli.gateway_key_cleanup'],'Environment':[{'Name':k,'Value':v} for k,v in cleanup_env.items()],'LogConfiguration':{'LogDriver':'awslogs','Options':{'awslogs-group':ref('KeyCleanupLogs'),'awslogs-region':ref('AWS::Region'),'awslogs-stream-prefix':'sweep'}}}])
+r['KeyCleanupScheduleRole']=resource('IAM::Role',AssumeRolePolicyDocument=assumed_by('scheduler.amazonaws.com',{'StringEquals':SAME_ACCOUNT}),Policies=[{'PolicyName':'run-key-cleanup','PolicyDocument':policy([
+    {**stmt('ecs:RunTask',arn('ecs:${AWS::Region}:${AWS::AccountId}:task-definition/'+CLEANUP+':*')),'Condition':{'ArnEquals':{'ecs:cluster':get('Cluster')}}},
+    tagged('iam:PassRole',[get('KeyCleanupRole'),get('ExecutionRole')],{'iam:PassedToService':'ecs-tasks.amazonaws.com'}),
+])}])
+r['KeyCleanupSchedule']=resource('Scheduler::Schedule',Name=CLEANUP,Description='Revokes LLM gateway keys that no deployment uses any more',ScheduleExpression='rate(15 minutes)',State='ENABLED',FlexibleTimeWindow={'Mode':'OFF'},Target={'Arn':get('Cluster'),'RoleArn':get('KeyCleanupScheduleRole'),
+    'EcsParameters':{'TaskDefinitionArn':ref('KeyCleanupTask'),'LaunchType':'FARGATE','NetworkConfiguration':{'AwsvpcConfiguration':{'Subnets':split('PublicSubnets'),'SecurityGroups':[get('KeyCleanupSg','GroupId')],'AssignPublicIp':'ENABLED'}}},
+    # The next run is 15 minutes away. Two that overlap are safe: each key is claimed by one of them.
+    'RetryPolicy':{'MaximumEventAgeInSeconds':600,'MaximumRetryAttempts':2}})
+# The task prints one JSON line per sweep. Like the alarms of modules/ecs, these have no action until an operator adds one.
+for _name,_pattern,_metric,_value in (('KeyCleanupOkMetric','($.ok IS TRUE)','SweepsCompleted','1'),('KeyCleanupAttentionMetric','($.attention = *)','KeysNeedingAttention','$.attention')):
+    r[_name]=resource('Logs::MetricFilter',LogGroupName=ref('KeyCleanupLogs'),FilterPattern='{ ($.event = "gateway_key_cleanup") && '+_pattern+' }',MetricTransformations=[{'MetricName':_metric,'MetricNamespace':CLEANUP,'MetricValue':_value}])
+alarm=lambda suffix,description,metric,statistic,comparison,threshold,missing: resource('CloudWatch::Alarm',AlarmName=CLEANUP+'-'+suffix,AlarmDescription=description,Namespace=CLEANUP,MetricName=metric,Statistic=statistic,Period=3600,EvaluationPeriods=1,ComparisonOperator=comparison,Threshold=threshold,TreatMissingData=missing)
+r['KeyCleanupStoppedAlarm']=alarm('stopped','No gateway key cleanup completed without errors for an hour. Keys of destroyed deployments may still work.','SweepsCompleted','Sum','LessThanThreshold',1,'breaching')
+r['KeyCleanupAttentionAlarm']=alarm('attention','A gateway key could not be revoked, or its state could not be proven. An operator must check it.','KeysNeedingAttention','Maximum','GreaterThanThreshold',0,'missing')
+# Issuance (services/llm_gateway_provisioning): one secret per deployment, under this name and with these seven tags. The
+# runtime still proves all seven and the document before it reuses, revokes or deletes a key. Master keys are not granted
+# here: the backend already reads tagged staged inputs, ck-gw-litellm-*-secrets-* and the exact SecureGatewaySecretArns.
+ISSUE_TAGS={'StringEquals':{'aws:RequestTag/managed_by':MANAGER,'aws:RequestTag/purpose':PURPOSE},'Null':{f'aws:RequestTag/{k}':'false' for k in OWNER_TAGS},'ForAllValues:StringEquals':{'aws:TagKeys':KEY_TAG_KEYS}}
+# A managed policy: the task role's inline policies are already close to IAM's 10,240 characters, and the parameter
+# ARN lists grow them further.
+r['GatewayKeyIssuancePolicy']={**resource('IAM::ManagedPolicy',Description='The backend issues and withdraws Foundry gateway keys',Roles=[ref('TaskRole')],PolicyDocument=policy([
+    {'Sid':'CreateOwnGatewayKey',**stmt(['secretsmanager:CreateSecret','secretsmanager:TagResource'],ISSUED),'Condition':ISSUE_TAGS},
+    # Metadata only, and no tag condition: with one, a secret that does not exist yet would answer AccessDenied instead.
+    {'Sid':'DescribeGatewayKeys',**stmt('secretsmanager:DescribeSecret',ISSUED)},
+    {'Sid':'UseOwnGatewayKeys',**tagged(['secretsmanager:GetSecretValue','secretsmanager:DeleteSecret'],ISSUED,{'aws:ResourceTag/managed_by':MANAGER,'aws:ResourceTag/purpose':PURPOSE})},
+])),'DependsOn':['KeyCleanupSchedule','KeyCleanupOkMetric','KeyCleanupAttentionMetric','KeyCleanupStoppedAlarm','KeyCleanupAttentionAlarm']}
 write('service.json',{'AWSTemplateFormatVersion':'2010-09-09','Description':'Authenticated CK control-plane backend on ECS Fargate behind HTTPS API Gateway and private ALB','Parameters':params,'Conditions':conditions,'Resources':r,'Outputs':{'ApiUrl':output(get('HttpApi','ApiEndpoint')),'ClusterName':output(ref('Cluster')),'ServiceName':output(get('Service','Name')),'TaskRoleArn':output(get('TaskRole')),'SecureJobsQueueUrl':output(ref('SecureJobsQueue')),'SecureJobsDlqArn':output(get('SecureJobsDlq'))}})
 print(f'Generated runtime stack: {len(r)} resources.')

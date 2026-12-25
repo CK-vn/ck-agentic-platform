@@ -121,7 +121,7 @@ async def startup_event():
     assert_resolution()
 
     # Size the worker threadpool BEFORE anything can borrow from it. This is the
-    # process's ceiling on concurrent blocking route handlers - 770 of 828 handlers are
+    # process's ceiling on concurrent blocking route handlers - 771 of 829 handlers are
     # plain `def`, so FastAPI runs them here and not on the loop (see
     # tests/test_api_route_handlers_are_sync.py). Converting them off the loop MOVED the
     # bottleneck here rather than removing it, and anyio's limiter had never been

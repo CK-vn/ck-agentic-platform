@@ -7,7 +7,7 @@
  *      falls back to the raw URL), while openVendorAdminConsole asks for an admin audience
  *      and opens NOTHING when the backend refuses it.
  *   2. Source gates on the two mounted pages: no iframe, no generic handoff, the console
- *      button exists only behind the admin check, and no master key leaves the browser.
+ *      list exists only behind the admin check, and no master key leaves the browser.
  */
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -60,16 +60,26 @@ describe('fsiAppLink handoffs', () => {
   it('asks for the admin audience and opens the vendor console only when minted', async () => {
     const { openVendorAdminConsole } = await import('../lib/fsiAppLink');
     fetchMock.mockResolvedValueOnce({ ok: true, json: async () => ({ token: 'admin-aud' }) });
-    expect(await openVendorAdminConsole('https://gw.example/ui/', 'litellm-admin')).toBe(true);
+    expect(await openVendorAdminConsole('https://gw.example/ui/', 'litellm-admin')).toBe('opened');
     expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({ audience: 'litellm-admin' });
     expect(opened[0][0]).toBe('https://gw.example/ui/?ava_token=admin-aud');
     expect(opened[0][2]).toContain('noopener');
   });
 
-  it('opens nothing when the backend refuses a viewer/operator', async () => {
+  it.each([[401, 'no_session'], [403, 'not_admin'], [503, 'not_configured'], [500, 'unavailable']])(
+    'opens nothing when the backend answers %i, and says why', async (status, why) => {
+      const { openVendorAdminConsole } = await import('../lib/fsiAppLink');
+      fetchMock.mockResolvedValueOnce({ ok: false, status, json: async () => ({}) });
+      expect(await openVendorAdminConsole('https://lf.example/', 'langfuse-admin')).toBe(why);
+      expect(opened).toEqual([]);
+    });
+
+  it('opens nothing when the answer has no token or the network fails', async () => {
     const { openVendorAdminConsole } = await import('../lib/fsiAppLink');
-    fetchMock.mockResolvedValueOnce({ ok: false, status: 403, json: async () => ({}) });
-    expect(await openVendorAdminConsole('https://lf.example/', 'langfuse-admin')).toBe(false);
+    fetchMock.mockResolvedValueOnce({ ok: true, json: async () => ({}) });
+    expect(await openVendorAdminConsole('https://lf.example/', 'langfuse-admin')).toBe('unavailable');
+    fetchMock.mockRejectedValueOnce(new Error('down'));
+    expect(await openVendorAdminConsole('https://lf.example/', 'langfuse-admin')).toBe('unavailable');
     expect(opened).toEqual([]);
   });
 });
@@ -77,11 +87,11 @@ describe('fsiAppLink handoffs', () => {
 describe('Secure vendor pages', () => {
   const COMPONENTS = join(__dirname, '..', 'components');
   const pages = {
-    'LLMGateway.tsx': 'litellm-admin',
-    'Observability.tsx': 'langfuse-admin',
+    'LLMGateway.tsx': 'litellm',
+    'Observability.tsx': 'langfuse',
   } as const;
 
-  for (const [file, audience] of Object.entries(pages)) {
+  for (const [file, kind] of Object.entries(pages)) {
     const src = () => codeOnly(readFileSync(join(COMPONENTS, file), 'utf8'));
 
     it(`${file} embeds no vendor console and uses no generic handoff`, () => {
@@ -89,13 +99,19 @@ describe('Secure vendor pages', () => {
       expect(src()).not.toMatch(/withAvaToken|openFsiApp/);
     });
 
-    it(`${file} offers the console only behind the admin check, with its own audience`, () => {
-      expect(src()).toContain(`openVendorAdminConsole(`);
-      expect(src()).toContain(`'${audience}'`);
-      expect(src()).toMatch(/\{isAdmin && \(\s*<button/);
+    it(`${file} lists the consoles only behind the admin check, and opens none itself`, () => {
+      expect(src()).toContain(`{isAdmin && <VendorConsoles kind="${kind}" />}`);
+      expect(src().match(/<VendorConsoles/g)).toHaveLength(1);
+      expect(src()).not.toMatch(/openVendorAdminConsole/);
       expect(src()).toMatch(/roleLevel >= ROLE\.ADMIN/);
     });
   }
+
+  it('the console list uses the address and audience of the same row, and never embeds', () => {
+    const src = codeOnly(readFileSync(join(COMPONENTS, 'secure', 'VendorConsoles.tsx'), 'utf8'));
+    expect(src).toContain('openVendorAdminConsole(c.url, c.audience)');
+    expect(src).not.toMatch(/<iframe|withAvaToken|openFsiApp|window\.open|<a /);
+  });
 
   it('the LLM Gateway deploy form sends no master key from the browser', () => {
     const src = codeOnly(readFileSync(join(COMPONENTS, 'LLMGateway.tsx'), 'utf8'));

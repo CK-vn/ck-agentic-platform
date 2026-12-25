@@ -9,10 +9,12 @@
  * here only as test traffic. Every call is paid and audited.
  */
 import { useEffect, useState } from 'react';
+import { Link } from 'react-router-dom';
 import { guardrailToolsApi, toolErrorMessage, type VersionRow } from '../../api/guardrailTools';
 import { isMeasured } from '../../api/secure';
 import { OUTCOME_TEXT, secureGuardrailsApi, type GuardrailEvaluation } from '../../api/secureGuardrails';
 import GuardrailTargetSelect from './GuardrailTargetSelect';
+import { readyVersions, versionsHref } from './guardrailIdentity';
 
 const OUTCOME_STYLE: Record<GuardrailEvaluation['outcome'], string> = {
   allowed: 'border-emerald-200 bg-emerald-50 text-emerald-900',
@@ -39,9 +41,9 @@ export default function GuardrailPlayground() {
     guardrailToolsApi.versions(templateId).then((r) => {
       if (!live) return;
       if (!isMeasured(r)) { setVersionsError(r.source.reason ?? r.state); return; }
-      const published = r.data.versions.filter((v) => /^\d+$/.test(v.version));
+      const published = readyVersions(r.data.versions);
       setVersions(published);
-      setVersion(published.length ? published[published.length - 1].version : 'DRAFT');
+      setVersion(published.length ? published[0].version : '');  // DRAFT is only ever a deliberate choice
     }, (e) => live && setVersionsError(toolErrorMessage(e)));
     return () => { live = false; };
   }, [templateId]);
@@ -77,6 +79,7 @@ export default function GuardrailPlayground() {
             <span className="block text-xs font-medium text-slate-600 mb-1">Version</span>
             <select value={version} onChange={(e) => setVersion(e.target.value)} data-testid="playground-version"
               className="w-full px-3 py-2 border border-slate-200 rounded-lg text-sm">
+              {versions.length === 0 && <option value="">No published version</option>}
               {versions.map((v) => <option key={v.version} value={v.version}>Version {v.version}</option>)}
               <option value="DRAFT">DRAFT (test only, never bound to a gateway)</option>
             </select>
@@ -92,6 +95,13 @@ export default function GuardrailPlayground() {
         </div>
       )}
 
+      {templateId && versions?.length === 0 && (
+        <p className="text-sm text-amber-900" data-testid="playground-draft-only">
+          This guardrail has only a DRAFT. <Link to={versionsHref(templateId)} className="underline">Publish a version</Link> before you rely on it;
+          a gateway never uses the DRAFT.
+        </p>
+      )}
+
       {templateId && versions && (
         <>
           <label className="block">
@@ -99,7 +109,7 @@ export default function GuardrailPlayground() {
             <textarea value={text} onChange={(e) => setText(e.target.value)} rows={4} maxLength={20000}
               data-testid="playground-text" className="w-full px-3 py-2 border border-slate-200 rounded-lg text-sm" />
           </label>
-          <button type="button" onClick={run} disabled={busy || !text.trim()} data-testid="playground-run"
+          <button type="button" onClick={run} disabled={busy || !version || !text.trim()} data-testid="playground-run"
             className="px-4 py-2 rounded-lg bg-slate-900 text-white text-sm disabled:opacity-50">
             {busy ? 'Checking…' : 'Check with Bedrock'}
           </button>

@@ -126,9 +126,9 @@ class Result:
 class Langfuse:
     """Minimal Langfuse client that speaks past the AVA SSO gate.
 
-    Mirrors LangfuseProvisioningService in the control plane backend: every
-    request carries a freshly signed X-Ava-S2s header, because the edge check
-    only accepts a 5-minute-old timestamp.
+    Every request carries a freshly signed X-Ava-S2s header, because the edge
+    check only accepts a 5-minute-old timestamp. Nothing else sends that header:
+    the control plane backend does not log in to Langfuse.
     """
 
     def __init__(self, host, public_key, secret_key, signing_secret=""):

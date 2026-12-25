@@ -1155,9 +1155,8 @@ function LiveGuardrailsPanel() {
       {/* The spot check lives HERE, inside the panel that already read the templates,
           rather than as a sibling fetching them a second time. It is the only reachable
           caller of POST /govern/audit/check-guardrail, which had none until 2026-11-02.
-          It filters itself to templates with a PUBLISHED guardrail_id - the endpoint
-          answers 503 for the others, and offering a choice that is certain to be refused
-          is worse than not offering it. */}
+          It offers only templates that exist in Bedrock, and it runs only on a published
+          version number: a guardrail with only a DRAFT gets a link to publish one. */}
       {read?.ok ? (
         <div className="mt-4">
           <GuardrailSpotCheck templates={guardrails} />

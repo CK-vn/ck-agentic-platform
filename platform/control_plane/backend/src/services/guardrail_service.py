@@ -19,6 +19,7 @@ from datetime import datetime, timedelta
 from core import region_config
 from core.aws_paging import paginate_bounded
 from core.config import settings
+from core.security_utils import mask_account_id
 from core import aws_clients
 from models.guardrail import (
     GuardrailTemplate,
@@ -52,6 +53,11 @@ _GUARDRAIL_PAGE = 1000
 # guardrails, so reaching it means something is wrong, and reaching it is disclosed rather
 # than quietly turning a total into a floor.
 _MAX_GUARDRAILS = 2000
+
+# What an AWS guardrail identifier looks like. Used only to word an error: a template ID is a
+# UUID made here, so neither pattern can match one.
+_GUARDRAIL_ARN = re.compile(r"^arn:aws[a-z-]*:bedrock:[a-z0-9-]+:\d{12}:guardrail/([a-z0-9]+)$")
+_BEDROCK_ID_SHAPE = re.compile(r"^[a-z0-9]{10,20}$")
 
 
 # --- Bedrock input limits, read off the service model rather than remembered ---------
@@ -378,6 +384,39 @@ class GuardrailService:
         if not item:
             return None
         return self._from_item(item)
+
+    def explain_missing_template(self, given: str) -> dict:
+        """Why `given` names no template, for a caller that just got None from `get_template`
+        and has checked `store_failure()`.
+
+        A template ID is this control plane's own key; a Bedrock guardrail ID is AWS's. They are
+        shown side by side, so one gets passed for the other. The tracked template is NAMED, never
+        used in place of what was sent, and only stored rows are searched: no AWS read, and no
+        template is made up for an AWS ID that is not tracked.
+        """
+        shown = mask_account_id(given[:128])
+        arn = _GUARDRAIL_ARN.match(given)
+        bedrock_id = arn.group(1) if arn else given
+        try:
+            rows = [t for t in self.list_templates() if t.guardrail_id == bedrock_id and t.status != GuardrailStatus.DELETED]
+        except ClientError as e:
+            logger.warning("could not look for a template by Bedrock ID: %s", e.response.get("Error", {}).get("Code"))
+            rows = []
+        if rows:
+            names = "; ".join(f"'{t.name}' (template ID {t.template_id})" for t in rows)
+            return {
+                "code": "bedrock_id_not_template_id",
+                "message": f"'{shown}' is a Bedrock guardrail ID, not a template ID. It belongs to {names}. "
+                           f"Use the template ID.",
+                "templates": [{"template_id": t.template_id, "name": t.name} for t in rows],
+            }
+        if arn or _BEDROCK_ID_SHAPE.match(given):
+            return {
+                "code": "template_not_found",
+                "message": f"No guardrail template has the ID '{shown}'. It looks like a Bedrock guardrail ID, and no "
+                           f"template here tracks that guardrail. Use a template ID, or run discovery to track it.",
+            }
+        return {"code": "template_not_found", "message": f"No guardrail template has the ID '{shown}'."}
 
     def list_templates(self, status: Optional[GuardrailStatus] = None, auto_sync: bool = False) -> List[GuardrailTemplate]:
         # Auto-sync from AWS before listing (rate-limited to every 5 min)

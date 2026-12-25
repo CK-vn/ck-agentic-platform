@@ -742,16 +742,142 @@ def test_each_closing_has_its_own_record_and_only_its_own_mark(world, store, mon
     assert sweep()[1]["keys"] == {"unresolved": 1}
     first = len(key_row(world, a)["key_events"])
 
-    def refused(**_):
-        raise aws_error("ProvisionedThroughputExceededException", "PutItem")
-
     with monkeypatch.context() as down:
-        down.setattr(store.service.table, "put_item", refused)
+        refuse_records(down, store, "secure.gateway_key.cleanup.succeeded")
         assert cli.main(["--retry", a]) == 0
     ledger.audited(cleanup._table(), a, first)  # a worker that published the first closing, arriving late
     assert "key_audited" not in key_row(world, a)
     assert sweep()[1]["keys"] == {"closed": 1}
     assert [b["action"].rsplit(".", 1)[1] for b in store.published()] == ["failed", "succeeded"]
+
+
+def refuse_records(monkeypatch, store, *actions):
+    """The audit table refuses these events (every event when none is named)."""
+    put = store.service.table.put_item
+
+    def refused(**kwargs):
+        if not actions or kwargs["Item"]["category"] == "deployment" and json.loads(kwargs["Item"]["data"])["action"] in actions:
+            raise aws_error("ProvisionedThroughputExceededException", "PutItem")
+        return put(**kwargs)
+
+    monkeypatch.setattr(store.service.table, "put_item", refused)
+
+
+def given_up(world, store, monkeypatch, *, published):  # noqa: F811
+    """A key whose only attempt failed: closed `unresolved`, with or without its audit record."""
+    from services import gateway_key_cleanup as cleanup
+
+    monkeypatch.setattr(cleanup, "MAX_ATTEMPTS", 1)
+    a = due_key(world)
+    world.lite.fault("/key/delete", 500)
+    with monkeypatch.context() as down:
+        if not published:
+            refuse_records(down, store)
+        assert sweep()[1]["keys"] == {"unresolved": 1}
+    return a
+
+
+def outcomes(store):
+    return [b["action"].rsplit(".", 1)[1] for b in store.published()]
+
+
+def test_retry_refuses_while_the_ending_it_would_replace_cannot_be_published(world, store, monkeypatch, capsys):  # noqa: F811
+    from cli import gateway_key_cleanup as cli
+
+    a = given_up(world, store, monkeypatch, published=False)
+    before, calls = key_row(world, a), list(world.lite.calls)
+    capsys.readouterr()
+    with monkeypatch.context() as down:
+        refuse_records(down, store)
+        assert cli.main(["--retry", a]) == 1
+    assert json.loads(capsys.readouterr().out) == {"event": "gateway_key_cleanup", "ok": False, "error": "audit_unavailable"}
+    assert key_row(world, a) == before and world.lite.calls == calls and store.published() == []
+    assert cli.main(["--retry", a]) == 0
+    assert keys() == {} and outcomes(store) == ["failed", "succeeded"]
+
+
+def test_retry_publishes_an_ending_older_than_the_sweeps_still_try(world, store, monkeypatch):  # noqa: F811
+    from cli import gateway_key_cleanup as cli
+
+    a = given_up(world, store, monkeypatch, published=False)
+    world.clock.advance(days=8)  # past AUDIT_RETRY_LIMIT: no sweep writes it any more
+    assert sweep()[1]["keys"] == {"unresolved": 1} and store.published() == []
+    assert cli.main(["--retry", a]) == 0
+    assert outcomes(store) == ["failed", "succeeded"]
+
+
+def test_retry_does_not_write_an_ending_that_is_already_recorded(world, store, monkeypatch):  # noqa: F811
+    from cli import gateway_key_cleanup as cli
+
+    a = given_up(world, store, monkeypatch, published=True)
+    with monkeypatch.context() as down:
+        refuse_records(down, store, "secure.gateway_key.cleanup.failed")  # it is not asked to write this again
+        assert cli.main(["--retry", a]) == 0
+    assert keys() == {} and outcomes(store) == ["failed", "succeeded"]
+
+
+@pytest.mark.parametrize("point", ["before_the_mark", "before_the_reopening"])
+def test_a_retry_that_dies_is_safe_to_run_again(world, store, monkeypatch, point):  # noqa: F811
+    from cli import gateway_key_cleanup as cli
+    from services import gateway_key_ledger as ledger
+
+    a = given_up(world, store, monkeypatch, published=False)
+
+    def die(*args, **kwargs):
+        raise Died
+
+    with monkeypatch.context() as dying:
+        dying.setattr(ledger, "audited" if point == "before_the_mark" else "reopen", die)
+        with pytest.raises(Died):
+            cli.main(["--retry", a])
+    assert outcomes(store) == ["failed"] and key_row(world, a)["key_outcome"] == "unresolved"
+    assert cli.main(["--retry", a]) == 0
+    assert keys() == {} and outcomes(store) == ["failed", "succeeded"]
+
+
+def test_two_retries_at_once_reopen_once(world, store, monkeypatch):  # noqa: F811
+    from cli import gateway_key_cleanup as cli
+    from services import gateway_key_ledger as ledger
+
+    a = given_up(world, store, monkeypatch, published=False)
+    mark, second = ledger.audited, []
+
+    def overlapped(*args):
+        if not second:
+            second.append(None)
+            second.append(cli.main(["--retry", a]))
+        return mark(*args)
+
+    monkeypatch.setattr(ledger, "audited", overlapped)
+    assert cli.main(["--retry", a]) == 1 and second[1] == 0
+    assert outcomes(store) == ["failed", "succeeded"] and len(world.lite.deleted) == 2  # the failed one and one retry
+
+
+def test_a_retry_never_drops_an_ending_that_came_after_the_one_it_published(world, store, monkeypatch):  # noqa: F811
+    """Between publishing and reopening, another operator retries, that fails too, and its record
+    cannot be written. The first retry must not reopen over it."""
+    from cli import gateway_key_cleanup as cli
+    from services import gateway_key_ledger as ledger
+
+    a = given_up(world, store, monkeypatch, published=True)
+    reopen, meanwhile = ledger.reopen, []
+
+    def late(*args, **kwargs):
+        if not meanwhile:
+            meanwhile.append(None)
+            world.clock.advance(minutes=1)
+            world.lite.fault("/key/delete", 500)
+            with monkeypatch.context() as down:
+                refuse_records(down, store)
+                meanwhile.append(cli.main(["--retry", a]))
+        return reopen(*args, **kwargs)
+
+    monkeypatch.setattr(ledger, "reopen", late)
+    assert cli.main(["--retry", a]) == 1 and meanwhile[1] == 0
+    row = key_row(world, a)
+    assert row["key_outcome"] == "unresolved" and "key_audited" not in row and outcomes(store) == ["failed"]
+    assert sweep()[1]["keys"] == {"unresolved": 1}
+    assert outcomes(store) == ["failed", "failed"]
 
 
 def test_the_record_is_written_once_and_never_rewritten(store):

@@ -19,7 +19,7 @@ from services.foundry_catalog import FoundryCatalog
 from services import foundry_bundle, gateway_key_cleanup, state_lock
 from services.pipeline_start import StartRefused, never_started
 from services.s3_delivery_service import S3DeliveryService, record_bundle, upload_bundle
-from services.langfuse_provisioning import LangfuseProvisioningService
+from services import langfuse_provisioning
 from services.llm_gateway_provisioning import KeyOwnershipError, LLMGatewayProvisioningService
 from core import aws_clients
 from core.config import settings
@@ -352,30 +352,14 @@ def _deploy_foundry_now(req: FoundryDeployRequest, created_by: str, platform: Di
     if merged_params.get("ENABLE_AGENTCORE_OBSERVABILITY") == "true":
         merged_params.setdefault("ENABLE_TRACING", "true")
 
-    # Provision per-use-case Langfuse project if foundation stack provides it
-    # Every write below (Langfuse project, gateway key, bucket, row, archive, pipeline)
-    # needs the claimed approval lease.
+    # Every write below (gateway key, bucket, row, archive, pipeline) needs the claimed lease.
     deploy_admission.require((deploy_admission.ACTION_DEPLOY,))
 
-    langfuse_host = foundation_outputs.get("langfuse_host")
-    langfuse_secret_name = foundation_outputs.get("langfuse_secret_name")
-    if langfuse_host and langfuse_secret_name:
-        try:
-            provisioner = LangfuseProvisioningService(
-                langfuse_host=langfuse_host,
-                langfuse_secret_name=langfuse_secret_name,
-                region=req.aws_region,
-            )
-            project_info = provisioner.provision_project(req.use_case_name)
-            merged_params["ENABLE_TRACING"] = "true"
-            merged_params["LANGFUSE_HOST"] = langfuse_host
-            merged_params["LANGFUSE_SECRET_NAME"] = project_info["secret_name"]
-            logger.info(f"Provisioned Langfuse project for {req.use_case_name}: {project_info['project_name']}")
-        except Exception as e:
-            logger.warning(f"Langfuse project provisioning failed: {e}. Using shared project.")
-            merged_params["ENABLE_TRACING"] = "true"
-            merged_params["LANGFUSE_HOST"] = langfuse_host
-            merged_params["LANGFUSE_SECRET_NAME"] = langfuse_secret_name
+    # The foundation's own Langfuse secret is never a deployment's: a use case's keys or nothing.
+    merged_params.pop("langfuse_secret_name", None)
+    if _traces_to_langfuse("foundry", req.parameters, foundation_outputs):
+        project = _approved_project(req.use_case_name, platform)
+        merged_params.update(project, ENABLE_TRACING="true", langfuse_secret_name=project["LANGFUSE_SECRET_NAME"])
 
     # The agent's foundations layer reads the key's secret ARN at runtime and routes all model
     # calls through the gateway.
@@ -536,6 +520,8 @@ def _deploy_foundry_from_git_now(req: FoundryDeployFromGitRequest, created_by: s
     # the Quick Deploy path — both route through the gateway when one is
     # deployed in the same account; otherwise no-op).
     deploy_admission.require((deploy_admission.ACTION_DEPLOY,))  # gateway key onward: claimed lease only
+    if _traces_to_langfuse("foundry_git", req.parameters, platform["foundation"]):
+        git_params.update(_approved_project(req.use_case_name, platform))
     deployment_id = str(uuid.uuid4())
     git_params.update(_gateway_parameters(req, platform["gateway"], deployment_id))
 
@@ -612,6 +598,23 @@ def _foundation_outputs() -> Dict[str, Any]:
         return {}
 
 
+def _traces_to_langfuse(op: str, parameters: Optional[Dict[str, Any]], foundation: Dict[str, Any]) -> bool:
+    """A quick deploy gets the foundation's Langfuse; a git deploy chooses it in its parameters."""
+    if not foundation.get("langfuse_host"):
+        return False
+    asked = any((parameters or {}).get(n) for n in ("LANGFUSE_HOST", deploy_inputs.LANGFUSE_REF))
+    return asked or (op == "foundry" and bool(foundation.get("langfuse_secret_name")))
+
+
+def _approved_project(use_case_name: str, platform: Dict[str, Any]) -> Dict[str, str]:
+    """The Langfuse parameters of a traced deploy, from the approved snapshot only."""
+    if not (platform.get("references") or {}).get(deploy_inputs.LANGFUSE_REF):
+        raise commands.DefinitiveFailure(
+            "requires_new_approval: this approval names no Langfuse project; nothing was written", status_code=409)
+    return {"LANGFUSE_HOST": platform["foundation"]["langfuse_host"],
+            deploy_inputs.LANGFUSE_REF: deploy_inputs.project_secret_name(use_case_name)}
+
+
 def _platform_facts(op: str, payload: Dict[str, Any]) -> Dict[str, Any]:
     """What a Foundry request resolves to on this platform, read-only: foundation outputs,
     where its model calls go, and the ARN behind every secret reference it carries. Raises
@@ -626,10 +629,13 @@ def _platform_facts(op: str, payload: Dict[str, Any]) -> Dict[str, Any]:
     gateway = LLMGatewayProvisioningService(
         region=request["aws_region"], deployments_table_name=settings.DEPLOYMENTS_TABLE_NAME,
     ).read_active_gateway()
+    references = deploy_inputs.foundry_references(request, foundation=foundation, account=_get_current_account)
+    if _traces_to_langfuse(op, request.get("parameters"), foundation):
+        references[deploy_inputs.LANGFUSE_REF] = langfuse_provisioning.require_project(
+            request["use_case_name"], region=request["aws_region"], account=_get_current_account())
     return deploy_inputs.snapshot({
         "foundation": foundation, "gateway": gateway,
-        "model_access": "llm-gateway" if gateway else "direct-bedrock",
-        "references": deploy_inputs.foundry_references(request, foundation=foundation, account=_get_current_account)})
+        "model_access": "llm-gateway" if gateway else "direct-bedrock", "references": references})
 
 
 def _unchanged_platform(op: str, payload: Dict[str, Any]) -> Dict[str, Any]:
