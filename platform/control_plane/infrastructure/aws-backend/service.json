@@ -2285,6 +2285,562 @@
           "ThrottlingRateLimit": 50
         }
       }
+    },
+    "KeyCleanupLogs": {
+      "Type": "AWS::Logs::LogGroup",
+      "Properties": {
+        "LogGroupName": "/ecs/ck-agentic-platform-key-cleanup",
+        "RetentionInDays": 90
+      }
+    },
+    "KeyCleanupRole": {
+      "Type": "AWS::IAM::Role",
+      "Properties": {
+        "AssumeRolePolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Effect": "Allow",
+              "Action": "sts:AssumeRole",
+              "Principal": {
+                "Service": "ecs-tasks.amazonaws.com"
+              },
+              "Condition": {
+                "StringEquals": {
+                  "aws:SourceAccount": {
+                    "Ref": "AWS::AccountId"
+                  }
+                },
+                "ArnLike": {
+                  "aws:SourceArn": {
+                    "Fn::Sub": "arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:*"
+                  }
+                }
+              }
+            }
+          ]
+        },
+        "Policies": [
+          {
+            "PolicyName": "gateway-key-cleanup",
+            "PolicyDocument": {
+              "Version": "2012-10-17",
+              "Statement": [
+                {
+                  "Sid": "ReadDeployments",
+                  "Effect": "Allow",
+                  "Action": [
+                    "dynamodb:Scan",
+                    "dynamodb:GetItem"
+                  ],
+                  "Resource": {
+                    "Fn::Sub": "arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/ck-agentic-platform-deployments"
+                  }
+                },
+                {
+                  "Sid": "WriteKeyRows",
+                  "Effect": "Allow",
+                  "Action": "dynamodb:UpdateItem",
+                  "Resource": {
+                    "Fn::Sub": "arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/ck-agentic-platform-deployments"
+                  },
+                  "Condition": {
+                    "ForAllValues:StringLike": {
+                      "dynamodb:LeadingKeys": [
+                        "DEPLOY#*"
+                      ]
+                    },
+                    "ForAllValues:StringEquals": {
+                      "dynamodb:Attributes": [
+                        "pk",
+                        "sk",
+                        "status_history",
+                        "key_state",
+                        "key_reason",
+                        "key_use_case",
+                        "key_framework",
+                        "key_region",
+                        "key_secret_name",
+                        "key_gateway_id",
+                        "key_gateway_endpoint",
+                        "key_state_machine_arn",
+                        "key_opened_at",
+                        "key_attempts",
+                        "key_next_attempt_at",
+                        "key_lease",
+                        "key_lease_until",
+                        "key_outcome",
+                        "key_code",
+                        "key_finished_at",
+                        "key_events",
+                        "key_audited"
+                      ]
+                    },
+                    "Null": {
+                      "dynamodb:LeadingKeys": "false",
+                      "dynamodb:Attributes": "false"
+                    },
+                    "StringEqualsIfExists": {
+                      "dynamodb:ReturnValues": [
+                        "NONE",
+                        "UPDATED_OLD",
+                        "UPDATED_NEW"
+                      ]
+                    }
+                  }
+                },
+                {
+                  "Sid": "DescribeGatewayKeys",
+                  "Effect": "Allow",
+                  "Action": "secretsmanager:DescribeSecret",
+                  "Resource": {
+                    "Fn::Sub": "arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:llm-gateway-foundry-*"
+                  }
+                },
+                {
+                  "Sid": "ReadAndDeleteOwnGatewayKeys",
+                  "Effect": "Allow",
+                  "Action": [
+                    "secretsmanager:GetSecretValue",
+                    "secretsmanager:DeleteSecret"
+                  ],
+                  "Resource": {
+                    "Fn::Sub": "arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:llm-gateway-foundry-*"
+                  },
+                  "Condition": {
+                    "StringEquals": {
+                      "aws:ResourceTag/managed_by": "ava-llm-gateway-provisioning"
+                    }
+                  }
+                },
+                {
+                  "Sid": "ReadGatewayMasterKey",
+                  "Effect": "Allow",
+                  "Action": "secretsmanager:GetSecretValue",
+                  "Resource": {
+                    "Fn::Sub": "arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:ck-secure-input/deployment/llm-gateway/master_key/*"
+                  },
+                  "Condition": {
+                    "StringEquals": {
+                      "aws:ResourceTag/ck-secure:managed-by": "control-plane",
+                      "aws:ResourceTag/ck-secure:kind": "deployment/llm-gateway/master_key"
+                    }
+                  }
+                },
+                {
+                  "Sid": "ReadLegacyGatewayMasterKey",
+                  "Effect": "Allow",
+                  "Action": "secretsmanager:GetSecretValue",
+                  "Resource": {
+                    "Fn::Sub": "arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:*-litellm-????-secrets-??????"
+                  },
+                  "Condition": {
+                    "StringEquals": {
+                      "aws:ResourceTag/Module": "llm-gateway"
+                    }
+                  }
+                },
+                {
+                  "Sid": "AskStepFunctions",
+                  "Effect": "Allow",
+                  "Action": "states:DescribeExecution",
+                  "Resource": {
+                    "Fn::Sub": "arn:${AWS::Partition}:states:${AWS::Region}:${AWS::AccountId}:execution:ck-agentic-platform-deployment:*"
+                  }
+                },
+                {
+                  "Sid": "AppendGovernanceAudit",
+                  "Effect": "Allow",
+                  "Action": "dynamodb:PutItem",
+                  "Resource": {
+                    "Fn::Sub": "arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/ck-agentic-platform-govern-audit"
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "KeyCleanupSg": {
+      "Type": "AWS::EC2::SecurityGroup",
+      "Properties": {
+        "GroupDescription": "Gateway key cleanup task: no inbound traffic",
+        "VpcId": {
+          "Ref": "VpcId"
+        },
+        "SecurityGroupEgress": [
+          {
+            "IpProtocol": "tcp",
+            "FromPort": 443,
+            "ToPort": 443,
+            "CidrIp": "0.0.0.0/0",
+            "Description": "AWS APIs and the gateway, HTTPS only"
+          }
+        ],
+        "Tags": [
+          {
+            "Key": "Name",
+            "Value": "ck-agentic-platform-key-cleanup-sg"
+          }
+        ]
+      }
+    },
+    "KeyCleanupTask": {
+      "Type": "AWS::ECS::TaskDefinition",
+      "Properties": {
+        "Family": "ck-agentic-platform-key-cleanup",
+        "RequiresCompatibilities": [
+          "FARGATE"
+        ],
+        "NetworkMode": "awsvpc",
+        "Cpu": "256",
+        "Memory": "1024",
+        "ExecutionRoleArn": {
+          "Fn::GetAtt": [
+            "ExecutionRole",
+            "Arn"
+          ]
+        },
+        "TaskRoleArn": {
+          "Fn::GetAtt": [
+            "KeyCleanupRole",
+            "Arn"
+          ]
+        },
+        "RuntimePlatform": {
+          "CpuArchitecture": "X86_64",
+          "OperatingSystemFamily": "LINUX"
+        },
+        "ContainerDefinitions": [
+          {
+            "Name": "key-cleanup",
+            "Image": {
+              "Ref": "ImageUri"
+            },
+            "Essential": true,
+            "Command": [
+              "python",
+              "-m",
+              "cli.gateway_key_cleanup"
+            ],
+            "Environment": [
+              {
+                "Name": "ENVIRONMENT",
+                "Value": "production"
+              },
+              {
+                "Name": "AWS_REGION",
+                "Value": {
+                  "Ref": "AWS::Region"
+                }
+              },
+              {
+                "Name": "AWS_DEFAULT_REGION",
+                "Value": {
+                  "Ref": "AWS::Region"
+                }
+              },
+              {
+                "Name": "DEPLOYMENTS_TABLE_NAME",
+                "Value": "ck-agentic-platform-deployments"
+              },
+              {
+                "Name": "GOVERN_AUDIT_TABLE_NAME",
+                "Value": "ck-agentic-platform-govern-audit"
+              }
+            ],
+            "LogConfiguration": {
+              "LogDriver": "awslogs",
+              "Options": {
+                "awslogs-group": {
+                  "Ref": "KeyCleanupLogs"
+                },
+                "awslogs-region": {
+                  "Ref": "AWS::Region"
+                },
+                "awslogs-stream-prefix": "sweep"
+              }
+            }
+          }
+        ]
+      }
+    },
+    "KeyCleanupScheduleRole": {
+      "Type": "AWS::IAM::Role",
+      "Properties": {
+        "AssumeRolePolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Effect": "Allow",
+              "Action": "sts:AssumeRole",
+              "Principal": {
+                "Service": "scheduler.amazonaws.com"
+              },
+              "Condition": {
+                "StringEquals": {
+                  "aws:SourceAccount": {
+                    "Ref": "AWS::AccountId"
+                  }
+                }
+              }
+            }
+          ]
+        },
+        "Policies": [
+          {
+            "PolicyName": "run-key-cleanup",
+            "PolicyDocument": {
+              "Version": "2012-10-17",
+              "Statement": [
+                {
+                  "Effect": "Allow",
+                  "Action": "ecs:RunTask",
+                  "Resource": {
+                    "Fn::Sub": "arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:task-definition/ck-agentic-platform-key-cleanup:*"
+                  },
+                  "Condition": {
+                    "ArnEquals": {
+                      "ecs:cluster": {
+                        "Fn::GetAtt": [
+                          "Cluster",
+                          "Arn"
+                        ]
+                      }
+                    }
+                  }
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": "iam:PassRole",
+                  "Resource": [
+                    {
+                      "Fn::GetAtt": [
+                        "KeyCleanupRole",
+                        "Arn"
+                      ]
+                    },
+                    {
+                      "Fn::GetAtt": [
+                        "ExecutionRole",
+                        "Arn"
+                      ]
+                    }
+                  ],
+                  "Condition": {
+                    "StringEquals": {
+                      "iam:PassedToService": "ecs-tasks.amazonaws.com"
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "KeyCleanupSchedule": {
+      "Type": "AWS::Scheduler::Schedule",
+      "Properties": {
+        "Name": "ck-agentic-platform-key-cleanup",
+        "Description": "Revokes LLM gateway keys that no deployment uses any more",
+        "ScheduleExpression": "rate(15 minutes)",
+        "State": "ENABLED",
+        "FlexibleTimeWindow": {
+          "Mode": "OFF"
+        },
+        "Target": {
+          "Arn": {
+            "Fn::GetAtt": [
+              "Cluster",
+              "Arn"
+            ]
+          },
+          "RoleArn": {
+            "Fn::GetAtt": [
+              "KeyCleanupScheduleRole",
+              "Arn"
+            ]
+          },
+          "EcsParameters": {
+            "TaskDefinitionArn": {
+              "Ref": "KeyCleanupTask"
+            },
+            "LaunchType": "FARGATE",
+            "NetworkConfiguration": {
+              "AwsvpcConfiguration": {
+                "Subnets": {
+                  "Fn::Split": [
+                    ",",
+                    {
+                      "Ref": "PublicSubnets"
+                    }
+                  ]
+                },
+                "SecurityGroups": [
+                  {
+                    "Fn::GetAtt": [
+                      "KeyCleanupSg",
+                      "GroupId"
+                    ]
+                  }
+                ],
+                "AssignPublicIp": "ENABLED"
+              }
+            }
+          },
+          "RetryPolicy": {
+            "MaximumEventAgeInSeconds": 600,
+            "MaximumRetryAttempts": 2
+          }
+        }
+      }
+    },
+    "KeyCleanupOkMetric": {
+      "Type": "AWS::Logs::MetricFilter",
+      "Properties": {
+        "LogGroupName": {
+          "Ref": "KeyCleanupLogs"
+        },
+        "FilterPattern": "{ ($.event = \"gateway_key_cleanup\") && ($.ok IS TRUE) }",
+        "MetricTransformations": [
+          {
+            "MetricName": "SweepsCompleted",
+            "MetricNamespace": "ck-agentic-platform-key-cleanup",
+            "MetricValue": "1"
+          }
+        ]
+      }
+    },
+    "KeyCleanupAttentionMetric": {
+      "Type": "AWS::Logs::MetricFilter",
+      "Properties": {
+        "LogGroupName": {
+          "Ref": "KeyCleanupLogs"
+        },
+        "FilterPattern": "{ ($.event = \"gateway_key_cleanup\") && ($.attention = *) }",
+        "MetricTransformations": [
+          {
+            "MetricName": "KeysNeedingAttention",
+            "MetricNamespace": "ck-agentic-platform-key-cleanup",
+            "MetricValue": "$.attention"
+          }
+        ]
+      }
+    },
+    "KeyCleanupStoppedAlarm": {
+      "Type": "AWS::CloudWatch::Alarm",
+      "Properties": {
+        "AlarmName": "ck-agentic-platform-key-cleanup-stopped",
+        "AlarmDescription": "No gateway key cleanup completed without errors for an hour. Keys of destroyed deployments may still work.",
+        "Namespace": "ck-agentic-platform-key-cleanup",
+        "MetricName": "SweepsCompleted",
+        "Statistic": "Sum",
+        "Period": 3600,
+        "EvaluationPeriods": 1,
+        "ComparisonOperator": "LessThanThreshold",
+        "Threshold": 1,
+        "TreatMissingData": "breaching"
+      }
+    },
+    "KeyCleanupAttentionAlarm": {
+      "Type": "AWS::CloudWatch::Alarm",
+      "Properties": {
+        "AlarmName": "ck-agentic-platform-key-cleanup-attention",
+        "AlarmDescription": "A gateway key could not be revoked, or its state could not be proven. An operator must check it.",
+        "Namespace": "ck-agentic-platform-key-cleanup",
+        "MetricName": "KeysNeedingAttention",
+        "Statistic": "Maximum",
+        "Period": 3600,
+        "EvaluationPeriods": 1,
+        "ComparisonOperator": "GreaterThanThreshold",
+        "Threshold": 0,
+        "TreatMissingData": "missing"
+      }
+    },
+    "GatewayKeyIssuancePolicy": {
+      "Type": "AWS::IAM::ManagedPolicy",
+      "Properties": {
+        "Description": "The backend issues and withdraws Foundry gateway keys",
+        "Roles": [
+          {
+            "Ref": "TaskRole"
+          }
+        ],
+        "PolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Sid": "CreateOwnGatewayKey",
+              "Effect": "Allow",
+              "Action": [
+                "secretsmanager:CreateSecret",
+                "secretsmanager:TagResource"
+              ],
+              "Resource": {
+                "Fn::Sub": "arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:llm-gateway-foundry-*"
+              },
+              "Condition": {
+                "StringEquals": {
+                  "aws:RequestTag/managed_by": "ava-llm-gateway-provisioning",
+                  "aws:RequestTag/purpose": "foundry-virtual-key"
+                },
+                "Null": {
+                  "aws:RequestTag/use_case": "false",
+                  "aws:RequestTag/framework": "false",
+                  "aws:RequestTag/deployment_id": "false",
+                  "aws:RequestTag/gateway_deployment_id": "false",
+                  "aws:RequestTag/gateway_endpoint": "false"
+                },
+                "ForAllValues:StringEquals": {
+                  "aws:TagKeys": [
+                    "managed_by",
+                    "purpose",
+                    "use_case",
+                    "framework",
+                    "deployment_id",
+                    "gateway_deployment_id",
+                    "gateway_endpoint"
+                  ]
+                }
+              }
+            },
+            {
+              "Sid": "DescribeGatewayKeys",
+              "Effect": "Allow",
+              "Action": "secretsmanager:DescribeSecret",
+              "Resource": {
+                "Fn::Sub": "arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:llm-gateway-foundry-*"
+              }
+            },
+            {
+              "Sid": "UseOwnGatewayKeys",
+              "Effect": "Allow",
+              "Action": [
+                "secretsmanager:GetSecretValue",
+                "secretsmanager:DeleteSecret"
+              ],
+              "Resource": {
+                "Fn::Sub": "arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:llm-gateway-foundry-*"
+              },
+              "Condition": {
+                "StringEquals": {
+                  "aws:ResourceTag/managed_by": "ava-llm-gateway-provisioning",
+                  "aws:ResourceTag/purpose": "foundry-virtual-key"
+                }
+              }
+            }
+          ]
+        }
+      },
+      "DependsOn": [
+        "KeyCleanupSchedule",
+        "KeyCleanupOkMetric",
+        "KeyCleanupAttentionMetric",
+        "KeyCleanupStoppedAlarm",
+        "KeyCleanupAttentionAlarm"
+      ]
     }
   },
   "Outputs": {

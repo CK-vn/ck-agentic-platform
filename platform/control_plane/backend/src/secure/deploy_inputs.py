@@ -379,8 +379,8 @@ def staged_references(template_id: str, parameters: Mapping[str, Any], *, owner:
 def gateway_langfuse_references(parameters: Mapping[str, Any], *, region: str, account: Callable[[], str]) -> Dict[str, str]:
     """Verify the Langfuse key references of an LLM Gateway; return field -> ARN.
 
-    The template grants the gateway's role read on them, so each must be a project secret
-    `LangfuseProvisioningService` created: named and tagged for the same use case."""
+    The template grants the gateway's role read on them, so each must be a project secret:
+    named and tagged for the same use case."""
     out: Dict[str, str] = {}
     for field in _GATEWAY_LANGFUSE_REFS:
         arn = parameters.get(field)
@@ -389,10 +389,23 @@ def gateway_langfuse_references(parameters: Mapping[str, Any], *, region: str, a
         project = _PROJECT_ARN.match(arn) if isinstance(arn, str) else None
         if not project:
             raise SecretInputError(f"{field}: not a Langfuse project secret of this platform")
-        out[field] = _verify_secret(
-            field, arn, name=f"langfuse-{project[1]}-keys", tags={"managed_by": "fsi-agent-kit", "use_case": project[1]},
-            region=region, account=account(), client=aws_clients.client("secretsmanager", region))
+        out[field] = verify_project_secret(
+            field, arn, use_case=project[1], region=region, account=account(),
+            client=aws_clients.client("secretsmanager", region))
     return out
+
+
+def project_secret_name(use_case: str) -> str:
+    """The secret that holds the Langfuse project keys of `use_case`."""
+    return f"langfuse-{use_case}-keys"
+
+
+def verify_project_secret(field: str, secret_id: str, *, use_case: str, region: str, account: str,
+                          client: Any) -> str:
+    """ARN of `secret_id` when it is the project secret of `use_case`, by its metadata."""
+    return _verify_secret(field, secret_id, name=project_secret_name(use_case),
+                          tags={"managed_by": "fsi-agent-kit", "use_case": use_case},
+                          region=region, account=account, client=client)
 
 
 def _verify_secret(field: str, secret_id: str, *, name: str, tags: Mapping[str, str], region: str, account: str,
@@ -432,22 +445,22 @@ def foundry_references(request: Mapping[str, Any], *, foundation: Mapping[str, A
     The result belongs in the approved revision: a secret deleted and re-created under the
     same name resolves to another ARN and needs a new approval.
 
-    * LANGFUSE_SECRET_NAME: the deployed foundation stack's own secret, or the project secret
-      the platform provisioned for THIS use case, and only for that stack's Langfuse host.
+    * LANGFUSE_SECRET_NAME: the project secret of THIS use case, and only for the foundation
+      stack's Langfuse host. Never the foundation's own secret.
+    * LANGFUSE_HOST: where the foundation stack has a Langfuse, that one.
 
     `account` is a callable, so a request without references makes no STS call."""
     params = request.get("parameters") or {}
     use_case, region = request["use_case_name"], request["aws_region"]
     out: Dict[str, str] = {}
-    name = params.get(LANGFUSE_REF)
+    host, name = foundation.get("langfuse_host"), params.get(LANGFUSE_REF)
+    if host and params.get("LANGFUSE_HOST") and not _same_url(params["LANGFUSE_HOST"], host):
+        raise SecretInputError("LANGFUSE_HOST: not this platform's Langfuse integration")
     if not name:
         return out
-    scope = {"region": region, "account": account(),
-             "client": client or aws_clients.client("secretsmanager", region)}
-    host = foundation.get("langfuse_host")
-    project = {f"langfuse-{use_case}-keys": {"managed_by": "fsi-agent-kit", "use_case": use_case}}
-    allowed = {**project, **({foundation["langfuse_secret_name"]: {}} if foundation.get("langfuse_secret_name") else {})}
-    if not host or not _same_url(params.get("LANGFUSE_HOST") or host, host) or name not in allowed:
+    if not host or name != project_secret_name(use_case):
         raise SecretInputError(f"{LANGFUSE_REF}: not this platform's Langfuse integration")
-    out[LANGFUSE_REF] = _verify_secret(LANGFUSE_REF, name, name=name, tags=allowed[name], **scope)
+    out[LANGFUSE_REF] = verify_project_secret(
+        LANGFUSE_REF, name, use_case=use_case, region=region, account=account(),
+        client=client or aws_clients.client("secretsmanager", region))
     return out

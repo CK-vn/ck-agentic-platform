@@ -82,8 +82,9 @@ record either way.
 
 ### The scheduled cleanup
 
-`infrastructure/modules/ecs/key_cleanup.tf` runs this every 15 minutes as its own Fargate task, with
-the backend's image:
+`infrastructure/modules/ecs/key_cleanup.tf`, or the service stack of `infrastructure/aws-backend` in
+the CloudFormation installation, runs this every 15 minutes as its own Fargate task, with the
+backend's image:
 
 ```bash
 python -m cli.gateway_key_cleanup                          # one sweep
@@ -93,11 +94,14 @@ python -m cli.gateway_key_cleanup --retry <deployment id>  # new attempts for an
 It prints one JSON line with counts, for example
 `{"attention": 0, "event": "gateway_key_cleanup", "keys": {"in_use": 4, "revoked": 1}, "ok": true}`, and
 exits 0, or 1 when the table could not be read, a row failed, or `--retry` found no `unresolved` key.
-`--retry` also runs a sweep. Run it as that same task with the command overridden, so that it uses the
+`--retry` first writes the ending it replaces to the governance audit log, if no sweep has: a new
+set of attempts forgets that it was missing. When the log cannot be written it changes nothing and
+prints `"error": "audit_unavailable"`; run it again. `--retry` also runs a sweep. Run it as that same task with the command overridden, so that it uses the
 same role. It needs `DEPLOYMENTS_TABLE_NAME`, `AWS_REGION` and `GOVERN_AUDIT_TABLE_NAME`, and
 `ENVIRONMENT` set as for the backend. It opens no port, and no HTTP route starts it.
 
-Its role, `<name prefix>-key-cleanup-role`, may:
+Its role, `<name prefix>-key-cleanup-role` (in the CloudFormation installation a generated name that
+starts with the stack's), may:
 
 - read the deployments table (`Scan`, `GetItem`). IAM cannot limit a scan to some rows, so it can read
   every deployment record, including parameters. Those hold secret references, not values;
@@ -107,6 +111,18 @@ Its role, `<name prefix>-key-cleanup-role`, may:
   `managed_by = ava-llm-gateway-provisioning`;
 - read gateway master keys, which is the only way to revoke a key;
 - `DescribeExecution` on the deployment state machine, and add to the governance audit table.
+
+The CloudFormation role has the same statements; a test holds the two together. Both reach secrets in
+the installation's own region only.
+
+In the CloudFormation installation the backend is granted the keys by a separate policy of the same
+stack, which exists only after the cleanup does: `CreateSecret` and `TagResource` on
+`llm-gateway-foundry-*` with exactly the seven tags above, `GetSecretValue` and `DeleteSecret` where
+the secret carries this platform's `managed_by` and `purpose`, and `DescribeSecret` (metadata) on the
+name alone, so that a missing secret answers "not found". A Foundry deploy to another region cannot
+issue a key there and is refused. A gateway made before master keys were references, under a
+`project_name` other than `ck-gw`, keeps its master key where the backend cannot read it: list that
+secret's ARN in the stack parameter `SecureGatewaySecretArns`, or redeploy the gateway.
 
 The `key_*` list in `key_cleanup.tf` must equal `ATTRIBUTES` in `services/gateway_key_ledger.py`, and none
 of those names may become a field of a deployment record. A test checks both.

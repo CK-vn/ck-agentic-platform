@@ -41,6 +41,7 @@ logger = logging.getLogger(__name__)
 
 ACTOR = "system:gateway-key-cleanup"
 UNRESOLVED = "unresolved"
+REOPENED, NOT_UNRESOLVED, AUDIT_UNAVAILABLE = "reopened", "no_unresolved_key", "audit_unavailable"
 FIRST_PAUSE, LONGEST_PAUSE = timedelta(minutes=15), timedelta(hours=6)
 #: About two days of attempts with the pauses above.
 MAX_ATTEMPTS = 12
@@ -189,6 +190,23 @@ def _audit(table: Any, deployment_id: str) -> bool:
     except Exception as exc:  # noqa: BLE001 - reported, retried, and never the reason a revocation is lost
         logger.warning("gateway key cleanup: audit of %s not recorded: %s", deployment_id, type(exc).__name__)
         return False
+
+
+# ------------------------------------------------------------------ an operator's retry
+
+
+def retry(deployment_id: str) -> str:
+    """New attempts for a key that ended `unresolved`: REOPENED, NOT_UNRESOLVED, or
+    AUDIT_UNAVAILABLE when that ending is not in the audit log and cannot be written now.
+    Then nothing changes and the command can be run again."""
+    table = _table()
+    row = ledger.read(table, deployment_id)
+    if not row or row["key_state"] != ledger.CLOSED or row.get("key_outcome") != UNRESOLVED:
+        return NOT_UNRESOLVED
+    if not (row.get("key_audited") or _audit(table, deployment_id)):
+        return AUDIT_UNAVAILABLE
+    # Refused when another worker reopened it, or it ended again since: that ending is not published.
+    return REOPENED if ledger.reopen(table, deployment_id, UNRESOLVED) else NOT_UNRESOLVED
 
 
 # ------------------------------------------------------------------ called by a deploy

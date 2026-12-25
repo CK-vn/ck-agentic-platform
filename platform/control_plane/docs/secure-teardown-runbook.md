@@ -353,7 +353,7 @@ The build boundary steps are detailed in [secure-build-boundary.md](secure-build
    | Deployment state machine (passes `ARCHIVE_SHA256`, holds and releases the state lease) | `infrastructure/modules/step_functions/main.tf` |
    | Frontier build commands and state machine | `infrastructure/modules/frontier_agents_pipeline/` |
    | Build roles and boundaries, all callers of the modules above | `infrastructure/modules/build_authority/`, `infrastructure/main.tf`, `infrastructure/aws-backend/pipeline/main.tf` |
-   | Gateway key cleanup: schedule, task and its role | `infrastructure/modules/ecs/key_cleanup.tf` |
+   | Gateway key cleanup: schedule, task and its role | `infrastructure/modules/ecs/key_cleanup.tf`, or the service stack of `infrastructure/aws-backend/` |
    | Success hook (checks runtime ownership, and needs `dynamodb:Scan` for it) | `infrastructure/modules/deployment_success_hook/` |
 
    The build refuses an S3 archive without a matching `ARCHIVE_SHA256`, so an old backend with
@@ -368,12 +368,16 @@ The build boundary steps are detailed in [secure-build-boundary.md](secure-build
    actions that per-deployment keys use (`CreateSecret`, `TagResource`, `DescribeSecret`,
    `GetSecretValue`, `DeleteSecret`). The build roles changed completely; their own rollout is
    secure-build-boundary.md, section 6, and has to be done with this one.
-   `infrastructure/aws-backend/service.json` and `infrastructure/environments/dev` grant none of
-   those actions for `llm-gateway-foundry-*` secrets (they did not before this change either), so
-   no key is issued from there, and they have no cleanup. Whoever adds the grants must add the
-   cleanup schedule and its role too, or keys of destroyed deployments stay valid.
-   The identity that applies `infrastructure/` needs to create IAM roles, an EventBridge Scheduler
-   schedule, an ECS task definition, a security group, a log group and CloudWatch alarms.
+   The service stack of `infrastructure/aws-backend/` grants them narrowly
+   (llm-gateway-key-ownership.md) and ships the cleanup in the same update.
+   `infrastructure/environments/dev` grants none of them and has no cleanup, so no key is issued
+   from there. Whoever adds the grants there must add the cleanup schedule and its role too, or keys
+   of destroyed deployments stay valid.
+   The identity that applies `infrastructure/`, or updates the service stack, needs to create IAM
+   roles and policies, an EventBridge Scheduler schedule, an ECS task definition, a security group,
+   a log group, metric filters and CloudWatch alarms. Rolling the service stack back removes the
+   grants, the schedule and the task together. Keys already issued then stay valid until the cleanup
+   is back; their rows remain, so a later sweep revokes them.
 5. To deploy or redeploy a gateway, an administrator also has to release its image first:
    the release repository stack, the release script, then the reviewed
    `litellm-overlay-release.json` (see "Releasing the gateway image" in
@@ -385,7 +389,8 @@ The build boundary steps are detailed in [secure-build-boundary.md](secure-build
    applied in another region than requested.
 7. Approvals still pending from before the rollout were requested without these checks; read
    the inventory before approving them, or reject them and request again.
-8. Check the cleanup task. Without the state machine from step 3 nothing writes
+8. Check the cleanup task. In the CloudFormation installation leave `BuildPeerDeploymentIds` empty,
+   so that no Foundry deploy starts, until this step has passed. Without the state machine from step 3 nothing writes
    `destroy_confirmed_at`, and no key of a destroyed deployment is ever revoked. After the first
    scheduled run, `/ecs/<name prefix>-key-cleanup` must hold a line with `"ok": true`. An
    `AccessDenied` there means the role's conditions, which were tested only against a model of
@@ -461,6 +466,14 @@ None of these has been done:
 - Adding a password to an existing cache, and retiring a gateway from a shared VPC (section 3).
 - A throwaway account or name prefix with nothing else in it. Then deploy, redeploy and destroy each
   supported template once, and do the key revocation check of step 8.
+
+### Traced Foundry deploys stay blocked until the use case has its own Langfuse keys
+
+With this release a deploy that traces to Langfuse no longer falls back to the foundation stack's
+secret. A Langfuse administrator creates the project and keys, and an operator stores them, as in
+`infrastructure/aws-backend/README.md`, "Langfuse project keys". Until then such a deploy is
+refused with 503 `langfuse_project_not_ready` and nothing is written. Rolling the release back
+brings the shared-secret fallback back.
 
 ## 9. Known limits
 

@@ -129,7 +129,8 @@ def test_a_dependent_template_uses_the_approved_foundation(world, monkeypatch, t
     assert r.status_code == 200, r.text
     params = world.deployed_rows()[0]["parameters"]
     assert params["vpc_id"] == "vpc-1" and params["LANGFUSE_HOST"] == HOST
-    assert params["langfuse_secret_name"] == SHARED_SECRET
+    assert params["langfuse_secret_name"] == params["LANGFUSE_SECRET_NAME"] == "langfuse-tpl-1-keys"
+    assert SHARED_SECRET not in json.dumps(params)
     assert "rogue" not in json.dumps(params)
 
 
