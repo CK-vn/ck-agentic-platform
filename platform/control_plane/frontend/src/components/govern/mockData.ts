@@ -6141,13 +6141,13 @@ export interface CodingToolConfig {
 }
 
 export const CODING_TOOL_CONFIG: Record<CodingToolType, CodingToolConfig> = {
-  'claude-code': { label: 'Claude Code', vendor: 'Anthropic', color: '#D97706', routingOptions: ['bedrock', 'azure-openai', 'vertex', 'native'], selfHosted: false, promptLogging: true, enterpriseTier: true },
-  'kiro': { label: 'Kiro', vendor: 'AWS', color: '#FF9900', routingOptions: ['bedrock'], selfHosted: false, promptLogging: true, enterpriseTier: true },
+  'claude-code': { label: 'Claude Code', vendor: 'Anthropic', color: '#D97706', routingOptions: ['bedrock', 'vertex', 'native', 'proxy-gateway'], selfHosted: false, promptLogging: true, enterpriseTier: true },
+  'kiro': { label: 'Kiro', vendor: 'AWS', color: '#FF9900', routingOptions: ['native'], selfHosted: false, promptLogging: true, enterpriseTier: true },
   'cursor': { label: 'Cursor', vendor: 'Anysphere', color: '#10B981', routingOptions: ['direct'], selfHosted: false, promptLogging: false, enterpriseTier: true },
   'copilot': { label: 'GitHub Copilot', vendor: 'Microsoft', color: '#6366F1', routingOptions: ['direct'], selfHosted: false, promptLogging: false, enterpriseTier: true },
   'windsurf': { label: 'Windsurf', vendor: 'Cognition', color: '#3B82F6', routingOptions: ['direct'], selfHosted: false, promptLogging: false, enterpriseTier: false },
   'q-developer': { label: 'Amazon Q Developer', vendor: 'AWS', color: '#FF9900', routingOptions: ['bedrock'], selfHosted: false, promptLogging: true, enterpriseTier: true },
-  'codex': { label: 'OpenAI Codex', vendor: 'OpenAI', color: '#10B981', routingOptions: ['bedrock', 'azure-openai', 'direct'], selfHosted: false, promptLogging: false, enterpriseTier: true },
+  'codex': { label: 'OpenAI Codex', vendor: 'OpenAI', color: '#10B981', routingOptions: ['azure-openai', 'direct', 'proxy-gateway'], selfHosted: false, promptLogging: false, enterpriseTier: true },
   'cody': { label: 'Cody', vendor: 'Sourcegraph', color: '#EC4899', routingOptions: ['bedrock', 'azure-openai', 'vertex', 'native'], selfHosted: true, promptLogging: true, enterpriseTier: true },
   'tabnine': { label: 'Tabnine', vendor: 'Tabnine', color: '#8B5CF6', routingOptions: ['bedrock', 'azure-openai', 'vertex'], selfHosted: true, promptLogging: true, enterpriseTier: true },
   'continue': { label: 'Continue', vendor: 'Community', color: '#F97316', routingOptions: ['bedrock', 'azure-openai', 'vertex', 'direct'], selfHosted: true, promptLogging: true, enterpriseTier: false },
@@ -6200,7 +6200,7 @@ export const CODING_TOOL_INSTANCES: CodingToolInstance[] = [
     contextFilters: { excludedRepos: ['secrets-vault', 'compliance-data'], piiMaskingEnabled: true, secretsFilterEnabled: true },
   },
   {
-    id: 'ct-2', toolType: 'kiro', version: '0.8.2', status: 'sanctioned', apiRouting: 'bedrock',
+    id: 'ct-2', toolType: 'kiro', version: '0.8.2', status: 'sanctioned', apiRouting: 'native',
     teams: ['DevOps', 'Cloud Infrastructure'], userCount: 38, repoCount: 18,
     invocations30d: 8200, tokensConsumed30d: 245000000, linesShared30d: 680000,
     costMonthly: 3800, riskScore: 12,

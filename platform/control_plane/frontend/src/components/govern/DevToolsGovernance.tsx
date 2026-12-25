@@ -2209,9 +2209,9 @@ export default function DevToolsGovernance() {
                   </div>
                   <div className="flex-1">
                     <div className="text-sm font-semibold text-slate-900">Kiro (AWS)</div>
-                    <div className="text-xs text-slate-500">Native AWS governance with IAM Identity Center and admin controls</div>
+                    <div className="text-xs text-slate-500">Kiro native inference with account and client controls</div>
                   </div>
-                  <span className="px-2 py-0.5 rounded text-[10px] font-semibold bg-emerald-100 text-emerald-700">Full Governance</span>
+                  <span className="px-2 py-0.5 rounded text-[10px] font-semibold bg-slate-100 text-slate-700">Kiro Enterprise</span>
                   <Icon name="chevron-down" className="w-4 h-4 text-slate-400 group-open:rotate-180 transition-transform" />
                 </summary>
                 <div className="p-4 border-t border-slate-200 bg-white space-y-4">
@@ -2340,7 +2340,7 @@ export default function DevToolsGovernance() {
                   </div>
                   <div className="p-3 rounded-lg bg-blue-50 border border-blue-200">
                     <div className="text-xs text-blue-800">
-                      <strong>Recommendation:</strong> For enterprises requiring API-level governance, consider migrating to Claude Code (Bedrock), Kiro, or Tabnine with BYOM.
+                      Verify the model request path for each client. Kiro Enterprise controls its native inference, while compatible Claude Code and Codex profiles can use a model gateway.
                     </div>
                   </div>
                 </div>
@@ -3255,7 +3255,7 @@ export default function DevToolsGovernance() {
 
           {/* Detection Coverage */}
           <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 shadow-sm p-5">
-            <div className="text-sm font-semibold text-slate-900 mb-3">Detection Coverage by Tool Category</div>
+            <div className="text-sm font-semibold text-slate-900 mb-3">Illustrative Detection Coverage by Tool Category</div>
             <div className="space-y-2.5">
               {[
                 { category: 'AWS-Native', coverage: 100, tools: 'Kiro, Q Desktop, Q in VS Code', method: 'CloudTrail userAgent', color: 'emerald' },

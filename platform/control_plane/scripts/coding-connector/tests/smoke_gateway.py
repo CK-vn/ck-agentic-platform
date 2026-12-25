@@ -1,0 +1,124 @@
+"""Exercise the pinned LiteLLM proxy over HTTP with a synthetic provider.
+
+Run with Docker, a local postgres:15-alpine image, and the LiteLLM v1.106.6 image.
+The script creates and cleans up a disposable proxy, database, and provider.
+"""
+
+import json
+from pathlib import Path
+import subprocess
+from tempfile import TemporaryDirectory
+import time
+import urllib.error
+import urllib.request
+from uuid import uuid4
+
+suffix = uuid4().hex[:8]
+network = "ck-coding-spike-" + suffix
+db = network + "-db"
+proxy = network + "-proxy"
+upstream = network + "-upstream"
+root = Path(__file__).parent
+scratch = TemporaryDirectory(prefix="ck-coding-gateway-")
+config = Path(scratch.name) / "gateway.yaml"
+master = "sk-local-agentic-coding-spike"
+config.write_text(f"""model_list:
+  - model_name: pilot-claude
+    litellm_params:
+      model: anthropic/claude-sonnet-4-5
+      api_key: synthetic
+      api_base: http://{upstream}:9000
+  - model_name: pilot-codex
+    litellm_params:
+      model: openai/gpt-5
+      api_key: synthetic
+      api_base: http://{upstream}:9000/v1
+general_settings:
+  master_key: {master}
+  database_url: postgresql://pilot:synthetic@{db}:5432/pilot
+litellm_settings:
+  turn_off_message_logging: true
+""")
+
+def docker(*args):
+    return subprocess.check_output(["docker", *args], text=True).strip()
+
+def gateway_logs():
+    logs = subprocess.run(["docker", "logs", "--tail", "35", proxy], text=True,
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT).stdout
+    return logs.replace(master, "[test-key]")
+
+def api(path, key=master, payload=None):
+    body = json.dumps(payload).encode() if payload is not None else None
+    request = urllib.request.Request(
+        base + path, data=body, headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=8) as reply:
+            return reply.status, reply.read()
+    except urllib.error.HTTPError as error:
+        return error.code, error.read()
+
+try:
+    docker("network", "create", network)
+    docker("create", "--name", upstream, "--network", network,
+           "--entrypoint", "/app/.venv/bin/python", "ghcr.io/berriai/litellm:v1.106.6", "/app/pilot-upstream.py")
+    docker("cp", str(root / "synthetic-upstream.py"), upstream + ":/app/pilot-upstream.py")
+    docker("start", upstream)
+    docker("run", "--detach", "--rm", "--name", db, "--network", network,
+           "-e", "POSTGRES_USER=pilot", "-e", "POSTGRES_PASSWORD=synthetic",
+           "-e", "POSTGRES_DB=pilot", "postgres:15-alpine")
+    for _ in range(20):
+        if subprocess.run(["docker", "exec", db, "pg_isready", "-U", "pilot", "-d", "pilot"], capture_output=True).returncode == 0:
+            break
+        time.sleep(1)
+    docker("create", "--name", proxy,
+           "--network", network, "-p", "127.0.0.1::4000",
+           "ghcr.io/berriai/litellm:v1.106.6", "--port", "4000", "--config", "/app/coding-pilot.yaml")
+    docker("cp", str(config), proxy + ":/app/coding-pilot.yaml")
+    docker("start", proxy)
+    base = "http://" + docker("port", proxy, "4000/tcp")
+    for _ in range(60):
+        if docker("inspect", proxy, "--format", "{{.State.Status}}") == "exited":
+            logs = gateway_logs()
+            raise RuntimeError(logs or "gateway process exited during startup")
+        try:
+            status, body = api("/health/readiness")
+            if status == 200:
+                print("gateway readiness", status, json.loads(body).get("litellm_version"), flush=True)
+                break
+        except OSError:
+            pass
+        time.sleep(1)
+    else:
+        logs = gateway_logs()
+        raise RuntimeError("gateway did not become ready: " + logs)
+    for harness, model, url, request in [
+        ("claude", "pilot-claude", "/v1/messages",
+         {"max_tokens": 128, "messages": [{"role": "user", "content": "Synthetic request"}]}),
+        ("codex", "pilot-codex", "/v1/responses", {"input": "Synthetic request"}),
+    ]:
+        status, body = api("/key/generate", payload={
+            "models": [model], "key_alias": "local-coding-spike-" + harness,
+            "duration": "1h", "max_budget": 0.1, "budget_duration": "1d",
+            "rpm_limit": 20, "tpm_limit": 100000,
+        })
+        if status != 200:
+            raise RuntimeError(f"{harness}: key issuance failed with HTTP {status}")
+        credential = json.loads(body)
+        key = credential["key"]
+        key_id = credential["token_id"]
+        request = {**request, "model": model, "stream": True}
+        allowed, output = api(url, key, request)
+        denied, _ = api(url, key, {**request, "model": "outside-pilot"})
+        deleted, _ = api("/key/delete", payload={"keys": [key_id]})
+        revoked, _ = api(url, key, request)
+        print(harness, "stream", allowed, "SSE frames", output.count(b"data:"), "disallowed model", denied,
+              "delete", deleted, "revoked credential", revoked, flush=True)
+        if (allowed, denied, deleted, revoked) != (200, 403, 200, 401) or b"data:" not in output:
+            raise RuntimeError(f"{harness}: streaming or credential enforcement failed")
+finally:
+    for name in (proxy, db, upstream):
+        subprocess.run(["docker", "rm", "-f", name], capture_output=True)
+    subprocess.run(["docker", "network", "rm", network], capture_output=True)
+    scratch.cleanup()
