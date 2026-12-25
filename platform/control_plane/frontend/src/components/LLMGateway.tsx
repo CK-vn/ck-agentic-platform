@@ -12,7 +12,11 @@ import GatewayConfig from './llm-gateway/GatewayConfig';
 import Playground from './llm-gateway/Playground';
 import { deploymentsApi, deployErrorMessage, submissionKey, type SubmissionKey, type DeployApprovalPending } from '../api/client';
 import ApprovalPendingNotice from './deployments/ApprovalPendingNotice';
-import { openVendorAdminConsole } from '../lib/fsiAppLink';
+import UnregisteredGateways from './secure/UnregisteredGateways';
+import { unregisteredGateways } from './secure/unregistered';
+import VendorConsoles from './secure/VendorConsoles';
+import { bedrockReferenceProblem } from './guardrails/guardrailIdentity';
+import type { Deployment } from '../types';
 import { useCallerRole } from './govern/useCallerRole';
 import { ROLE } from './govern/rbacGate';
 
@@ -67,7 +71,9 @@ export default function LLMGateway(_props?: { initialTab?: string }) {
   const { roleLevel } = useCallerRole();
   const isAdmin = roleLevel !== null && roleLevel >= ROLE.ADMIN;
   const canWrite = roleLevel !== null && roleLevel >= ROLE.OPERATOR;
-  const [consoleError, setConsoleError] = useState<string | null>(null);
+  // Gateway deployments, registered or not. null = not read yet, 'failed' = could not be read.
+  const [deployed, setDeployed] = useState<Deployment[] | 'failed' | null>(null);
+  useEffect(() => { deploymentsApi.list(undefined, 'llm-gateway').then(setDeployed, () => setDeployed('failed')); }, []);
 
   // Deploy form state — restored from the historical GatewayOverview.tsx
   // (git b7f1362a rewrote LLMGateway.tsx into an iframe-only page and
@@ -108,8 +114,8 @@ export default function LLMGateway(_props?: { initialTab?: string }) {
         environment: 'dev',
         enabled_models: models,
       };
-      if (guardrailId) {
-        parameters.attach_guardrail_id = guardrailId;
+      if (guardrailId.trim()) {
+        parameters.attach_guardrail_id = guardrailId.trim();
         // A published numeric version only (Secure T07); the template refuses DRAFT.
         parameters.attach_guardrail_version = guardrailVersion;
       }
@@ -134,15 +140,9 @@ export default function LLMGateway(_props?: { initialTab?: string }) {
     }
   };
 
-  const openConsole = async () => {
-    setConsoleError(null);
-    if (!selected) return;
-    // Trailing slash: LiteLLM's /ui handler otherwise 307s through an http:// URL.
-    const ok = await openVendorAdminConsole(`${selected.gateway_endpoint}/ui/`, 'litellm-admin');
-    if (!ok) setConsoleError('Could not open the LiteLLM console. Admin role and SSO are required.');
-  };
-
+  const guardrailProblem = bedrockReferenceProblem(guardrailId, guardrailVersion);
   const registryMeasured = isMeasured(result);
+  const unregistered = Array.isArray(deployed) ? unregisteredGateways(deployed, list) : [];
   const showDeploy = !loading && registryMeasured && list.length === 0;
 
   return (
@@ -160,7 +160,7 @@ export default function LLMGateway(_props?: { initialTab?: string }) {
           </p>
         </div>
 
-        {loading ? (
+        {loading || (showDeploy && deployed === null) ? (
           <div className="card">
             <div className="flex items-center gap-3">
               <div className="w-5 h-5 border-2 border-slate-300 border-t-slate-600 rounded-full animate-spin"></div>
@@ -178,23 +178,10 @@ export default function LLMGateway(_props?: { initialTab?: string }) {
                   <IntegrationSelector list={list} selectedId={selected?.id ?? null} onSelect={select} />
                   {!selected && <p className="text-sm text-slate-500 mt-2">Choose the gateway to manage. Nothing is selected for you.</p>}
                 </div>
-                {isAdmin && (
-                  <button
-                    type="button"
-                    onClick={openConsole}
-                    disabled={!selected}
-                    className="inline-flex items-center gap-2 px-5 py-2.5 bg-slate-800 hover:bg-slate-900 disabled:opacity-50 text-white text-sm font-medium rounded-lg transition-colors flex-shrink-0"
-                  >
-                    Open LiteLLM console
-                  </button>
-                )}
               </div>
               <p className="text-xs text-slate-500 mt-2">
-                {isAdmin
-                  ? 'The LiteLLM console opens in a new tab; sign in there with your own account.'
-                  : 'Opening the LiteLLM console requires the admin role and a personal sign-in.'}
+                These are CK screens. {isAdmin ? "LiteLLM's own website is listed below." : "LiteLLM's own website is for administrators, who sign in there with their own account."}
               </p>
-              {consoleError && <p className="text-xs text-red-600 mt-2">{consoleError}</p>}
             </div>
 
             {selected && (
@@ -219,8 +206,11 @@ export default function LLMGateway(_props?: { initialTab?: string }) {
               </div>
             )}
           </>
-        ) : (
+        ) : unregistered.length > 0 ? null : (
           <div className="card border-slate-200 bg-slate-50/50">
+            {deployed === 'failed' && (
+              <p role="alert" className="text-sm text-amber-900 mb-3">The deployments could not be read, so a gateway may already be running. Check Deployments before you deploy one.</p>
+            )}
             <div className="flex items-start gap-4">
               <div className="w-10 h-10 rounded-xl bg-rose-100 flex items-center justify-center flex-shrink-0">
                 <svg className="w-5 h-5 text-rose-500" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1.5}>
@@ -267,20 +257,21 @@ export default function LLMGateway(_props?: { initialTab?: string }) {
 
                     <div>
                       <label className="block text-xs font-medium text-slate-600 mb-1">
-                        Attach Bedrock Guardrail <span className="text-slate-400 font-normal">(optional)</span>
+                        Bedrock guardrail ID <span className="text-slate-400 font-normal">(optional)</span>
                       </label>
                       <input
                         value={guardrailId}
                         onChange={(e) => setGuardrailId(e.target.value)}
                         className="w-full px-3 py-2 border border-slate-200 rounded-lg text-sm font-mono"
-                        placeholder="g-… (leave empty to skip)"
+                        placeholder="AWS's ID, not the template ID (leave empty to skip)"
+                        aria-label="Bedrock guardrail ID"
                       />
                       {guardrailId && (
                         <input
                           value={guardrailVersion}
                           onChange={(e) => setGuardrailVersion(e.target.value.replace(/[^0-9]/g, ''))}
                           className="w-full px-3 py-2 border border-slate-200 rounded-lg text-sm font-mono mt-2"
-                          placeholder="Published version number (DRAFT is not allowed)"
+                          placeholder="Published version number, not DRAFT"
                           inputMode="numeric"
                           aria-label="Guardrail version"
                         />
@@ -324,10 +315,11 @@ export default function LLMGateway(_props?: { initialTab?: string }) {
 
                     {deployPending && <ApprovalPendingNotice pending={deployPending} />}
                     {deployError && <p className="text-xs text-red-600">{deployError}</p>}
+                    {guardrailProblem && <p role="alert" className="text-xs text-amber-900">{guardrailProblem}</p>}
 
                     <div className="flex gap-2 pt-1">
                       <button
-                        disabled={deploying}
+                        disabled={deploying || guardrailProblem !== null}
                         onClick={handleDeploy}
                         className="flex-1 px-3 py-2 bg-rose-600 hover:bg-rose-700 disabled:opacity-50 text-white text-sm font-medium rounded-lg"
                       >
@@ -346,6 +338,14 @@ export default function LLMGateway(_props?: { initialTab?: string }) {
             </div>
           </div>
         )}
+        <div className="mt-6 space-y-6">
+          {registryMeasured && <UnregisteredGateways gateways={unregistered} />}
+          {registryMeasured && list.length > 0 && deployed === 'failed' && (
+            <p role="alert" className="text-sm text-amber-900">The deployments could not be read, so a gateway that is not registered would not be shown here.</p>
+          )}
+          {/* The consoles belong to deployments, not to the registry: shown in every state of this page. */}
+          {isAdmin && <VendorConsoles kind="litellm" />}
+        </div>
       </div>
     </div>
   );
