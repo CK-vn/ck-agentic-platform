@@ -24,7 +24,9 @@ The task has a public address for outbound AWS access but accepts inbound traffi
 only from the private load balancer. PostgreSQL accepts connections only from the
 task security group. No NAT gateway is required. The API Gateway authorizer and
 backend both validate Cognito tokens. Development authentication and API docs are
-disabled. `/api/v1/ping` is the only unauthenticated API route.
+disabled. `/api/v1/ping` is public. With the Agentic Coding pilot enabled, the three
+connector routes accept a one-time enrollment code or device token verified by
+the backend. Human pilot routes use Cognito.
 
 The initial administrator is `admin@example.com`. Cognito sends its
 initial password invitation and requires a new password on first sign-in. Ordinary
@@ -68,6 +70,20 @@ Build the frontend with `VITE_COGNITO_USER_POOL_ID`, `VITE_COGNITO_CLIENT_ID`, a
 routing. Upload hashed assets before `index.html`, keep previous assets, and invalidate
 `/`, `/index.html`, and `/build-info.json`. The deployment stamp must describe the dirty
 working tree and exact image digest rather than claim a clean Git commit.
+
+## Agentic Coding pilot
+
+Update the core stack first to provision the retained coding table. For the service
+stack, set `CodingPilotEnabled` to `true` and supply `CodingPilotTenant` and
+`CodingPilotSubjects`. Subjects are exact Cognito `sub` values, separated by
+commas. The connector endpoints are created when those three settings are present.
+
+For Claude Code and Codex, configure `CodingGatewayIntegrationId`,
+`CodingClaudeModels`, `CodingCodexModels`, and `CodingKeyMaxBudgetUsd`. Use the
+registered pilot gateway's integration ID and the model aliases verified for each
+CLI. The existing Secure gateway key approval policy and secret grant apply to
+that integration. Run the smoke checks against the intended pilot tenant before a
+customer demo. The defaults keep the pilot off.
 
 ## Secure integration stores and grants
 
