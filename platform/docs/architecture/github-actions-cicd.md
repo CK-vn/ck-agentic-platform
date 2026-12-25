@@ -25,7 +25,7 @@ every job the change needs has passed. A docs-only PR skips the suites and still
 | Pipeline scripts | always | Script tests, actionlint, shellcheck |
 | Frontend | frontend, `backend/src`, the offerings registry | Typecheck, tests, build |
 | Backend | anything in `platform/control_plane` or `applications` | Lock is current, tests |
-| Backend image | anything the Dockerfile copies | Builds, starts, answers `/ping` |
+| Backend image | anything the Dockerfile copies | Builds, starts, answers `/ping`. The run keeps the image and its identity for 5 days, except for forks |
 | Infrastructure | `infrastructure`, backend settings | cfn-lint, templates match `generate.py`, `terraform validate` |
 
 The path rules are wide because the suites read each other's sources. Pushes to `main`,
