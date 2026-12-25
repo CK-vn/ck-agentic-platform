@@ -32,6 +32,7 @@ from . import (
 
 PINNED_VERSION = "1.106.6"
 _PAGE = re.compile(r"^[1-9][0-9]{0,5}$")
+_KEY_ID = re.compile(r"[0-9a-f]{64}")
 
 
 class LiteLLMClient:
@@ -113,12 +114,22 @@ class LiteLLMClient:
             is_test=flag(md.get(CK_IS_TEST)),
         )
 
-    def list_usage(self, window_start: datetime, window_end: datetime, cursor: Optional[str] = None) -> SourceResult[Any]:
+    def list_usage(
+        self,
+        window_start: datetime,
+        window_end: datetime,
+        cursor: Optional[str] = None,
+        *,
+        key_id: Optional[str] = None,
+    ) -> SourceResult[Any]:
+        """Read usage. For scoped views, require the exact stored key ID on every row."""
         def meta(**kw: Any) -> SourceMeta:
             return self._meta(window_start=window_start, window_end=window_end, **kw)
 
         if cursor is not None and not _PAGE.match(cursor):
             return unavailable(meta(), "bad_cursor")
+        if key_id is not None and not _KEY_ID.fullmatch(key_id):
+            return unavailable(meta(), "bad_key_id")
         fmt = lambda t: t.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")  # noqa: E731
         page = int(cursor) if cursor else 1
         records: List[UsageRecord] = []
@@ -129,7 +140,7 @@ class LiteLLMClient:
         while pages_read < self._cfg.pages:
             try:
                 body = self._get("/spend/logs/v2", start_date=fmt(window_start), end_date=fmt(window_end),
-                                 page=page, page_size=self._cfg.size)
+                                 page=page, page_size=self._cfg.size, api_key=key_id)
             except VendorFailure as exc:
                 failure = exc.code
                 break
@@ -139,6 +150,8 @@ class LiteLLMClient:
                 break
             for row in rows:
                 try:
+                    if key_id is not None and (not isinstance(row, dict) or row.get("api_key") != key_id):
+                        raise RowInvalid("key_scope_unverified")
                     records.append(self._row(row))
                 except RowInvalid:
                     skipped += 1

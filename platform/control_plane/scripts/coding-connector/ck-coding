@@ -1,0 +1,13 @@
+#!/usr/bin/env python3
+"""Entry point for the macOS coding connector. See README.md."""
+import os
+import sys
+
+sys.dont_write_bytecode = True
+# Import from this script's directory, never from the caller's working directory.
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+
+from ckcoding.cli import main  # noqa: E402
+
+if __name__ == "__main__":
+    sys.exit(main())

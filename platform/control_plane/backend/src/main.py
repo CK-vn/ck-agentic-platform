@@ -121,7 +121,7 @@ async def startup_event():
     assert_resolution()
 
     # Size the worker threadpool BEFORE anything can borrow from it. This is the
-    # process's ceiling on concurrent blocking route handlers - 754 of 811 handlers are
+    # process's ceiling on concurrent blocking route handlers - 771 of 829 handlers are
     # plain `def`, so FastAPI runs them here and not on the loop (see
     # tests/test_api_route_handlers_are_sync.py). Converting them off the loop MOVED the
     # bottleneck here rather than removing it, and anyio's limiter had never been
@@ -320,6 +320,8 @@ from api.routes.govern_model_dependencies import router as govern_model_dependen
 from api.routes.govern_latent_capability import router as govern_latent_capability_router
 from api.routes.secure_integrations import router as secure_integrations_router
 from api.routes.secure_validation import router as secure_validation_router
+from api.routes.govern_coding import router as govern_coding_router
+from api.routes.govern_coding_evidence import router as govern_coding_evidence_router
 
 # Include routers
 app.include_router(projects_router, prefix=settings.API_PREFIX)
@@ -446,6 +448,8 @@ app.include_router(govern_model_dependencies_router, prefix=settings.API_PREFIX)
 app.include_router(govern_latent_capability_router, prefix=settings.API_PREFIX)
 app.include_router(secure_integrations_router, prefix=settings.API_PREFIX)
 app.include_router(secure_validation_router, prefix=settings.API_PREFIX)
+app.include_router(govern_coding_router, prefix=settings.API_PREFIX)
+app.include_router(govern_coding_evidence_router, prefix=settings.API_PREFIX)
 
 # Multi-cloud connectors (Azure, GCP, ServiceNow, Salesforce, Copilot Studio)
 app.include_router(multicloud_router)
@@ -586,6 +590,8 @@ if settings.ROOT_PATH:
     app.include_router(govern_latent_capability_router, prefix=f"{settings.ROOT_PATH}{settings.API_PREFIX}")
     app.include_router(secure_integrations_router, prefix=f"{settings.ROOT_PATH}{settings.API_PREFIX}")
     app.include_router(secure_validation_router, prefix=f"{settings.ROOT_PATH}{settings.API_PREFIX}")
+    app.include_router(govern_coding_router, prefix=f"{settings.ROOT_PATH}{settings.API_PREFIX}")
+    app.include_router(govern_coding_evidence_router, prefix=f"{settings.ROOT_PATH}{settings.API_PREFIX}")
 
     app.include_router(multicloud_router, prefix=settings.ROOT_PATH)
 

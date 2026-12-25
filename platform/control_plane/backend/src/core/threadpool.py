@@ -2,7 +2,7 @@
 
 ── WHY THIS FILE EXISTS ──────────────────────────────────────────────────────────────
 
-754 of this app's 811 route handlers are plain `def` (see
+771 of this app's 829 route handlers are plain `def` (see
 tests/test_api_route_handlers_are_sync.py for the rule and the measurements behind it).
 
 That pair is a CENSUS of the current tree, not a count of how many were converted, and

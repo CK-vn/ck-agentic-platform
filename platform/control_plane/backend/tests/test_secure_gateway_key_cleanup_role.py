@@ -87,6 +87,8 @@ def statements(role_policy):
 
 SERVICE = json.loads((BACKEND.parent / "infrastructure" / "aws-backend" / "service.json").read_text())
 _PSEUDO = {"AWS::Partition": "aws", "AWS::Region": REGION, "AWS::AccountId": ACCOUNT}
+# The combined secret-policy checks include the optional pilot grant with a configured, exact ARN.
+_REFS = {**_PSEUDO, "CodingGitHubSecretArn": SECRET + "coding-pilot-github-AbCdEf"}
 _ARNS = {"Cluster": "CLUSTER", "KeyCleanupRole": "TASK_ROLE", "ExecutionRole": "EXECUTION_ROLE"}
 
 
@@ -99,7 +101,7 @@ def resolved(value):
     if set(value) == {"Fn::Sub"}:
         return re.sub(r"\$\{([^}]+)\}", lambda m: _PSEUDO[m[1]], value["Fn::Sub"])
     if set(value) == {"Ref"}:
-        return _PSEUDO[value["Ref"]]
+        return _REFS[value["Ref"]]
     if set(value) == {"Fn::GetAtt"}:
         return _ARNS[value["Fn::GetAtt"][0]]
     assert not any(k.startswith("Fn::") for k in value), value

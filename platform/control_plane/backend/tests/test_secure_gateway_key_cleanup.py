@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from types import SimpleNamespace
 
@@ -159,20 +160,18 @@ def test_a_gateway_that_is_not_ready_is_waited_for(world, state):
 # --- repeated deliveries and overlapping workers --------------------------------------------
 
 
-def one_simulated_request_at_a_time(monkeypatch):
-    """moto only: its backends are not thread-safe. A secret lookup, or the copy of all tables that
-    `transact_write_items` makes, iterates a dict that another thread's request is writing
-    (`dictionary changed size during iteration`), and a conditional write can lose to another.
-    AWS applies each request atomically, so each one runs alone here, and only for that long: the
-    sweeps still overlap between any two requests, and the gateway stays fully concurrent."""
+def serialize_moto_requests(monkeypatch):
+    """Keep mock requests atomic while the workers race between requests.
+
+    Moto mutates in-memory dictionaries that another request can be copying.
+    The conditional claim still decides which worker wins after concurrent reads.
+    """
     from botocore.client import BaseClient
 
-    locks = {"dynamodb": threading.Lock(), "secretsmanager": threading.Lock()}
-    send = BaseClient._make_api_call
+    lock, send = threading.Lock(), BaseClient._make_api_call
 
     def call(self, *args):
-        lock = locks.get(self.meta.service_model.service_name)
-        if lock is None:
+        if self.meta.service_model.service_name not in {"dynamodb", "secretsmanager"}:
             return send(self, *args)
         with lock:
             return send(self, *args)
@@ -183,19 +182,18 @@ def one_simulated_request_at_a_time(monkeypatch):
 def eight_sweeps():
     from services import gateway_key_cleanup as cleanup
 
-    gate, results = threading.Barrier(8), []
+    gate = threading.Barrier(8)
 
-    def work():
-        gate.wait()
-        results.append(cleanup.sweep())
+    def work(_):
+        gate.wait(timeout=30)
+        return cleanup.sweep()
 
-    threads = [threading.Thread(target=work) for _ in range(8)]
-    [t.start() for t in threads], [t.join() for t in threads]
-    return results
+    with ThreadPoolExecutor(max_workers=8) as workers:
+        return list(workers.map(work, range(8)))
 
 
 def test_overlapping_sweeps_make_one_attempt(world, monkeypatch):
-    one_simulated_request_at_a_time(monkeypatch)
+    serialize_moto_requests(monkeypatch)
     ids = [deploy(world, "team-a"), deploy(world, "team-b", framework="strands")]
     for a in ids:
         confirm_teardown(world, a)
@@ -213,7 +211,7 @@ def test_workers_that_all_saw_a_key_due_make_one_attempt(world, monkeypatch):
     from services import gateway_key_cleanup as cleanup
     from services import gateway_key_ledger as ledger
 
-    one_simulated_request_at_a_time(monkeypatch)
+    serialize_moto_requests(monkeypatch)
     a = deploy(world)
     confirm_teardown(world, a)
     assert ledger.move(cleanup._table(), a, leave="in_use", to="due", reason="teardown_confirmed")
@@ -686,7 +684,7 @@ def test_a_second_sweep_inside_a_publication_adds_no_record(world, store, monkey
 
 
 def test_overlapping_sweeps_leave_one_record_per_key_in_the_audit_table(world, store, monkeypatch):  # noqa: F811
-    one_simulated_request_at_a_time(monkeypatch)
+    serialize_moto_requests(monkeypatch)
     ids = [deploy(world, "team-a"), deploy(world, "team-b", framework="strands")]
     for a in ids:
         confirm_teardown(world, a)
