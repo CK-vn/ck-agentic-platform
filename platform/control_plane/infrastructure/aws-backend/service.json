@@ -100,6 +100,44 @@
       "Type": "CommaDelimitedList",
       "Default": "",
       "Description": "Full ARNs of the Langfuse PROJECT key secrets the worker may read to record scores. Never a gateway master key secret. Empty = no score recording"
+    },
+    "CodingPilotEnabled": {
+      "Type": "String",
+      "Default": "false",
+      "AllowedValues": [
+        "true",
+        "false"
+      ]
+    },
+    "CodingPilotTenant": {
+      "Type": "String",
+      "Default": "",
+      "Description": "Server-selected tenant of the Agentic Coding pilot"
+    },
+    "CodingPilotSubjects": {
+      "Type": "String",
+      "Default": "",
+      "Description": "Comma-separated Cognito subject IDs authorized for the pilot"
+    },
+    "CodingGatewayIntegrationId": {
+      "Type": "String",
+      "Default": "",
+      "Description": "Secure registry integration ID approved for the pilot"
+    },
+    "CodingClaudeModels": {
+      "Type": "String",
+      "Default": "",
+      "Description": "Comma-separated Claude model aliases on that gateway"
+    },
+    "CodingCodexModels": {
+      "Type": "String",
+      "Default": "",
+      "Description": "Comma-separated Codex model aliases on that gateway"
+    },
+    "CodingKeyMaxBudgetUsd": {
+      "Type": "String",
+      "Default": "",
+      "Description": "Maximum USD budget for each pilot session credential"
     }
   },
   "Conditions": {
@@ -225,6 +263,42 @@
         },
         {
           "Condition": "HasSecureRolloutServices"
+        }
+      ]
+    },
+    "HasCodingPilot": {
+      "Fn::And": [
+        {
+          "Fn::Equals": [
+            {
+              "Ref": "CodingPilotEnabled"
+            },
+            "true"
+          ]
+        },
+        {
+          "Fn::Not": [
+            {
+              "Fn::Equals": [
+                {
+                  "Ref": "CodingPilotTenant"
+                },
+                ""
+              ]
+            }
+          ]
+        },
+        {
+          "Fn::Not": [
+            {
+              "Fn::Equals": [
+                {
+                  "Ref": "CodingPilotSubjects"
+                },
+                ""
+              ]
+            }
+          ]
         }
       ]
     }
@@ -433,6 +507,31 @@
                 }
               ]
             }
+          },
+          {
+            "Fn::If": [
+              "HasCodingPilot",
+              {
+                "PolicyName": "CodingPilotTransactions",
+                "PolicyDocument": {
+                  "Version": "2012-10-17",
+                  "Statement": [
+                    {
+                      "Effect": "Allow",
+                      "Action": [
+                        "dynamodb:ConditionCheckItem"
+                      ],
+                      "Resource": {
+                        "Fn::Sub": "arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/ck-agentic-platform-coding"
+                      }
+                    }
+                  ]
+                }
+              },
+              {
+                "Ref": "AWS::NoValue"
+              }
+            ]
           },
           {
             "PolicyName": "BedrockGuardrailManagement",
@@ -1969,6 +2068,62 @@
                     "false"
                   ]
                 }
+              },
+              {
+                "Name": "CODING_PILOT_TENANT",
+                "Value": {
+                  "Ref": "CodingPilotTenant"
+                }
+              },
+              {
+                "Name": "CODING_PILOT_SUBJECTS",
+                "Value": {
+                  "Ref": "CodingPilotSubjects"
+                }
+              },
+              {
+                "Name": "CK_CODING_GATEWAY_INTEGRATION_ID",
+                "Value": {
+                  "Ref": "CodingGatewayIntegrationId"
+                }
+              },
+              {
+                "Name": "CK_CODING_CLAUDE_MODELS",
+                "Value": {
+                  "Ref": "CodingClaudeModels"
+                }
+              },
+              {
+                "Name": "CK_CODING_CODEX_MODELS",
+                "Value": {
+                  "Ref": "CodingCodexModels"
+                }
+              },
+              {
+                "Name": "CK_CODING_KEY_MAX_BUDGET_USD",
+                "Value": {
+                  "Ref": "CodingKeyMaxBudgetUsd"
+                }
+              },
+              {
+                "Name": "CODING_TABLE_NAME",
+                "Value": {
+                  "Fn::If": [
+                    "HasCodingPilot",
+                    "ck-agentic-platform-coding",
+                    ""
+                  ]
+                }
+              },
+              {
+                "Name": "CK_CODING_PILOT_ENABLED",
+                "Value": {
+                  "Fn::If": [
+                    "HasCodingPilot",
+                    "true",
+                    "false"
+                  ]
+                }
               }
             ],
             "Secrets": [
@@ -2271,6 +2426,72 @@
           ]
         }
       }
+    },
+    "CodingExchangeRoute": {
+      "Type": "AWS::ApiGatewayV2::Route",
+      "Properties": {
+        "ApiId": {
+          "Ref": "HttpApi"
+        },
+        "RouteKey": "POST /api/v1/govern/coding/enrollments/exchange",
+        "AuthorizationType": "NONE",
+        "Target": {
+          "Fn::Join": [
+            "/",
+            [
+              "integrations",
+              {
+                "Ref": "ApiIntegration"
+              }
+            ]
+          ]
+        }
+      },
+      "Condition": "HasCodingPilot"
+    },
+    "CodingHeartbeatRoute": {
+      "Type": "AWS::ApiGatewayV2::Route",
+      "Properties": {
+        "ApiId": {
+          "Ref": "HttpApi"
+        },
+        "RouteKey": "POST /api/v1/govern/coding/devices/{device_id}/heartbeat",
+        "AuthorizationType": "NONE",
+        "Target": {
+          "Fn::Join": [
+            "/",
+            [
+              "integrations",
+              {
+                "Ref": "ApiIntegration"
+              }
+            ]
+          ]
+        }
+      },
+      "Condition": "HasCodingPilot"
+    },
+    "CodingSessionRoute": {
+      "Type": "AWS::ApiGatewayV2::Route",
+      "Properties": {
+        "ApiId": {
+          "Ref": "HttpApi"
+        },
+        "RouteKey": "POST /api/v1/govern/coding/sessions",
+        "AuthorizationType": "NONE",
+        "Target": {
+          "Fn::Join": [
+            "/",
+            [
+              "integrations",
+              {
+                "Ref": "ApiIntegration"
+              }
+            ]
+          ]
+        }
+      },
+      "Condition": "HasCodingPilot"
     },
     "Stage": {
       "Type": "AWS::ApiGatewayV2::Stage",
