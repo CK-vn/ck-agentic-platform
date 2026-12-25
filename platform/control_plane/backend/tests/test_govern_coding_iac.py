@@ -24,6 +24,8 @@ def test_coding_device_routes_are_narrow_and_require_opt_in():
         "POST /api/v1/govern/coding/sessions": "HasCodingPilot",
         "POST /api/v1/govern/coding/sessions/{session_id}/close": "HasCodingPilot",
         "POST /api/v1/govern/coding/sessions/{session_id}/mcp": "HasCodingMcp",
+        "GET /api/v1/govern/coding/sessions/{session_id}/mcp": "HasCodingMcp",
+        "DELETE /api/v1/govern/coding/sessions/{session_id}/mcp": "HasCodingMcp",
     }
     protected = resources["ProtectedApiRoute"]["Properties"]
     assert protected["RouteKey"] == "ANY /api/{proxy+}"

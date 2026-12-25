@@ -70,32 +70,26 @@ def _mcp_access(svc: CodingService) -> CodingMcpAccess:
 
 
 def attach_mcp_grant(svc: CodingService, result: dict) -> dict:
-    """Supplement a session grant. A model credential can still be revoked after MCP fails."""
-    if not os.environ.get("CK_CODING_MCP_API_BASE_URL"):
+    """Return a session only after all credentials required by its policy are issued."""
+    if not result.pop("mcp_required"):
         return result
+    row = svc.session(result["session_id"])
     try:
-        context = _context(svc, svc.session(result["session_id"]), active=True)
+        context = _context(svc, row, active=True)
         expiration = now_epoch() + 3600
         if result.get("expires_at"):
             gateway_expiration = datetime.fromisoformat(result["expires_at"]).timestamp()
             expiration = min(expiration, int(gateway_expiration))
         grant = _mcp_access(svc).issue(context, expiration)
-    except HTTPException as exc:
-        return {**result, "mcp_status": exc.detail["code"]}
-    except CodingError as exc:
-        return {**result, "mcp_status": exc.code}
-    except (BotoCoreError, ClientError, ValueError) as exc:
+    except (HTTPException, CodingError, BotoCoreError, ClientError, ValueError) as exc:
         logger.warning("Coding MCP grant unavailable: %s", type(exc).__name__)
-        return {**result, "mcp_status": "mcp_grant_unavailable"}
+        if svc.revoke(result["session_id"], row["owner"]) != "revoked":
+            raise CodingError(503, "mcp_grant_failed_cleanup_pending") from None
+        raise CodingError(503, "mcp_grant_unavailable") from None
     return {**result, "mcp_gateway": {"url": grant.url, "token": grant.token}}
 
 
-@router.get("/sessions/{session_id}/usage")
-def session_usage(
-    session_id: str, cursor: str | None = Query(None, pattern=r"^[1-9][0-9]{0,5}$"),
-    user: PilotUser = Depends(require_pilot_developer), svc: CodingService = Depends(get_service),
-):
-    row = svc.session(session_id, user.own_records_only)
+def _gateway_usage(row: dict, cursor: str | None = None) -> dict:
     if not row.get("binding"):
         reason = "native_model_route" if row["model_route"] == "native" else "gateway_binding_unavailable"
         return {"state": "not_configured", "reason": reason, "items": []}
@@ -109,6 +103,14 @@ def session_usage(
         "items": findings.data or [], "next_cursor": findings.next_cursor,
         "fetched_at": findings.source.fetched_at,
     }
+
+
+@router.get("/sessions/{session_id}/usage")
+def session_usage(
+    session_id: str, cursor: str | None = Query(None, pattern=r"^[1-9][0-9]{0,5}$"),
+    user: PilotUser = Depends(require_pilot_developer), svc: CodingService = Depends(get_service),
+):
+    return _gateway_usage(svc.session(session_id, user.own_records_only), cursor)
 
 
 @router.get("/sessions/{session_id}/kiro-policy")
@@ -142,11 +144,24 @@ def export_session_evidence(
     )
     pr = next((event["data"] for event in items
                if event.get("source") == "mcp_gateway" and event.get("data", {}).get("pr_url")), None)
+    usage = _gateway_usage(row)
+    items.extend({
+        "event_id": f"model-{log.attempt_id}",
+        "type": "model_request_observed",
+        "source": "litellm",
+        "observed_at": log.started_at.isoformat() if log.started_at else None,
+        "policy_version": row["policy_version"],
+        "request_id": log.logical_request_id,
+        "data": {"model": log.model},
+    } for log in usage["items"])
+    items.sort(key=lambda event: event.get("observed_at") or "\uffff")
+    usage_complete = usage["state"] in {"live", "empty"} or row["model_route"] == "native"
     return {
         "session": {key: row.get(key) for key in fields},
         "events": items,
-        "complete": cursor is None,
+        "complete": cursor is None and usage_complete,
         "next_cursor": cursor,
+        "gateway_usage": usage,
         "ci": github_check_summary(pr["pr_url"], pr["commit_sha"]) if pr and pr.get("commit_sha") else None,
         "exported_at": datetime.now(timezone.utc),
     }

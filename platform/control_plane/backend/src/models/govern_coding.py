@@ -49,6 +49,7 @@ class PolicyPublish(_Body):
     harnesses: List[Harness] = Field(min_length=1, max_length=3)
     #: Allowed gateway models. Empty leaves the gateway's own allowlist as the only limit.
     models: List[str] = Field(default_factory=list, max_length=20)
+    #: Reserved policy metadata. The pilot enforces the explicit MCP tool lists.
     allowed_tier: ToolTier = ToolTier.READ_ONLY
     allowed_tools: List[str] = Field(default_factory=list, max_length=100)
     blocked_tools: List[str] = Field(default_factory=list, max_length=100)

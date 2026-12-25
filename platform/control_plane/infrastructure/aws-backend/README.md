@@ -81,8 +81,12 @@ commas. The connector endpoints are created when those three settings are presen
 For Claude Code and Codex, configure `CodingGatewayIntegrationId`,
 `CodingClaudeModels`, `CodingCodexModels`, and `CodingKeyMaxBudgetUsd`. Use the
 registered pilot gateway's integration ID and the model aliases verified for each
-CLI. The existing Secure gateway key approval policy and secret grant apply to
-that integration. Run the smoke checks against the intended pilot tenant before a
+CLI. Set `CodingCodexGatewayIntegrationId` when Codex uses its own approved
+Responses-capable binding. Each integration needs its own Secure gateway key
+approval scope and secret grant. `CodingKeyTtl` accepts `1h` or `1d` and defaults
+to `1h`. Set `CodingKeyRpm` and `CodingKeyTpm` based on the rehearsal workload.
+The default quotas are 60 requests and 100,000 tokens per minute per key.
+Run the smoke checks against the intended pilot tenant before a
 customer demo. The defaults keep the pilot off.
 
 Set `CodingMcpApiBaseUrl` to the verified backend API base ending in `/api/v1` to

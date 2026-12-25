@@ -376,6 +376,16 @@ class CodingService:
         if not assignment:
             raise CodingError(409, "no_policy_assigned")
         policy = self._revision(assignment["policy_id"], assignment["version"])
+        mcp_required = policy["mcp_enabled"]
+        if harness == "kiro-cli" and not mcp_required:
+            raise CodingError(409, "mcp_not_enabled_by_policy")
+        if mcp_required:
+            from services.govern_coding_mcp import CodingMcpAccess
+
+            try:
+                CodingMcpAccess(self.table, now_epoch, os.environ.get("CK_CODING_MCP_API_BASE_URL", ""))
+            except ValueError:
+                raise CodingError(503, "mcp_gateway_not_configured") from None
         gateway = gateway_provider()
         try:
             readiness = gateway.readiness(harness)
@@ -424,7 +434,7 @@ class CodingService:
             raise CodingError(409, "session_issue_in_progress")
 
         result = {"session_id": session_id, "policy_version": policy["version"],
-                  "model_route": readiness.model_route}
+                  "model_route": readiness.model_route, "mcp_required": mcp_required}
         if native:
             self._lifecycle(session_id, "session_opened", {"state": "active"})
             return result
@@ -533,7 +543,7 @@ class CodingService:
 
     def events(self, session_id: str, owner: Optional[str], limit: int,
                cursor: Optional[str] = None) -> Dict[str, Any]:
-        self.session(session_id, owner)
+        session = self.session(session_id, owner)
         pk = f"{self.pk}#S#{session_id}"
         kwargs: Dict[str, Any] = {
             "KeyConditionExpression": Key("pk").eq(pk) & Key("sk").begins_with("EVT#"),
@@ -549,6 +559,17 @@ class CodingService:
         page = self.table.query(**kwargs)
         out: Dict[str, Any] = {"items": [
             {k: v for k, v in _plain(i).items() if k not in ("pk", "sk")} for i in page["Items"]]}
+        if cursor is None:
+            # Enrollment is context on the first page, outside the session-ledger page size.
+            device = self._get(f"DEVICE#{session['device_id']}")
+            if device and device["owner"] == session["owner"]:
+                out["items"].insert(0, {
+                    "event_id": f"enrollment-{device['device_id']}",
+                    "type": "device_enrolled",
+                    "source": "control_plane",
+                    "observed_at": device["created_at"],
+                    "data": {},
+                })
         if "LastEvaluatedKey" in page:
             out["next_cursor"] = base64.urlsafe_b64encode(page["LastEvaluatedKey"]["sk"].encode()).decode()
         return out

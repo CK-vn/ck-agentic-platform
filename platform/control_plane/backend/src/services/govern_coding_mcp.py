@@ -270,6 +270,7 @@ def demo_tools() -> dict[str, Tool]:
             },
             lambda args: {"synthetic": True, "state": "preview", **args},
             approval_required=True,
+            review_fields=("title", "summary"),
         ),
     }
 

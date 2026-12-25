@@ -173,9 +173,13 @@ coding_parameter_env = {
     'CodingPilotTenant': ('CODING_PILOT_TENANT', 'Server-selected tenant of the Agentic Coding pilot'),
     'CodingPilotSubjects': ('CODING_PILOT_SUBJECTS', 'Comma-separated Cognito subject IDs authorized for the pilot'),
     'CodingGatewayIntegrationId': ('CK_CODING_GATEWAY_INTEGRATION_ID', 'Secure registry integration ID approved for the pilot'),
+    'CodingCodexGatewayIntegrationId': ('CK_CODING_CODEX_GATEWAY_INTEGRATION_ID', 'Optional approved Codex integration ID for a gateway that serves Responses'),
     'CodingClaudeModels': ('CK_CODING_CLAUDE_MODELS', 'Comma-separated Claude model aliases on that gateway'),
     'CodingCodexModels': ('CK_CODING_CODEX_MODELS', 'Comma-separated Codex model aliases on that gateway'),
     'CodingKeyMaxBudgetUsd': ('CK_CODING_KEY_MAX_BUDGET_USD', 'Maximum USD budget for each pilot session credential'),
+    'CodingKeyTtl': ('CK_CODING_KEY_TTL', 'Lifetime of a pilot session credential'),
+    'CodingKeyRpm': ('CK_CODING_KEY_RPM', 'Request quota per minute for each pilot session credential'),
+    'CodingKeyTpm': ('CK_CODING_KEY_TPM', 'Token quota per minute for each pilot session credential'),
     'CodingMcpApiBaseUrl': ('CK_CODING_MCP_API_BASE_URL', 'Operator-verified HTTPS API base through /api/v1 for pilot MCP clients'),
     'CodingKiroRegion': ('CK_CODING_KIRO_REGION', 'Region of the pilot Kiro Enterprise Management profile'),
     'CodingKiroProfileId': ('CK_CODING_KIRO_PROFILE_ID', 'Kiro Enterprise Management profile ID to observe'),
@@ -184,6 +188,10 @@ coding_parameter_env = {
 }
 for name, (_, description) in coding_parameter_env.items():
     params[name] = {'Type': 'String', 'Default': '', 'Description': description}
+params['CodingKeyTtl'].update(Default='1h', AllowedValues=['1h', '1d'])
+# ECS requires string environment values. The gateway also validates each bound at startup.
+params['CodingKeyRpm'].update(Default='60', AllowedPattern=r'(?:[1-9][0-9]{0,3}|10000)')
+params['CodingKeyTpm'].update(Default='100000', AllowedPattern=r'(?:[1-9][0-9]{0,6}|10000000)')
 params['CodingKiroRegion']['AllowedValues'] = ['', 'us-east-1', 'eu-central-1']
 has=lambda n:{'Fn::Not':[{'Fn::Equals':[{'Fn::Join':['',ref(n)]},'']}]}
 conditions={'HasSecureSecrets':has('SecureGatewaySecretArns'),'HasSecureConfigParams':has('SecureConfigParameterArns'),'HasSecureRolloutParams':has('SecureRolloutParameterArns'),'HasSecureRolloutServices':has('SecureRolloutServiceArns')}
@@ -440,6 +448,15 @@ r['CodingMcpRoute'] = {
     ),
     'Condition': 'HasCodingMcp',
 }
+# Stateless MCP accepts only POST. Let the backend return 405 to GET and DELETE.
+for method in ('GET', 'DELETE'):
+    route = resource(
+        'ApiGatewayV2::Route', ApiId=ref('HttpApi'),
+        RouteKey=f'{method} /api/v1/govern/coding/sessions/{{session_id}}/mcp',
+        AuthorizationType='NONE',
+        Target={'Fn::Join': ['/', ['integrations', ref('ApiIntegration')]]},
+    )
+    r[f'CodingMcp{method.title()}Route'] = {**route, 'Condition': 'HasCodingMcp'}
 r['Stage']=resource('ApiGatewayV2::Stage',ApiId=ref('HttpApi'),StageName='$default',AutoDeploy=True,DefaultRouteSettings={'ThrottlingBurstLimit':100,'ThrottlingRateLimit':50})
 write('service.json',{'AWSTemplateFormatVersion':'2010-09-09','Description':'Authenticated CK control-plane backend on ECS Fargate behind HTTPS API Gateway and private ALB','Parameters':params,'Conditions':conditions,'Resources':r,'Outputs':{'ApiUrl':output(get('HttpApi','ApiEndpoint')),'ClusterName':output(ref('Cluster')),'ServiceName':output(get('Service','Name')),'TaskRoleArn':output(get('TaskRole')),'SecureJobsQueueUrl':output(ref('SecureJobsQueue')),'SecureJobsDlqArn':output(get('SecureJobsDlq'))}})
 print(f'Generated runtime stack: {len(r)} resources.')

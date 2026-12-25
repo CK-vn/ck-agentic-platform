@@ -1,6 +1,6 @@
 """The worker-threadpool ceiling is configured on purpose, and its gauge never lies.
 
-CONTEXT. 753 of 810 route handlers are plain `def` (see
+CONTEXT. 770 of 828 route handlers are plain `def` (see
 test_api_route_handlers_are_sync.py), so FastAPI runs them in anyio's default thread
 limiter. That limiter's capacity is this process's ceiling on concurrent blocking
 handlers, and - because the shipped uvicorn command carries no `--workers` - it is the

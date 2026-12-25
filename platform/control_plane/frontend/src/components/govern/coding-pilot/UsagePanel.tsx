@@ -52,38 +52,47 @@ export function UsageView({ read, onMore, moreFailure }: {
   );
 }
 
-export function UsagePanel({ sessionId, version }: { sessionId: string; version: number }) {
-  const [read, setRead] = useState<Read<PilotUsage>>({ status: 'loading' });
-  const [moreFailure, setMoreFailure] = useState<Failure | null>(null);
+export function useSessionUsage(sessionId: string | null, version: number) {
+  const [snapshot, setSnapshot] = useState<{ sessionId: string; read: Read<PilotUsage> } | null>(null);
+  const [moreError, setMoreError] = useState<{ snapshot: typeof snapshot; failure: Failure } | null>(null);
+  const read: Read<PilotUsage> = snapshot && snapshot.sessionId === sessionId
+    ? snapshot.read : { status: 'loading' };
 
   useEffect(() => {
+    if (!sessionId) return;
     let cancelled = false;
     codingPilotApi.getUsage(sessionId).then(
       data => {
         if (cancelled) return;
-        setRead({ status: 'ok', data, readAt: new Date().toISOString() });
-        setMoreFailure(null);
+        setSnapshot({ sessionId, read: { status: 'ok', data, readAt: new Date().toISOString() } });
+        setMoreError(null);
       },
-      error => { if (!cancelled) setRead({ status: 'error', failure: describeFailure(error) }); },
+      error => {
+        if (!cancelled) setSnapshot({ sessionId, read: { status: 'error', failure: describeFailure(error) } });
+      },
     );
     return () => { cancelled = true; };
   }, [sessionId, version]);
 
   const more = async () => {
-    if (read.status !== 'ok' || !read.data.next_cursor) return;
+    if (!sessionId || read.status !== 'ok' || !read.data.next_cursor) return;
     try {
       const page = await codingPilotApi.getUsage(sessionId, read.data.next_cursor);
       // A failed or unconfigured later page carries no rows; keep what was read and say so.
       if (page.state === 'unavailable' || page.state === 'not_configured') {
-        setMoreFailure({ title: 'The next page could not be read', message: page.reason ?? page.state });
+        setMoreError({ snapshot, failure: { title: 'The next page could not be read', message: page.reason ?? page.state } });
         return;
       }
-      setRead({ status: 'ok', data: { ...page, items: [...read.data.items, ...page.items] }, readAt: new Date().toISOString() });
-      setMoreFailure(null);
+      setSnapshot(current => current === snapshot ? {
+        sessionId, read: { status: 'ok', data: { ...page, items: [...read.data.items, ...page.items] },
+          readAt: new Date().toISOString() },
+      } : current);
+      setMoreError(null);
     } catch (error) {
-      setMoreFailure(describeFailure(error));
+      setMoreError({ snapshot, failure: describeFailure(error) });
     }
   };
 
-  return <UsageView read={read} onMore={() => void more()} moreFailure={moreFailure} />;
+  const moreFailure = moreError && moreError.snapshot === snapshot ? moreError.failure : null;
+  return { read, onMore: () => void more(), moreFailure };
 }

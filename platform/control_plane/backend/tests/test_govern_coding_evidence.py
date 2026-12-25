@@ -61,10 +61,13 @@ def test_native_session_mcp_approval_and_revocation(monkeypatch):
             "params": {"name": "draft_pr_preview", "arguments": args}}
 
     assert client.post(f"{endpoint}/mcp", headers=device_auth, json=call).status_code == 401
+    assert client.get(f"{endpoint}/mcp").status_code == 405
+    assert client.delete(f"{endpoint}/mcp").status_code == 405
     pending = client.post(f"{endpoint}/mcp", headers=mcp, json=call)
     assert pending.json()["result"]["isError"] is True
     approvals = client.get(f"{endpoint}/approvals", headers=operator).json()["items"]
     assert len(approvals) == 1 and approvals[0]["state"] == "pending"
+    assert approvals[0]["review"] == args
     decision = client.post(f"{endpoint}/approvals/{approvals[0]['id']}",
                            headers=operator, json={"decision": "approve"})
     assert decision.status_code == 200, decision.text
@@ -77,6 +80,7 @@ def test_native_session_mcp_approval_and_revocation(monkeypatch):
     assert client.post(f"{endpoint}/mcp", headers=mcp, json=call).status_code == 403
     timeline = client.get(f"{endpoint}/events", headers=operator)
     assert timeline.status_code == 200, timeline.text
+    assert timeline.json()["items"][0]["type"] == "device_enrolled"
     assert "mcp_tool_decision" in timeline.text
     assert session["mcp_gateway"]["token"] not in timeline.text
     export = client.get(f"{endpoint}/evidence", headers=developer)

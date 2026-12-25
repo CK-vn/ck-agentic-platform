@@ -323,7 +323,7 @@ services:
       - GOVERN_TOKEN_CEILINGS_BY_MODEL=${GOVERN_TOKEN_CEILINGS_BY_MODEL-}
       - GOVERN_INVOCATION_CEILING_DEFAULT=${GOVERN_INVOCATION_CEILING_DEFAULT-}
       - GOVERN_INVOCATION_CEILINGS=${GOVERN_INVOCATION_CEILINGS-}
-      # Concurrent BLOCKING route handlers allowed in the whole backend. 753 of 810
+      # Concurrent BLOCKING route handlers allowed in the whole backend. 770 of 828
       # handlers are plain `def`, so FastAPI runs them in anyio's worker threadpool
       # rather than on the event loop; this is that pool's size, and since the image
       # runs `uvicorn main:app` with no `--workers`, one process means this IS the

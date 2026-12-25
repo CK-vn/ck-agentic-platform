@@ -55,7 +55,7 @@ export function SessionEvidencePanel({ session, version }: { session: PilotSessi
           )}
         </Panel>
       )}
-      <Panel title="Session evidence" note="Download session and tool events as JSON. The export indicates whether more events are available.">
+      <Panel title="Session evidence" note="Download enrollment, session, tool and observed model events as JSON. The export reports gateway coverage and pagination.">
         <Button size="sm" variant="outline" type="button" disabled={busy} onClick={() => void download()}>
           {busy ? 'Preparing evidence…' : 'Download evidence'}
         </Button>

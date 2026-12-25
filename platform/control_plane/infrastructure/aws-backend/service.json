@@ -124,6 +124,11 @@
       "Default": "",
       "Description": "Secure registry integration ID approved for the pilot"
     },
+    "CodingCodexGatewayIntegrationId": {
+      "Type": "String",
+      "Default": "",
+      "Description": "Optional approved Codex integration ID for a gateway that serves Responses"
+    },
     "CodingClaudeModels": {
       "Type": "String",
       "Default": "",
@@ -138,6 +143,27 @@
       "Type": "String",
       "Default": "",
       "Description": "Maximum USD budget for each pilot session credential"
+    },
+    "CodingKeyTtl": {
+      "Type": "String",
+      "Default": "1h",
+      "Description": "Lifetime of a pilot session credential",
+      "AllowedValues": [
+        "1h",
+        "1d"
+      ]
+    },
+    "CodingKeyRpm": {
+      "Type": "String",
+      "Default": "60",
+      "Description": "Request quota per minute for each pilot session credential",
+      "AllowedPattern": "(?:[1-9][0-9]{0,3}|10000)"
+    },
+    "CodingKeyTpm": {
+      "Type": "String",
+      "Default": "100000",
+      "Description": "Token quota per minute for each pilot session credential",
+      "AllowedPattern": "(?:[1-9][0-9]{0,6}|10000000)"
     },
     "CodingMcpApiBaseUrl": {
       "Type": "String",
@@ -2254,6 +2280,12 @@
                 }
               },
               {
+                "Name": "CK_CODING_CODEX_GATEWAY_INTEGRATION_ID",
+                "Value": {
+                  "Ref": "CodingCodexGatewayIntegrationId"
+                }
+              },
+              {
                 "Name": "CK_CODING_CLAUDE_MODELS",
                 "Value": {
                   "Ref": "CodingClaudeModels"
@@ -2269,6 +2301,24 @@
                 "Name": "CK_CODING_KEY_MAX_BUDGET_USD",
                 "Value": {
                   "Ref": "CodingKeyMaxBudgetUsd"
+                }
+              },
+              {
+                "Name": "CK_CODING_KEY_TTL",
+                "Value": {
+                  "Ref": "CodingKeyTtl"
+                }
+              },
+              {
+                "Name": "CK_CODING_KEY_RPM",
+                "Value": {
+                  "Ref": "CodingKeyRpm"
+                }
+              },
+              {
+                "Name": "CK_CODING_KEY_TPM",
+                "Value": {
+                  "Ref": "CodingKeyTpm"
                 }
               },
               {
@@ -2718,6 +2768,50 @@
           "Ref": "HttpApi"
         },
         "RouteKey": "POST /api/v1/govern/coding/sessions/{session_id}/mcp",
+        "AuthorizationType": "NONE",
+        "Target": {
+          "Fn::Join": [
+            "/",
+            [
+              "integrations",
+              {
+                "Ref": "ApiIntegration"
+              }
+            ]
+          ]
+        }
+      },
+      "Condition": "HasCodingMcp"
+    },
+    "CodingMcpGetRoute": {
+      "Type": "AWS::ApiGatewayV2::Route",
+      "Properties": {
+        "ApiId": {
+          "Ref": "HttpApi"
+        },
+        "RouteKey": "GET /api/v1/govern/coding/sessions/{session_id}/mcp",
+        "AuthorizationType": "NONE",
+        "Target": {
+          "Fn::Join": [
+            "/",
+            [
+              "integrations",
+              {
+                "Ref": "ApiIntegration"
+              }
+            ]
+          ]
+        }
+      },
+      "Condition": "HasCodingMcp"
+    },
+    "CodingMcpDeleteRoute": {
+      "Type": "AWS::ApiGatewayV2::Route",
+      "Properties": {
+        "ApiId": {
+          "Ref": "HttpApi"
+        },
+        "RouteKey": "DELETE /api/v1/govern/coding/sessions/{session_id}/mcp",
         "AuthorizationType": "NONE",
         "Target": {
           "Fn::Join": [

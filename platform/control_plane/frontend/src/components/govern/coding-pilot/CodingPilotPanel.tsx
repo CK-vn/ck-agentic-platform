@@ -6,7 +6,7 @@ import { useCallerRole } from '../useCallerRole';
 import { roleGate } from '../rbacGate';
 import { ApprovalsPanel } from './ApprovalsPanel';
 import { RevokePanel } from './RevokePanel';
-import { UsagePanel } from './UsagePanel';
+import { UsageView, useSessionUsage } from './UsagePanel';
 import CodingPilotPolicies from './CodingPilotPolicies';
 import { SessionEvidencePanel } from './SessionEvidencePanel';
 import { describeFailure, sessionRevoke, type Failure, type Read } from './codingPilotModel';
@@ -41,6 +41,7 @@ export default function CodingPilotPanel() {
   const [posted, setPosted] = useState<Record<string, string>>({});
   // Bumped whenever the selected session's usage and approvals should be read again.
   const [version, setVersion] = useState(0);
+  const usage = useSessionUsage(selectedId, version);
   const { roleLevel, read: roleRead } = useCallerRole();
   const callerRole = roleRead ? roleLevel : null;
 
@@ -81,6 +82,23 @@ export default function CodingPilotPanel() {
   const session = sessions.status === 'ok' ? sessions.data.find(s => s.session_id === selectedId) : undefined;
   const device = devices.status === 'ok' ? devices.data.find(d => d.device_id === session?.device_id) : undefined;
   const pending = session ? sessionRevoke(session, posted[session.session_id]).state === 'pending' : false;
+  const timeline: Read<Events> = events.status === 'ok' && usage.read.status === 'ok'
+    ? {
+        ...events,
+        data: {
+          ...events.data,
+          items: [...events.data.items, ...usage.read.data.items.map((row): PilotEvent => ({
+            event_id: row.attempt_id ? `model-${row.attempt_id}` : undefined,
+            type: 'model_request_observed',
+            source: 'litellm',
+            observed_at: row.started_at ?? undefined,
+            request_id: row.logical_request_id ?? undefined,
+            policy_version: session?.policy_version ?? undefined,
+            data: { model: row.model ?? undefined },
+          }))].sort((a, b) => (a.observed_at ?? '\uffff').localeCompare(b.observed_at ?? '\uffff')),
+        },
+      }
+    : events;
 
   useEffect(() => {
     if (!pending || !selectedId) return;
@@ -162,7 +180,7 @@ export default function CodingPilotPanel() {
         <SessionDetailView
           session={session}
           device={device}
-          events={events}
+          events={timeline}
           onMore={() => void loadMore()}
           moreFailure={moreFailure}
         >
@@ -175,7 +193,7 @@ export default function CodingPilotPanel() {
             onPosted={state => setPosted(prev => ({ ...prev, [session.session_id]: state }))}
             onSettled={refresh}
           />
-          <UsagePanel key={`usage-${session.session_id}`} sessionId={session.session_id} version={version} />
+          <UsageView {...usage} />
           <ApprovalsPanel
             key={`approvals-${session.session_id}`}
             session={session}

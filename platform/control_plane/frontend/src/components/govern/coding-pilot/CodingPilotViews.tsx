@@ -61,7 +61,7 @@ export function EnrollmentView({ name, onName, onSubmit, busy, enrollment, failu
           <input
             value={name}
             onChange={e => onName(e.target.value)}
-            maxLength={80}
+            maxLength={64}
             className="block mt-1 w-64 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-sm text-slate-900"
           />
         </label>

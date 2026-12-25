@@ -125,6 +125,7 @@ class CodingGatewayConfig:
     rpm_limit: int = 60
     tpm_limit: int = 100_000
     valid: bool = True
+    codex_integration_id: str = ""
 
     @classmethod
     def from_env(cls, env: Mapping[str, str]) -> "CodingGatewayConfig":
@@ -132,6 +133,7 @@ class CodingGatewayConfig:
         base = cls(
             enabled=env.get("CK_CODING_PILOT_ENABLED", "").strip().lower() == "true",
             integration_id=env.get("CK_CODING_GATEWAY_INTEGRATION_ID", "").strip(),
+            codex_integration_id=env.get("CK_CODING_CODEX_GATEWAY_INTEGRATION_ID", "").strip(),
             models={h: m for h, m in models.items() if m},
         )
         try:
@@ -183,17 +185,20 @@ class CodingGateway:
 
     # ------------------------------------------------------------------ readiness
 
-    def _integration(self) -> Any:
+    def _integration(self, harness: str) -> Any:
         """The configured, verified registry binding. Raises CodingGatewayError."""
         cfg = self.config
         if not cfg.enabled:
             raise CodingGatewayError("pilot_disabled")
-        if not cfg.integration_id:
+        integration_id = cfg.integration_id
+        if harness == "codex-cli" and cfg.codex_integration_id:
+            integration_id = cfg.codex_integration_id
+        if not integration_id:
             raise CodingGatewayError("integration_not_configured")
         if not cfg.valid:
             raise CodingGatewayError("config_invalid")
         try:
-            found = routes._registry().get_binding(cfg.integration_id)
+            found = routes._registry().get_binding(integration_id)
         except BindingNotFound:
             raise CodingGatewayError("integration_not_found") from None
         except BindingInvalid:
@@ -218,7 +223,7 @@ class CodingGateway:
                 raise CodingGatewayError("policy_not_preapproved")
 
     def _check(self, harness: str) -> Any:
-        found = self._integration()
+        found = self._integration(harness)
         allowed = self.config.models.get(harness)
         if not allowed:
             raise CodingGatewayError("harness_not_configured")
@@ -249,7 +254,7 @@ class CodingGateway:
         """The binding to persist before `issue`. Reads only; None for a native-route harness."""
         if request.harness == NATIVE_HARNESS:
             return None
-        found = self._integration()
+        found = self._integration(request.harness)
         allowed = self.config.models.get(request.harness)
         if not allowed:
             raise CodingGatewayError("harness_not_configured")

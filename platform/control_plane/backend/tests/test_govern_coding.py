@@ -348,12 +348,47 @@ def test_binding_is_persisted_before_the_key_is_issued(http, gw):
     assert seen[0]["state"] == "issuing" and seen[0]["binding"]["stage"] == "reserved"
 
 
-def test_native_route_makes_no_gateway_calls(http, gw):
-    publish(http)
+def test_native_route_makes_no_gateway_calls(http, gw, monkeypatch):
+    monkeypatch.setenv("CK_CODING_MCP_API_BASE_URL", "https://api.example.test/api/v1")
+    publish(http, mcp_enabled=True)
     body = open_session(http, enroll(http), "kiro-cli").json()
     assert body["model_route"] == "native" and "model_gateway" not in body
     r = http.post(f"{BASE}/sessions/{body['session_id']}/revoke", headers=who("op"))
     assert r.json() == {"state": "revoked"} and gw.calls == []
+
+
+def test_kiro_refuses_model_only_policy(http, gw):
+    publish(http)
+    result = open_session(http, enroll(http), "kiro-cli")
+    assert result.status_code == 409
+    assert result.json()["detail"]["code"] == "mcp_not_enabled_by_policy"
+    assert http.get(f"{BASE}/sessions", headers=who("op")).json()["items"] == []
+
+
+def test_required_mcp_checks_endpoint_before_issuing_key(http, gw, monkeypatch):
+    monkeypatch.delenv("CK_CODING_MCP_API_BASE_URL", raising=False)
+    publish(http, mcp_enabled=True)
+    result = open_session(http, enroll(http))
+    assert result.status_code == 503
+    assert result.json()["detail"]["code"] == "mcp_gateway_not_configured"
+    assert gw.calls == []
+
+
+def test_required_mcp_issue_failure_revokes_model_key(http, gw, monkeypatch):
+    from services.govern_coding_mcp import CodingMcpAccess
+
+    monkeypatch.setenv("CK_CODING_MCP_API_BASE_URL", "https://api.example.test/api/v1")
+
+    def fail(*args):
+        raise ValueError("mcp_session_expired")
+
+    monkeypatch.setattr(CodingMcpAccess, "issue", fail)
+    publish(http, mcp_enabled=True)
+    result = open_session(http, enroll(http))
+    assert result.status_code == 503
+    assert result.json()["detail"]["code"] == "mcp_grant_unavailable"
+    assert gw.names() == ["reserve", "issue", "revoke"]
+    assert "model_gateway" not in result.json()
 
 
 def test_a_session_cannot_be_opened_for_another_device(http, gw):
@@ -469,13 +504,14 @@ def test_events_are_scoped_deduplicated_and_paginated(env, http, gw):
     assert store.record_event(sid, **{**event, "observed_at": "2099-01-02T00:00:00Z"}) is False
     url = f"{BASE}/sessions/{sid}/events"
     items = http.get(url, headers=who("dev-a")).json()["items"]
-    assert [e["type"] for e in items] == ["session_opened", "model_request"]
-    assert items[1]["request_id"] == "req-1" and items[1]["policy_version"] == 1
-    assert items[1]["data"] == {"decision": "allow", "model": "model-1"} and "sk-nope" not in everything()
+    assert [e["type"] for e in items] == ["device_enrolled", "session_opened", "model_request"]
+    assert items[2]["request_id"] == "req-1" and items[2]["policy_version"] == 1
+    assert items[2]["data"] == {"decision": "allow", "model": "model-1"} and "sk-nope" not in everything()
 
     first = http.get(url, params={"limit": 1}, headers=who("op")).json()
     second = http.get(url, params={"limit": 1, "cursor": first["next_cursor"]}, headers=who("op")).json()
-    assert [e["type"] for e in first["items"] + second["items"]] == ["session_opened", "model_request"]
+    assert [e["type"] for e in first["items"]] == ["device_enrolled", "session_opened"]
+    assert [e["type"] for e in second["items"]] == ["model_request"]
     assert http.get(url, params={"cursor": "%%%"}, headers=who("op")).status_code == 400
 
     assert http.get(url, headers=who("dev-b")).status_code == 404

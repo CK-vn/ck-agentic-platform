@@ -90,6 +90,20 @@ def test_codex_gets_the_v1_base_url_and_its_own_model(pilot):
     assert grant.base_url == pilot.a.gateway_endpoint + "/v1" and grant.model == "nova-lite"
 
 
+def test_codex_override_reserves_its_gateway_without_changing_claude(pilot):
+    _register(pilot, pilot.b.updated(verified_at=NOW))
+    gateway = _gateway(pilot, CK_CODING_CODEX_GATEWAY_INTEGRATION_ID=pilot.b.id)
+    assert gateway.reserve(_request()).integration_id == pilot.a.id
+    codex = gateway.reserve(_request(harness="codex-cli"))
+    assert (codex.integration_id, codex.gateway_endpoint) == (pilot.b.id, pilot.b.gateway_endpoint)
+
+
+def test_unknown_codex_override_does_not_fall_back(pilot):
+    gateway = _gateway(pilot, CK_CODING_CODEX_GATEWAY_INTEGRATION_ID="missing")
+    assert gateway.readiness("codex-cli").code == "integration_not_found"
+    assert gateway.readiness("claude-code").ready
+
+
 def test_kiro_keeps_its_native_model_route(pilot):
     request = _request(harness="kiro-cli")
     assert pilot.gateway.reserve(request) is None and pilot.gateway.issue(request) is None
