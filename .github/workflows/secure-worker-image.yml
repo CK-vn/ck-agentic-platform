@@ -1,0 +1,105 @@
+# Build the Secure worker image on a native amd64 machine, run both Lambda handlers in it, and keep
+# the image for a few days. No AWS access, no secrets, no push.
+#
+# To use the image: download `secure-worker-image-*` and its evidence from the same run, then
+#   sha256sum --check SHA256SUMS && docker load --input secure-worker-image.tar.gz
+# and compare the loaded image with `image.id` in identity.json. This is a build of its own: it does
+# not vouch for an image of the same commit that was built anywhere else.
+name: Secure worker image
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/secure-worker-image.yml
+      - .github/scripts/worker_image.py
+      - platform/control_plane/backend/Dockerfile.secure-worker
+      - platform/control_plane/backend/requirements.lock
+      - platform/control_plane/backend/scripts/verify-secure-worker-image.sh
+      - platform/control_plane/backend/scripts/verify_secure_worker_package.py
+      - platform/control_plane/backend/scripts/lambda_runtime_smoke.py
+      - platform/control_plane/backend/src/**
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: Full SHA of a commit on a branch of this repository
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: secure-worker-image-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash # adds pipefail, which the default shell lacks
+
+jobs:
+  verify:
+    name: Verify on native amd64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      # The checks come from here; the image is built from `git archive` of the chosen commit.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0 # all branches: the commit must be on one of them
+          persist-credentials: false
+      - name: Choose the commit
+        id: commit
+        env:
+          EVENT: ${{ github.event_name }}
+          SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || inputs.sha }}
+        run: python3 .github/scripts/worker_image.py resolve
+      - name: Build the image and run its checks
+        env:
+          REF: ${{ steps.commit.outputs.sha }}
+          KEEP_IMAGE: "1"
+        # Attestations off: they would wrap the image in an index, which Lambda does not accept.
+        run: |
+          mkdir -p "$RUNNER_TEMP/evidence"
+          status=0
+          platform/control_plane/backend/scripts/verify-secure-worker-image.sh --provenance=false --sbom=false 2>&1 \
+            | tee "$RUNNER_TEMP/evidence/harness.log" || status=$?
+          echo "$status" > "$RUNNER_TEMP/evidence/harness.exit"
+          exit "$status"
+      - name: Compare the image with the commit
+        env:
+          SHA: ${{ steps.commit.outputs.sha }}
+        run: |
+          python3 .github/scripts/worker_image.py record --sha "$SHA" \
+            --image "secure-worker-verify:${SHA:0:12}" --evidence "$RUNNER_TEMP/evidence"
+      - name: Save the image and load it back
+        env:
+          SHA: ${{ steps.commit.outputs.sha }}
+        run: |
+          python3 .github/scripts/worker_image.py export --image "secure-worker-verify:${SHA:0:12}" \
+            --evidence "$RUNNER_TEMP/evidence" --out "$RUNNER_TEMP/image"
+          cp "$RUNNER_TEMP/evidence/identity.json" "$RUNNER_TEMP/image/"
+          (cd "$RUNNER_TEMP/image" && sha256sum secure-worker-image.tar.gz identity.json | tee SHA256SUMS)
+          cp "$RUNNER_TEMP/image/SHA256SUMS" "$RUNNER_TEMP/evidence/"
+          {
+            echo '### Secure worker image: verified on native amd64'
+            jq -r '"- Commit `\(.commit)`, tree `\(.tree)`, on main: \(.on_main)", "- Image `\(.image.id)`",
+                   "- File sha256 `\(.archive.sha256)`", "", .note' "$RUNNER_TEMP/image/identity.json"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Keep the logs and the identity
+        if: ${{ !cancelled() && steps.commit.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: secure-worker-evidence-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/evidence
+          if-no-files-found: error
+          retention-days: 14
+      - name: Keep the image
+        if: ${{ steps.commit.outputs.in_repository == 'true' }} # never one from a fork
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: secure-worker-image-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/image
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 5

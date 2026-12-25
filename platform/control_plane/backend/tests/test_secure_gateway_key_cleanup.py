@@ -159,16 +159,20 @@ def test_a_gateway_that_is_not_ready_is_waited_for(world, state):
 # --- repeated deliveries and overlapping workers --------------------------------------------
 
 
-def one_secrets_manager_request_at_a_time(monkeypatch):
-    """moto only: its secret lookup iterates a dict that another thread's DeleteSecret is
-    writing (`dictionary changed size during iteration`). AWS applies each request atomically.
-    DynamoDB, where the claims are, and the gateway stay fully concurrent."""
+def one_simulated_request_at_a_time(monkeypatch):
+    """moto only: its backends are not thread-safe. A secret lookup, or the copy of all tables that
+    `transact_write_items` makes, iterates a dict that another thread's request is writing
+    (`dictionary changed size during iteration`), and a conditional write can lose to another.
+    AWS applies each request atomically, so each one runs alone here, and only for that long: the
+    sweeps still overlap between any two requests, and the gateway stays fully concurrent."""
     from botocore.client import BaseClient
 
-    lock, send = threading.Lock(), BaseClient._make_api_call
+    locks = {"dynamodb": threading.Lock(), "secretsmanager": threading.Lock()}
+    send = BaseClient._make_api_call
 
     def call(self, *args):
-        if self.meta.service_model.service_name != "secretsmanager":
+        lock = locks.get(self.meta.service_model.service_name)
+        if lock is None:
             return send(self, *args)
         with lock:
             return send(self, *args)
@@ -191,7 +195,7 @@ def eight_sweeps():
 
 
 def test_overlapping_sweeps_make_one_attempt(world, monkeypatch):
-    one_secrets_manager_request_at_a_time(monkeypatch)
+    one_simulated_request_at_a_time(monkeypatch)
     ids = [deploy(world, "team-a"), deploy(world, "team-b", framework="strands")]
     for a in ids:
         confirm_teardown(world, a)
@@ -209,7 +213,7 @@ def test_workers_that_all_saw_a_key_due_make_one_attempt(world, monkeypatch):
     from services import gateway_key_cleanup as cleanup
     from services import gateway_key_ledger as ledger
 
-    one_secrets_manager_request_at_a_time(monkeypatch)
+    one_simulated_request_at_a_time(monkeypatch)
     a = deploy(world)
     confirm_teardown(world, a)
     assert ledger.move(cleanup._table(), a, leave="in_use", to="due", reason="teardown_confirmed")
@@ -682,7 +686,7 @@ def test_a_second_sweep_inside_a_publication_adds_no_record(world, store, monkey
 
 
 def test_overlapping_sweeps_leave_one_record_per_key_in_the_audit_table(world, store, monkeypatch):  # noqa: F811
-    one_secrets_manager_request_at_a_time(monkeypatch)
+    one_simulated_request_at_a_time(monkeypatch)
     ids = [deploy(world, "team-a"), deploy(world, "team-b", framework="strands")]
     for a in ids:
         confirm_teardown(world, a)
