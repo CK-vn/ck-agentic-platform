@@ -36,7 +36,7 @@ from services.s3_delivery_service import S3DeliveryService, record_bundle, uploa
 from services.template_catalog import TemplateCatalog
 from services.pipeline_service import PipelineService
 from services.template_job_service import has_pipeline_jobs
-from services.langfuse_provisioning import LangfuseProvisioningService
+from services import langfuse_provisioning
 from core.config import settings
 from fastapi import Depends as RBACDepends
 from core.rbac import Role, audit_actor, require_role
@@ -503,7 +503,20 @@ def _create_facts(template, schema: "deploy_inputs.OpInputs", request: Dict[str,
             request.get("parameters") or {}, region=request["aws_region"], account=_get_current_account)
         if references:
             facts["references"] = references
+    if _traces_to_langfuse(facts.get("dependency_outputs") or {}):
+        facts.setdefault("references", {})[deploy_inputs.LANGFUSE_REF] = langfuse_provisioning.require_project(
+            _project_use_case(request["template_id"], request["deployment_name"]),
+            region=request.get("aws_region") or settings.AWS_REGION, account=_get_current_account())
     return deploy_inputs.snapshot(facts)
+
+
+def _traces_to_langfuse(foundation_outputs: Dict[str, Any]) -> bool:
+    return bool(foundation_outputs.get("langfuse_host") and foundation_outputs.get("langfuse_secret_name"))
+
+
+def _project_use_case(template_id: str, deployment_name: str) -> str:
+    """The use case whose Langfuse project a template deployment traces to."""
+    return template_id.replace("foundry-", "") if template_id.startswith("foundry-") else deployment_name
 
 
 def _names_secret(value: Any) -> bool:
@@ -923,27 +936,14 @@ def _execute_create(lease: "commands.ExecutionLease") -> Dict[str, Any]:
                 "requires_new_approval: this approval has no foundation snapshot", status_code=409)
         req.parameters.update(dep_outputs)
 
-        # Provision per-use-case Langfuse project if foundation stack provides it
-        langfuse_host = dep_outputs.get("langfuse_host")
-        langfuse_secret = dep_outputs.get("langfuse_secret_name")
-        if langfuse_host and langfuse_secret:
-            use_case_name = req.template_id.replace("foundry-", "") if req.template_id.startswith("foundry-") else req.deployment_name
-            try:
-                provisioner = LangfuseProvisioningService(
-                    langfuse_host=langfuse_host,
-                    langfuse_secret_name=langfuse_secret,
-                    region=req.aws_region or settings.AWS_REGION,
-                )
-                project_info = provisioner.provision_project(use_case_name)
-                req.parameters["ENABLE_TRACING"] = "true"
-                req.parameters["LANGFUSE_HOST"] = langfuse_host
-                req.parameters["LANGFUSE_SECRET_NAME"] = project_info["secret_name"]
-                logger.info(f"Provisioned Langfuse project for {use_case_name}: {project_info['project_name']}")
-            except Exception as e:
-                logger.warning(f"Langfuse project provisioning failed: {e}. Using shared project.")
-                req.parameters["ENABLE_TRACING"] = "true"
-                req.parameters["LANGFUSE_HOST"] = langfuse_host
-                req.parameters["LANGFUSE_SECRET_NAME"] = langfuse_secret
+        # The use case's own Langfuse project, never the foundation's secret.
+        if _traces_to_langfuse(dep_outputs):
+            if not ((lease.payload.get("server") or {}).get("references") or {}).get(deploy_inputs.LANGFUSE_REF):
+                raise commands.DefinitiveFailure(
+                    "requires_new_approval: this approval names no Langfuse project", status_code=409)
+            name = deploy_inputs.project_secret_name(_project_use_case(req.template_id, req.deployment_name))
+            req.parameters.update({"ENABLE_TRACING": "true", "LANGFUSE_HOST": dep_outputs["langfuse_host"],
+                                   "LANGFUSE_SECRET_NAME": name, "langfuse_secret_name": name})
 
     svc = get_deploy_svc()
     try:

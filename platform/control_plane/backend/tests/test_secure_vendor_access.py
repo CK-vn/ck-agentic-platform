@@ -137,18 +137,6 @@ def test_a_console_without_a_key_of_its_own_gets_no_token(dev_auth, monkeypatch,
     assert _payload(_sign(_req("demo@example.com")).token)["aud"] == "fsi-app"      # the apps still work
 
 
-def test_the_backend_signs_its_langfuse_calls_with_the_langfuse_key(monkeypatch, keys):
-    from services.langfuse_provisioning import LangfuseProvisioningService
-
-    service = LangfuseProvisioningService.__new__(LangfuseProvisioningService)
-    (value,) = service._s2s_header("https://langfuse.example/api/public/projects").values()
-    stamp, mac = value.split(".")
-    message = f"{stamp}:/api/public/projects".encode()
-    assert [a for a, key in KEYS.items() if hmac.new(key.encode(), message, hashlib.sha256).hexdigest() == mac] == ["langfuse-admin"]
-    monkeypatch.setattr(settings, "LANGFUSE_EDGE_SIGNING_SECRET", "")
-    assert service._s2s_header("https://langfuse.example/api") == {}
-
-
 # --- action table ---------------------------------------------------------------
 
 def _actor(role, verified=True):

@@ -37,7 +37,7 @@ def world(monkeypatch, caplog):
     caplog.set_level(logging.DEBUG)
     with mock_aws():
         w = World(monkeypatch)
-        w.seed_platform()
+        w.seed_platform(projects=())
         yield w
 
 

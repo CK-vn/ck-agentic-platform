@@ -117,6 +117,13 @@ export const secureGuardrailsApi = {
     return gated(r.status, r.data);
   },
 
+  /** Publish the live DRAFT as the next number (`guardrail:update`): 202 pending; after approval the
+   *  same key publishes once. `publishFlow` keeps the key. */
+  publish: async (templateId: string, key: string): Promise<GatedOutcome> => {
+    const r = await client.post(`/api/v1/guardrails/${encodeURIComponent(templateId)}/publish`, undefined, { headers: { 'Idempotency-Key': key } });
+    return gated(r.status, r.data);
+  },
+
   /** Legacy delete, now `guardrail:delete`: refused (409) while a gateway binds the guardrail. */
   remove: async (templateId: string, key: string): Promise<GatedOutcome> => {
     const r = await client.delete(`/api/v1/guardrails/${encodeURIComponent(templateId)}`, { headers: { 'Idempotency-Key': key } });

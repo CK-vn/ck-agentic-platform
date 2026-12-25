@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
+import { Link, useLocation, useNavigate } from 'react-router-dom';
 import GuardrailBuilder from './guardrails/GuardrailBuilder';
 import GuardrailTemplateList from './guardrails/GuardrailTemplateList';
 import FSIGuardrailTemplates, { type FSITemplate } from './guardrails/FSIGuardrailTemplates';
@@ -28,9 +28,8 @@ type Tab = 'builder' | 'templates' | 'observability' | 'fsi-library' | 'playgrou
 type ToolPanel = 'history' | 'compare' | 'import-export' | 'reasoning' | 'regex' | 'topics' | 'grounding';
 const TOOL_PANELS: readonly ToolPanel[] = ['history', 'compare', 'import-export', 'reasoning', 'regex', 'topics', 'grounding'];
 
-function readToolParam(): ToolPanel | null {
-  if (typeof window === 'undefined') return null;
-  const v = new URLSearchParams(window.location.search).get('tool');
+function readToolParam(search = typeof window === 'undefined' ? '' : window.location.search): ToolPanel | null {
+  const v = new URLSearchParams(search).get('tool');
   return TOOL_PANELS.find((t) => t === v) ?? null;
 }
 
@@ -48,7 +47,16 @@ export default function Guardrails({ initialTab }: { initialTab?: Tab }) {
   const [selectedFSITemplate, setSelectedFSITemplate] = useState<FSITemplate | null>(null);
   // The open tool lives in the URL (?tool=...), so a browser refresh reopens it and the
   // panel re-reads its data from the backend instead of showing a stale or empty page.
-  const [activeToolPanel, setToolPanelState] = useState<ToolPanel | null>(readToolParam);
+  const [activeToolPanel, setToolPanelState] = useState<ToolPanel | null>(() => readToolParam());
+  // All tabs share this mounted component, so a link from another tab ("Publish a version")
+  // must open its tool too. A location without ?tool keeps the panel that was open.
+  const location = useLocation();
+  const [seenLocation, setSeenLocation] = useState(location.key);
+  if (location.key !== seenLocation) {
+    setSeenLocation(location.key);
+    const linked = readToolParam(location.search);
+    if (linked) setToolPanelState(linked);
+  }
   const setActiveToolPanel = (next: ToolPanel | null) => {
     setToolPanelState(next);
     writeToolParam(next);

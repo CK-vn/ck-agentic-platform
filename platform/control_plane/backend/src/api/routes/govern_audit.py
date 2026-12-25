@@ -198,7 +198,10 @@ def get_event(event_id: str, ts: Optional[str] = Query(default=None), _=Depends(
 
 
 class GuardrailCheckRequest(BaseModel):
-    template_id: str = Field(..., description="Guardrail template with a published Bedrock guardrail")
+    template_id: str = Field(..., min_length=1, max_length=256,
+                             description="ID of the guardrail template here, not the Bedrock guardrail ID")
+    version: Optional[str] = Field(default=None, pattern="^[1-9][0-9]{0,7}$",
+                                   description="Published version number to check; default: the one recorded on the template")
     text: str = Field(..., min_length=1, max_length=25000)
     source: str = Field(default="OUTPUT", pattern="^(INPUT|OUTPUT)$")
     agent: Optional[str] = None
@@ -213,9 +216,11 @@ def check_guardrail(
 ):
     """Run a REAL Bedrock guardrail check; on intervention, write an audit event.
 
-    This is a live AWS signal — it calls bedrock-runtime ApplyGuardrail. Returns
-    503 if the guardrail isn't published, 502 if the Bedrock call fails (e.g. no
-    credentials locally), so failures are surfaced honestly rather than mocked.
+    This is a live AWS signal — it calls bedrock-runtime ApplyGuardrail. When it cannot
+    run, `detail.code` says why: 404 `template_not_found` or `bedrock_id_not_template_id`
+    (the two IDs are different things), 409 `no_bedrock_guardrail` or
+    `numeric_version_required` (only DRAFT: publish a version first), 503 when the template
+    store is unreadable, 502 if the Bedrock call fails.
 
     The audit event's `actor` resolves the verified bearer token's `email` claim first,
     then the `x-user-email` header, then `"unknown"` - see `core.rbac.audit_actor` and
@@ -229,9 +234,10 @@ def check_guardrail(
             source=req.source,
             agent=req.agent,
             actor=audit_actor(request, x_user_email),
+            version=req.version,
         )
     except GuardrailNotReadyError as e:
-        raise HTTPException(status_code=503, detail=str(e))
+        raise HTTPException(status_code=e.status, detail=e.detail())
     except Exception as e:
         # Log full error server-side; send generic message to frontend.
         logger.error(f"Guardrail check failed: {e}")

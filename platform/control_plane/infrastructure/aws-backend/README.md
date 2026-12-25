@@ -184,6 +184,61 @@ Nothing in this section was applied or deployed, and no worker image was built o
 builds `Dockerfile.secure-worker` and runs the import-closure and cold-start probe inside the image (exit 3 = no Docker daemon: pending, not
 verified); `backend/scripts/verify_secure_worker_package.py` runs the same probe on the copied source plus installed dependencies without Docker.
 
+## Foundry gateway keys
+
+`service.json` creates these without parameters: a Fargate task `ck-agentic-platform-key-cleanup`
+(`python -m cli.gateway_key_cleanup`, the backend image, its own role and a security group with
+HTTPS egress only), the schedule that runs it every 15 minutes with a role that may start only that
+task in this cluster, its log group, two metric filters and two alarms without actions. A separate
+managed policy on the backend's task role, created after them, lets it issue one key secret per deployment.
+The contract, its limits and `--retry` are in `docs/llm-gateway-key-ownership.md`.
+
+The task gets `ENVIRONMENT`, `AWS_REGION`, `AWS_DEFAULT_REGION`, `DEPLOYMENTS_TABLE_NAME` and
+`GOVERN_AUDIT_TABLE_NAME`, and no secret. It asks Step Functions about the execution named on a key's
+row, so it needs no state machine setting; the backend writes that name from `DeploymentStateMachineArn`.
+
+`ImageUri` must hold `cli/gateway_key_cleanup.py`, or the task fails and `-key-cleanup-stopped`
+stays on. That alarm is also on from the stack update until the first sweep. Before it sets
+`BuildPeerDeploymentIds`, an operator checks for a line with `"ok": true` in
+`/ecs/ck-agentic-platform-key-cleanup` and adds actions to both alarms
+(`docs/secure-teardown-runbook.md`, step 8). Nothing here was applied, and no live IAM was checked.
+
+Image-only releases update the ECS service task definition; CloudFormation still owns the cleanup task
+and schedule. After each image-only release, synchronize the service stack's `ImageUri` to the
+verified live backend digest and check that the schedule targets the updated cleanup revision.
+Do this before the next image release, since the repository lifecycle rule keeps the ten newest
+images. Check for a successful sweep and verify the alarm destinations. Use the
+[CloudFormation update procedure](../../../docs/architecture/github-actions-cicd.md#updating-the-backend-cloudformation-stack)
+to obtain the live digest for any service-stack configuration change.
+
+## Langfuse project keys
+
+A deployment that traces to Langfuse uses the keys of its use case's own project. The backend
+creates no project and no key, and never hands out the foundation stack's secret. Until the keys
+are there, the request is refused with 503 `langfuse_project_not_ready` before an approval, a
+record, a gateway key or a build exists. It is checked again when an approved request runs.
+
+To make a use case ready:
+
+1. A Langfuse administrator creates the project and its API keys in Langfuse.
+2. An operator stores them in the deployment's region in the Secrets Manager secret
+   `langfuse-<use_case>-keys`, a JSON object with `langfuse_public_key` and `langfuse_secret_key`,
+   tagged `managed_by=fsi-agent-kit` and `use_case=<use_case>`. For a catalog template that depends
+   on `foundation-stack`, `<use_case>` is the deployment name.
+3. On this stack, the operator adds the secret's full ARN to `SecureGatewaySecretArns`. Pass the live backend
+   digest explicitly as `ImageUri` when updating the service stack. The backend can read the
+   new secret once the stack update completes.
+
+Which requests need it, where the foundation stack reports a Langfuse: every Quick Deploy, a
+Deploy from Git that sets `LANGFUSE_HOST` or `LANGFUSE_SECRET_NAME`, and a catalog template that
+depends on the foundation. There is no per-request switch that turns Quick Deploy tracing off.
+Without a foundation Langfuse nothing changes.
+
+A foundation that is already deployed therefore stays blocked for traced Foundry deploys until
+step 2 and 3 are done for the use case. Agents deployed earlier may still hold the foundation
+secret's name; they keep it until they are deployed again. Nothing here was applied, and no live
+secret or project was read or created.
+
 ## Verification and recovery
 
 Verify public ping, rejection of anonymous protected requests, authenticated
@@ -195,8 +250,11 @@ RDS has seven-day automated backups, encrypted storage, and snapshot-on-stack-de
 DynamoDB has point-in-time recovery. Tables, buckets, secrets, the user pool, and ECR
 are retained on stack deletion. This is a single-task, single-AZ database deployment;
 scale and enable Multi-AZ before relying on it for high availability. Ongoing AWS
-charges continue until resources are removed. Revert the ECS task definition to the
-previous immutable image and republish the previous versioned S3 index for rollback.
+charges continue until resources are removed.
+
+To roll back, follow `docs/secure-teardown-runbook.md`, section 8, "Rolling back": empty
+`BuildPeerDeploymentIds` first, then change `ImageUri` and republish the previous versioned S3
+index. Do not roll this whole stack back: that removes the key cleanup while keys are still valid.
 
 The backend role also needs guardrail management permissions for the operator UI.
 `BedrockGuardrailManagement` permits `CreateGuardrail` only in the stack's region;

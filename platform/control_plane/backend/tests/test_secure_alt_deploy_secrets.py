@@ -148,13 +148,16 @@ def test_an_approved_deploy_persists_references_and_no_vault_value(world, caplog
 
 
 def _seed_refs(world):
-    world.seed_secret(LF_NAME, {"langfuse_secret_key": "x"}, LF_TAGS)
-    world.ops.clear()
+    world.ops.clear()  # the platform already holds the use case's project keys
+
+
+def _delete_project(world):
+    boto3.client("secretsmanager", region_name=REGION).delete_secret(SecretId=LF_NAME, ForceDeleteWithoutRecovery=True)
 
 
 @pytest.mark.parametrize("op", ["foundry", "foundry_git"])
-@pytest.mark.parametrize("name", [SHARED_SECRET, LF_NAME])
-def test_a_platform_reference_is_approved_by_value_and_used(world, op, name):
+def test_a_platform_reference_is_approved_by_value_and_used(world, op):
+    name = LF_NAME
     _seed_refs(world)
     params = {"LANGFUSE_HOST": HOST, "LANGFUSE_SECRET_NAME": name}
     r = world.post(op, params)
@@ -173,13 +176,18 @@ def test_another_reference_under_the_same_key_needs_a_new_approval(world, op):
     _seed_refs(world)
     ref = lambda name: {"LANGFUSE_HOST": HOST, "LANGFUSE_SECRET_NAME": name}  # noqa: E731
     assert world.post(op, ref(LF_NAME)).status_code == 202
-    r = world.post(op, ref(SHARED_SECRET))
+    r = world.post(op, {"LANGFUSE_HOST": HOST})
     assert r.status_code == 409 and world.effects() == []
     assert len(world.approval_rows()) == 1
 
 
 def _langfuse(name, host=HOST):
     return lambda world: {"LANGFUSE_SECRET_NAME": name, "LANGFUSE_HOST": host}
+
+
+def _gone(world):
+    _delete_project(world)
+    return {"LANGFUSE_SECRET_NAME": LF_NAME, "LANGFUSE_HOST": HOST}
 
 
 def _gateway_key(edit=lambda arn: arn, **extra):
@@ -191,7 +199,8 @@ def _gateway_key(edit=lambda arn: arn, **extra):
 @pytest.mark.parametrize("build", [
     pytest.param(_langfuse("prod-db-credentials"), id="langfuse-unrelated-secret"),
     pytest.param(_langfuse("langfuse-other_case-keys"), id="langfuse-other-use-case"),
-    pytest.param(_langfuse(LF_NAME), id="langfuse-name-does-not-exist"),
+    pytest.param(_gone, id="langfuse-name-does-not-exist"),
+    pytest.param(_langfuse(SHARED_SECRET), id="langfuse-the-foundations-own-secret"),
     pytest.param(_langfuse(SHARED_SECRET, "https://evil.example.net"), id="langfuse-other-host"),
     pytest.param(_langfuse(RAW), id="langfuse-raw-value"),
     pytest.param(_gateway_key(), id="gateway-key"),
@@ -208,6 +217,7 @@ def test_a_reference_outside_its_scope_is_refused_before_any_write(world, op, bu
 
 
 def test_a_mistagged_use_case_langfuse_secret_is_refused(world):
+    _delete_project(world)
     world.seed_secret(LF_NAME, {"k": "x"}, {**LF_TAGS, "use_case": "other_case"})
     world.ops.clear()
     assert world.post("foundry", {"LANGFUSE_HOST": HOST, "LANGFUSE_SECRET_NAME": LF_NAME}).status_code == 400
@@ -235,7 +245,7 @@ def test_unreadable_reference_metadata_is_refused(world, monkeypatch):
 
 
 def _recreate_reference(world):
-    boto3.client("secretsmanager", region_name=REGION).delete_secret(SecretId=LF_NAME, ForceDeleteWithoutRecovery=True)
+    _delete_project(world)
     world.seed_secret(LF_NAME, {"langfuse_secret_key": "swapped"}, LF_TAGS)
 
 

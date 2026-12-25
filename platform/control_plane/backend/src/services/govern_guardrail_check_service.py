@@ -24,13 +24,21 @@ from models.govern_audit import AuditCategory, AuditEventCreate, AuditSeverity
 from services.govern_audit_service import GovernAuditService
 from services.guardrail_service import GuardrailService
 from core import aws_clients
-from secure.guardrails import NUMERIC as NUMERIC_VERSION, normalize
+from secure.guardrails import NUMERIC as NUMERIC_VERSION, GuardrailError, normalize, published_ready
 
 logger = logging.getLogger(__name__)
 
 
 class GuardrailNotReadyError(Exception):
-    """Raised when the template has no published Bedrock guardrail to check against."""
+    """The check cannot run, and nothing was sent to Bedrock. `code` says which reason it is and
+    `status` is the HTTP status a route surfaces."""
+
+    def __init__(self, message: str, code: str, status: int, **context) -> None:
+        super().__init__(message)
+        self.code, self.status, self.context = code, status, context
+
+    def detail(self) -> dict:
+        return {"code": self.code, "message": str(self), **self.context}
 
 
 class GovernGuardrailCheckService:
@@ -54,11 +62,16 @@ class GovernGuardrailCheckService:
         source: str = "OUTPUT",
         agent: Optional[str] = None,
         actor: str = "system",
+        version: Optional[str] = None,
     ) -> dict:
-        """Apply the template's Bedrock guardrail to `text`; audit any intervention.
+        """Apply one published version of the template's Bedrock guardrail to `text`; audit any
+        intervention.
 
-        Returns the raw guardrail assessment plus the audit event id (if one was
-        written). Raises GuardrailNotReadyError if the template isn't published.
+        `version` pins a published number the caller chose from the versions AWS lists; without it
+        the version recorded on the template is used. DRAFT is refused either way.
+
+        Returns the raw guardrail assessment plus the audit event id (if one was written). Raises
+        GuardrailNotReadyError when there is nothing to check against.
         """
         template = self.guardrails.get_template(template_id)
         if template is None:
@@ -73,19 +86,41 @@ class GovernGuardrailCheckService:
                 raise GuardrailNotReadyError(
                     f"The guardrail template store could not be read, so whether template "
                     f"'{template_id}' exists and is published is UNKNOWN - this is not a "
-                    f"finding that it is unpublished. {store_error}"
+                    f"finding that it is unpublished. {store_error}",
+                    code="template_store_unreadable", status=503,
                 )
-        if not template or not template.guardrail_id:
+            # No row is not "unpublished": the ID is wrong, often because it is the Bedrock one.
+            missing = self.guardrails.explain_missing_template(template_id)
+            raise GuardrailNotReadyError(status=404, **missing)
+        if not template.guardrail_id:
             raise GuardrailNotReadyError(
-                f"Guardrail template '{template_id}' has no published Bedrock guardrail_id"
+                f"Guardrail template '{template.name}' (template ID {template.template_id}) has no published Bedrock "
+                f"guardrail: it was never created in Bedrock.",
+                code="no_bedrock_guardrail", status=409,
             )
 
         # A published numeric version only (Secure T07): DRAFT is mutable, so a live signal
         # recorded against it could not say which policy produced it.
-        version = template.guardrail_version or ""
+        if version is not None:
+            if not NUMERIC_VERSION.match(version):
+                raise GuardrailNotReadyError(
+                    "A check needs a published version number. DRAFT can change at any time, so it is refused.",
+                    code="numeric_version_required", status=409,
+                )
+            try:
+                published_ready(self.guardrails.bedrock_client, template.guardrail_id, int(version))
+            except GuardrailError as e:
+                raise GuardrailNotReadyError(e.message, code=e.code, status=e.status) from None
+        else:
+            version = template.guardrail_version or ""
         if not NUMERIC_VERSION.match(version):
             raise GuardrailNotReadyError(
-                f"Guardrail template '{template_id}' has no published numeric version to check against"
+                f"Guardrail template '{template.name}' (template ID {template.template_id}) exists and uses Bedrock "
+                f"guardrail {template.guardrail_id}, but no version number is recorded for it, only DRAFT. DRAFT can "
+                f"change at any time, so it is not checked. Publish a version (this goes through approval) or choose "
+                f"one that is already published.",
+                code="numeric_version_required", status=409,
+                template_id=template.template_id, guardrail_id=template.guardrail_id,
             )
         resp = self.runtime.apply_guardrail(
             guardrailIdentifier=template.guardrail_id,
