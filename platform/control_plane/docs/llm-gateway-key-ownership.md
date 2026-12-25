@@ -134,6 +134,9 @@ Two alarms, without an action until an operator adds one:
 - `<name prefix>-key-cleanup-attention`: a key ended `kept` in a sweep, is `unresolved`, or has been
   `held` for more than 30 days without evidence. `unresolved` keeps it on until `--retry` settles it.
 
+Never remove the cleanup while a key may still be valid, not in a rollback either: stop new keys first.
+The order is in secure-teardown-runbook.md, section 8, "Rolling back".
+
 ### When an operator is needed
 
 - `unresolved`: fix the cause named in `key_code` (often a gateway that is not ready), then `--retry`.

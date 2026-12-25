@@ -241,8 +241,11 @@ RDS has seven-day automated backups, encrypted storage, and snapshot-on-stack-de
 DynamoDB has point-in-time recovery. Tables, buckets, secrets, the user pool, and ECR
 are retained on stack deletion. This is a single-task, single-AZ database deployment;
 scale and enable Multi-AZ before relying on it for high availability. Ongoing AWS
-charges continue until resources are removed. Revert the ECS task definition to the
-previous immutable image and republish the previous versioned S3 index for rollback.
+charges continue until resources are removed.
+
+To roll back, follow `docs/secure-teardown-runbook.md`, section 8, "Rolling back": empty
+`BuildPeerDeploymentIds` first, then change `ImageUri` and republish the previous versioned S3
+index. Do not roll this whole stack back: that removes the key cleanup while keys are still valid.
 
 The backend role also needs guardrail management permissions for the operator UI.
 `BedrockGuardrailManagement` permits `CreateGuardrail` only in the stack's region;
