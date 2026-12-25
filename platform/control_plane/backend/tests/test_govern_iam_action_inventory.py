@@ -329,6 +329,11 @@ UNMODELLED_SERVICES: dict[str, str] = {}
 #: "not measured" in any deployment using the codified role, and adding one should be a
 #: deliberate act with a reason attached - not the way to make this test pass.
 KNOWN_GAP = {
+    # -- Coding pilot (off unless CODING_TABLE_NAME is set). Not a Govern read-role action: IAM
+    #    authorises a transaction by its PutItem/UpdateItem parts, granted on the pilot table
+    #    by the pilot's own deployment wiring.
+    "dynamodb:TransactWriteItems":
+        "/govern/coding - enrollment, policy publish, session open and event writes",
     # -- AgentCore inventory + the kill switch's own reads
     "bedrock-agentcore:GetAgentRuntime": "Fleet / kill-switch arming - runtime detail unmeasured",
     "bedrock-agentcore:GetGateway": "Audit posture - gateway detail unmeasured",
