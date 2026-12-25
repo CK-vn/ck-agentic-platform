@@ -525,4 +525,11 @@ Langfuse gate still has the apps' key: it refuses the backend's new tokens and c
 shared template signs. Both end with the next deployment of that gateway or foundation. Do it in the same
 maintenance window, and check that each console opens from the platform and refuses a direct visit.
 
+**How to see which console is ready.** For an administrator, the LLM Gateway and Observability pages list the console of
+every deployment, also of a gateway that is not in the integration registry. The backend sends each gate a one-minute
+token and reads only its first answer (`GET /api/v1/fsi/vendor-consoles`). A button works only when the gate accepts the
+token. An old gate would send the person back to the platform's home page, so its button is off and the row says to
+redeploy. This is about the login page only: the person signs in there with their own vendor account, and nothing here
+shows that the gateway can serve requests, that tracing works, or that a use case has its own Langfuse project.
+
 To rotate a key: replace it, release the backend, redeploy what uses it.

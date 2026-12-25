@@ -687,6 +687,31 @@ def _fetch(
     raise SafeFetchError("too_many_redirects", f"limit={max_redirects}")
 
 
+def first_response(url: str, *, timeout: float = DEFAULT_TIMEOUT_S) -> tuple[int, list[tuple[str, str]]]:
+    """GET a public https URL and return the status and headers of its FIRST answer.
+
+    For a caller that needs to see the redirect itself, which `fetch` follows and
+    `fetch_internal` turns into an error. Headers are a list because `Set-Cookie` repeats.
+    The address check and pinning are those of `fetch`; the body is not read.
+    """
+    target = validate_url(url)
+    if target.scheme != "https":
+        raise SafeFetchError("blocked_scheme", f"scheme={target.scheme!r}")
+    conn = _PinnedHTTPSConnection(target, timeout)
+    try:
+        conn.request("GET", target.path)
+        resp = conn.getresponse()
+        return resp.status, [(k.lower(), v) for k, v in resp.getheaders()]
+    except (socket.timeout, TimeoutError) as exc:
+        raise SafeFetchError("fetch_timeout", str(exc)) from exc
+    except ssl.SSLError as exc:
+        raise SafeFetchError("tls_error", str(exc)) from exc
+    except (OSError, http.client.HTTPException) as exc:
+        raise SafeFetchError("fetch_failed", type(exc).__name__) from exc
+    finally:
+        conn.close()
+
+
 def fetch_json(url: str, **kwargs) -> object:
     """Fetch and parse JSON, refusing a non-2xx status or a truncated body.
 
