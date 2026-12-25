@@ -114,6 +114,19 @@ for env_key, suffix in [('SECURE_INTEGRATIONS_TABLE_NAME','secure-integrations')
         r[logical]['Properties']['TimeToLiveSpecification']={'AttributeName':'ttl','Enabled':True}
     table_keys[suffix]=logical
     env_tables[env_key]=PREFIX+'-'+suffix
+# Coding devices, policy versions, sessions, and evidence. Only ephemeral rows carry TTL.
+coding_table_name = PREFIX + '-coding'
+r['TableCoding'] = retain(resource(
+    'DynamoDB::Table',
+    TableName=coding_table_name,
+    BillingMode='PAY_PER_REQUEST',
+    AttributeDefinitions=[{'AttributeName': key, 'AttributeType': 'S'} for key in ('pk', 'sk')],
+    KeySchema=[{'AttributeName': 'pk', 'KeyType': 'HASH'}, {'AttributeName': 'sk', 'KeyType': 'RANGE'}],
+    SSESpecification={'SSEEnabled': True},
+    PointInTimeRecoverySpecification={'PointInTimeRecoveryEnabled': True},
+    TimeToLiveSpecification={'AttributeName': 'expires_at_epoch', 'Enabled': True},
+))
+table_keys['coding'] = 'TableCoding'
 # Reuse the repository's signup and login-audit trigger implementations.
 r['TriggerRole']=resource('IAM::Role',AssumeRolePolicyDocument=trust('lambda.amazonaws.com'),ManagedPolicyArns=['arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole'],Policies=[{'PolicyName':'PoolGroupsAndLoginEvents','PolicyDocument':policy([stmt(['cognito-idp:AdminAddUserToGroup'],sub('arn:${AWS::Partition}:cognito-idp:${AWS::Region}:${AWS::AccountId}:userpool/*')),stmt(['dynamodb:PutItem'],get('TableLoginEvents'))])}])
 triggers={}
@@ -155,6 +168,31 @@ for name, text in [
 params['SecureWorkerImageUri']={'Type':'String','Default':'','Description':'ECR image URI of the Secure validation worker (backend/Dockerfile.secure-worker). Empty = no worker, no job runs'}
 params['SecureWorkerGatewayInference']={'Type':'String','Default':'false','AllowedValues':['true','false'],'Description':'Opt in to validation runs that send real requests through a registered gateway with the requester\'s scoped virtual key (job kind validation:gateway_inference). Adds the key-reference read/delete grants and enables the API admission'}
 params['SecureWorkerLangfuseSecretArns']={'Type':'CommaDelimitedList','Default':'','Description':'Full ARNs of the Langfuse PROJECT key secrets the worker may read to record scores. Never a gateway master key secret. Empty = no score recording'}
+params['CodingPilotEnabled'] = {'Type': 'String', 'Default': 'false', 'AllowedValues': ['true', 'false']}
+coding_parameter_env = {
+    'CodingPilotTenant': ('CODING_PILOT_TENANT', 'Server-selected tenant of the Agentic Coding pilot'),
+    'CodingPilotSubjects': ('CODING_PILOT_SUBJECTS', 'Comma-separated Cognito subject IDs authorized for the pilot'),
+    'CodingGatewayIntegrationId': ('CK_CODING_GATEWAY_INTEGRATION_ID', 'Secure registry integration ID approved for the pilot'),
+    'CodingCodexGatewayIntegrationId': ('CK_CODING_CODEX_GATEWAY_INTEGRATION_ID', 'Optional approved Codex integration ID for a gateway that serves Responses'),
+    'CodingClaudeModels': ('CK_CODING_CLAUDE_MODELS', 'Comma-separated Claude model aliases on that gateway'),
+    'CodingCodexModels': ('CK_CODING_CODEX_MODELS', 'Comma-separated Codex model aliases on that gateway'),
+    'CodingKeyMaxBudgetUsd': ('CK_CODING_KEY_MAX_BUDGET_USD', 'Maximum USD budget for each pilot session credential'),
+    'CodingKeyTtl': ('CK_CODING_KEY_TTL', 'Lifetime of a pilot session credential'),
+    'CodingKeyRpm': ('CK_CODING_KEY_RPM', 'Request quota per minute for each pilot session credential'),
+    'CodingKeyTpm': ('CK_CODING_KEY_TPM', 'Token quota per minute for each pilot session credential'),
+    'CodingMcpApiBaseUrl': ('CK_CODING_MCP_API_BASE_URL', 'Operator-verified HTTPS API base through /api/v1 for pilot MCP clients'),
+    'CodingKiroRegion': ('CK_CODING_KIRO_REGION', 'Region of the pilot Kiro Enterprise Management profile'),
+    'CodingKiroProfileId': ('CK_CODING_KIRO_PROFILE_ID', 'Kiro Enterprise Management profile ID to observe'),
+    'CodingGitHubRepository': ('CK_CODING_GITHUB_REPOSITORY', 'Exact owner/repository approved to receive pilot draft pull requests'),
+    'CodingGitHubSecretArn': ('CK_CODING_GITHUB_SECRET_ARN', 'Exact Secrets Manager ARN for the scoped GitHub pilot token'),
+}
+for name, (_, description) in coding_parameter_env.items():
+    params[name] = {'Type': 'String', 'Default': '', 'Description': description}
+params['CodingKeyTtl'].update(Default='1h', AllowedValues=['1h', '1d'])
+# ECS requires string environment values. The gateway also validates each bound at startup.
+params['CodingKeyRpm'].update(Default='60', AllowedPattern=r'(?:[1-9][0-9]{0,3}|10000)')
+params['CodingKeyTpm'].update(Default='100000', AllowedPattern=r'(?:[1-9][0-9]{0,6}|10000000)')
+params['CodingKiroRegion']['AllowedValues'] = ['', 'us-east-1', 'eu-central-1']
 has=lambda n:{'Fn::Not':[{'Fn::Equals':[{'Fn::Join':['',ref(n)]},'']}]}
 conditions={'HasSecureSecrets':has('SecureGatewaySecretArns'),'HasSecureConfigParams':has('SecureConfigParameterArns'),'HasSecureRolloutParams':has('SecureRolloutParameterArns'),'HasSecureRolloutServices':has('SecureRolloutServiceArns')}
 conditions['HasSecureWorker']={'Fn::Not':[{'Fn::Equals':[ref('SecureWorkerImageUri'),'']}]}
@@ -162,6 +200,25 @@ conditions['HasSecureWorkerLangfuse']=has('SecureWorkerLangfuseSecretArns')
 conditions['HasSecureGatewayInference']={'Fn::Equals':[ref('SecureWorkerGatewayInference'),'true']}
 conditions['HasSecureReads']={'Fn::Or':[{'Condition':'HasSecureSecrets'},{'Condition':'HasSecureConfigParams'}]}
 conditions['HasSecureRollout']={'Fn::Or':[{'Condition':'HasSecureRolloutParams'},{'Condition':'HasSecureRolloutServices'}]}
+conditions['HasCodingPilot'] = {'Fn::And': [
+    {'Fn::Equals': [ref('CodingPilotEnabled'), 'true']},
+    *[{'Fn::Not': [{'Fn::Equals': [ref(name), '']}]}
+      for name in ('CodingPilotTenant', 'CodingPilotSubjects')],
+]}
+conditions['HasCodingMcp'] = {'Fn::And': [
+    {'Condition': 'HasCodingPilot'},
+    {'Fn::Not': [{'Fn::Equals': [ref('CodingMcpApiBaseUrl'), '']}]},
+]}
+conditions['HasCodingKiroReadback'] = {'Fn::And': [
+    {'Condition': 'HasCodingPilot'},
+    *[{'Fn::Not': [{'Fn::Equals': [ref(name), '']}]}
+      for name in ('CodingKiroRegion', 'CodingKiroProfileId')],
+]}
+conditions['HasCodingGitHub'] = {'Fn::And': [
+    {'Condition': 'HasCodingMcp'},
+    *[{'Fn::Not': [{'Fn::Equals': [ref(name), '']}]}
+      for name in ('CodingGitHubRepository', 'CodingGitHubSecretArn')],
+]}
 NO=ref('AWS::NoValue')
 iff=lambda cond,then:{'Fn::If':[cond,then,NO]}
 split=lambda n:{'Fn::Split':[',',ref(n)]}
@@ -172,6 +229,25 @@ secret_arns=[ref('DatabaseSecretArn'),ref('SigningSecretArn'),ref('LangfuseSigni
 r['ExecutionRole']=resource('IAM::Role',AssumeRolePolicyDocument=trust('ecs-tasks.amazonaws.com'),ManagedPolicyArns=['arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy'],Policies=[{'PolicyName':'RuntimeSecrets','PolicyDocument':policy([stmt(['secretsmanager:GetSecretValue'],secret_arns)])}])
 read_actions=['bedrock:List*','bedrock:Get*','bedrock:InvokeModel','bedrock:InvokeModelWithResponseStream','bedrock:ApplyGuardrail','bedrock-agentcore:List*','bedrock-agentcore:Get*','cloudwatch:Get*','cloudwatch:List*','cloudwatch:Describe*','logs:Describe*','logs:FilterLogEvents','logs:GetLogEvents','cloudtrail:LookupEvents','cloudtrail:List*','cloudtrail:Get*','ce:Get*','ce:List*','ec2:Describe*','ecs:List*','ecs:Describe*','sagemaker:List*','sagemaker:Describe*','servicequotas:List*','servicequotas:Get*','iam:List*','iam:Get*','config:Describe*','config:Get*','guardduty:List*','guardduty:Get*','securityhub:Describe*','securityhub:Get*','securityhub:List*','access-analyzer:List*','access-analyzer:Get*','sts:GetCallerIdentity','tag:GetResources','tag:GetTagKeys','backup:List*','backup:Describe*','macie2:List*','macie2:Get*','xray:Get*','xray:BatchGet*']
 r['TaskRole']=resource('IAM::Role',AssumeRolePolicyDocument=trust('ecs-tasks.amazonaws.com'),Policies=[{'PolicyName':'ControlPlaneStores','PolicyDocument':policy([stmt(['dynamodb:GetItem','dynamodb:PutItem','dynamodb:UpdateItem','dynamodb:DeleteItem','dynamodb:Query','dynamodb:Scan','dynamodb:BatchGetItem','dynamodb:BatchWriteItem','dynamodb:DescribeTable'],[sub('arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/ck-agentic-platform-*')]),stmt(['s3:ListBucket','s3:GetBucketLocation'],sub('arn:${AWS::Partition}:s3:::${ArtifactsBucket}')),stmt(['s3:GetObject','s3:PutObject','s3:DeleteObject'],sub('arn:${AWS::Partition}:s3:::${ArtifactsBucket}/*'))])},{'PolicyName':'GovernanceReadsAndInference','PolicyDocument':policy([stmt(read_actions),{**stmt(['cloudwatch:PutMetricData']),'Condition':{'StringLike':{'cloudwatch:namespace':'AVA/*'}}}])}])
+# The shared store policy supplies the other transaction actions. Keep the additional grant on this table.
+r['TaskRole']['Properties']['Policies'].append(iff('HasCodingPilot', {
+    'PolicyName': 'CodingPilotTransactions',
+    'PolicyDocument': policy([stmt(
+        ['dynamodb:ConditionCheckItem'],
+        sub('arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/' + coding_table_name),
+    )]),
+}))
+r['TaskRole']['Properties']['Policies'].append(iff('HasCodingKiroReadback', {
+    'PolicyName': 'CodingKiroEnterpriseReadback',
+    'PolicyDocument': policy([{
+        **stmt(['q:ListEnterpriseManagementResources']),
+        'Condition': {'StringEquals': {'aws:RequestedRegion': ref('CodingKiroRegion')}},
+    }]),
+}))
+r['TaskRole']['Properties']['Policies'].append(iff('HasCodingGitHub', {
+    'PolicyName': 'CodingGitHubPilotSecret',
+    'PolicyDocument': policy([stmt(['secretsmanager:GetSecretValue'], ref('CodingGitHubSecretArn'))]),
+}))
 # Guardrail CRUD is exposed to authenticated operators by the backend. Creation has no existing guardrail
 # ARN; limit it to the governed regions (not the stack region, which may differ). Subsequent writes target
 # guardrails in this account only, in a governed region: the ARN's region segment is a wildcard bounded by
@@ -333,6 +409,9 @@ r['SecureWorkerJobsMapping']={**resource('Lambda::EventSourceMapping',EventSourc
 r['SecureMaintenanceSchedule']={**resource('Events::Rule',Name=PREFIX+'-secure-maintenance',Description='Secure validation: send unsent job messages, settle abandoned jobs, drain the DLQ, delete unusable key references, delete expired temporary guardrail drafts',ScheduleExpression='rate(5 minutes)',State='ENABLED',Targets=[{'Id':'secure-maintenance','Arn':get('SecureMaintenance'),'Input':json.dumps({'source':'aws.events','detail-type':'Scheduled Event'})}]),'Condition':'HasSecureWorker'}
 r['SecureMaintenanceSchedulePermission']={**resource('Lambda::Permission',Action='lambda:InvokeFunction',FunctionName=ref('SecureMaintenance'),Principal='events.amazonaws.com',SourceArn=get('SecureMaintenanceSchedule')),'Condition':'HasSecureWorker'}
 env={**env_tables,'ENVIRONMENT':'production','USE_DEV_AUTH':'false','DEBUG':'false','EXPOSE_FASTAPI_DOCS':'false','AWS_REGION':'us-east-1','AWS_DEFAULT_REGION':'us-east-1','GOVERN_AWS_REGION':GOVERNED_REGION,'CONTROL_PLANE_TABLE_REGION':'us-east-1','REGION_TIERS_EXPECTED':'control=us-east-1,governed=us-east-1','COGNITO_REGION':'us-east-1','COGNITO_USER_POOL_ID':ref('UserPoolId'),'COGNITO_CLIENT_ID':ref('UserClientId'),'DB_HOST':ref('DatabaseHost'),'CORS_ORIGINS':json.dumps([SITE]),'S3_BUCKET_NAME':ref('ArtifactsBucket'),'PROJECT_ARCHIVES_BUCKET':ref('ArtifactsBucket'),'S3_DELIVERY_BUCKET':ref('ArtifactsBucket'),'ADVPO_BUCKET':ref('ArtifactsBucket'),'SERVICE_APPROVAL_BUCKET':ref('ArtifactsBucket'),'HARNESS_AUDIT_BUCKET':ref('ArtifactsBucket'),'STATE_MACHINE_ARN':ref('DeploymentStateMachineArn'),'CONTROL_PLANE_VPC_ID':'','BUILD_PEER_DEPLOYMENT_IDS':ref('BuildPeerDeploymentIds'),'SECURE_JOBS_BUCKET':ref('ArtifactsBucket'),'SECURE_JOBS_QUEUE_URL':ref('SecureJobsQueue'),'SECURE_JOBS_WORKER_ENABLED':{'Fn::If':['HasSecureWorker','true','false']},'SECURE_JOBS_GATEWAY_INFERENCE':{'Fn::If':[ 'HasSecureGatewayInference','true','false']}}
+env.update({name: ref(parameter) for parameter, (name, _) in coding_parameter_env.items()})
+env['CODING_TABLE_NAME'] = {'Fn::If': ['HasCodingPilot', coding_table_name, '']}
+env['CK_CODING_PILOT_ENABLED'] = {'Fn::If': ['HasCodingPilot', 'true', 'false']}
 r['Task']=resource('ECS::TaskDefinition',Family=PREFIX,RequiresCompatibilities=['FARGATE'],NetworkMode='awsvpc',Cpu='1024',Memory='3072',ExecutionRoleArn=get('ExecutionRole'),TaskRoleArn=get('TaskRole'),RuntimePlatform={'CpuArchitecture':'X86_64','OperatingSystemFamily':'LINUX'},ContainerDefinitions=[{'Name':'backend','Image':ref('ImageUri'),'Essential':True,'PortMappings':[{'ContainerPort':8000,'Protocol':'tcp'}],'Command':['python','/app/src/deployment_start.py'],'Environment':[{'Name':k,'Value':v} for k,v in env.items()],'Secrets':[{'Name':'DB_USERNAME','ValueFrom':{'Fn::Join':['',[ref('DatabaseSecretArn'),':username::']]}},{'Name':'DB_PASSWORD','ValueFrom':{'Fn::Join':['',[ref('DatabaseSecretArn'),':password::']]}},{'Name':'FSI_APP_SIGNING_SECRET','ValueFrom':ref('SigningSecretArn')},{'Name':'LANGFUSE_EDGE_SIGNING_SECRET','ValueFrom':ref('LangfuseSigningSecretArn')},{'Name':'LITELLM_EDGE_SIGNING_SECRET','ValueFrom':ref('LitellmSigningSecretArn')}],'LogConfiguration':{'LogDriver':'awslogs','Options':{'awslogs-group':ref('Logs'),'awslogs-region':ref('AWS::Region'),'awslogs-stream-prefix':'backend'}},'HealthCheck':{'Command':['CMD-SHELL','curl -fsS http://localhost:8000/ping || exit 1'],'Interval':30,'Timeout':5,'Retries':3,'StartPeriod':120}}])
 r['Alb']=resource('ElasticLoadBalancingV2::LoadBalancer',Scheme='internal',Subnets=split('PrivateSubnets'),SecurityGroups=[ref('AlbSecurityGroup')],Type='application')
 r['TargetGroup']=resource('ElasticLoadBalancingV2::TargetGroup',VpcId=ref('VpcId'),Port=8000,Protocol='HTTP',TargetType='ip',HealthCheckPath='/ping',HealthCheckIntervalSeconds=30,HealthyThresholdCount=2,UnhealthyThresholdCount=3,TargetGroupAttributes=[{'Key':'deregistration_delay.timeout_seconds','Value':'30'}])
@@ -344,6 +423,40 @@ r['ApiIntegration']=resource('ApiGatewayV2::Integration',ApiId=ref('HttpApi'),In
 r['JwtAuthorizer']=resource('ApiGatewayV2::Authorizer',ApiId=ref('HttpApi'),Name='Cognito',AuthorizerType='JWT',IdentitySource=['$request.header.Authorization'],JwtConfiguration={'Audience':[ref('UserClientId')],'Issuer':sub('https://cognito-idp.${AWS::Region}.amazonaws.com/${UserPoolId}')})
 r['ProtectedApiRoute']=resource('ApiGatewayV2::Route',ApiId=ref('HttpApi'),RouteKey='ANY /api/{proxy+}',AuthorizationType='JWT',AuthorizerId=ref('JwtAuthorizer'),Target={'Fn::Join':['/',['integrations',ref('ApiIntegration')]]})
 r['PublicPingRoute']=resource('ApiGatewayV2::Route',ApiId=ref('HttpApi'),RouteKey='GET /api/v1/ping',AuthorizationType='NONE',Target={'Fn::Join':['/',['integrations',ref('ApiIntegration')]]})
+# These connector operations verify a one-time code or device bearer in the backend.
+# All human routes continue to use the protected proxy with Cognito JWT authorization.
+for action, path in (
+    ('Exchange', 'enrollments/exchange'),
+    ('Heartbeat', 'devices/{device_id}/heartbeat'),
+    ('Session', 'sessions'),
+    ('Close', 'sessions/{session_id}/close'),
+):
+    route = resource(
+        'ApiGatewayV2::Route',
+        ApiId=ref('HttpApi'),
+        RouteKey=f'POST /api/v1/govern/coding/{path}',
+        AuthorizationType='NONE',
+        Target={'Fn::Join': ['/', ['integrations', ref('ApiIntegration')]]},
+    )
+    r[f'Coding{action}Route'] = {**route, 'Condition': 'HasCodingPilot'}
+r['CodingMcpRoute'] = {
+    **resource(
+        'ApiGatewayV2::Route', ApiId=ref('HttpApi'),
+        RouteKey='POST /api/v1/govern/coding/sessions/{session_id}/mcp',
+        AuthorizationType='NONE',
+        Target={'Fn::Join': ['/', ['integrations', ref('ApiIntegration')]]},
+    ),
+    'Condition': 'HasCodingMcp',
+}
+# Stateless MCP accepts only POST. Let the backend return 405 to GET and DELETE.
+for method in ('GET', 'DELETE'):
+    route = resource(
+        'ApiGatewayV2::Route', ApiId=ref('HttpApi'),
+        RouteKey=f'{method} /api/v1/govern/coding/sessions/{{session_id}}/mcp',
+        AuthorizationType='NONE',
+        Target={'Fn::Join': ['/', ['integrations', ref('ApiIntegration')]]},
+    )
+    r[f'CodingMcp{method.title()}Route'] = {**route, 'Condition': 'HasCodingMcp'}
 r['Stage']=resource('ApiGatewayV2::Stage',ApiId=ref('HttpApi'),StageName='$default',AutoDeploy=True,DefaultRouteSettings={'ThrottlingBurstLimit':100,'ThrottlingRateLimit':50})
 # ---- Foundry gateway keys: the cleanup that revokes them, and the backend's grant to issue them ----
 # The CloudFormation form of modules/ecs/key_cleanup.tf; tests/test_secure_gateway_key_cleanup_role.py holds both to the

@@ -11,7 +11,7 @@ from __future__ import annotations
 import base64
 import json
 from datetime import timedelta
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
@@ -132,6 +132,22 @@ def test_secret_failure_is_sanitised():
     blob = r.model_dump_json()
     assert r.source.reason == "secret_unavailable"
     assert "sk-live" not in blob and "AccessDenied" not in blob and b.master_secret_arn not in blob
+
+
+def test_key_scoped_spend_drops_unbound_rows_even_if_vendor_ignores_filter():
+    key_id = "a" * 64
+    client, transport, _ = litellm(routes={"/spend/logs/v2": spend_page([
+        spend_row(rid="own-request", api_key=key_id),
+        spend_row(rid="another-request", api_key="b" * 64),
+        spend_row(rid="unattributed-request", api_key=None),
+    ])})
+
+    result = client.list_usage(W0, W1, key_id=key_id)
+
+    assert parse_qs(urlsplit(transport.calls[0]["url"]).query)["api_key"] == [key_id]
+    assert result.state is SourceState.PARTIAL
+    assert [row.attempt_id for row in result.data] == ["own-request"]
+    assert key_id not in result.model_dump_json()
 
 
 @pytest.mark.parametrize(

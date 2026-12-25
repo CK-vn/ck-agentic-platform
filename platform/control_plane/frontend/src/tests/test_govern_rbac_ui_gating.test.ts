@@ -251,8 +251,13 @@ export function requiredRoleByPath(routeFiles: { name: string; source: string }[
       // `Role.ADMIN`; `backend/tests/test_govern_rbac_write_coverage.py::
       // test_the_two_admin_checks_agree` asserts that equivalence rather than assuming it.
       const groupAdmin = /Depends\(\s*require_admin(_dev)?\s*\)/.test(sig);
+      // THIRD MECHANISM: the coding pilot takes identity and role from one verified token
+      // (`govern_coding.py`), so it names its own dependencies. Cut at the next decorator so a
+      // neighbouring handler's dependency cannot be read as this one's.
+      const pilot = sig.split('\n@')[0].match(/Depends\(\s*require_pilot_(operator|developer)\s*\)/);
       const path = normalisePyPath(prefix + m[3]);
       if (role) byPath.set(path, role[1]);
+      else if (pilot) byPath.set(path, pilot[1] === 'operator' ? 'OPERATOR' : 'VIEWER');
       else if (groupAdmin) byPath.set(path, 'ADMIN');
       else if (!byPath.has(path)) byPath.set(path, 'UNGUARDED');
     }
@@ -536,6 +541,7 @@ describe('the census populations are derived, not declared', () => {
     // this list, because an unscanned one makes its surfaces silently act-free here.
     expect(WRITE_MODULES.map((m) => m.file).sort()).toEqual([
       'api/client.ts',
+      'api/codingPilot.ts',
       'api/guardrailTools.ts',
       'api/llmGateway.ts',
       'api/secureGuardrails.ts',

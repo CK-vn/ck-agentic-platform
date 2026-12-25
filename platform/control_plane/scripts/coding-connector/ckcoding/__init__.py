@@ -1,0 +1,1 @@
+"""macOS coding connector."""

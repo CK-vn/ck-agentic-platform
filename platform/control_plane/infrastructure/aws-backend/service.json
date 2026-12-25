@@ -100,6 +100,100 @@
       "Type": "CommaDelimitedList",
       "Default": "",
       "Description": "Full ARNs of the Langfuse PROJECT key secrets the worker may read to record scores. Never a gateway master key secret. Empty = no score recording"
+    },
+    "CodingPilotEnabled": {
+      "Type": "String",
+      "Default": "false",
+      "AllowedValues": [
+        "true",
+        "false"
+      ]
+    },
+    "CodingPilotTenant": {
+      "Type": "String",
+      "Default": "",
+      "Description": "Server-selected tenant of the Agentic Coding pilot"
+    },
+    "CodingPilotSubjects": {
+      "Type": "String",
+      "Default": "",
+      "Description": "Comma-separated Cognito subject IDs authorized for the pilot"
+    },
+    "CodingGatewayIntegrationId": {
+      "Type": "String",
+      "Default": "",
+      "Description": "Secure registry integration ID approved for the pilot"
+    },
+    "CodingCodexGatewayIntegrationId": {
+      "Type": "String",
+      "Default": "",
+      "Description": "Optional approved Codex integration ID for a gateway that serves Responses"
+    },
+    "CodingClaudeModels": {
+      "Type": "String",
+      "Default": "",
+      "Description": "Comma-separated Claude model aliases on that gateway"
+    },
+    "CodingCodexModels": {
+      "Type": "String",
+      "Default": "",
+      "Description": "Comma-separated Codex model aliases on that gateway"
+    },
+    "CodingKeyMaxBudgetUsd": {
+      "Type": "String",
+      "Default": "",
+      "Description": "Maximum USD budget for each pilot session credential"
+    },
+    "CodingKeyTtl": {
+      "Type": "String",
+      "Default": "1h",
+      "Description": "Lifetime of a pilot session credential",
+      "AllowedValues": [
+        "1h",
+        "1d"
+      ]
+    },
+    "CodingKeyRpm": {
+      "Type": "String",
+      "Default": "60",
+      "Description": "Request quota per minute for each pilot session credential",
+      "AllowedPattern": "(?:[1-9][0-9]{0,3}|10000)"
+    },
+    "CodingKeyTpm": {
+      "Type": "String",
+      "Default": "100000",
+      "Description": "Token quota per minute for each pilot session credential",
+      "AllowedPattern": "(?:[1-9][0-9]{0,6}|10000000)"
+    },
+    "CodingMcpApiBaseUrl": {
+      "Type": "String",
+      "Default": "",
+      "Description": "Operator-verified HTTPS API base through /api/v1 for pilot MCP clients"
+    },
+    "CodingKiroRegion": {
+      "Type": "String",
+      "Default": "",
+      "Description": "Region of the pilot Kiro Enterprise Management profile",
+      "AllowedValues": [
+        "",
+        "us-east-1",
+        "eu-central-1"
+      ]
+    },
+    "CodingKiroProfileId": {
+      "Type": "String",
+      "Default": "",
+      "Description": "Kiro Enterprise Management profile ID to observe"
+    },
+    "CodingGitHubRepository": {
+      "Type": "String",
+      "Default": "",
+      "Description": "Exact owner/repository approved to receive pilot draft pull requests"
+    },
+    "CodingGitHubSecretArn": {
+      "Type": "String",
+      "Default": "",
+      "Description": "Exact Secrets Manager ARN for the scoped GitHub pilot token"
     }
   },
   "Conditions": {
@@ -225,6 +319,123 @@
         },
         {
           "Condition": "HasSecureRolloutServices"
+        }
+      ]
+    },
+    "HasCodingPilot": {
+      "Fn::And": [
+        {
+          "Fn::Equals": [
+            {
+              "Ref": "CodingPilotEnabled"
+            },
+            "true"
+          ]
+        },
+        {
+          "Fn::Not": [
+            {
+              "Fn::Equals": [
+                {
+                  "Ref": "CodingPilotTenant"
+                },
+                ""
+              ]
+            }
+          ]
+        },
+        {
+          "Fn::Not": [
+            {
+              "Fn::Equals": [
+                {
+                  "Ref": "CodingPilotSubjects"
+                },
+                ""
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "HasCodingMcp": {
+      "Fn::And": [
+        {
+          "Condition": "HasCodingPilot"
+        },
+        {
+          "Fn::Not": [
+            {
+              "Fn::Equals": [
+                {
+                  "Ref": "CodingMcpApiBaseUrl"
+                },
+                ""
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "HasCodingKiroReadback": {
+      "Fn::And": [
+        {
+          "Condition": "HasCodingPilot"
+        },
+        {
+          "Fn::Not": [
+            {
+              "Fn::Equals": [
+                {
+                  "Ref": "CodingKiroRegion"
+                },
+                ""
+              ]
+            }
+          ]
+        },
+        {
+          "Fn::Not": [
+            {
+              "Fn::Equals": [
+                {
+                  "Ref": "CodingKiroProfileId"
+                },
+                ""
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "HasCodingGitHub": {
+      "Fn::And": [
+        {
+          "Condition": "HasCodingMcp"
+        },
+        {
+          "Fn::Not": [
+            {
+              "Fn::Equals": [
+                {
+                  "Ref": "CodingGitHubRepository"
+                },
+                ""
+              ]
+            }
+          ]
+        },
+        {
+          "Fn::Not": [
+            {
+              "Fn::Equals": [
+                {
+                  "Ref": "CodingGitHubSecretArn"
+                },
+                ""
+              ]
+            }
+          ]
         }
       ]
     }
@@ -433,6 +644,86 @@
                 }
               ]
             }
+          },
+          {
+            "Fn::If": [
+              "HasCodingPilot",
+              {
+                "PolicyName": "CodingPilotTransactions",
+                "PolicyDocument": {
+                  "Version": "2012-10-17",
+                  "Statement": [
+                    {
+                      "Effect": "Allow",
+                      "Action": [
+                        "dynamodb:ConditionCheckItem"
+                      ],
+                      "Resource": {
+                        "Fn::Sub": "arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/ck-agentic-platform-coding"
+                      }
+                    }
+                  ]
+                }
+              },
+              {
+                "Ref": "AWS::NoValue"
+              }
+            ]
+          },
+          {
+            "Fn::If": [
+              "HasCodingKiroReadback",
+              {
+                "PolicyName": "CodingKiroEnterpriseReadback",
+                "PolicyDocument": {
+                  "Version": "2012-10-17",
+                  "Statement": [
+                    {
+                      "Effect": "Allow",
+                      "Action": [
+                        "q:ListEnterpriseManagementResources"
+                      ],
+                      "Resource": "*",
+                      "Condition": {
+                        "StringEquals": {
+                          "aws:RequestedRegion": {
+                            "Ref": "CodingKiroRegion"
+                          }
+                        }
+                      }
+                    }
+                  ]
+                }
+              },
+              {
+                "Ref": "AWS::NoValue"
+              }
+            ]
+          },
+          {
+            "Fn::If": [
+              "HasCodingGitHub",
+              {
+                "PolicyName": "CodingGitHubPilotSecret",
+                "PolicyDocument": {
+                  "Version": "2012-10-17",
+                  "Statement": [
+                    {
+                      "Effect": "Allow",
+                      "Action": [
+                        "secretsmanager:GetSecretValue"
+                      ],
+                      "Resource": {
+                        "Ref": "CodingGitHubSecretArn"
+                      }
+                    }
+                  ]
+                }
+              },
+              {
+                "Ref": "AWS::NoValue"
+              }
+            ]
           },
           {
             "PolicyName": "BedrockGuardrailManagement",
@@ -1969,6 +2260,116 @@
                     "false"
                   ]
                 }
+              },
+              {
+                "Name": "CODING_PILOT_TENANT",
+                "Value": {
+                  "Ref": "CodingPilotTenant"
+                }
+              },
+              {
+                "Name": "CODING_PILOT_SUBJECTS",
+                "Value": {
+                  "Ref": "CodingPilotSubjects"
+                }
+              },
+              {
+                "Name": "CK_CODING_GATEWAY_INTEGRATION_ID",
+                "Value": {
+                  "Ref": "CodingGatewayIntegrationId"
+                }
+              },
+              {
+                "Name": "CK_CODING_CODEX_GATEWAY_INTEGRATION_ID",
+                "Value": {
+                  "Ref": "CodingCodexGatewayIntegrationId"
+                }
+              },
+              {
+                "Name": "CK_CODING_CLAUDE_MODELS",
+                "Value": {
+                  "Ref": "CodingClaudeModels"
+                }
+              },
+              {
+                "Name": "CK_CODING_CODEX_MODELS",
+                "Value": {
+                  "Ref": "CodingCodexModels"
+                }
+              },
+              {
+                "Name": "CK_CODING_KEY_MAX_BUDGET_USD",
+                "Value": {
+                  "Ref": "CodingKeyMaxBudgetUsd"
+                }
+              },
+              {
+                "Name": "CK_CODING_KEY_TTL",
+                "Value": {
+                  "Ref": "CodingKeyTtl"
+                }
+              },
+              {
+                "Name": "CK_CODING_KEY_RPM",
+                "Value": {
+                  "Ref": "CodingKeyRpm"
+                }
+              },
+              {
+                "Name": "CK_CODING_KEY_TPM",
+                "Value": {
+                  "Ref": "CodingKeyTpm"
+                }
+              },
+              {
+                "Name": "CK_CODING_MCP_API_BASE_URL",
+                "Value": {
+                  "Ref": "CodingMcpApiBaseUrl"
+                }
+              },
+              {
+                "Name": "CK_CODING_KIRO_REGION",
+                "Value": {
+                  "Ref": "CodingKiroRegion"
+                }
+              },
+              {
+                "Name": "CK_CODING_KIRO_PROFILE_ID",
+                "Value": {
+                  "Ref": "CodingKiroProfileId"
+                }
+              },
+              {
+                "Name": "CK_CODING_GITHUB_REPOSITORY",
+                "Value": {
+                  "Ref": "CodingGitHubRepository"
+                }
+              },
+              {
+                "Name": "CK_CODING_GITHUB_SECRET_ARN",
+                "Value": {
+                  "Ref": "CodingGitHubSecretArn"
+                }
+              },
+              {
+                "Name": "CODING_TABLE_NAME",
+                "Value": {
+                  "Fn::If": [
+                    "HasCodingPilot",
+                    "ck-agentic-platform-coding",
+                    ""
+                  ]
+                }
+              },
+              {
+                "Name": "CK_CODING_PILOT_ENABLED",
+                "Value": {
+                  "Fn::If": [
+                    "HasCodingPilot",
+                    "true",
+                    "false"
+                  ]
+                }
               }
             ],
             "Secrets": [
@@ -2271,6 +2672,160 @@
           ]
         }
       }
+    },
+    "CodingExchangeRoute": {
+      "Type": "AWS::ApiGatewayV2::Route",
+      "Properties": {
+        "ApiId": {
+          "Ref": "HttpApi"
+        },
+        "RouteKey": "POST /api/v1/govern/coding/enrollments/exchange",
+        "AuthorizationType": "NONE",
+        "Target": {
+          "Fn::Join": [
+            "/",
+            [
+              "integrations",
+              {
+                "Ref": "ApiIntegration"
+              }
+            ]
+          ]
+        }
+      },
+      "Condition": "HasCodingPilot"
+    },
+    "CodingHeartbeatRoute": {
+      "Type": "AWS::ApiGatewayV2::Route",
+      "Properties": {
+        "ApiId": {
+          "Ref": "HttpApi"
+        },
+        "RouteKey": "POST /api/v1/govern/coding/devices/{device_id}/heartbeat",
+        "AuthorizationType": "NONE",
+        "Target": {
+          "Fn::Join": [
+            "/",
+            [
+              "integrations",
+              {
+                "Ref": "ApiIntegration"
+              }
+            ]
+          ]
+        }
+      },
+      "Condition": "HasCodingPilot"
+    },
+    "CodingSessionRoute": {
+      "Type": "AWS::ApiGatewayV2::Route",
+      "Properties": {
+        "ApiId": {
+          "Ref": "HttpApi"
+        },
+        "RouteKey": "POST /api/v1/govern/coding/sessions",
+        "AuthorizationType": "NONE",
+        "Target": {
+          "Fn::Join": [
+            "/",
+            [
+              "integrations",
+              {
+                "Ref": "ApiIntegration"
+              }
+            ]
+          ]
+        }
+      },
+      "Condition": "HasCodingPilot"
+    },
+    "CodingCloseRoute": {
+      "Type": "AWS::ApiGatewayV2::Route",
+      "Properties": {
+        "ApiId": {
+          "Ref": "HttpApi"
+        },
+        "RouteKey": "POST /api/v1/govern/coding/sessions/{session_id}/close",
+        "AuthorizationType": "NONE",
+        "Target": {
+          "Fn::Join": [
+            "/",
+            [
+              "integrations",
+              {
+                "Ref": "ApiIntegration"
+              }
+            ]
+          ]
+        }
+      },
+      "Condition": "HasCodingPilot"
+    },
+    "CodingMcpRoute": {
+      "Type": "AWS::ApiGatewayV2::Route",
+      "Properties": {
+        "ApiId": {
+          "Ref": "HttpApi"
+        },
+        "RouteKey": "POST /api/v1/govern/coding/sessions/{session_id}/mcp",
+        "AuthorizationType": "NONE",
+        "Target": {
+          "Fn::Join": [
+            "/",
+            [
+              "integrations",
+              {
+                "Ref": "ApiIntegration"
+              }
+            ]
+          ]
+        }
+      },
+      "Condition": "HasCodingMcp"
+    },
+    "CodingMcpGetRoute": {
+      "Type": "AWS::ApiGatewayV2::Route",
+      "Properties": {
+        "ApiId": {
+          "Ref": "HttpApi"
+        },
+        "RouteKey": "GET /api/v1/govern/coding/sessions/{session_id}/mcp",
+        "AuthorizationType": "NONE",
+        "Target": {
+          "Fn::Join": [
+            "/",
+            [
+              "integrations",
+              {
+                "Ref": "ApiIntegration"
+              }
+            ]
+          ]
+        }
+      },
+      "Condition": "HasCodingMcp"
+    },
+    "CodingMcpDeleteRoute": {
+      "Type": "AWS::ApiGatewayV2::Route",
+      "Properties": {
+        "ApiId": {
+          "Ref": "HttpApi"
+        },
+        "RouteKey": "DELETE /api/v1/govern/coding/sessions/{session_id}/mcp",
+        "AuthorizationType": "NONE",
+        "Target": {
+          "Fn::Join": [
+            "/",
+            [
+              "integrations",
+              {
+                "Ref": "ApiIntegration"
+              }
+            ]
+          ]
+        }
+      },
+      "Condition": "HasCodingMcp"
     },
     "Stage": {
       "Type": "AWS::ApiGatewayV2::Stage",
