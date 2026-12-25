@@ -1,0 +1,323 @@
+"""Synthetic checks. From the coding-connector directory: python3 -B -m unittest discover -s tests -v"""
+import contextlib
+import io
+import json
+import os
+import stat
+import sys
+import tempfile
+import threading
+import unittest
+import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from ckcoding import adapters, cli, session as sessions  # noqa: E402
+from ckcoding.api import Api, check_url, parse_session  # noqa: E402
+from ckcoding.errors import ConnectorError  # noqa: E402
+
+DEVICE_TOKEN = "synthetic-device-token"
+MODEL_KEY = "synthetic-model-key"
+MCP_TOKEN = "synthetic-mcp-token"
+SECRETS = (DEVICE_TOKEN, MODEL_KEY, MCP_TOKEN)
+
+
+class FakeKeychain:
+    def __init__(self):
+        self.items = {}
+
+    def get(self, account):
+        return self.items.get(account)
+
+    def set(self, account, secret):
+        self.items[account] = secret
+
+    def delete(self, account):
+        self.items.pop(account, None)
+
+
+class Handler(BaseHTTPRequestHandler):
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        self.server.seen.append((self.path, self.headers.get("Authorization"), body))
+        status, reply = self.server.replies.get(self.path.rsplit("/", 1)[-1], (200, {}))
+        self.send_response(status)
+        if 300 <= status < 400:
+            self.send_header("Location", "/elsewhere")
+        self.end_headers()
+        self.wfile.write(json.dumps(reply).encode())
+
+    def log_message(self, *args):
+        pass
+
+
+class ControlPlane(ThreadingHTTPServer):
+    def __init__(self):
+        super().__init__(("127.0.0.1", 0), Handler)
+        self.seen = []
+        self.replies = {}
+        threading.Thread(target=self.serve_forever, daemon=True).start()
+
+    @property
+    def url(self):
+        return f"http://127.0.0.1:{self.server_address[1]}"
+
+    def stop(self):
+        self.shutdown()
+        self.server_close()
+
+
+def issued(**extra):
+    reply = {"session_id": "sess-1", "policy_version": 3, "model_route": "gateway",
+             "model_gateway": {"base_url": "https://gateway.example/v1", "model": "pilot-model", "api_key": MODEL_KEY},
+             "mcp_gateway": {"url": "https://mcp.example/mcp", "token": MCP_TOKEN}}
+    reply.update(extra)
+    return reply
+
+
+INHERITED = {"HOME": "/tmp/nohome", "PATH": "/usr/bin", "ANTHROPIC_API_KEY": "inherited", "OPENAI_API_KEY": "inherited",
+             "ANTHROPIC_BASE_URL": "https://elsewhere.example", "CLAUDE_CODE_OAUTH_TOKEN": "inherited",
+             "CODEX_API_KEY": "inherited", "NODE_TLS_REJECT_UNAUTHORIZED": "0"}
+
+
+class Adapters(unittest.TestCase):
+    def plan(self, harness, args=(), **extra):
+        return adapters.PLANNERS[harness]("/bin/client", parse_session(issued(**extra), harness),
+                                          Path("/tmp/session-home"), list(args), dict(INHERITED))
+
+    def test_credentials_stay_out_of_argv_and_files(self):
+        for harness in adapters.BINARIES:
+            plan = self.plan(harness)
+            written = " ".join(plan.argv) + "".join(plan.files.values())
+            for secret in SECRETS:
+                self.assertNotIn(secret, written, harness)
+
+    def test_inherited_provider_auth_is_removed_for_gateway_clients(self):
+        for harness in ("claude-code", "codex-cli"):
+            env = self.plan(harness).env
+            self.assertNotIn("inherited", env.values(), harness)
+            self.assertNotIn("NODE_TLS_REJECT_UNAUTHORIZED", env)
+
+    def test_claude_uses_the_gateway_root_and_ignores_repository_settings(self):
+        plan = self.plan("claude-code")
+        self.assertEqual(plan.env["ANTHROPIC_BASE_URL"], "https://gateway.example")
+        self.assertEqual(plan.env["ANTHROPIC_AUTH_TOKEN"], MODEL_KEY)
+        self.assertEqual(plan.argv[1:3], ["--setting-sources", "user"])
+        self.assertIn("--strict-mcp-config", plan.argv)
+        # Claude blanks credential-looking names in MCP headers; see CLAUDE_MCP_VAR.
+        mcp = plan.files[Path("/tmp/session-home/mcp.json")]
+        self.assertIn("${CK_CODING_MCP_BEARER}", mcp)
+        self.assertEqual(plan.env["CK_CODING_MCP_BEARER"], MCP_TOKEN)
+
+    def test_codex_uses_responses_in_an_isolated_home(self):
+        plan = self.plan("codex-cli")
+        config = plan.files[Path("/tmp/session-home/config.toml")]
+        self.assertIn('wire_api = "responses"', config)
+        self.assertIn('base_url = "https://gateway.example/v1"', config)
+        self.assertEqual(plan.env["CODEX_HOME"], "/tmp/session-home")
+        self.assertIn(f'[projects.{json.dumps(str(Path.cwd().resolve()))}]\ntrust_level = "untrusted"', config)
+        self.assertIn("--no-daemon", plan.argv)
+        self.assertNotIn("--no-daemon", self.plan("codex-cli", ["exec", "hi"]).argv)
+
+    def test_kiro_keeps_native_auth_and_scopes_mcp(self):
+        plan = self.plan("kiro-cli", model_gateway=None)
+        ((path, text),) = plan.files.items()
+        agent = json.loads(text)
+        self.assertEqual(path, Path("/tmp/nohome/.kiro/agents/ck-coding-sess-1.json"))
+        self.assertFalse(agent["includeMcpJson"])
+        self.assertEqual(list(agent["mcpServers"]), ["ck-gateway"])
+        self.assertEqual(plan.env["ANTHROPIC_API_KEY"], "inherited")
+
+    def test_override_arguments_are_refused(self):
+        for harness, args in (("claude-code", ["--settings=x"]), ("claude-code", ["auth"]),
+                              ("codex-cli", ["-cmodel_provider=openai"]), ("codex-cli", ["exec", "--profile", "x"]),
+                              ("codex-cli", ["login"]), ("codex-cli", ["-C/elsewhere"]), ("kiro-cli", ["--agent", "x"]), ("kiro-cli", ["-a"])):
+            with self.assertRaises(ConnectorError, msg=args):
+                adapters.check_args(harness, args)
+        adapters.check_args("claude-code", ["-p", "say hello"])
+        adapters.check_args("codex-cli", ["exec", "--", "--model"])
+
+    def test_linked_worktree_includes_the_main_checkout(self):
+        with tempfile.TemporaryDirectory() as directory:
+            main, linked = Path(directory).resolve() / "main", Path(directory).resolve() / "linked"
+            (main / ".git" / "worktrees" / "linked").mkdir(parents=True)
+            linked.mkdir()
+            (linked / ".git").write_text(f"gitdir: {main}/.git/worktrees/linked\n")
+            self.assertIn(main, adapters.project_dirs(linked))
+
+    def test_managed_provider_settings_block_launch(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "managed.json"
+            path.write_text('{"env":{"ANTHROPIC_BASE_URL":"x"}}')
+            with self.assertRaises(ConnectorError):
+                adapters.check_managed("claude-code", {"claude-code": (path, ("ANTHROPIC_",))})
+
+
+class Responses(unittest.TestCase):
+    def test_missing_integrations_fail(self):
+        for harness, extra in (("claude-code", {"model_gateway": None}), ("codex-cli", {"model_gateway": None}),
+                               ("kiro-cli", {"mcp_gateway": None})):
+            with self.assertRaises(ConnectorError, msg=harness):
+                parse_session(issued(**extra), harness)
+
+    def test_bad_issued_values_fail(self):
+        for gateway in ({"base_url": "http://gateway.example", "model": "m", "api_key": "k"},
+                        {"base_url": "https://u:p@gateway.example", "model": "m", "api_key": "k"},
+                        {"base_url": "https://gateway.example", "model": "--oss", "api_key": "k"},
+                        {"base_url": "https://gateway.example", "model": "m"}):
+            with self.assertRaises(ConnectorError):
+                parse_session(issued(model_gateway=gateway), "claude-code")
+        with self.assertRaises(ConnectorError):
+            parse_session(issued(session_id="../x"), "kiro-cli")
+
+    def test_url_rules(self):
+        check_url("http://localhost:8000", "u")
+        with self.assertRaises(ConnectorError):
+            check_url("http://example.com", "u")
+
+    def test_errors_redact_and_redirects_are_not_followed(self):
+        server = ControlPlane()
+        self.addCleanup(server.stop)
+        api = Api(server.url, DEVICE_TOKEN)
+        server.replies["sessions"] = (403, {"detail": f"denied {DEVICE_TOKEN}"})
+        with self.assertRaises(ConnectorError) as caught:
+            api.post("/sessions", {})
+        self.assertIn("403", str(caught.exception))
+        self.assertNotIn(DEVICE_TOKEN, str(caught.exception))
+        server.replies["sessions"] = (307, {})
+        with self.assertRaises(ConnectorError):
+            api.post("/sessions", {})
+        self.assertEqual(len(server.seen), 2)
+
+
+class EndToEnd(unittest.TestCase):
+    """Enroll and launch a stand-in client against a loopback control plane."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.server = ControlPlane()
+        self.addCleanup(self.server.stop)
+        self.server.replies["exchange"] = (200, {"device_id": "dev-1", "device_token": DEVICE_TOKEN,
+                                                 "expires_at": "2999-01-01T00:00:00Z"})
+        self.server.replies["sessions"] = (200, issued())
+        bin_dir = self.root / "bin"
+        bin_dir.mkdir()
+        self.record = self.root / "launch.json"
+        for name, version in (("claude", "1.2.3 (Claude Code)"), ("codex", "codex-cli 4.5.6"),
+                              ("kiro-cli", "kiro-cli 7.8.9")):
+            fake = bin_dir / name
+            fake.write_text(f"""#!{sys.executable}
+import json, os, sys
+if sys.argv[1:] == ["--version"]:
+    print("{version}"); sys.exit(0)
+dirs = [os.environ.get("CLAUDE_CONFIG_DIR") or os.environ.get("CODEX_HOME"),
+        os.path.join(os.environ["HOME"], ".kiro", "agents")]
+files = {{}}
+for d in dirs:
+    if d and os.path.isdir(d):
+        for f in os.listdir(d):
+            p = os.path.join(d, f)
+            files[p] = [os.stat(p).st_mode & 0o777, open(p).read()]
+with open({str(self.record)!r}, "w") as out:
+    json.dump({{"argv": sys.argv[1:], "files": files}}, out)
+sys.exit(int(os.environ.get("FAKE_EXIT", "0")))
+""")
+            fake.chmod(0o700)
+        patcher = mock.patch.dict(os.environ, {"HOME": str(self.root), "PATH": str(bin_dir),
+                                               "CK_CODING_STATE_DIR": str(self.root / "state")})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        # The developer's own client variables must not reach the stand-in clients.
+        for name in ("KIRO_HOME", "CODEX_HOME", "CLAUDE_CONFIG_DIR"):
+            os.environ.pop(name, None)
+        self.keychain = FakeKeychain()
+
+    def cli(self, *argv, stdin=""):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), \
+                mock.patch("sys.stdin", io.StringIO(stdin)), mock.patch.object(adapters, "MANAGED_FILES", {}):
+            status = cli.main(list(argv), keychain=self.keychain)
+        for secret in SECRETS:
+            self.assertNotIn(secret, out.getvalue() + err.getvalue())
+        return status, err.getvalue()
+
+    def enroll(self):
+        self.assertEqual(self.cli("enroll", "--api-url", self.server.url, stdin="one-time\n")[0], 0)
+
+    def test_enroll_then_launch_and_clean_up(self):
+        self.enroll()
+        for client in ("claude", "codex", "kiro"):
+            status, _ = self.cli("run", client)
+            self.assertEqual(status, 0, client)
+            launch = json.loads(self.record.read_text())
+            self.assertTrue(launch["files"], client)
+            for path, (mode, text) in launch["files"].items():
+                self.assertFalse(os.path.exists(path), path)
+                if not path.endswith("owner.json"):
+                    self.assertEqual(mode, 0o600, path)
+                for secret in SECRETS:
+                    self.assertNotIn(secret, text + " ".join(launch["argv"]))
+        self.assertEqual(os.listdir(self.root / "state" / "sessions"), [])
+        config = self.root / "state" / "config.json"
+        self.assertNotIn(DEVICE_TOKEN, config.read_text())
+        self.assertEqual(stat.S_IMODE(config.stat().st_mode), 0o600)
+        path, auth, body = [s for s in self.server.seen if s[0].endswith("/sessions")][0]
+        self.assertEqual((path, auth), ("/api/v1/govern/coding/sessions", f"Bearer {DEVICE_TOKEN}"))
+        self.assertEqual(body, {"device_id": "dev-1", "harness": "claude-code", "version": "1.2.3"})
+        beats = [s[2] for s in self.server.seen if s[0].endswith("/heartbeat")]
+        self.assertIn({"harness": "codex-cli", "version": "4.5.6"}, beats[0]["harnesses"])
+        self.assertEqual(beats[-1]["applied_policy_version"], 3)
+
+    def test_client_failure_is_reported(self):
+        self.enroll()
+        with mock.patch.dict(os.environ, {"FAKE_EXIT": "7"}):
+            status, err = self.cli("run", "codex")
+        self.assertEqual(status, 7)
+        self.assertIn("No other provider was tried", err)
+
+    def test_api_failure_does_not_launch(self):
+        self.enroll()
+        self.server.replies["sessions"] = (503, {"detail": "gateway not configured"})
+        status, err = self.cli("run", "claude")
+        self.assertEqual(status, 1)
+        self.assertIn("gateway not configured", err)
+        self.assertFalse(self.record.exists())
+
+    def test_killed_launch_is_swept(self):
+        root = self.root / "state" / "sessions"
+        home = sessions.new_home(root)
+        leftover = self.root / "agent.json"
+        leftover.write_text("{}")
+        (home / "owner.json").write_text(json.dumps({"pid": 2 ** 22 + 1, "files": [str(leftover)]}))
+        sessions.sweep(root)
+        self.assertFalse(leftover.exists())
+        self.assertFalse(home.exists())
+
+    def test_forget_removes_local_credential(self):
+        self.enroll()
+        self.assertEqual(self.cli("forget")[0], 0)
+        self.assertEqual(self.keychain.items, {})
+
+
+@unittest.skipUnless(sys.platform == "darwin" and os.environ.get("CK_CODING_LIVE_KEYCHAIN") == "1",
+                     "set CK_CODING_LIVE_KEYCHAIN=1 to write a throwaway item to the login Keychain")
+class LiveKeychain(unittest.TestCase):
+    def test_round_trip(self):
+        from ckcoding.keychain import Keychain
+        keychain, account = Keychain("com.ck.coding-connector.test"), uuid.uuid4().hex
+        self.addCleanup(keychain.delete, account)
+        self.assertIsNone(keychain.get(account))
+        keychain.set(account, "synthetic-one")
+        keychain.set(account, "synthetic-two")
+        self.assertEqual(keychain.get(account), "synthetic-two")
+        keychain.delete(account)
+        self.assertIsNone(keychain.get(account))
+
+
+if __name__ == "__main__":
+    unittest.main()
