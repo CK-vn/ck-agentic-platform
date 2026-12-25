@@ -203,6 +203,14 @@ stays on. That alarm is also on from the stack update until the first sweep. Bef
 `/ecs/ck-agentic-platform-key-cleanup` and adds actions to both alarms
 (`docs/secure-teardown-runbook.md`, step 8). Nothing here was applied, and no live IAM was checked.
 
+Image-only releases update the ECS service task definition; CloudFormation still owns the cleanup task
+and schedule. After each image-only release, synchronize the service stack's `ImageUri` to the
+verified live backend digest and check that the schedule targets the updated cleanup revision.
+Do this before the next image release, since the repository lifecycle rule keeps the ten newest
+images. Check for a successful sweep and verify the alarm destinations. Use the
+[CloudFormation update procedure](../../../docs/architecture/github-actions-cicd.md#updating-the-backend-cloudformation-stack)
+to obtain the live digest for any service-stack configuration change.
+
 ## Langfuse project keys
 
 A deployment that traces to Langfuse uses the keys of its use case's own project. The backend
@@ -217,8 +225,9 @@ To make a use case ready:
    `langfuse-<use_case>-keys`, a JSON object with `langfuse_public_key` and `langfuse_secret_key`,
    tagged `managed_by=fsi-agent-kit` and `use_case=<use_case>`. For a catalog template that depends
    on `foundation-stack`, `<use_case>` is the deployment name.
-3. On this stack, the operator adds the secret's full ARN to `SecureGatewaySecretArns`. Without
-   that the backend may not read it, and the refusal stays.
+3. On this stack, the operator adds the secret's full ARN to `SecureGatewaySecretArns`. Pass the live backend
+   digest explicitly as `ImageUri` when updating the service stack. The backend can read the
+   new secret once the stack update completes.
 
 Which requests need it, where the foundation stack reports a Langfuse: every Quick Deploy, a
 Deploy from Git that sets `LANGFUSE_HOST` or `LANGFUSE_SECRET_NAME`, and a catalog template that

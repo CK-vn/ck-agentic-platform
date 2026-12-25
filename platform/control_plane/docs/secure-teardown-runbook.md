@@ -344,7 +344,10 @@ The build boundary steps are detailed in [secure-build-boundary.md](secure-build
 3. Release these **together**, as one change. With the CloudFormation-based stack the order is: the
    **core stack** (the others need its two new signing secrets), then `aws-backend/pipeline/`, then
    the service stack, with the pipeline's outputs `state_machine_arn` as `DeploymentStateMachineArn`
-   and `build_peer_deployment_ids` as `BuildPeerDeploymentIds`.
+   and `build_peer_deployment_ids` as `BuildPeerDeploymentIds`. For a coordinated release, pass
+   the new verified backend digest as `ImageUri`. For a configuration-only service update, pass
+   the current ECS backend digest as described in the
+   [CloudFormation update procedure](../../docs/architecture/github-actions-cicd.md#updating-the-backend-cloudformation-stack).
 
    | Part | Source |
    |---|---|
@@ -430,7 +433,8 @@ The build boundary steps are detailed in [secure-build-boundary.md](secure-build
     `build_peer_networks` under its deployment id, and its distribution in
     `build_gateway_distribution_arns` or `build_foundation_distribution_arns`. With the
     CloudFormation-based stack apply `aws-backend/pipeline/` first, then update the service stack's
-    `BuildPeerDeploymentIds`. **Until then every catalog and customer template is refused**, and while
+    `BuildPeerDeploymentIds` and explicitly pass the current ECS backend digest as `ImageUri`.
+    **Until then every catalog and customer template is refused**, and while
     no gateway or foundation is listed at all, none is built either. Let shared executions finish
     before you request a gateway or foundation: a build already running is not kept out of the new
     network. Before a market-surveillance deployment is redeployed or destroyed, add its guardrail to
@@ -481,7 +485,8 @@ cleanup**: keys already issued stay valid and nothing revokes them. A backend fr
 Langfuse change gives traced deployments the foundation's shared secret again. So, in this order:
 
 1. **Stop new keys and new builds.** In the CloudFormation installation, set only the service stack's
-   `BuildPeerDeploymentIds` to empty and keep every other parameter. Leave the list in
+   `BuildPeerDeploymentIds` to empty and set `ImageUri` to the current ECS backend digest.
+   Reuse the other service parameters. Leave the list in
    `aws-backend/pipeline/` as it is: it keeps other builds out of the gateway and foundation networks.
    The API then refuses every Foundry, catalog and customer build (`peer_networks_not_listed`), also
    one that is already approved, before it issues a key. This also refuses their **redeploys, and their
@@ -490,8 +495,8 @@ Langfuse change gives traced deployments the foundation's shared secret again. S
    it. Reject the open requests there and approve none.
 2. Wait until the ECS service runs only tasks with that setting and no execution or build is running.
 3. **Keep the cleanup**: its schedule, task, role and both alarms. Look for `"ok": true` in its log.
-4. **Replace the backend image, if that is what has to go.** The cleanup task uses the same `ImageUri`,
-   so the older image must hold `cli/gateway_key_cleanup.py`; `e4860da` is the oldest release on
+4. **Replace the backend image, if that is what has to go.** When rolling back both tasks, explicitly set the service stack's `ImageUri` to the verified rollback
+   digest. The earlier image must hold `cli/gateway_key_cleanup.py`; `e4860da` is the oldest release on
    `main` that does and that also knows the check of step 1. While that image runs, keep step 1 in force: it is all that
    stops a traced deploy from getting the shared Langfuse secret. Do not run `--retry` with it: that
    version can lose a missing audit entry.
