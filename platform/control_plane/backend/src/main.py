@@ -321,6 +321,7 @@ from api.routes.govern_latent_capability import router as govern_latent_capabili
 from api.routes.secure_integrations import router as secure_integrations_router
 from api.routes.secure_validation import router as secure_validation_router
 from api.routes.govern_coding import router as govern_coding_router
+from api.routes.govern_coding_evidence import router as govern_coding_evidence_router
 
 # Include routers
 app.include_router(projects_router, prefix=settings.API_PREFIX)
@@ -448,6 +449,7 @@ app.include_router(govern_latent_capability_router, prefix=settings.API_PREFIX)
 app.include_router(secure_integrations_router, prefix=settings.API_PREFIX)
 app.include_router(secure_validation_router, prefix=settings.API_PREFIX)
 app.include_router(govern_coding_router, prefix=settings.API_PREFIX)
+app.include_router(govern_coding_evidence_router, prefix=settings.API_PREFIX)
 
 # Multi-cloud connectors (Azure, GCP, ServiceNow, Salesforce, Copilot Studio)
 app.include_router(multicloud_router)
@@ -589,6 +591,7 @@ if settings.ROOT_PATH:
     app.include_router(secure_integrations_router, prefix=f"{settings.ROOT_PATH}{settings.API_PREFIX}")
     app.include_router(secure_validation_router, prefix=f"{settings.ROOT_PATH}{settings.API_PREFIX}")
     app.include_router(govern_coding_router, prefix=f"{settings.ROOT_PATH}{settings.API_PREFIX}")
+    app.include_router(govern_coding_evidence_router, prefix=f"{settings.ROOT_PATH}{settings.API_PREFIX}")
 
     app.include_router(multicloud_router, prefix=settings.ROOT_PATH)
 

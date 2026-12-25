@@ -19,6 +19,7 @@ export interface PilotDevice {
   created_at?: string;
   expires_at?: string;
   last_seen_at?: string | null;
+  token_revoked_at?: string | null;
   harnesses?: { harness: string; version?: string }[];
   applied_policy_version?: number | null;
 }
@@ -89,6 +90,18 @@ export interface PilotApproval {
   review?: Record<string, string>;
 }
 
+export interface PilotPolicy {
+  policy_id: string;
+  display_name: string;
+  version: number;
+  harnesses: HarnessId[];
+  models: string[];
+  allowed_tools: string[];
+  blocked_tools: string[];
+  allowed_tier: 'read_only' | 'read_write' | 'full';
+  mcp_enabled: boolean;
+}
+
 export interface KiroProfilePolicy {
   state: string;
   reason?: string;
@@ -127,6 +140,20 @@ function asItems<T>(data: unknown, idField?: string): T[] {
 }
 
 export const codingPilotApi = {
+  listPolicies: async (): Promise<PilotPolicy[]> => {
+    const { data } = await client.get(`${BASE}/policies`);
+    return asItems<PilotPolicy>(data, 'policy_id');
+  },
+
+  publishPolicy: async (id: string, revision: number, policy: Omit<PilotPolicy, 'policy_id' | 'version'>): Promise<PilotPolicy> => {
+    const { data } = await client.post(`${BASE}/policies/${encodeURIComponent(id)}/publish`, {
+      ...policy, expected_version: revision,
+    });
+    const version = asObject(data, 'a published policy version').version;
+    if (typeof version !== 'number') throw new UnexpectedResponseError('a published policy version');
+    return { ...policy, policy_id: id, version };
+  },
+
   createEnrollment: async (deviceName: string): Promise<Enrollment> => {
     const { data } = await client.post(`${BASE}/enrollments`, { device_name: deviceName });
     const body = asObject(data, 'an enrollment code');
@@ -139,6 +166,14 @@ export const codingPilotApi = {
   listDevices: async (): Promise<PilotDevice[]> => {
     const { data } = await client.get(`${BASE}/devices`);
     return asItems<PilotDevice>(data, 'device_id');
+  },
+
+  revokeDevice: async (deviceId: string): Promise<{ pending: boolean }> => {
+    const { data } = await client.post(`${BASE}/devices/${encodeURIComponent(deviceId)}/revoke`);
+    const body = asObject(data, 'a device revocation result');
+    if (body.state !== 'revoked') throw new UnexpectedResponseError('a confirmed device credential revoke');
+    const sessions = asItems<{ state?: string }>({ items: body.sessions });
+    return { pending: sessions.some(session => session.state !== 'revoked' && session.state !== 'issue_failed') };
   },
 
   listSessions: async (): Promise<PilotSession[]> => {

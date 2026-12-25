@@ -130,12 +130,20 @@ def heartbeat(device_id: str, body: Heartbeat, device: dict = Depends(require_de
     return svc.heartbeat(device, [h.model_dump() for h in body.harnesses], body.applied_policy_version)
 
 
+@router.post("/devices/{device_id}/revoke")
+def revoke_device(device_id: str, user: PilotUser = Depends(require_pilot_operator),
+                  svc: coding.CodingService = Depends(get_service)):
+    return svc.revoke_device(device_id, user.subject)
+
+
 @router.post("/sessions")
 def open_session(body: SessionOpen, device: dict = Depends(require_device),
                  svc: coding.CodingService = Depends(get_service)):
+    from api.routes.govern_coding_evidence import attach_mcp_grant
+
     if body.device_id != device["device_id"]:
         raise HTTPException(403, {"code": "device_mismatch"})
-    return svc.open_session(device, body.harness, body.version)
+    return attach_mcp_grant(svc, svc.open_session(device, body.harness, body.version))
 
 
 @router.get("/sessions")

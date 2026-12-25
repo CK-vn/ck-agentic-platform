@@ -1,5 +1,6 @@
 """`create_draft_pr` against fixture responses. Nothing here reaches GitHub or AWS."""
 
+from contextlib import nullcontext
 import json
 
 import pytest
@@ -88,17 +89,35 @@ def test_opens_a_draft_and_returns_only_number_url_and_sha():
         assert sent["allow_redirects"] is False and sent["timeout"]
 
 
+def test_export_checks_remain_bound_to_the_verified_repository_and_commit(monkeypatch):
+    for key, value in ENV.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setattr(github, "_resolve_token", lambda _: TOKEN)
+    http = Http(Response(200, {"total_count": 2, "check_runs": [
+        {"name": "Unit tests", "status": "completed", "conclusion": "success", "head_sha": SHA},
+        {"name": "Unattributed", "status": "completed", "head_sha": "b" * 40},
+    ]}))
+    monkeypatch.setattr(github, "_session", lambda: nullcontext(http))
+
+    assert github.github_check_summary("https://github.com/another/repo/pull/7", SHA)["state"] == "unavailable"
+    assert http.calls == []
+    evidence = github.github_check_summary(f"https://github.com/{REPO}/pull/7", SHA)
+    assert evidence["state"] == "partial"
+    assert evidence["checks"] == [{"name": "Unit tests", "status": "completed", "conclusion": "success"}]
+    assert http.calls[0][:2] == ("GET", f"https://api.github.com/repos/{REPO}/commits/{SHA}/check-runs?per_page=100")
+
+
 def test_the_spec_requires_approval_and_exactly_these_arguments():
     spec = tool(Http())
     assert spec.approval_required is True
-    assert spec.approval_scope == f"{REPO}:main"
+    assert spec.approval_scope == f"{REPO}:main ← pilot/*"
     assert set(spec.review_fields) == set(spec.schema["required"])
     validator = Draft202012Validator(spec.schema)
     assert validator.is_valid(ARGS)
     for bad in (
         {**ARGS, "base": "release"}, {**ARGS, "repository": "other/repo"}, {**ARGS, "head": "main"},
         {**ARGS, "commit_sha": "abc"}, {k: v for k, v in ARGS.items() if k != "commit_sha"},
-        {**ARGS, "summary": "x" * 2001},
+        {**ARGS, "summary": "x" * 257},
     ):
         assert not validator.is_valid(bad)
 
@@ -116,7 +135,7 @@ def test_a_head_outside_the_prefix_is_refused_before_any_call_or_secret_read(hea
 
 @pytest.mark.parametrize("args", [
     {**ARGS, "title": " "}, {**ARGS, "title": "a\nb"}, {**ARGS, "title": "x" * 121},
-    {**ARGS, "summary": "x" * 2001}, {**ARGS, "commit_sha": SHA.upper()}, {**ARGS, "commit_sha": SHA + "\n"},
+    {**ARGS, "summary": "x" * 257}, {**ARGS, "commit_sha": SHA.upper()}, {**ARGS, "commit_sha": SHA + "\n"},
     {**ARGS, "base": "release"}, {**ARGS, "title": 5},
 ])
 def test_the_handler_bounds_arguments_itself(args):

@@ -24,7 +24,7 @@ The task has a public address for outbound AWS access but accepts inbound traffi
 only from the private load balancer. PostgreSQL accepts connections only from the
 task security group. No NAT gateway is required. The API Gateway authorizer and
 backend both validate Cognito tokens. Development authentication and API docs are
-disabled. `/api/v1/ping` is public. With the Agentic Coding pilot enabled, the three
+disabled. `/api/v1/ping` is public. With the Agentic Coding pilot enabled, the
 connector routes accept a one-time enrollment code or device token verified by
 the backend. Human pilot routes use Cognito.
 
@@ -84,6 +84,27 @@ registered pilot gateway's integration ID and the model aliases verified for eac
 CLI. The existing Secure gateway key approval policy and secret grant apply to
 that integration. Run the smoke checks against the intended pilot tenant before a
 customer demo. The defaults keep the pilot off.
+
+Set `CodingMcpApiBaseUrl` to the verified backend API base ending in `/api/v1` to
+enable the separate MCP route. It accepts only a grant from an active coding
+session with MCP enabled in its assigned policy. The built-in pilot tools read
+synthetic onboarding standards and produce an explicitly synthetic PR preview.
+
+`CodingKiroRegion` and `CodingKiroProfileId` enable optional readback for the
+configured Kiro Enterprise Management profile. They grant only the resource listing
+operation in the configured Region. Readback identifies what the vendor reports
+for the profile. The laptop's observed state is shown separately.
+
+`CodingGitHubRepository` and `CodingGitHubSecretArn` opt in to the real draft PR
+tool. Use a synthetic pilot repository and a token limited to that repository,
+with permission to read branch references and create pull requests. Grant checks
+read access to include CI status in the evidence export. Store the
+token as the value of the referenced secret. The tool checks a pushed branch
+under `pilot/` against the commit the approver saw, targets `main`, and reads
+back the draft. The policy must include `create_draft_pr` to expose it.
+
+When pausing the pilot, revoke active credentials before disabling the service
+configuration. The gateway TTL bounds credentials from an interrupted session.
 
 ## Secure integration stores and grants
 

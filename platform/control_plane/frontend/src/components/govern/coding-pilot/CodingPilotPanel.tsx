@@ -35,6 +35,8 @@ export default function CodingPilotPanel() {
   const [creating, setCreating] = useState(false);
   const [enrollment, setEnrollment] = useState<Enrollment | null>(null);
   const [enrollFailure, setEnrollFailure] = useState<Failure | null>(null);
+  const [revokingDevice, setRevokingDevice] = useState<string | null>(null);
+  const [deviceNotice, setDeviceNotice] = useState<{ error: boolean; message: string } | null>(null);
 
   const [posted, setPosted] = useState<Record<string, string>>({});
   // Bumped whenever the selected session's usage and approvals should be read again.
@@ -102,6 +104,23 @@ export default function CodingPilotPanel() {
     }
   };
 
+  const revokeDevice = async (id: string) => {
+    setRevokingDevice(id);
+    setDeviceNotice(null);
+    try {
+      const { pending } = await codingPilotApi.revokeDevice(id);
+      setDeviceNotice({
+        error: false,
+        message: pending ? 'Device revoked. Some session credentials still need gateway confirmation.' : 'Device access revoked.',
+      });
+    } catch (cause) {
+      setDeviceNotice({ error: true, message: describeFailure(cause).message });
+    } finally {
+      setRevokingDevice(null);
+      refresh();
+    }
+  };
+
   const loadMore = async () => {
     if (!selectedId || events.status !== 'ok' || !events.data.next_cursor) return;
     const id = selectedId;
@@ -134,8 +153,10 @@ export default function CodingPilotPanel() {
         failure={enrollFailure}
         onDismiss={() => setEnrollment(null)}
       />
-      <CodingPilotPolicies canPublish={roleGate(callerRole, 'OPERATOR', 'Publishing a pilot policy').allowed} />
-      <DevicesView read={devices} />
+      <CodingPilotPolicies roleLevel={callerRole} />
+      {deviceNotice && <p role={deviceNotice.error ? 'alert' : 'status'} className="text-sm">{deviceNotice.message}</p>}
+      <DevicesView read={devices} revoking={revokingDevice}
+        onRevoke={roleGate(callerRole, 'OPERATOR', 'Revoking device access').allowed ? id => void revokeDevice(id) : undefined} />
       <SessionsView read={sessions} selectedId={selectedId} onSelect={select} />
       {session && (
         <SessionDetailView

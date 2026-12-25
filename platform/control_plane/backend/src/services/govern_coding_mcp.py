@@ -2,13 +2,19 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from hashlib import sha256
+from hmac import compare_digest
 import json
+from secrets import token_urlsafe
 from typing import Any, Callable, Literal
+from urllib.parse import urlsplit
 
+from boto3.dynamodb.conditions import Key
 from botocore.exceptions import ClientError
 from jsonschema import Draft202012Validator
+
+from services.govern_coding_github import GitHubDraftPrError, TOOL_NAME, github_draft_pr_tool
 
 
 @dataclass(frozen=True)
@@ -17,6 +23,8 @@ class Tool:
     schema: dict[str, Any]
     run: Callable[[dict[str, Any]], Any]
     approval_required: bool = False
+    approval_scope: str = ""
+    review_fields: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -41,9 +49,60 @@ class ApprovalError(Exception):
     """A requested state transition was refused."""
 
 
-def _approval_id(session: ToolSession, tool: str, arguments: dict[str, Any]) -> str:
+@dataclass(frozen=True)
+class McpGrant:
+    url: str
+    token: str = field(repr=False)
+
+
+class CodingMcpAccess:
+    """Issue and validate a credential dedicated to one MCP session."""
+
+    def __init__(self, table: Any, now_epoch: Callable[[], int], api_base_url: str):
+        base = urlsplit(api_base_url)
+        if (
+            base.scheme != "https" or not base.hostname or base.username or base.password
+            or base.query or base.fragment
+        ):
+            raise ValueError("mcp_api_base_must_be_https")
+        self.table = table
+        self.now_epoch = now_epoch
+        self.api_base_url = api_base_url.rstrip("/")
+
+    @staticmethod
+    def _key(session: ToolSession) -> dict[str, str]:
+        return {"pk": f"CODING_MCP#{session.tenant}#{session.session_id}", "sk": "GRANT"}
+
+    def issue(self, session: ToolSession, expires_at_epoch: int) -> McpGrant:
+        if expires_at_epoch <= self.now_epoch():
+            raise ValueError("mcp_session_expired")
+        token = token_urlsafe(32)
+        self.table.put_item(
+            Item={
+                **self._key(session),
+                "token_digest": sha256(token.encode()).hexdigest(),
+                "policy_version": session.policy_version,
+                "expires_at_epoch": expires_at_epoch,
+            },
+            ConditionExpression="attribute_not_exists(pk)",
+        )
+        url = f"{self.api_base_url}/govern/coding/sessions/{session.session_id}/mcp"
+        return McpGrant(url, token)
+
+    def verify(self, session: ToolSession, token: str) -> bool:
+        if len(token) != 43 or not token.isascii():
+            return False
+        grant = self.table.get_item(Key=self._key(session), ConsistentRead=True).get("Item")
+        if not grant or grant["policy_version"] != session.policy_version:
+            return False
+        return int(grant["expires_at_epoch"]) > self.now_epoch() and compare_digest(
+            sha256(token.encode()).hexdigest(), grant["token_digest"],
+        )
+
+
+def _approval_id(session: ToolSession, name: str, tool: Tool, arguments: dict[str, Any]) -> str:
     canonical = json.dumps(
-        [session.policy_version, tool, arguments], ensure_ascii=False,
+        [session.policy_version, name, tool.approval_scope, arguments], ensure_ascii=False,
         sort_keys=True, separators=(",", ":"), allow_nan=False,
     )
     return sha256(canonical.encode()).hexdigest()
@@ -58,9 +117,28 @@ class CodingToolApprovals:
         self.approval_ttl = approval_ttl
 
     def _key(self, session: ToolSession, approval_id: str) -> dict[str, str]:
-        return {"pk": f"CODING_MCP#{session.tenant}#{session.session_id}", "sk": approval_id}
+        return {"pk": f"CODING_MCP#{session.tenant}#{session.session_id}", "sk": f"APR#{approval_id}"}
 
-    def get_or_request(self, session: ToolSession, approval_id: str, name: str) -> str:
+    def list(self, session: ToolSession) -> list[dict[str, Any]]:
+        result = self.table.query(
+            KeyConditionExpression=Key("pk").eq(self._key(session, "")["pk"]) & Key("sk").begins_with("APR#"),
+            ConsistentRead=True,
+            Limit=100,
+        )
+        return [
+            {
+                "id": row["sk"].removeprefix("APR#"),
+                "tool": row["tool"],
+                "state": "expired" if int(row["expires_at_epoch"]) <= self.now_epoch() else row["state"],
+                "expires_at_epoch": int(row["expires_at_epoch"]),
+                "review": row.get("review", {}),
+            }
+            for row in result["Items"]
+        ]
+
+    def get_or_request(
+        self, session: ToolSession, approval_id: str, name: str, review: dict[str, str],
+    ) -> str:
         key = self._key(session, approval_id)
         row = self.table.get_item(Key=key, ConsistentRead=True).get("Item")
         if row is not None:
@@ -73,6 +151,7 @@ class CodingToolApprovals:
                     "developer": session.developer,
                     "policy_version": session.policy_version,
                     "tool": name,
+                    "review": review,
                     "state": "pending",
                     "expires_at_epoch": self.now_epoch() + self.approval_ttl,
                 },
@@ -139,8 +218,14 @@ class CodingMcpTools:
 
         approval_id = None
         if tool.approval_required:
-            approval_id = _approval_id(session, name, arguments)
-            approval = self.approvals.get_or_request(session, approval_id, name)
+            approval_id = _approval_id(session, name, tool, arguments)
+            review = {
+                key: value[:256] for key in tool.review_fields
+                if isinstance(value := arguments.get(key), str)
+            }
+            if tool.approval_scope:
+                review["target"] = tool.approval_scope
+            approval = self.approvals.get_or_request(session, approval_id, name, review)
             if approval == "pending":
                 return ToolDecision("approval_required", "operator_approval_required", approval_id)
             if approval != "approved":
@@ -152,6 +237,8 @@ class CodingMcpTools:
 
         try:
             result = tool.run(arguments)
+        except GitHubDraftPrError as exc:
+            return ToolDecision("failed", exc.code, approval_id)
         except Exception:
             # A handler can fail after an external side effect. Do not release the claim.
             return ToolDecision("failed", "tool_execution_failed", approval_id)
@@ -185,6 +272,22 @@ def demo_tools() -> dict[str, Tool]:
             approval_required=True,
         ),
     }
+
+
+def pilot_tools() -> dict[str, Tool]:
+    tools = demo_tools()
+    try:
+        spec = github_draft_pr_tool()
+    except ValueError:
+        # The synthetic tools remain available without a configured GitHub pilot.
+        return tools
+    if spec:
+        tools[TOOL_NAME] = Tool(
+            description=spec.description, schema=spec.schema, run=spec.run,
+            approval_required=spec.approval_required, approval_scope=spec.approval_scope,
+            review_fields=spec.review_fields,
+        )
+    return tools
 
 
 _SUPPORTED_PROTOCOLS = frozenset({"2025-03-26", "2025-06-18", "2025-11-25"})

@@ -53,7 +53,10 @@ _REVOKE_STATES = {"Confirmed": "revoked", "Pending": "revoke_pending", "Failed":
 _TOKEN = re.compile(r"^ckd_([0-9a-f]{32})\.([A-Za-z0-9_-]{20,128})$")
 _CODE = re.compile(r"^[a-z0-9][a-z0-9_.:-]{0,79}$")
 _EVENT_ID = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
-_EVENT_DATA = ("decision", "model", "tool", "reason", "http_status", "state")
+_EVENT_DATA = (
+    "decision", "model", "tool", "reason", "http_status", "state",
+    "actor", "pr_number", "pr_url", "commit_sha",
+)
 
 
 class CodingError(Exception):
@@ -264,6 +267,7 @@ class CodingService:
         match = _TOKEN.match(token or "")
         device = self._get(f"DEVICE#{match.group(1)}") if match else None
         if (not device or not hmac.compare_digest(device["token_hash"], _sha(token))
+                or device.get("token_revoked_at")
                 or device["token_expires_epoch"] <= now_epoch()):
             raise CodingError(401, "device_credential_invalid")
         require_pilot_subject(device["owner"])
@@ -281,10 +285,29 @@ class CodingService:
 
     def list_devices(self, owner: Optional[str]) -> List[Dict[str, Any]]:
         fields = ("device_id", "device_name", "owner", "created_at", "last_seen_at", "harnesses",
-                  "applied_policy_version")
+                  "applied_policy_version", "token_revoked_at")
         return [{**{f: d.get(f) for f in fields}, "expires_at": _iso(d["token_expires_epoch"]),
                  "report_source": "device"}
                 for d in self._list("DEVICE#") if owner is None or d["owner"] == owner]
+
+    def revoke_device(self, device_id: str, actor: str) -> Dict[str, Any]:
+        key = f"DEVICE#{device_id}"
+        device = self._get(key) if re.fullmatch(r"[0-9a-f]{32}", device_id) else None
+        if not device:
+            raise CodingError(404, "device_not_found")
+        self.table.update_item(
+            Key={"pk": self.pk, "sk": key},
+            UpdateExpression="SET token_revoked_at = if_not_exists(token_revoked_at, :at), "
+                             "token_revoked_by = if_not_exists(token_revoked_by, :actor)",
+            ConditionExpression="attribute_exists(pk)",
+            ExpressionAttributeValues={":at": _iso(), ":actor": actor},
+        )
+        sessions = [
+            {"session_id": row["session_id"], "state": self._settle(row, actor)}
+            for row in self._list("SESSION#")
+            if row["device_id"] == device_id and row["state"] not in TERMINAL
+        ]
+        return {"state": "revoked", "sessions": sessions}
 
     # -- policy
 
@@ -388,7 +411,16 @@ class CodingService:
         slot = {"pk": self.pk, "sk": f"SLOT#{device_id}#{harness}", "session_id": session_id}
         claim = (self._put(slot, "attribute_not_exists(pk)") if previous is None else
                  self._put(slot, "session_id = :previous", ExpressionAttributeValues={":previous": previous}))
-        if not self._transact([self._put(session, "attribute_not_exists(pk)"), claim]):
+        device_still_active = {"ConditionCheck": {
+            "TableName": self.table.name,
+            "Key": {"pk": self.pk, "sk": f"DEVICE#{device_id}"},
+            "ConditionExpression": "token_expires_epoch > :now AND attribute_not_exists(token_revoked_at)",
+            "ExpressionAttributeValues": {":now": now_epoch()},
+        }}
+        if not self._transact([device_still_active, self._put(session, "attribute_not_exists(pk)"), claim]):
+            current_device = self._get(f"DEVICE#{device_id}")
+            if not current_device or current_device.get("token_revoked_at") or current_device["token_expires_epoch"] <= now_epoch():
+                raise CodingError(401, "device_credential_invalid")
             raise CodingError(409, "session_issue_in_progress")
 
         result = {"session_id": session_id, "policy_version": policy["version"],

@@ -176,9 +176,15 @@ coding_parameter_env = {
     'CodingClaudeModels': ('CK_CODING_CLAUDE_MODELS', 'Comma-separated Claude model aliases on that gateway'),
     'CodingCodexModels': ('CK_CODING_CODEX_MODELS', 'Comma-separated Codex model aliases on that gateway'),
     'CodingKeyMaxBudgetUsd': ('CK_CODING_KEY_MAX_BUDGET_USD', 'Maximum USD budget for each pilot session credential'),
+    'CodingMcpApiBaseUrl': ('CK_CODING_MCP_API_BASE_URL', 'Operator-verified HTTPS API base through /api/v1 for pilot MCP clients'),
+    'CodingKiroRegion': ('CK_CODING_KIRO_REGION', 'Region of the pilot Kiro Enterprise Management profile'),
+    'CodingKiroProfileId': ('CK_CODING_KIRO_PROFILE_ID', 'Kiro Enterprise Management profile ID to observe'),
+    'CodingGitHubRepository': ('CK_CODING_GITHUB_REPOSITORY', 'Exact owner/repository approved to receive pilot draft pull requests'),
+    'CodingGitHubSecretArn': ('CK_CODING_GITHUB_SECRET_ARN', 'Exact Secrets Manager ARN for the scoped GitHub pilot token'),
 }
 for name, (_, description) in coding_parameter_env.items():
     params[name] = {'Type': 'String', 'Default': '', 'Description': description}
+params['CodingKiroRegion']['AllowedValues'] = ['', 'us-east-1', 'eu-central-1']
 has=lambda n:{'Fn::Not':[{'Fn::Equals':[{'Fn::Join':['',ref(n)]},'']}]}
 conditions={'HasSecureSecrets':has('SecureGatewaySecretArns'),'HasSecureConfigParams':has('SecureConfigParameterArns'),'HasSecureRolloutParams':has('SecureRolloutParameterArns'),'HasSecureRolloutServices':has('SecureRolloutServiceArns')}
 conditions['HasSecureWorker']={'Fn::Not':[{'Fn::Equals':[ref('SecureWorkerImageUri'),'']}]}
@@ -190,6 +196,20 @@ conditions['HasCodingPilot'] = {'Fn::And': [
     {'Fn::Equals': [ref('CodingPilotEnabled'), 'true']},
     *[{'Fn::Not': [{'Fn::Equals': [ref(name), '']}]}
       for name in ('CodingPilotTenant', 'CodingPilotSubjects')],
+]}
+conditions['HasCodingMcp'] = {'Fn::And': [
+    {'Condition': 'HasCodingPilot'},
+    {'Fn::Not': [{'Fn::Equals': [ref('CodingMcpApiBaseUrl'), '']}]},
+]}
+conditions['HasCodingKiroReadback'] = {'Fn::And': [
+    {'Condition': 'HasCodingPilot'},
+    *[{'Fn::Not': [{'Fn::Equals': [ref(name), '']}]}
+      for name in ('CodingKiroRegion', 'CodingKiroProfileId')],
+]}
+conditions['HasCodingGitHub'] = {'Fn::And': [
+    {'Condition': 'HasCodingMcp'},
+    *[{'Fn::Not': [{'Fn::Equals': [ref(name), '']}]}
+      for name in ('CodingGitHubRepository', 'CodingGitHubSecretArn')],
 ]}
 NO=ref('AWS::NoValue')
 iff=lambda cond,then:{'Fn::If':[cond,then,NO]}
@@ -208,6 +228,17 @@ r['TaskRole']['Properties']['Policies'].append(iff('HasCodingPilot', {
         ['dynamodb:ConditionCheckItem'],
         sub('arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/' + coding_table_name),
     )]),
+}))
+r['TaskRole']['Properties']['Policies'].append(iff('HasCodingKiroReadback', {
+    'PolicyName': 'CodingKiroEnterpriseReadback',
+    'PolicyDocument': policy([{
+        **stmt(['q:ListEnterpriseManagementResources']),
+        'Condition': {'StringEquals': {'aws:RequestedRegion': ref('CodingKiroRegion')}},
+    }]),
+}))
+r['TaskRole']['Properties']['Policies'].append(iff('HasCodingGitHub', {
+    'PolicyName': 'CodingGitHubPilotSecret',
+    'PolicyDocument': policy([stmt(['secretsmanager:GetSecretValue'], ref('CodingGitHubSecretArn'))]),
 }))
 # Guardrail CRUD is exposed to authenticated operators by the backend. Creation has no existing guardrail
 # ARN; limit it to the governed regions (not the stack region, which may differ). Subsequent writes target
@@ -384,12 +415,13 @@ r['ApiIntegration']=resource('ApiGatewayV2::Integration',ApiId=ref('HttpApi'),In
 r['JwtAuthorizer']=resource('ApiGatewayV2::Authorizer',ApiId=ref('HttpApi'),Name='Cognito',AuthorizerType='JWT',IdentitySource=['$request.header.Authorization'],JwtConfiguration={'Audience':[ref('UserClientId')],'Issuer':sub('https://cognito-idp.${AWS::Region}.amazonaws.com/${UserPoolId}')})
 r['ProtectedApiRoute']=resource('ApiGatewayV2::Route',ApiId=ref('HttpApi'),RouteKey='ANY /api/{proxy+}',AuthorizationType='JWT',AuthorizerId=ref('JwtAuthorizer'),Target={'Fn::Join':['/',['integrations',ref('ApiIntegration')]]})
 r['PublicPingRoute']=resource('ApiGatewayV2::Route',ApiId=ref('HttpApi'),RouteKey='GET /api/v1/ping',AuthorizationType='NONE',Target={'Fn::Join':['/',['integrations',ref('ApiIntegration')]]})
-# These three connector operations verify a one-time code or device bearer in the backend.
+# These connector operations verify a one-time code or device bearer in the backend.
 # All human routes continue to use the protected proxy with Cognito JWT authorization.
 for action, path in (
     ('Exchange', 'enrollments/exchange'),
     ('Heartbeat', 'devices/{device_id}/heartbeat'),
     ('Session', 'sessions'),
+    ('Close', 'sessions/{session_id}/close'),
 ):
     route = resource(
         'ApiGatewayV2::Route',
@@ -399,6 +431,15 @@ for action, path in (
         Target={'Fn::Join': ['/', ['integrations', ref('ApiIntegration')]]},
     )
     r[f'Coding{action}Route'] = {**route, 'Condition': 'HasCodingPilot'}
+r['CodingMcpRoute'] = {
+    **resource(
+        'ApiGatewayV2::Route', ApiId=ref('HttpApi'),
+        RouteKey='POST /api/v1/govern/coding/sessions/{session_id}/mcp',
+        AuthorizationType='NONE',
+        Target={'Fn::Join': ['/', ['integrations', ref('ApiIntegration')]]},
+    ),
+    'Condition': 'HasCodingMcp',
+}
 r['Stage']=resource('ApiGatewayV2::Stage',ApiId=ref('HttpApi'),StageName='$default',AutoDeploy=True,DefaultRouteSettings={'ThrottlingBurstLimit':100,'ThrottlingRateLimit':50})
 write('service.json',{'AWSTemplateFormatVersion':'2010-09-09','Description':'Authenticated CK control-plane backend on ECS Fargate behind HTTPS API Gateway and private ALB','Parameters':params,'Conditions':conditions,'Resources':r,'Outputs':{'ApiUrl':output(get('HttpApi','ApiEndpoint')),'ClusterName':output(ref('Cluster')),'ServiceName':output(get('Service','Name')),'TaskRoleArn':output(get('TaskRole')),'SecureJobsQueueUrl':output(ref('SecureJobsQueue')),'SecureJobsDlqArn':output(get('SecureJobsDlq'))}})
 print(f'Generated runtime stack: {len(r)} resources.')

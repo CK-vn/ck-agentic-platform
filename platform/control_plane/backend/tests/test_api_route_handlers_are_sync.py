@@ -544,6 +544,7 @@ def test_the_genuinely_async_handlers_were_not_de_asynced(module_path, handler, 
 OFFLOADS_BLOCKING_WORK = {
     ("api.routes.deployments", "upload_test_data"): "asyncio.to_thread",
     ("api.routes.evaluations", "run_events"): "run_in_threadpool",
+    ("api.routes.govern_coding_evidence", "mcp_message"): "run_in_threadpool",
     ("api.routes.govern_data_sources", "get_data_sources_status"): "asyncio.to_thread",
     ("api.routes.multicloud", "configure_servicenow"): "asyncio.to_thread",
     ("api.routes.multicloud", "configure_azure"): "asyncio.to_thread",

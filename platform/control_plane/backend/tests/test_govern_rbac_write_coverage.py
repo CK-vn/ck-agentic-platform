@@ -64,7 +64,7 @@ WRITE_VERBS = {"post", "put", "patch", "delete"}
 #: by `test_the_two_admin_checks_agree`, never assumed.
 ADMIN_GROUP_CHECKS = {"require_admin", "require_admin_dev"}
 
-#: The coding pilot's own dependencies, honoured in `govern_coding.py` only. Its callers are
+#: The coding pilot's own dependencies, scoped to its two route modules. Its callers are
 #: laptops with a device credential or one-time code, and pilot humans whose role must come
 #: from a verified token even under dev auth, so `require_role` cannot express them.
 #: `tests/test_govern_coding.py` asserts that each one refuses.
@@ -73,6 +73,7 @@ CODING_PILOT_CHECKS = {
     "require_pilot_developer": "PILOT_SELF",     # writes only the caller's own enrollment code
     "require_device": "DEVICE",
     "require_enrollment_code": "ENROLLMENT_CODE",
+    "require_mcp": "MCP_SESSION",
 }
 
 #: ════════════════════════════════════════════════════════════════════════════════════════
@@ -200,7 +201,7 @@ def _write_endpoints() -> list[dict]:
                         via = "require_role"
                     elif isinstance(sub, ast.Name) and sub.id in ADMIN_GROUP_CHECKS:
                         level, via = "ADMIN", sub.id
-                    elif (isinstance(sub, ast.Name) and path.name == "govern_coding.py"
+                    elif (isinstance(sub, ast.Name) and path.name in {"govern_coding.py", "govern_coding_evidence.py"}
                           and sub.id in CODING_PILOT_CHECKS):
                         level, via = CODING_PILOT_CHECKS[sub.id], sub.id
             rows.append({

@@ -1,10 +1,9 @@
 import { useEffect, useState, type FormEvent } from 'react';
-import client from '../../../api/client';
-import type { HarnessId } from '../../../api/codingPilot';
+import { codingPilotApi, type HarnessId, type PilotPolicy } from '../../../api/codingPilot';
 import { Button } from '../../ui/button';
+import { roleGate } from '../rbacGate';
 import { describeFailure } from './codingPilotModel';
 
-const paths = '/api/v1/govern/coding/policies';
 const harnesses: { id: HarnessId; label: string }[] = [
   { id: 'claude-code', label: 'Claude Code' },
   { id: 'codex-cli', label: 'Codex CLI' },
@@ -12,29 +11,19 @@ const harnesses: { id: HarnessId; label: string }[] = [
 ];
 const fields = 'w-full rounded-md border border-input bg-background px-3 py-2 text-sm';
 
-interface Policy {
-  policy_id: string;
-  display_name: string;
-  version: number;
-  harnesses: HarnessId[];
-  models: string[];
-  allowed_tools: string[];
-  blocked_tools: string[];
-  allowed_tier: 'read_only' | 'read_write' | 'full';
-  mcp_enabled: boolean;
-}
-
-const initial = (): Policy => ({
+const initial = (): PilotPolicy => ({
   policy_id: '', display_name: '', version: 0, harnesses: [],
   models: [], allowed_tools: [], blocked_tools: [], allowed_tier: 'read_only', mcp_enabled: false,
 });
 
 const parts = (value: string) => value.split(',').map(x => x.trim()).filter(Boolean);
 
-export default function CodingPilotPolicies({ canPublish }: { canPublish: boolean }) {
+export default function CodingPilotPolicies({ roleLevel }: { roleLevel: number | null }) {
+  const gate = roleGate(roleLevel, 'OPERATOR', 'Publishing a pilot policy');
+  const canPublish = gate.allowed;
   const [opened, setOpened] = useState(false);
-  const [policies, setPolicies] = useState<Policy[] | null>(null);
-  const [selected, setSelected] = useState<Policy | null>(null);
+  const [policies, setPolicies] = useState<PilotPolicy[] | null>(null);
+  const [selected, setSelected] = useState<PilotPolicy | null>(null);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [publishing, setPublishing] = useState(false);
@@ -42,10 +31,9 @@ export default function CodingPilotPolicies({ canPublish }: { canPublish: boolea
   useEffect(() => {
     if (!opened) return;
     let active = true;
-    void client.get(paths).then(({ data }) => {
-      if (!Array.isArray(data?.items)) throw new Error('The server answered without a policy list.');
+    void codingPilotApi.listPolicies().then(data => {
       if (active) {
-        setPolicies(data.items);
+        setPolicies(data);
         setError('');
       }
     }).catch(cause => {
@@ -72,11 +60,7 @@ export default function CodingPilotPolicies({ canPublish }: { canPublish: boolea
     setError('');
     setNotice('');
     try {
-      const { data } = await client.post(`${paths}/${encodeURIComponent(id)}/publish`, {
-        ...policy, expected_version: selected.version,
-      });
-      if (typeof data?.version !== 'number') throw new Error('The server answered without a policy version.');
-      const updated = { ...policy, policy_id: id, version: data.version as number };
+      const updated = await codingPilotApi.publishPolicy(id, selected.version, policy);
       setPolicies(current => [...(current ?? []).filter(item => item.policy_id !== id), updated]);
       setSelected(updated);
       setNotice(`${policy.display_name} revision ${updated.version} published.`);
@@ -102,10 +86,13 @@ export default function CodingPilotPolicies({ canPublish }: { canPublish: boolea
               <p className="text-sm font-medium">{policy.display_name} · revision {policy.version}</p>
               <p className="text-xs text-muted-foreground">{policy.harnesses.join(', ')} · MCP {policy.mcp_enabled ? 'enabled' : 'disabled'}</p>
             </div>
-            {canPublish && <Button type="button" variant="outline" size="sm" onClick={() => setSelected(policy)}>Edit revision</Button>}
+            <Button type="button" variant="outline" size="sm" disabled={!canPublish || publishing}
+              onClick={() => setSelected(policy)}>Edit revision</Button>
           </div>
         ))}
-        {canPublish && <Button type="button" variant="outline" size="sm" onClick={() => setSelected(initial())}>New policy</Button>}
+        <Button type="button" variant="outline" size="sm" disabled={!canPublish || publishing}
+          onClick={() => setSelected(initial())}>New policy</Button>
+        {!canPublish && <div className="text-xs text-muted-foreground">{gate.reason}</div>}
         {canPublish && selected && (
           <form key={`${selected.policy_id}:${selected.version}`} onSubmit={publish} className="grid gap-3 rounded-md border p-3">
             <div className="grid gap-3 md:grid-cols-2">
@@ -148,7 +135,7 @@ export default function CodingPilotPolicies({ canPublish }: { canPublish: boolea
               </label>
             </div>
             <div className="flex gap-2">
-              <Button type="submit" disabled={publishing || !selected.harnesses.length}>Publish revision</Button>
+              <Button type="submit" disabled={!canPublish || publishing || !selected.harnesses.length}>Publish revision</Button>
               <Button type="button" variant="ghost" onClick={() => setSelected(null)}>Cancel</Button>
             </div>
           </form>

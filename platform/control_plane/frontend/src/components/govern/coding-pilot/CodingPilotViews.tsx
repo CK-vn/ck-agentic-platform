@@ -82,7 +82,11 @@ export function EnrollmentView({ name, onName, onSubmit, busy, enrollment, failu
   );
 }
 
-export function DevicesView({ read }: { read: Read<PilotDevice[]> }) {
+export function DevicesView({ read, onRevoke, revoking }: {
+  read: Read<PilotDevice[]>;
+  onRevoke?: (id: string) => void;
+  revoking?: string | null;
+}) {
   return (
     <Panel title="Connected devices" note="Harness versions, applied policy and last seen are reported by each device, not verified here.">
       <ReadBody read={read} empty="No devices are enrolled.">
@@ -91,13 +95,14 @@ export function DevicesView({ read }: { read: Read<PilotDevice[]> }) {
             <table className="w-full">
               <thead><tr className="border-b border-slate-200">
                 <th className={TH}>Device</th><th className={TH}>Credential expires</th><th className={TH}>Harnesses</th>
-                <th className={TH}>Applied policy</th><th className={TH}>Last seen</th>
+                <th className={TH}>Configured revision</th><th className={TH}>Last seen</th>
+                {onRevoke && <th className={TH}>Access</th>}
               </tr></thead>
               <tbody>
                 {devices.map(d => (
                   <tr key={d.device_id} className="border-b border-slate-100">
                     <td className={TD}>{d.device_name || d.device_id}<div className="text-[10px] text-slate-400 font-mono">{d.device_id}</div></td>
-                    <td className={TD}>{formatTime(d.expires_at)}</td>
+                    <td className={TD}>{d.token_revoked_at ? `Revoked ${formatTime(d.token_revoked_at)}` : formatTime(d.expires_at)}</td>
                     <td className={TD}>
                       {d.harnesses?.length
                         ? d.harnesses.map(h => <div key={h.harness}>{h.harness} {h.version ?? ''}</div>)
@@ -105,6 +110,14 @@ export function DevicesView({ read }: { read: Read<PilotDevice[]> }) {
                     </td>
                     <td className={TD}>{reported(d.applied_policy_version)}</td>
                     <td className={TD}>{formatTime(d.last_seen_at ?? undefined)}</td>
+                    {onRevoke && (
+                      <td className={TD}>
+                        <Button size="sm" variant="outline" disabled={Boolean(revoking)}
+                          onClick={() => onRevoke(d.device_id)}>
+                          {revoking === d.device_id ? 'Revoking…' : d.token_revoked_at ? 'Retry session revokes' : 'Revoke device'}
+                        </Button>
+                      </td>
+                    )}
                   </tr>
                 ))}
               </tbody>

@@ -35,7 +35,7 @@ TOOL_NAME = "create_draft_pr"
 _API = "https://api.github.com"
 _TIMEOUT = (5, 15)
 _MAX_RESPONSE = 512 * 1024
-_TITLE_MAX, _SUMMARY_MAX, _BRANCH_MAX = 120, 2000, 200
+_TITLE_MAX, _SUMMARY_MAX, _BRANCH_MAX = 120, 256, 200
 
 _REPOSITORY = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})/(?!\.\.?\Z)[A-Za-z0-9._-]{1,100}\Z")
 _BRANCH = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]*\Z")
@@ -233,6 +233,38 @@ def _session() -> requests.Session:
     return session
 
 
+def github_check_summary(pr_url: str, commit_sha: str) -> dict[str, Any]:
+    """Read check runs for the verified commit in the configured pilot repository."""
+    try:
+        config = _config(os.environ)
+        if not config or not _SHA.fullmatch(commit_sha) or not re.fullmatch(
+            rf"https://github\.com/{re.escape(config.repository)}/pull/[1-9][0-9]*", pr_url,
+        ):
+            return {"state": "unavailable", "reason": "github_evidence_scope_changed"}
+        token = _resolve_token(config)
+        if not _TOKEN.fullmatch(token):
+            return {"state": "unavailable", "reason": "github_token_unavailable"}
+    except (ValueError, TypeError):
+        return {"state": "unavailable", "reason": "github_evidence_scope_changed"}
+    except Exception:
+        return {"state": "unavailable", "reason": "github_token_unavailable"}
+
+    with _session() as http:
+        status, data = _call(
+            http, token, "GET",
+            f"{_API}/repos/{config.repository}/commits/{commit_sha}/check-runs?per_page=100", 200,
+        )
+    if status != 200 or not isinstance(data, dict) or not isinstance(data.get("check_runs"), list):
+        return {"state": "unavailable", "reason": "github_checks_unavailable"}
+    checks = [
+        {key: value[:120] for key in ("name", "status", "conclusion") if isinstance(value := row.get(key), str)}
+        for row in data["check_runs"][:100] if isinstance(row, dict) and row.get("head_sha") == commit_sha
+    ]
+    total = data.get("total_count")
+    state = "partial" if type(total) is not int or total != len(checks) else "observed" if checks else "empty"
+    return {"state": state, "source": "github_checks", "commit_sha": commit_sha, "checks": checks}
+
+
 def github_draft_pr_tool(
     env: Optional[Mapping[str, str]] = None,
     *,
@@ -266,6 +298,6 @@ def github_draft_pr_tool(
         ),
         schema=_schema(config),
         run=run,
-        approval_scope=f"{config.repository}:{config.base}",
+        approval_scope=f"{config.repository}:{config.base} ← {config.prefix}*",
         review_fields=("head", "commit_sha", "title", "summary"),
     )

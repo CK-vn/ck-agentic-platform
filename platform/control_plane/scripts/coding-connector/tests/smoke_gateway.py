@@ -10,6 +10,7 @@ import subprocess
 from tempfile import TemporaryDirectory
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from uuid import uuid4
 
@@ -93,13 +94,17 @@ try:
     else:
         logs = gateway_logs()
         raise RuntimeError("gateway did not become ready: " + logs)
+    status, _ = api("/key/generate", payload={"key_alias": "unrelated-spike-key", "models": ["pilot-claude"]})
+    if status != 200:
+        raise RuntimeError("unrelated fixture key could not be created")
     for harness, model, url, request in [
         ("claude", "pilot-claude", "/v1/messages",
          {"max_tokens": 128, "messages": [{"role": "user", "content": "Synthetic request"}]}),
         ("codex", "pilot-codex", "/v1/responses", {"input": "Synthetic request"}),
     ]:
+        alias = "local-coding-spike-" + harness
         status, body = api("/key/generate", payload={
-            "models": [model], "key_alias": "local-coding-spike-" + harness,
+            "models": [model], "key_alias": alias,
             "duration": "1h", "max_budget": 0.1, "budget_duration": "1d",
             "rpm_limit": 20, "tpm_limit": 100000,
         })
@@ -108,6 +113,13 @@ try:
         credential = json.loads(body)
         key = credential["key"]
         key_id = credential["token_id"]
+        alias_path = "/key/list?" + urllib.parse.urlencode({
+            "key_alias": alias, "page": 1, "size": 1, "return_full_object": "true",
+        })
+        lookup_status, lookup = api(alias_path)
+        lookup = json.loads(lookup) if lookup_status == 200 else {}
+        if lookup.get("total_pages") != 1 or [row.get("token") for row in lookup.get("keys", [])] != [key_id]:
+            raise RuntimeError(f"{harness}: key alias lookup did not return the exact key")
         request = {**request, "model": model, "stream": True}
         allowed, output = api(url, key, request)
         denied, _ = api(url, key, {**request, "model": "outside-pilot"})
