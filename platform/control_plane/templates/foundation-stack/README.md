@@ -216,7 +216,9 @@ only (when `fsi_app_signing_secret` is non-empty):
 
 - Bypasses `/api/public/*`, `/api/ingestion*` and `/api/health` so agent OTEL traffic is
   never gated, and any request carrying a valid `X-Ava-S2s: <ts>.<hmac>` header inside a
-  5-minute window (the backend's `LangfuseProvisioningService`).
+  5-minute window. The backend no longer calls Langfuse this way (it has no Langfuse login);
+  only `scripts/e2e_smoke.py` sends the header. The comment in the file still names the old
+  backend caller: any edit there replaces the edge function at the next apply.
 - Otherwise accepts a `?ava_token=` bootstrap or an `ava_session` cookie whose HMAC,
   expiry AND `aud == "langfuse-admin"` verify. The backend mints that audience for ADMIN
   callers only; a generic FSI app token is refused. Bootstrap also expires any old

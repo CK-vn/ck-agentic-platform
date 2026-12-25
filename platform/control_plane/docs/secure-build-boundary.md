@@ -509,7 +509,7 @@ of the gate it deploys, so whoever controls the template can sign for that gate.
 | Audience | Gate | Backend setting | Build that gets it, as |
 | --- | --- | --- | --- |
 | `fsi-app` | every FSI app | `FSI_APP_SIGNING_SECRET` | shared, `AVA_FSI_APP_SIGNING_SECRET` |
-| `langfuse-admin` | Langfuse console, and the backend's calls to it | `LANGFUSE_EDGE_SIGNING_SECRET` | foundation, `AVA_EDGE_SIGNING_SECRET` |
+| `langfuse-admin` | Langfuse console | `LANGFUSE_EDGE_SIGNING_SECRET` | foundation, `AVA_EDGE_SIGNING_SECRET` |
 | `litellm-admin` | LiteLLM console | `LITELLM_EDGE_SIGNING_SECRET` | gateway, `AVA_EDGE_SIGNING_SECRET` |
 
 The keys are in Secrets Manager as `ck-edge-signing/<prefix>/<audience>`. The CloudFormation-based stack keeps its
@@ -521,7 +521,7 @@ templates would leave the gate out; destroy still works.
 
 **What changes at the rollout.** The key of the FSI apps stays the same, so the apps are not affected. Until now the
 gateway build got no key at all, so an existing LiteLLM console has **no gate** in front of its own login. An existing
-Langfuse gate still has the apps' key: it refuses the backend's new tokens and calls, and still accepts a token any
+Langfuse gate still has the apps' key: it refuses the backend's new tokens, and still accepts a token any
 shared template signs. Both end with the next deployment of that gateway or foundation. Do it in the same
 maintenance window, and check that each console opens from the platform and refuses a direct visit.
 

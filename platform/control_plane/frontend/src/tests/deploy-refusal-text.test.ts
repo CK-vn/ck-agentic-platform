@@ -24,9 +24,10 @@ async function shown(code: string) {
 }
 
 describe('a refused Foundry deploy', () => {
-  it('says who must set up the Langfuse project, and keeps the code', async () => {
+  it('says who must set up the Langfuse project, then the server\'s details, and keeps the code', async () => {
     expect(await shown('langfuse_project_not_ready')).toEqual({ code: 'langfuse_project_not_ready',
-      text: 'Langfuse has no project for this use case. A Langfuse admin must create the project, and an operator must store its keys, before this can be deployed.' });
+      text: 'Langfuse has no project for this use case. A Langfuse admin must create the project, and an operator must store its keys, before this can be deployed. '
+        + 'server text for langfuse_project_not_ready' });
   });
 
   it.each(['llm_gateway_not_ready', 'toString'])('shows the server\'s own message for %s', async (code) => {
