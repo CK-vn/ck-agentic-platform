@@ -203,6 +203,33 @@ stays on. That alarm is also on from the stack update until the first sweep. Bef
 `/ecs/ck-agentic-platform-key-cleanup` and adds actions to both alarms
 (`docs/secure-teardown-runbook.md`, step 8). Nothing here was applied, and no live IAM was checked.
 
+## Langfuse project keys
+
+A deployment that traces to Langfuse uses the keys of its use case's own project. The backend
+creates no project and no key, and never hands out the foundation stack's secret. Until the keys
+are there, the request is refused with 503 `langfuse_project_not_ready` before an approval, a
+record, a gateway key or a build exists. It is checked again when an approved request runs.
+
+To make a use case ready:
+
+1. A Langfuse administrator creates the project and its API keys in Langfuse.
+2. An operator stores them in the deployment's region in the Secrets Manager secret
+   `langfuse-<use_case>-keys`, a JSON object with `langfuse_public_key` and `langfuse_secret_key`,
+   tagged `managed_by=fsi-agent-kit` and `use_case=<use_case>`. For a catalog template that depends
+   on `foundation-stack`, `<use_case>` is the deployment name.
+3. On this stack, the operator adds the secret's full ARN to `SecureGatewaySecretArns`. Without
+   that the backend may not read it, and the refusal stays.
+
+Which requests need it, where the foundation stack reports a Langfuse: every Quick Deploy, a
+Deploy from Git that sets `LANGFUSE_HOST` or `LANGFUSE_SECRET_NAME`, and a catalog template that
+depends on the foundation. There is no per-request switch that turns Quick Deploy tracing off.
+Without a foundation Langfuse nothing changes.
+
+A foundation that is already deployed therefore stays blocked for traced Foundry deploys until
+step 2 and 3 are done for the use case. Agents deployed earlier may still hold the foundation
+secret's name; they keep it until they are deployed again. Nothing here was applied, and no live
+secret or project was read or created.
+
 ## Verification and recovery
 
 Verify public ping, rejection of anonymous protected requests, authenticated

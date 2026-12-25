@@ -467,6 +467,14 @@ None of these has been done:
 - A throwaway account or name prefix with nothing else in it. Then deploy, redeploy and destroy each
   supported template once, and do the key revocation check of step 8.
 
+### Traced Foundry deploys stay blocked until the use case has its own Langfuse keys
+
+With this release a deploy that traces to Langfuse no longer falls back to the foundation stack's
+secret. A Langfuse administrator creates the project and keys, and an operator stores them, as in
+`infrastructure/aws-backend/README.md`, "Langfuse project keys". Until then such a deploy is
+refused with 503 `langfuse_project_not_ready` and nothing is written. Rolling the release back
+brings the shared-secret fallback back.
+
 ## 9. Known limits
 
 A successful teardown is not a complete one:

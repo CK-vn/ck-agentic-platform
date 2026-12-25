@@ -422,7 +422,6 @@ def _run_route(coro_fn, req):
     with patch.object(applications, "_foundry_catalog", _FakeCatalog()), \
          patch.object(applications, "get_deploy_svc", lambda: fake), \
          patch.object(applications, "aws_clients", MagicMock()), \
-         patch.object(applications, "LangfuseProvisioningService", MagicMock()), \
          patch.object(applications, "LLMGatewayProvisioningService", MagicMock()):
         applications.LLMGatewayProvisioningService.return_value.provision_virtual_key.return_value = None
         applications.aws_clients.client.return_value.get_branch.return_value = {"branch": {"commitId": "ab" * 20}}
