@@ -180,23 +180,58 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # The whole checkout is the build context, so this comes before anything writes to it (-B: no __pycache__).
+      - name: Record the build inputs
+        run: python3 -B .github/scripts/backend_image.py prepare --out "$RUNNER_TEMP/backend"
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - name: Build
+        # Attestations off, as in the deploy workflow: they would wrap the image in an index.
         run: |
-          docker buildx build --platform linux/amd64 --load --tag backend:ci \
-            --file platform/control_plane/backend/Dockerfile .
+          docker buildx build --platform linux/amd64 --provenance=false --sbom=false --progress plain \
+            --build-arg "AVA_BUILD_COMMIT=$(git rev-parse HEAD)" --load --tag backend:ci \
+            --file platform/control_plane/backend/Dockerfile . 2>&1 | tee "$RUNNER_TEMP/backend/build.log"
       - name: Start it and wait for /ping
         run: |
           docker run --detach --name backend --publish 127.0.0.1:8000:8000 \
             --env ENVIRONMENT=test --env AWS_EC2_METADATA_DISABLED=true --env AWS_REGION=us-east-1 \
             --env AWS_ACCESS_KEY_ID=testing --env AWS_SECRET_ACCESS_KEY=testing backend:ci
+          status=1
           for _ in $(seq 60); do
-            if curl -fsS --max-time 5 http://127.0.0.1:8000/ping 2>/dev/null | grep '"pong"'; then exit 0; fi
+            if curl -fsS --max-time 5 http://127.0.0.1:8000/ping 2>/dev/null | grep '"pong"'; then status=0; break; fi
             sleep 2
           done
-          docker logs --tail 100 backend
-          echo "::error::The image did not answer /ping within two minutes"
-          exit 1
+          docker logs backend > "$RUNNER_TEMP/backend/smoke.log" 2>&1
+          echo "$status" > "$RUNNER_TEMP/backend/smoke.exit"
+          if [ "$status" != 0 ]; then
+            tail -n 100 "$RUNNER_TEMP/backend/smoke.log"
+            echo "::error::The image did not answer /ping within two minutes"
+          fi
+          exit "$status"
+      - name: Save the image and check the file
+        run: |
+          python3 .github/scripts/backend_image.py export --out "$RUNNER_TEMP/backend" --image backend:ci --container backend
+          cd "$RUNNER_TEMP/backend"
+          sha256sum backend-image.tar.gz identity.json inputs.json build.log smoke.log smoke.exit > SHA256SUMS
+          sha256sum --check SHA256SUMS
+      - name: Keep the logs and the identity
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: backend-image-evidence-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/backend
+            !${{ runner.temp }}/backend/backend-image.tar.gz
+          retention-days: 5
+      # To use it: `sha256sum --check SHA256SUMS`, load it, and compare the image ID with identity.json.
+      - name: Keep the image
+        if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }} # never one from a fork
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: backend-image-verified-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/backend
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 5
 
   infra:
     name: Infrastructure
