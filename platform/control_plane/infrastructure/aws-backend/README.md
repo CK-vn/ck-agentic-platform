@@ -184,6 +184,25 @@ Nothing in this section was applied or deployed, and no worker image was built o
 builds `Dockerfile.secure-worker` and runs the import-closure and cold-start probe inside the image (exit 3 = no Docker daemon: pending, not
 verified); `backend/scripts/verify_secure_worker_package.py` runs the same probe on the copied source plus installed dependencies without Docker.
 
+## Foundry gateway keys
+
+`service.json` creates these without parameters: a Fargate task `ck-agentic-platform-key-cleanup`
+(`python -m cli.gateway_key_cleanup`, the backend image, its own role and a security group with
+HTTPS egress only), the schedule that runs it every 15 minutes with a role that may start only that
+task in this cluster, its log group, two metric filters and two alarms without actions. A separate
+managed policy on the backend's task role, created after them, lets it issue one key secret per deployment.
+The contract, its limits and `--retry` are in `docs/llm-gateway-key-ownership.md`.
+
+The task gets `ENVIRONMENT`, `AWS_REGION`, `AWS_DEFAULT_REGION`, `DEPLOYMENTS_TABLE_NAME` and
+`GOVERN_AUDIT_TABLE_NAME`, and no secret. It asks Step Functions about the execution named on a key's
+row, so it needs no state machine setting; the backend writes that name from `DeploymentStateMachineArn`.
+
+`ImageUri` must hold `cli/gateway_key_cleanup.py`, or the task fails and `-key-cleanup-stopped`
+stays on. That alarm is also on from the stack update until the first sweep. Before it sets
+`BuildPeerDeploymentIds`, an operator checks for a line with `"ok": true` in
+`/ecs/ck-agentic-platform-key-cleanup` and adds actions to both alarms
+(`docs/secure-teardown-runbook.md`, step 8). Nothing here was applied, and no live IAM was checked.
+
 ## Verification and recovery
 
 Verify public ping, rejection of anonymous protected requests, authenticated

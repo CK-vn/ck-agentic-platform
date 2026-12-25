@@ -115,6 +115,13 @@ CONTROL = {
     "silence the key cleanup alarm": ("cloudwatch:PutMetricAlarm", arn("cloudwatch", f"alarm:{P}-key-cleanup-stopped"), {}),
     "change the key cleanup role": ("iam:PutRolePolicy", f"{IAM}:role/{P}-key-cleanup-role", {}),
     "pass the key cleanup role to a task": ("iam:PassRole", f"{IAM}:role/{P}-key-cleanup-role", {"iam:PassedToService": "ecs-tasks.amazonaws.com"}),
+    # The same cleanup as the CloudFormation service stack makes it (aws-backend/service.json), where the
+    # roles get generated names, and the keys the backend is granted there.
+    "pass the stack's key cleanup role to a task": ("iam:PassRole", f"{IAM}:role/{P}-backend-service-KeyCleanupRole-1A2B3C", {"iam:PassedToService": "ecs-tasks.amazonaws.com"}),
+    "change the stack's cleanup schedule role": ("iam:PutRolePolicy", f"{IAM}:role/{P}-backend-service-KeyCleanupScheduleRole-1A2B3C", {}),
+    "run the key cleanup task": ("ecs:RunTask", arn("ecs", f"task-definition/{P}-key-cleanup:1"), {}),
+    "delete the cleanup schedule": ("scheduler:DeleteSchedule", arn("scheduler", f"schedule/default/{P}-key-cleanup"), {}),
+    "delete an issued gateway key": ("secretsmanager:DeleteSecret", arn("secretsmanager", "secret:llm-gateway-foundry-kyc-strands-1-AbCdEf"), {"aws:ResourceTag/managed_by": "ava-llm-gateway-provisioning"}),
     # Data of the control plane under another ARN form or another action.
     "restore an automated snapshot of the control database": ("rds:RestoreDBInstanceFromDBSnapshot", arn("rds", f"snapshot:rds:{P}-db-2026-12-24-03-00"), {}),
     "copy an automated snapshot of the control database": ("rds:CopyDBSnapshot", arn("rds", f"snapshot:rds:{P}-db-2026-12-24-03-00"), {}),

@@ -1,6 +1,7 @@
-"""The scheduled cleanup's own role (modules/ecs/key_cleanup.tf) against the calls it really makes.
+"""The scheduled cleanup's own role against the calls it really makes, in both installations:
+modules/ecs/key_cleanup.tf and the KeyCleanupRole of aws-backend/service.json.
 
-The statements are read from the Terraform file and evaluated by a small model of IAM. That finds
+The statements are read from those files and evaluated by a small model of IAM. That finds
 a call nobody granted and a grant nobody meant; it is not proof of what live IAM does.
 """
 
@@ -24,9 +25,10 @@ from services import gateway_key_ledger as ledger
 
 BACKEND = Path(__file__).resolve().parents[1]
 TF = (BACKEND.parent / "infrastructure" / "modules" / "ecs" / "key_cleanup.tf").read_text()
-TABLE = f"arn:aws:dynamodb:{REGION}:{ACCOUNT}:table/cp-deployments"
+P = "ck-agentic-platform"  # the name prefix of the CloudFormation installation, used for both
+TABLE = f"arn:aws:dynamodb:{REGION}:{ACCOUNT}:table/{P}-deployments"
 SECRET = f"arn:aws:secretsmanager:{REGION}:{ACCOUNT}:secret:"
-KNOWN = {"var.name_prefix": "cp", "var.deployments_table_arn": TABLE, "local.key_cleanup_name": "cp-key-cleanup",
+KNOWN = {"var.name_prefix": P, "var.deployments_table_arn": TABLE, "local.key_cleanup_name": f"{P}-key-cleanup",
          "local.key_cleanup_partition": "aws", "local.key_cleanup_scope": f"{REGION}:{ACCOUNT}",
          "local.key_cleanup_secrets": SECRET[:-1], "aws_ecs_cluster.main.arn": "CLUSTER", "aws_iam_role.key_cleanup.arn": "TASK_ROLE",
          "aws_iam_role.ecs_task_execution.arn": "EXECUTION_ROLE", "data.aws_caller_identity.current.account_id": ACCOUNT}
@@ -83,6 +85,42 @@ def statements(role_policy):
     return hcl(TF.split(f'resource "aws_iam_role_policy" "{role_policy}" {{')[1].split("Statement = ")[1])
 
 
+SERVICE = json.loads((BACKEND.parent / "infrastructure" / "aws-backend" / "service.json").read_text())
+_PSEUDO = {"AWS::Partition": "aws", "AWS::Region": REGION, "AWS::AccountId": ACCOUNT}
+_ARNS = {"Cluster": "CLUSTER", "KeyCleanupRole": "TASK_ROLE", "ExecutionRole": "EXECUTION_ROLE"}
+
+
+def resolved(value):
+    """A value of the CloudFormation template as this account would see it."""
+    if isinstance(value, list):
+        return [resolved(v) for v in value]
+    if not isinstance(value, dict):
+        return value
+    if set(value) == {"Fn::Sub"}:
+        return re.sub(r"\$\{([^}]+)\}", lambda m: _PSEUDO[m[1]], value["Fn::Sub"])
+    if set(value) == {"Ref"}:
+        return _PSEUDO[value["Ref"]]
+    if set(value) == {"Fn::GetAtt"}:
+        return _ARNS[value["Fn::GetAtt"][0]]
+    assert not any(k.startswith("Fn::") for k in value), value
+    return {k: resolved(v) for k, v in value.items()}
+
+
+def cfn_statements(role):
+    (policy,) = SERVICE["Resources"][role]["Properties"]["Policies"]
+    return resolved(policy["PolicyDocument"]["Statement"])
+
+
+@pytest.fixture(params=["terraform", "cloudformation"])
+def role(request):
+    return statements("key_cleanup") if request.param == "terraform" else cfn_statements("KeyCleanupRole")
+
+
+@pytest.fixture(params=["terraform", "cloudformation"])
+def schedule_role(request):
+    return statements("key_cleanup_schedule") if request.param == "terraform" else cfn_statements("KeyCleanupScheduleRole")
+
+
 def as_list(value):
     return value if isinstance(value, list) else [value]
 
@@ -136,7 +174,7 @@ def write_context(request):
     return {**out, "dynamodb:ReturnValues": [request["ReturnValues"]]} if "ReturnValues" in request else out
 
 
-def test_every_call_of_a_sweep_is_granted(world):
+def test_every_call_of_a_sweep_is_granted(world, role):
     """A failed attempt, a revocation, a key found by its alias, and a record from before key rows."""
     failing, lost, old = deploy(world, "team-a"), deploy(world, "team-b", framework="strands"), deploy(world, "team-c")
     for a in (failing, lost, old):
@@ -155,7 +193,7 @@ def test_every_call_of_a_sweep_is_granted(world):
         "dynamodb:Scan", "dynamodb:GetItem", "dynamodb:UpdateItem", "secretsmanager:DescribeSecret",
         "secretsmanager:GetSecretValue", "secretsmanager:DeleteSecret"}
     # The test gateway's master key has a name of its own; the real names are in the tests below.
-    assert [r for r in made if not allowed(*r) and ":ck-gw-master-" not in r[1]] == []
+    assert [r for r in made if not allowed(*r, policy=role) and ":ck-gw-master-" not in r[1]] == []
 
 
 def test_the_role_may_write_exactly_the_names_a_key_row_has():
@@ -170,7 +208,7 @@ MASTER_TAGS = {"aws:ResourceTag/ck-secure:managed-by": ["control-plane"],
 OWN = {"aws:ResourceTag/managed_by": ["ava-llm-gateway-provisioning"]}
 KEY = SECRET + "llm-gateway-foundry-claims-strands-0123-AbCdEf"
 GATEWAY = SECRET + "ava-litellm-1a2b-secrets-AbCdEf"
-EXECUTION = f"arn:aws:states:{REGION}:{ACCOUNT}:execution:cp-deployment:deploy-1"
+EXECUTION = f"arn:aws:states:{REGION}:{ACCOUNT}:execution:{P}-deployment:deploy-1"
 
 
 @pytest.mark.parametrize("request_", [
@@ -180,8 +218,8 @@ EXECUTION = f"arn:aws:states:{REGION}:{ACCOUNT}:execution:cp-deployment:deploy-1
     ("secretsmanager:GetSecretValue", GATEWAY, {"aws:ResourceTag/Module": ["llm-gateway"]}),
     ("dynamodb:PutItem", TABLE.replace("deployments", "govern-audit"), {}),
 ], ids=lambda r: r[0])
-def test_what_the_role_is_for(request_):
-    assert allowed(*request_)
+def test_what_the_role_is_for(request_, role):
+    assert allowed(*request_, policy=role)
 
 
 @pytest.mark.parametrize("request_", [
@@ -199,18 +237,23 @@ def test_what_the_role_is_for(request_):
     ("secretsmanager:GetSecretValue", SECRET + "ck-secure-input/identity/oidc/1b2c-AbCdEf", MASTER_TAGS),
     ("secretsmanager:GetSecretValue", SECRET + "prod-database-AbCdEf", OWN), ("secretsmanager:CreateSecret", KEY, OWN),
     ("secretsmanager:PutSecretValue", KEY, OWN), ("secretsmanager:TagResource", KEY, OWN),
-    ("states:StartExecution", EXECUTION, {}), ("states:DescribeExecution", EXECUTION.replace("cp-deployment", "cp-other"), {}),
+    ("states:StartExecution", EXECUTION, {}), ("states:DescribeExecution", EXECUTION.replace(f"{P}-deployment", f"{P}-other"), {}),
 ], ids=lambda r: f"{r[0]}-{r[1].rsplit(':', 1)[1][:24]}")
-def test_what_the_role_is_not_for(request_):
-    assert not allowed(*request_)
+def test_what_the_role_is_not_for(request_, role):
+    assert not allowed(*request_, policy=role)
 
 
-def test_the_schedule_may_start_this_one_task_and_nothing_else():
-    policy = statements("key_cleanup_schedule")
-    task = f"arn:aws:ecs:{REGION}:{ACCOUNT}:task-definition/cp-key-cleanup:7"
+def test_both_installations_grant_exactly_the_same():
+    for tf, cfn in (("key_cleanup", "KeyCleanupRole"), ("key_cleanup_schedule", "KeyCleanupScheduleRole")):
+        assert cfn_statements(cfn) == statements(tf), cfn
+
+
+def test_the_schedule_may_start_this_one_task_and_nothing_else(schedule_role):
+    policy = schedule_role
+    task = f"arn:aws:ecs:{REGION}:{ACCOUNT}:task-definition/{P}-key-cleanup:7"
     run = [{**s, "Condition": {}} if "ArnEquals" in s["Condition"] else s for s in policy]
     assert policy[0]["Condition"] == {"ArnEquals": {"ecs:cluster": "CLUSTER"}}
-    assert allowed("ecs:RunTask", task, {}, run) and not allowed("ecs:RunTask", task.replace("cp-key-cleanup", "cp-task"), {}, run)
+    assert allowed("ecs:RunTask", task, {}, run) and not allowed("ecs:RunTask", task.replace(f"{P}-key-cleanup", P), {}, run)
     passed = {"iam:PassedToService": ["ecs-tasks.amazonaws.com"]}
     assert allowed("iam:PassRole", "TASK_ROLE", passed, policy) and not allowed("iam:PassRole", "BACKEND_ROLE", passed, policy)
     assert not allowed("iam:PassRole", "TASK_ROLE", {"iam:PassedToService": ["lambda.amazonaws.com"]}, policy)
