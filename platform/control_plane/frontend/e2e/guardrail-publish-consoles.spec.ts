@@ -23,17 +23,19 @@ async function mockApi(page: Page, role: [string, number], routes: Record<string
   });
 }
 
+/** `run` is what approving in the queue did: the server publishes then, not when the requester asks again. */
 function guardrailApi() {
-  const s = { versions: ['DRAFT'], posts: [] as string[], approved: false, checks: [] as Record<string, unknown>[] };
+  const s = { versions: ['DRAFT'], posts: [] as string[], run: 'none' as 'none' | 'succeeded' | 'unknown', checks: [] as Record<string, unknown>[] };
   const routes = {
     '/api/v1/guardrails': (r: Route) => r.fulfill({ json: [TEMPLATE] }),
     [`/api/v1/guardrails/${T}/versions`]: (r: Route) => r.fulfill({ json: { state: 'live', source: SOURCE, data: {
       guardrail_id: BEDROCK, control_plane_events: [], history_note: '', versions: s.versions.map((version) => ({ version, status: 'READY' })) } } }),
     [`/api/v1/guardrails/${T}/publish`]: (r: Route, req: Request) => {
       s.posts.push(req.headers()['idempotency-key']);
-      if (!s.approved) return r.fulfill({ status: 202, json: { approval_request_id: 'cmd-9', status: 'pending', required_role: 'admin', quorum: 1, expires_at: '2999-01-01T00:00:00Z' } });
-      s.versions = ['DRAFT', '1'];
-      return r.fulfill({ json: { approval_request_id: 'cmd-9', result: { guardrail_version: '1' } } });
+      if (s.run === 'unknown') return r.fulfill({ status: 409, json: { detail: { code: 'intent_not_executable', approval_request_id: 'cmd-9',
+        status: 'approved', execution_state: 'unknown', message: 'approval request is approved with execution unknown' } } });
+      if (s.run === 'none') return r.fulfill({ status: 202, json: { approval_request_id: 'cmd-9', status: 'pending', required_role: 'admin', quorum: 1, expires_at: '2999-01-01T00:00:00Z' } });
+      return r.fulfill({ json: { approval_request_id: 'cmd-9', result: { guardrail_id: BEDROCK, guardrail_version: '1', audit: 'recorded' }, evaluation: null, replayed: true } });
     },
   };
   return { s, routes };
@@ -51,25 +53,49 @@ test('a Bedrock ID in the link is explained and never used as the template ID', 
   await expect(page).toHaveURL(new RegExp(`guardrail=${T}`));
 });
 
-test('publish: ask, wait, reload, finish with the same request, then see the version', async ({ page }) => {
+test('publish: ask, wait, reload after the approval published, then read the result of the same request', async ({ page }) => {
   const { s, routes } = guardrailApi();
   await mockApi(page, ['operator', 1], routes);
   await page.goto(`/secure/guardrails/tools?tool=history&guardrail=${T}`);
   await expect(page.getByTestId('publish-panel')).toContainText('only a DRAFT');
   expect(s.posts).toHaveLength(0);
   await page.getByRole('button', { name: 'Request to publish a version' }).click();
-  await expect(page.getByTestId('publish-waiting')).toContainText('Nothing has been published');
+  await expect(page.getByTestId('publish-waiting')).toContainText('has not published anything yet');
 
+  s.run = 'succeeded';
+  s.versions = ['DRAFT', '1'];
   await page.reload();
-  await expect(page.getByTestId('publish-waiting')).toContainText('cmd-9');
+  await expect(page.getByTestId('publish-sent')).toContainText('cmd-9');
+  await expect(page.getByTestId('publish-panel')).not.toContainText(/nothing|not published/i); // it is published by now
+  await expect(page.getByRole('cell', { name: '1', exact: true })).toBeVisible();
   expect(s.posts).toHaveLength(1); // a reload sends nothing
 
-  s.approved = true;
   await page.getByTestId('publish-submit').click();
   await expect(page.getByTestId('publish-done')).toContainText('Version 1 is published');
   await expect(page.getByRole('cell', { name: '1', exact: true })).toBeVisible();
   expect(s.posts).toHaveLength(2);
   expect(s.posts[1]).toBe(s.posts[0]);
+});
+
+test('publish: an unknown outcome keeps its request, and a new one is a separate choice', async ({ page }) => {
+  const { s, routes } = guardrailApi();
+  await mockApi(page, ['operator', 1], routes);
+  await page.goto(`/secure/guardrails/tools?tool=history&guardrail=${T}`);
+  await page.getByRole('button', { name: 'Request to publish a version' }).click();
+  await expect(page.getByTestId('publish-waiting')).toBeVisible();
+  s.run = 'unknown';
+  await page.getByRole('button', { name: 'Check the request' }).click();
+  await expect(page.getByTestId('publish-unknown')).toContainText('cmd-9');
+  await page.reload();
+  await expect(page.getByTestId('publish-unknown')).toContainText('cmd-9');
+  await page.getByRole('button', { name: 'Check the request again' }).click();
+  await expect.poll(() => s.posts.length).toBe(3);
+  expect(new Set(s.posts).size).toBe(1);
+
+  s.run = 'none';
+  await page.getByRole('button', { name: 'Versions checked, make a new request' }).click();
+  await expect(page.getByTestId('publish-waiting')).toBeVisible();
+  expect(new Set(s.posts).size).toBe(2);
 });
 
 test('a viewer sees why publishing is not available', async ({ page }) => {

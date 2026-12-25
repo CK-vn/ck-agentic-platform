@@ -117,8 +117,8 @@ export const secureGuardrailsApi = {
     return gated(r.status, r.data);
   },
 
-  /** Publish the live DRAFT as the next number (`guardrail:update`): 202 pending; after approval the
-   *  same key publishes once. `publishFlow` keeps the key. */
+  /** Publish the live DRAFT as the next number (`guardrail:update`): 202 pending. The approval runs it;
+   *  the same key then answers with the stored result (`replayed`). `publishFlow` keeps the key. */
   publish: async (templateId: string, key: string): Promise<GatedOutcome> => {
     const r = await client.post(`/api/v1/guardrails/${encodeURIComponent(templateId)}/publish`, undefined, { headers: { 'Idempotency-Key': key } });
     return gated(r.status, r.data);
