@@ -1,6 +1,7 @@
 """Run a client with session files that are removed when it exits."""
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import shutil
@@ -49,6 +50,48 @@ def sweep(root: Path) -> None:
 def new_home(root: Path) -> Path:
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     return Path(tempfile.mkdtemp(prefix="s-", dir=root))
+
+
+_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+
+
+@contextlib.contextmanager
+def interruptible_close(close):
+    """Yield a function that issues a session, and run `close(session_id)` however the block ends.
+
+    Signals that arrive while the session is being issued are held until its id is known, and
+    signals during the close are ignored. Nothing can run after SIGKILL.
+    """
+    held, state = [], {"id": None, "holding": False}
+
+    def handler(signum, _frame):
+        if state["holding"]:
+            held.append(signum)
+        else:
+            raise SystemExit(128 + signum)
+
+    def issue(request):
+        state["holding"] = True
+        try:
+            reply, state["id"] = request()
+        finally:
+            state["holding"] = False
+            if held:
+                raise SystemExit(128 + held[0])
+        return reply
+
+    previous = {signum: signal.signal(signum, handler) for signum in _SIGNALS}
+    try:
+        yield issue
+    finally:
+        for signum in _SIGNALS:
+            signal.signal(signum, signal.SIG_IGN)
+        try:
+            if state["id"]:
+                close(state["id"])
+        finally:
+            for signum, old in previous.items():
+                signal.signal(signum, old)
 
 
 def run(plan, home: Path) -> int:

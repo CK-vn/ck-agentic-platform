@@ -1,6 +1,7 @@
 """Client for the /govern/coding routes and validation of what they return."""
 from __future__ import annotations
 
+import http.client
 import json
 import re
 import urllib.error
@@ -13,6 +14,7 @@ USER_AGENT = "ck-coding-connector/0.1"
 _LOOPBACK = {"127.0.0.1", "localhost", "::1"}
 _ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
 _MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@-]{0,199}")
+_CODE = re.compile(r"[A-Za-z0-9_.-]{1,80}")
 
 
 def _has_space_or_control(value: str) -> bool:
@@ -54,7 +56,7 @@ class Api:
             handlers.append(urllib.request.ProxyHandler({}))
         self._opener = urllib.request.build_opener(*handlers)
 
-    def post(self, path: str, body: dict, redact: tuple = ()) -> dict:
+    def post(self, path: str, body: dict, redact: tuple = (), timeout: float | None = None) -> dict:
         request = urllib.request.Request(
             f"{self.root}/govern/coding{path}", data=json.dumps(body).encode(), method="POST",
             headers={"Content-Type": "application/json", "Accept": "application/json", "User-Agent": USER_AGENT})
@@ -62,11 +64,11 @@ class Api:
             request.add_header("Authorization", f"Bearer {self._token}")
         where = f"POST /govern/coding{path}"
         try:
-            with self._opener.open(request, timeout=self._timeout) as response:
+            with self._opener.open(request, timeout=timeout or self._timeout) as response:
                 raw = response.read(1_000_000)
         except urllib.error.HTTPError as err:
             raise ConnectorError(f"{where} failed: HTTP {err.code}{self._detail(err, redact)}") from None
-        except (urllib.error.URLError, OSError) as err:
+        except (urllib.error.URLError, OSError, http.client.HTTPException) as err:
             reason = getattr(err, "reason", err)
             raise ConnectorError(f"{where} could not reach the control plane: {reason}") from None
         try:
@@ -79,12 +81,18 @@ class Api:
 
     def _detail(self, err, redact: tuple) -> str:
         try:
-            detail = json.loads(err.read(4096)).get("detail")
-        except (ValueError, AttributeError, OSError):
+            detail = json.loads(err.read(65536)).get("detail")
+        except (ValueError, AttributeError, OSError, http.client.HTTPException):
             return ""
         finally:
             err.close()
-        # Validation errors echo the request body, so only a plain string is shown.
+        # Validation errors echo the request body, so lists and other objects are never shown:
+        # only a plain string, or a {code, message} object's code and message.
+        if isinstance(detail, dict):
+            code, message = detail.get("code"), detail.get("message")
+            if not isinstance(code, str) or not _CODE.fullmatch(code):
+                return ""
+            detail = f"{code}: {message}" if isinstance(message, str) and message else code
         if not isinstance(detail, str):
             return ""
         for secret in (self._token, *redact):

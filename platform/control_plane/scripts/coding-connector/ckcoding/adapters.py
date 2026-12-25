@@ -102,8 +102,14 @@ def claude_plan(binary: str, session: dict, home: Path, args: list, parent: dict
         "ANTHROPIC_MODEL": model,
         "ANTHROPIC_DEFAULT_OPUS_MODEL": model,
         "ANTHROPIC_DEFAULT_SONNET_MODEL": model,
-        "ANTHROPIC_DEFAULT_HAIKU_MODEL": model,
+        "ANTHROPIC_DEFAULT_HAIKU_MODEL": model,  # also the background model
+        "ANTHROPIC_SMALL_FAST_MODEL": model,  # deprecated name for the background model
+        "ANTHROPIC_DEFAULT_FABLE_MODEL": model,
+        "ANTHROPIC_DEFAULT_MODEL": model,
+        "CLAUDE_CODE_AUTO_MODE_MODEL": model,
+        "CLAUDE_CODE_WEB_SEARCH_MODEL": model,
         "CLAUDE_CODE_SUBAGENT_MODEL": model,
+        "CLAUDE_CODE_SUBAGENT_MODEL_FORCE": "1",
         "CLAUDE_CODE_USE_BEDROCK": "0",
         "CLAUDE_CODE_USE_VERTEX": "0",
         "CLAUDE_CODE_USE_FOUNDRY": "0",

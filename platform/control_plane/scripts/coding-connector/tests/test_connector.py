@@ -3,6 +3,7 @@ import contextlib
 import io
 import json
 import os
+import signal
 import stat
 import sys
 import tempfile
@@ -107,6 +108,9 @@ class Adapters(unittest.TestCase):
         self.assertEqual(plan.env["ANTHROPIC_AUTH_TOKEN"], MODEL_KEY)
         self.assertEqual(plan.argv[1:3], ["--setting-sources", "user"])
         self.assertIn("--strict-mcp-config", plan.argv)
+        for name in ("ANTHROPIC_DEFAULT_HAIKU_MODEL", "ANTHROPIC_SMALL_FAST_MODEL", "CLAUDE_CODE_SUBAGENT_MODEL",
+                     "ANTHROPIC_DEFAULT_MODEL", "CLAUDE_CODE_AUTO_MODE_MODEL", "CLAUDE_CODE_WEB_SEARCH_MODEL"):
+            self.assertEqual(plan.env[name], "pilot-model", name)
         # Claude blanks credential-looking names in MCP headers; see CLAUDE_MCP_VAR.
         mcp = plan.files[Path("/tmp/session-home/mcp.json")]
         self.assertIn("${CK_CODING_MCP_BEARER}", mcp)
@@ -205,6 +209,7 @@ class EndToEnd(unittest.TestCase):
         self.server.replies["exchange"] = (200, {"device_id": "dev-1", "device_token": DEVICE_TOKEN,
                                                  "expires_at": "2999-01-01T00:00:00Z"})
         self.server.replies["sessions"] = (200, issued())
+        self.server.replies["close"] = (200, {"state": "revoked"})
         bin_dir = self.root / "bin"
         bin_dir.mkdir()
         self.record = self.root / "launch.json"
@@ -287,6 +292,71 @@ sys.exit(int(os.environ.get("FAKE_EXIT", "0")))
         self.assertEqual(status, 1)
         self.assertIn("gateway not configured", err)
         self.assertFalse(self.record.exists())
+
+    def closes(self):
+        return [s for s in self.server.seen if s[0].endswith("/close")]
+
+    def test_session_is_closed_after_the_client_exits(self):
+        self.enroll()
+        status, err = self.cli("run", "claude")
+        self.assertEqual(status, 0)
+        self.assertEqual(self.closes(), [("/api/v1/govern/coding/sessions/sess-1/close",
+                                          f"Bearer {DEVICE_TOKEN}", {})])
+        self.assertNotIn("not confirmed", err)
+
+    def test_nonzero_exit_is_preserved_when_close_is_unconfirmed(self):
+        self.enroll()
+        for reply in ((200, {"state": "revoke_pending"}), (200, {"state": "revoke_failed"}),
+                      (200, {}), (500, {"detail": "boom"})):
+            self.server.replies["close"] = reply
+            with mock.patch.dict(os.environ, {"FAKE_EXIT": "7"}):
+                status, err = self.cli("run", "codex")
+            self.assertEqual(status, 7, reply)
+            self.assertIn("Ask an operator to revoke session sess-1", err)
+        self.assertEqual(len(self.closes()), 4)
+
+    def test_session_is_closed_when_the_profile_cannot_be_built(self):
+        self.enroll()
+        self.server.replies["sessions"] = (200, issued(model_gateway=None))
+        self.assertEqual(self.cli("run", "claude")[0], 1)
+
+        def broken(*_args):
+            raise OSError(28, "No space left on device")
+
+        self.server.replies["sessions"] = (200, issued())
+        with mock.patch.dict(adapters.PLANNERS, {"claude-code": broken}):
+            status, err = self.cli("run", "claude")
+        self.assertEqual(status, 1)
+        self.assertIn("No space left", err)
+        self.assertEqual(len(self.closes()), 2)
+        self.assertEqual(os.listdir(self.root / "state" / "sessions"), [])
+        self.assertFalse(self.record.exists())
+
+    def test_nothing_is_closed_without_a_valid_session_id(self):
+        self.enroll()
+        for reply in ((403, {"detail": "no"}), (200, issued(session_id="../x"))):
+            self.server.replies["sessions"] = reply
+            self.assertEqual(self.cli("run", "claude")[0], 1)
+        self.assertEqual(self.closes(), [])
+
+    def test_signal_while_issuing_still_closes(self):
+        closed = []
+        with self.assertRaises(SystemExit) as caught:
+            with sessions.interruptible_close(closed.append) as issue:
+                def request():
+                    os.kill(os.getpid(), signal.SIGTERM)
+                    return {}, "sess-9"
+                issue(request)
+                self.fail("the held signal was not delivered")
+        self.assertEqual((caught.exception.code, closed), (128 + signal.SIGTERM, ["sess-9"]))
+
+    def test_refusal_code_is_shown(self):
+        self.enroll()
+        self.server.replies["sessions"] = (409, {"detail": {"code": "route_refused_by_guardrail",
+                                                            "message": f"refused {DEVICE_TOKEN}", "key": MODEL_KEY}})
+        status, err = self.cli("run", "claude")
+        self.assertEqual(status, 1)
+        self.assertIn("route_refused_by_guardrail: refused [redacted]", err)
 
     def test_killed_launch_is_swept(self):
         root = self.root / "state" / "sessions"

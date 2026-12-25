@@ -40,6 +40,19 @@ Your `~/.claude`, `~/.codex` and Kiro settings are never edited. Consequences:
   and removed on exit. It holds no secret. A launch that was killed is cleaned up by the next one.
 - Options that would replace the provider, model, configuration or approval mode are refused.
 
+## Session close
+
+Once a session ID is issued, the connector calls `POST /sessions/{id}/close` when the launch ends,
+including a client failure, a failure to build the profile, Ctrl-C, SIGTERM and SIGHUP. The
+client's exit status is kept. Unless the reply is `{"state":"revoked"}`, the connector names the
+session and asks you to have an operator revoke it. It does not retry.
+
+Nothing runs after SIGKILL, a crash or power loss, and a lost reply to `POST /sessions` leaves no
+ID to close. Those credentials last until they expire or an operator revokes them. The next launch
+removes the leftover files but does not close the old session.
+
+Claude's background, subagent, web search and auto mode models are all set to the issued model.
+
 The connector does not fall back: a missing gateway, a failed API call or a client error ends the
 command with a message.
 
@@ -68,6 +81,10 @@ All routes are under `/api/v1/govern/coding`.
 | `POST /enrollments/exchange` | one-time code | `{code}` |
 | `POST /devices/{id}/heartbeat` | device bearer | `{harnesses:[{harness,version}], applied_policy_version?}` |
 | `POST /sessions` | device bearer | `{device_id, harness, version}` |
+| `POST /sessions/{id}/close` | device bearer | `{}`, returns `{state}` |
+
+Errors show a string `detail`, or `detail.code` and `detail.message` (for example
+`route_refused_by_guardrail`). Other shapes are not printed.
 
 No fields are added to the agreed bodies. The exchange body has no device name, so
 `--device-name` is a local label. `base_url` is accepted with or without a trailing `/v1`.
@@ -108,8 +125,3 @@ Docs used: [Claude environment variables](https://code.claude.com/docs/en/env-va
 [Codex advanced configuration](https://learn.chatgpt.com/docs/config-file/config-advanced),
 [Kiro agent configuration](https://kiro.dev/docs/custom-agents/configuration-reference/),
 [Kiro MCP configuration](https://kiro.dev/docs/mcp/configuration/).
-
-## Known limit
-
-The contract has no device call to end a session, so an issued key stays valid after the client
-exits, until it expires or an operator revokes it.

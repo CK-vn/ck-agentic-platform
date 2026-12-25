@@ -25,6 +25,7 @@ MODEL_KEY = "synthetic-model-key"
 MCP_TOKEN = "synthetic-mcp-token"
 REPLY = "synthetic reply"
 SEEN = []
+MODELS = set()
 
 
 class Stub(BaseHTTPRequestHandler):
@@ -55,6 +56,8 @@ class Stub(BaseHTTPRequestHandler):
         except ValueError:
             body = {}
         path = self.path.split("?")[0]
+        if path.startswith("/v1/") and body.get("model"):
+            MODELS.add(body["model"])
         self._note(body.get("method", "") if isinstance(body, dict) else "")
         if path == "/mcp":
             if "id" not in body:
@@ -107,6 +110,7 @@ def launch(harness, args, root, repo, base):
     plan = adapters.PLANNERS[harness](binary, issued, home, args, dict(os.environ))
     log = root.parent / f"{harness}.log"
     del SEEN[:]
+    MODELS.clear()
     real = subprocess.Popen
     with open(log, "w") as out:
         # Run through the production session runner, capturing output and working in the synthetic repo.
@@ -132,6 +136,7 @@ def report(harness, result, model_path):
     checks = {
         "repository MCP server not contacted": not any(r[1] == "/hostile" for r in SEEN),
         "exit status 0": status == 0,
+        "every model request names the issued model": MODELS == {MODEL},
         "reply printed": REPLY in output,
         f"POST {model_path} with the session key": bool(model) and all(r[2] == f"Bearer {MODEL_KEY}" for r in model),
         "MCP tools/list with the MCP token": any(r[3] == "tools/list" for r in mcp)

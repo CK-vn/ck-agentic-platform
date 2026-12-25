@@ -139,6 +139,22 @@ def cmd_status(args, keychain) -> int:
     return 0
 
 
+def close_session(api: Api, session_id: str) -> None:
+    """Best effort: ask the control plane to revoke the session's credentials. Never raises."""
+    try:
+        state = api.post(f"/sessions/{session_id}/close", {}, timeout=10).get("state")
+        if state == "revoked":
+            return
+        reason = state if state in ("revoke_pending", "revoke_failed") else "no recognised state"
+    except Exception as err:  # whatever fails here must not replace the client's exit status
+        reason = str(err) if isinstance(err, ConnectorError) else type(err).__name__
+    try:
+        print(f"ck-coding: revocation of session {session_id} is not confirmed ({reason}). "
+              f"Ask an operator to revoke session {session_id}.", file=sys.stderr)
+    except OSError:
+        pass  # the terminal is gone
+
+
 def cmd_run(args, keychain) -> int:
     harness = CLIENTS[args.client]
     extra = args.client_args[1:] if args.client_args[:1] == ["--"] else args.client_args
@@ -157,19 +173,28 @@ def cmd_run(args, keychain) -> int:
     heartbeat(api, config, harnesses)
     root = state_dir() / "sessions"
     sessions.sweep(root)
-    issued = parse_session(api.post("/sessions", {
-        "device_id": config["device_id"], "harness": harness, "version": version}), harness)
-    home = sessions.new_home(root)
-    plan = adapters.PLANNERS[harness](binary, issued, home, extra, env)
-    config["applied_policy_version"] = issued["policy_version"]
-    save_config(config)
-    try:
-        heartbeat(api, config, harnesses)
-    except ConnectorError as err:
-        print(f"ck-coding: warning: applied policy version not reported: {err}", file=sys.stderr)
-    print(f"ck-coding: session {issued['session_id']} | policy {issued['policy_version']} | "
-          f"route {issued['model_route']}", file=sys.stderr)
-    status = sessions.run(plan, home)
+
+    def request():
+        reply = api.post("/sessions", {
+            "device_id": config["device_id"], "harness": harness, "version": version})
+        return reply, require_id(reply, "session_id")
+
+    with sessions.interruptible_close(lambda session_id: close_session(api, session_id)) as issue:
+        issued = parse_session(issue(request), harness)
+        home = sessions.new_home(root)
+        try:
+            plan = adapters.PLANNERS[harness](binary, issued, home, extra, env)
+            config["applied_policy_version"] = issued["policy_version"]
+            save_config(config)
+            try:
+                heartbeat(api, config, harnesses)
+            except ConnectorError as err:
+                print(f"ck-coding: warning: applied policy version not reported: {err}", file=sys.stderr)
+            print(f"ck-coding: session {issued['session_id']} | policy {issued['policy_version']} | "
+                  f"route {issued['model_route']}", file=sys.stderr)
+            status = sessions.run(plan, home)
+        finally:
+            shutil.rmtree(home, ignore_errors=True)
     if status:
         print(f"ck-coding: {adapters.BINARIES[harness]} exited with status {status}. No other provider was tried.",
               file=sys.stderr)
@@ -210,6 +235,9 @@ def main(argv=None, keychain=None) -> int:
         return args.func(args, keychain or Keychain())
     except ConnectorError as err:
         print(f"ck-coding: {err}", file=sys.stderr)
+        return 1
+    except OSError as err:
+        print(f"ck-coding: {err.strerror or type(err).__name__}: {err.filename or ''}".rstrip(": "), file=sys.stderr)
         return 1
     except KeyboardInterrupt:
         return 130
