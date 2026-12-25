@@ -3,9 +3,12 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { codingPilotApi, type Enrollment, type PilotDevice, type PilotEvent, type PilotSession } from '../../../api/codingPilot';
 import { Button } from '../../ui/button';
 import { useCallerRole } from '../useCallerRole';
+import { roleGate } from '../rbacGate';
 import { ApprovalsPanel } from './ApprovalsPanel';
 import { RevokePanel } from './RevokePanel';
 import { UsagePanel } from './UsagePanel';
+import CodingPilotPolicies from './CodingPilotPolicies';
+import { SessionEvidencePanel } from './SessionEvidencePanel';
 import { describeFailure, sessionRevoke, type Failure, type Read } from './codingPilotModel';
 import { DevicesView, EnrollmentView, SessionDetailView, SessionsView } from './CodingPilotViews';
 
@@ -117,7 +120,7 @@ export default function CodingPilotPanel() {
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <p className="text-xs text-slate-500 max-w-2xl">
-          Coding pilot: records come only from the pilot API and are not added to the figures on the other tabs.
+          Connect a developer machine, publish pilot policies, and review decisions for each session.
         </p>
         <Button variant="outline" size="sm" onClick={refresh}>Refresh</Button>
       </div>
@@ -131,6 +134,7 @@ export default function CodingPilotPanel() {
         failure={enrollFailure}
         onDismiss={() => setEnrollment(null)}
       />
+      <CodingPilotPolicies canPublish={roleGate(callerRole, 'OPERATOR', 'Publishing a pilot policy').allowed} />
       <DevicesView read={devices} />
       <SessionsView read={sessions} selectedId={selectedId} onSelect={select} />
       {session && (
@@ -158,6 +162,7 @@ export default function CodingPilotPanel() {
             roleLevel={callerRole}
             onDecided={refresh}
           />
+          <SessionEvidencePanel key={`evidence-${session.session_id}`} session={session} version={version} />
         </SessionDetailView>
       )}
     </div>

@@ -174,16 +174,16 @@ export function SessionDetailView({ session, device, events, onMore, moreFailure
 
   return (
     <div className="space-y-4">
-      <Panel title="Effective policy evidence" note="What the server bound to this session, beside what the device says it applied.">
+      <Panel title="Policy evidence" note="Server assignment and the configuration revision reported by the connector.">
         <dl className="grid sm:grid-cols-4 gap-3 text-sm">
           <div><dt className="text-xs text-slate-500">Session owner</dt><dd className="text-slate-900 break-all">{reported(session.owner)}</dd></div>
           <div><dt className="text-xs text-slate-500">Session policy (server)</dt><dd className="text-slate-900">{session.policy_id ? `${session.policy_id} ` : ''}{reported(session.policy_version)}</dd></div>
           <div>
             <dt className="text-xs text-slate-500">Model route (server)</dt>
-            <dd className="text-slate-900 break-all">{session.model_route === 'native' ? 'native (not through the gateway)' : reported(session.model_route)}</dd>
+            <dd className="text-slate-900 break-all">{session.model_route === 'native' ? 'Kiro native' : reported(session.model_route)}</dd>
           </div>
           <div>
-            <dt className="text-xs text-slate-500">Applied policy (device-reported)</dt>
+            <dt className="text-xs text-slate-500">Configured revision (device-reported)</dt>
             <dd className="text-slate-900">{reported(device?.applied_policy_version)}</dd>
             <dd className={`text-[10px] ${match === 'differs' ? 'text-rose-600 font-medium' : 'text-slate-500'}`}>
               {match === 'matches' ? 'Same version as the session'
@@ -221,6 +221,8 @@ export function EventList({ events }: { events: PilotEvent[] }) {
       {events.map((e, i) => {
         const data = e.data ?? {};
         const outcome = data.decision ?? data.state;
+        const draft = data.pr_url && /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/[1-9]\d*$/.test(data.pr_url)
+          ? data.pr_url : null;
         const facts = [
           data.tool && `Tool: ${data.tool}`,
           data.model && `Model: ${data.model}`,
@@ -234,6 +236,14 @@ export function EventList({ events }: { events: PilotEvent[] }) {
               {outcome && <span className={`ml-2 text-xs font-semibold ${DECISION_TONE[outcome] ?? 'text-slate-600'}`}>{outcome}</span>}
             </div>
             {facts.length > 0 && <div className="text-xs text-slate-600 break-words">{facts.join(' · ')}</div>}
+            {draft && (
+              <div className="text-xs">
+                <a className="text-blue-700 underline" href={draft} target="_blank" rel="noreferrer">
+                  Draft pull request {data.pr_number ? `#${data.pr_number}` : ''}
+                </a>
+                {data.commit_sha && <span className="ml-2 font-mono">{data.commit_sha.slice(0, 12)}</span>}
+              </div>
+            )}
             <div className="text-xs text-slate-500">Source: {reported(e.source)} · Observed: {formatTime(e.observed_at)}</div>
             <div className="text-[10px] text-slate-400 break-all">
               Request ID: {reported(e.request_id)} · Policy: {reported(e.policy_version)}

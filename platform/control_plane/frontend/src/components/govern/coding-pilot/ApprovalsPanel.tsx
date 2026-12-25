@@ -6,9 +6,9 @@ import { roleGate } from '../rbacGate';
 import { FailureNotice, Panel, ReadBody, TD, TH } from './CodingPilotViews';
 import { describeFailure, formatTime, reported, type Failure, type Read } from './codingPilotModel';
 
-/** The one pilot tool that needs approval returns a preview and opens nothing. */
 const TOOL_NOTE: Record<string, string> = {
-  draft_pr_preview: 'Synthetic preview: no pull request is created.',
+  draft_pr_preview: 'Synthetic pull request preview.',
+  create_draft_pr: 'Creates a draft in the configured GitHub pilot repository.',
 };
 
 export function ApprovalsView({ session, read, roleLevel, busy, failure, onDecide }: {
@@ -27,7 +27,7 @@ export function ApprovalsView({ session, read, roleLevel, busy, failure, onDecid
   return (
     <Panel
       title="Tool approvals"
-      note="Source: MCP sandbox pilot. The decision must come from a different operator account than the session owner. Tool arguments are not shown here."
+      note="Source: MCP gateway. A different operator account must approve the request."
     >
       {disabledByPolicy ? (
         <p className="text-sm text-slate-500">MCP tools are not enabled by this session&apos;s policy.</p>
@@ -45,6 +45,9 @@ export function ApprovalsView({ session, read, roleLevel, busy, failure, onDecid
                       <td className={TD}>
                         {reported(a.tool)}
                         {a.tool && TOOL_NOTE[a.tool] && <div className="text-[10px] text-amber-700">{TOOL_NOTE[a.tool]}</div>}
+                        {a.review && Object.entries(a.review).map(([name, value]) => (
+                          <div key={name} className="whitespace-pre-wrap break-all font-mono text-[10px] text-slate-600">{name}: {value}</div>
+                        ))}
                         <div className="text-[10px] text-slate-400 font-mono" title={a.id}>{a.id.slice(0, 12)}</div>
                       </td>
                       <td className={TD}>{reported(a.state)}</td>

@@ -131,7 +131,7 @@ describe('coding pilot views', () => {
   }));
 
   it('labels the synthetic tool and gates the decision on the operator role', () => {
-    expect(approvalsHtml(1)).toContain('no pull request is created');
+    expect(approvalsHtml(1)).toContain('Synthetic pull request preview');
     expect(approvalsHtml(1)).not.toMatch(/<button[^>]* disabled=""/);
     expect(approvalsHtml(0).match(/<button[^>]* disabled=""/g)).toHaveLength(2);
   });

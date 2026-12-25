@@ -53,6 +53,9 @@ export interface PilotEvent {
     model?: string;
     tool?: string;
     http_status?: number;
+    pr_number?: number;
+    pr_url?: string;
+    commit_sha?: string;
   };
 }
 
@@ -83,6 +86,15 @@ export interface PilotApproval {
   /** pending | approved | denied | consumed | expired */
   state?: string;
   expires_at_epoch?: number;
+  review?: Record<string, string>;
+}
+
+export interface KiroProfilePolicy {
+  state: string;
+  reason?: string;
+  observed_at?: string;
+  region?: string;
+  enforcing_revision?: number;
 }
 
 export interface Enrollment {
@@ -160,6 +172,28 @@ export const codingPilotApi = {
   listApprovals: async (sessionId: string): Promise<PilotApproval[]> => {
     const { data } = await client.get(`${BASE}/sessions/${encodeURIComponent(sessionId)}/approvals`);
     return asItems<PilotApproval>(data, 'id');
+  },
+
+  getKiroPolicy: async (sessionId: string): Promise<KiroProfilePolicy> => {
+    const { data } = await client.get(`${BASE}/sessions/${encodeURIComponent(sessionId)}/kiro-policy`);
+    const body = asObject(data, 'a Kiro profile policy state');
+    if (typeof body.state !== 'string') throw new UnexpectedResponseError('a Kiro profile policy state');
+    return {
+      state: body.state,
+      reason: typeof body.reason === 'string' ? body.reason : undefined,
+      observed_at: typeof body.observed_at === 'string' ? body.observed_at : undefined,
+      region: typeof body.region === 'string' ? body.region : undefined,
+      enforcing_revision: typeof body.enforcing_revision === 'number' ? body.enforcing_revision : undefined,
+    };
+  },
+
+  getEvidence: async (sessionId: string): Promise<Body> => {
+    const { data } = await client.get(`${BASE}/sessions/${encodeURIComponent(sessionId)}/evidence`);
+    const body = asObject(data, 'a session evidence export');
+    if (!Array.isArray(body.events) || typeof body.complete !== 'boolean') {
+      throw new UnexpectedResponseError('an evidence export with a completeness flag');
+    }
+    return body;
   },
 
   decideApproval: async (sessionId: string, approvalId: string, decision: 'approve' | 'deny'): Promise<{ state: string }> => {
