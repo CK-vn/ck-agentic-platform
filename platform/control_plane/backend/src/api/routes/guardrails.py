@@ -388,6 +388,15 @@ def _store_unreadable_detail(svc: GuardrailService) -> Optional[str]:
     return svc.store_failure()
 
 
+def _missing_template(svc: GuardrailService, template_id: str) -> HTTPException:
+    """The answer when `get_template(template_id)` just returned None: 503 when the store could not
+    be read, else 404 saying what the ID is (see `GuardrailService.explain_missing_template`)."""
+    unreadable = _store_unreadable_detail(svc)
+    if unreadable:
+        return HTTPException(status_code=503, detail=unreadable)
+    return HTTPException(status_code=404, detail=svc.explain_missing_template(template_id))
+
+
 @router.get("", response_model=List[GuardrailTemplate])
 def list_guardrails(status: Optional[str] = Query(default=None), _=Depends(require_role(Role.VIEWER))):
     """List all guardrail templates, optionally filtered by status"""
@@ -406,10 +415,7 @@ def get_guardrail(template_id: str, _=Depends(require_role(Role.VIEWER))):
     svc = get_service()
     template = svc.get_template(template_id)
     if not template:
-        unreadable = _store_unreadable_detail(svc)
-        if unreadable:
-            raise HTTPException(status_code=503, detail=unreadable)
-        raise HTTPException(status_code=404, detail="Guardrail template not found")
+        raise _missing_template(svc, template_id)
     return _mask_egress(template)
 
 
@@ -458,10 +464,7 @@ def delete_guardrail(
     svc = get_service()
     template = svc.get_template(template_id)
     if not template:
-        unreadable = _store_unreadable_detail(svc)
-        if unreadable:
-            raise HTTPException(status_code=503, detail=unreadable)
-        raise HTTPException(status_code=404, detail="Guardrail template not found")
+        raise _missing_template(svc, template_id)
     if template.guardrail_id:
         try:
             bound = sg.bound_integrations(template.guardrail_id)
@@ -504,10 +507,7 @@ def _tracked_any(svc: GuardrailService, template_id: str):
     """The template row, with or without a Bedrock resource; 503 when the store is unreadable."""
     template = svc.get_template(template_id)
     if not template:
-        unreadable = _store_unreadable_detail(svc)
-        if unreadable:
-            raise HTTPException(status_code=503, detail=unreadable)
-        raise HTTPException(status_code=404, detail="Guardrail template not found")
+        raise _missing_template(svc, template_id)
     return template
 
 
@@ -523,10 +523,7 @@ def get_guardrail_metrics(template_id: str, hours: int = Query(default=24, ge=1,
     svc = get_service()
     template = svc.get_template(template_id)
     if not template:
-        unreadable = _store_unreadable_detail(svc)
-        if unreadable:
-            raise HTTPException(status_code=503, detail=unreadable)
-        raise HTTPException(status_code=404, detail="Guardrail template not found")
+        raise _missing_template(svc, template_id)
     if not template.guardrail_id:
         raise HTTPException(status_code=400, detail="Guardrail has no Bedrock resource (still in draft)")
 
@@ -618,10 +615,7 @@ def _audit_done(event: str, actor: "commands.Actor", intent_id: str, action: str
 def _tracked(svc: GuardrailService, template_id: str):
     template = svc.get_template(template_id)
     if not template:
-        unreadable = _store_unreadable_detail(svc)
-        if unreadable:
-            raise HTTPException(status_code=503, detail=unreadable)
-        raise HTTPException(status_code=404, detail="Guardrail template not found")
+        raise _missing_template(svc, template_id)
     if not template.guardrail_id:
         raise HTTPException(status_code=400, detail="Guardrail has no Bedrock resource (still in draft)")
     return template
@@ -747,6 +741,7 @@ def _run_intent(intent: "commands.CommandIntent", transient: Optional[Dict[str, 
             "evaluation": None, "replayed": True})
     raise HTTPException(status_code=409, detail={
         "code": "intent_not_executable", "approval_request_id": intent.intent_id,
+        "status": intent.status, "execution_state": intent.execution_state,
         "message": f"approval request is {intent.status} with execution {intent.execution_state}"})
 
 
