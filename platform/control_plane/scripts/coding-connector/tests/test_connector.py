@@ -16,7 +16,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from ckcoding import adapters, cli, session as sessions  # noqa: E402
+from ckcoding import accept as acceptance, adapters, cli, session as sessions  # noqa: E402
 from ckcoding.api import Api, check_url, parse_session  # noqa: E402
 from ckcoding.errors import ConnectorError  # noqa: E402
 
@@ -44,7 +44,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         self.server.seen.append((self.path, self.headers.get("Authorization"), body))
-        status, reply = self.server.replies.get(self.path.rsplit("/", 1)[-1], (200, {}))
+        entry = self.server.replies.get(self.path.rsplit("/", 1)[-1], (200, {}))
+        status, reply = entry(body) if callable(entry) else entry
         if callable(reply):
             reply = reply(body)
         self.server.headers_seen.append(dict(self.headers))
@@ -459,6 +460,152 @@ class VerifyMcp(unittest.TestCase):
         self.server.replies["sessions"] = (200, issued(mcp_gateway={"url": "http://mcp.example/x", "token": MCP_TOKEN}))
         code, out, _ = self.verify()
         self.assertEqual((code, out), (1, ""))
+        self.assertEqual(len(self.closes()), 1)
+
+
+class Accept(unittest.TestCase):
+    """A loopback pilot whose gateways honour revocation, unless a test breaks them."""
+
+    setUp_base = EndToEnd.setUp
+    cli = EndToEnd.cli
+    enroll = EndToEnd.enroll
+    closes = EndToEnd.closes
+
+    def setUp(self):
+        self.setUp_base()
+        self.revoked = threading.Event()
+        self.honour_revoke = True
+        self.also_served = set()
+        url = self.server.url
+        self.server.replies.update({
+            "sessions": (200, issued(model_gateway={"base_url": url, "model": "pilot-model", "api_key": MODEL_KEY},
+                                     mcp_gateway={"url": f"{url}/s/mcp", "token": MCP_TOKEN})),
+            "close": self.close,
+            "mcp": self.mcp,
+            "messages": self.model({"content": []}),
+            "responses": self.model({"output": []}),
+        })
+        self.enroll()
+
+    def refused(self):
+        return self.revoked.is_set() and self.honour_revoke
+
+    def close(self, _body):
+        self.revoked.set()
+        return 200, {"state": "revoked"}
+
+    def mcp(self, body):
+        if self.refused():
+            return 403, {"detail": {"code": "coding_session_inactive"}}
+        return 200, mcp_stub(GOOD)(body)
+
+    def model(self, ok):
+        def reply(body):
+            if self.refused():
+                return 401, {"error": {"message": MODEL_KEY}}
+            if body["model"] != "pilot-model" and body["model"] not in self.also_served:
+                return 403, {"error": {"message": "not allowed"}}
+            return 200, ok
+        return reply
+
+    def accept(self, *argv):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()) as err:
+            code = cli.main(["accept", *argv], keychain=self.keychain)
+        for secret in SECRETS:
+            self.assertNotIn(secret, out.getvalue() + err.getvalue())
+        self.assertFalse(self.record.exists(), "no client may be started")
+        return code, out.getvalue()
+
+    def test_allow_close_then_refused_for_each_client(self):
+        for client, route in (("claude", "/v1/messages"), ("codex", "/v1/responses")):
+            self.revoked.clear()
+            del self.server.seen[:]
+            code, out = self.accept(client)
+            self.assertEqual(code, 0, out)
+            self.assertNotIn("FAIL", out)
+            self.assertIn("PASS model after revoke: refused (401)", out)
+            self.assertIn("PASS mcp after revoke: refused (403 coding_session_inactive)", out)
+            paths = [s[0] for s in self.server.seen]
+            self.assertEqual(paths.count(route), 3)  # allowed, other model, after revoke
+            self.assertEqual(len(self.closes()), 1)
+        self.assertFalse((self.root / ".kiro").exists())
+
+    def test_unregistered_name_is_not_reported_as_an_allowlist_check(self):
+        code, out = self.accept("claude")
+        self.assertEqual(code, 0, out)
+        self.assertIn("PASS model unregistered name: refused (403)", out)
+        self.assertIn("NOTE model allowlist: not checked", out)
+
+    def test_served_model_outside_the_allowlist(self):
+        code, out = self.accept("claude", "--outside-model", "other-served")
+        self.assertEqual(code, 0, out)
+        self.assertIn("PASS model outside allowlist other-served: refused (403)", out)
+        self.also_served.add("other-served")
+        self.revoked.clear()
+        code, out = self.accept("claude", "--outside-model", "other-served")
+        self.assertEqual(code, 1)
+        self.assertIn("FAIL model outside allowlist other-served: accepted", out)
+
+    def test_unrelated_403_after_close_is_not_a_refusal(self):
+        for route, reply in (("messages", (403, {})), ("mcp", (403, {"detail": {"code": "mcp_token_invalid"}}))):
+            self.revoked.clear()
+            previous = self.server.replies[route]
+            self.server.replies[route] = lambda body, reply=reply, previous=previous: (
+                reply if self.revoked.is_set() else previous(body))
+            code, out = self.accept("claude")
+            self.server.replies[route] = previous
+            self.assertEqual(code, 1, route)
+            self.assertIn("no refusal (403)", out)
+
+    def test_kiro_checks_mcp_only(self):
+        code, out = self.accept("kiro")
+        self.assertEqual(code, 0, out)
+        self.assertIn("SKIP model", out)
+        self.assertNotIn("/v1/messages", [s[0] for s in self.server.seen])
+
+    def test_credential_that_survives_close_fails(self):
+        self.honour_revoke = False
+        code, out = self.accept("claude")
+        self.assertEqual(code, 1)
+        self.assertIn("FAIL mcp after revoke: still accepted", out)
+        self.assertIn("FAIL model after revoke: still accepted", out)
+
+    def test_outage_after_close_is_not_a_refusal(self):
+        allow = self.model({"content": []})
+        self.server.replies["messages"] = lambda body: (503, {}) if self.revoked.is_set() else allow(body)
+        code, out = self.accept("claude")
+        self.assertEqual(code, 1)
+        self.assertIn("FAIL model after revoke: no refusal (503)", out)
+
+    def test_refusal_is_not_claimed_for_a_route_that_never_worked(self):
+        self.server.replies["messages"] = (401, {})
+        code, out = self.accept("claude")
+        self.assertEqual(code, 1)
+        self.assertIn("FAIL model issued: request failed (401)", out)
+        self.assertIn("SKIP model after revoke", out)
+        self.assertEqual(len(self.closes()), 1)
+
+    def test_unconfirmed_close_fails(self):
+        self.server.replies["close"] = (200, {"state": "revoke_pending"})
+        code, out = self.accept("kiro")
+        self.assertEqual(code, 1)
+        self.assertIn("FAIL session close: not confirmed", out)
+
+    def test_operator_revoke_is_observed_before_the_close(self):
+        timer = threading.Timer(0.5, self.revoked.set)
+        timer.start()
+        self.addCleanup(timer.cancel)
+        with mock.patch.object(acceptance, "POLL_SECONDS", 0.05):
+            code, out = self.accept("claude", "--await-revoke", "20")
+        self.assertEqual(code, 0, out)
+        self.assertLess(out.index("PASS model after revoke"), out.index("PASS session close"))
+
+    def test_missing_operator_revoke_times_out_and_closes(self):
+        with mock.patch.object(acceptance, "POLL_SECONDS", 0.01):
+            code, out = self.accept("kiro", "--await-revoke", "1")
+        self.assertEqual(code, 1)
+        self.assertIn("FAIL operator revoke: not observed", out)
         self.assertEqual(len(self.closes()), 1)
 
 

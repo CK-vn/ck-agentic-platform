@@ -45,6 +45,19 @@ class Upstream(BaseHTTPRequestHandler):
         else:
             self.send_error(404)
             return
+        if not request.get("stream"):
+            if self.path.endswith("/messages"):
+                reply = {**message, "content": [{"type": "text", "text": "Synthetic reply"}],
+                         "stop_reason": "end_turn", "usage": {"input_tokens": 10, "output_tokens": 1}}
+            else:
+                reply = events[-1]["response"]
+            body = json.dumps(reply).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         body = b"".join(
             f"event: {item['type']}\ndata: {json.dumps({**item, 'sequence_number': index})}\n\n".encode()
             for index, item in enumerate(events)

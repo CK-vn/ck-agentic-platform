@@ -69,6 +69,11 @@ class McpClient:
 def run_checks(url: str, token: str, report=print) -> bool:
     client = McpClient(url, token)
     client.initialize()
+    return run_checks_on(client, report)
+
+
+def run_checks_on(client: McpClient, report=print) -> bool:
+    """The allow and deny checks on an initialized client."""
     passed = True
     for tool, expected_state, expected_reason, expected_error in CHECKS:
         state, reason, is_error = client.decision(tool)

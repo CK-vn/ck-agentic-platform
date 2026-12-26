@@ -13,7 +13,7 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import adapters, session as sessions, verify
+from . import accept, adapters, session as sessions, verify
 from .api import Api, api_root, parse_session, require_id, require_str
 from .errors import ConnectorError
 from .keychain import Keychain
@@ -139,12 +139,14 @@ def cmd_status(args, keychain) -> int:
     return 0
 
 
-def close_session(api: Api, session_id: str) -> None:
-    """Best effort: ask the control plane to revoke the session's credentials. Never raises."""
+def close_session(api: Api, session_id: str) -> bool:
+    """Best effort: ask the control plane to revoke the session's credentials. Never raises.
+
+    Returns True only when the control plane confirms the revocation."""
     try:
         state = api.post(f"/sessions/{session_id}/close", {}, timeout=10).get("state")
         if state == "revoked":
-            return
+            return True
         reason = state if state in ("revoke_pending", "revoke_failed") else "no recognised state"
     except Exception as err:  # whatever fails here must not replace the client's exit status
         reason = str(err) if isinstance(err, ConnectorError) else type(err).__name__
@@ -153,6 +155,7 @@ def close_session(api: Api, session_id: str) -> None:
               f"Ask an operator to revoke session {session_id}.", file=sys.stderr)
     except OSError:
         pass  # the terminal is gone
+    return False
 
 
 def connect(harness: str, env: dict, keychain) -> tuple:
@@ -190,6 +193,28 @@ def cmd_verify_mcp(args, keychain) -> int:
         print(f"session {issued['session_id']}")
         gateway = issued["mcp_gateway"]
         passed = verify.run_checks(gateway["url"], gateway["token"])
+    return 0 if passed else 1
+
+
+def cmd_accept(args, keychain) -> int:
+    harness = CLIENTS[args.client]
+    if args.outside_model and harness == "kiro-cli":
+        raise ConnectorError("--outside-model applies to claude and codex; Kiro's inference is native.")
+    _, version, config, api, _ = connect(harness, dict(os.environ), keychain)
+    closed = []
+    with sessions.interruptible_close(lambda session_id: closed.append(close_session(api, session_id))) as issue:
+        issued = parse_session(issue(session_request(api, config, harness, version)), harness)
+        print(f"session {issued['session_id']} | policy {issued['policy_version']} | "
+              f"route {issued['model_route']}", flush=True)
+        probes = accept.Probes(harness, issued, args.outside_model)
+        passed = probes.allow()
+        if args.await_revoke:
+            passed = probes.await_revoke(issued["session_id"], args.await_revoke) and passed
+    confirmed = closed == [True]
+    passed = accept.report(confirmed, "session close", "revoked" if confirmed else "not confirmed") and passed
+    if not args.await_revoke:
+        passed = probes.refused() and passed
+    print("ACCEPTED" if passed else "NOT ACCEPTED")
     return 0 if passed else 1
 
 
@@ -247,6 +272,13 @@ def parser() -> argparse.ArgumentParser:
                              ("verify-mcp", cmd_verify_mcp,
                               "check the MCP gateway with a Kiro session; does not start Kiro")):
         commands.add_parser(name, help=text).set_defaults(func=func)
+    check = commands.add_parser("accept", help="check allow, deny and revoke for one client's session")
+    check.add_argument("client", choices=sorted(CLIENTS))
+    check.add_argument("--outside-model", metavar="ALIAS",
+                       help="a model the gateway serves but this session's key must not reach (claude, codex)")
+    check.add_argument("--await-revoke", type=int, metavar="SECONDS",
+                       help="wait for an operator to revoke the session before closing it")
+    check.set_defaults(func=cmd_accept)
     launch = commands.add_parser("run", help="start a governed client session")
     launch.add_argument("client", choices=sorted(CLIENTS))
     launch.add_argument("client_args", nargs=argparse.REMAINDER, help="arguments for the client, after --")

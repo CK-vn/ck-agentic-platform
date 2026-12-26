@@ -72,7 +72,8 @@ class Api:
             with self._opener.open(request, timeout=timeout or self._timeout) as response:
                 raw = response.read(1_000_000)
         except urllib.error.HTTPError as err:
-            raise ConnectorError(f"{where} failed: HTTP {err.code}{self._detail(err, redact)}") from None
+            text, code = self._detail(err, redact)
+            raise ConnectorError(f"{where} failed: HTTP {err.code}{text}", err.code, code) from None
         except (urllib.error.URLError, OSError, http.client.HTTPException) as err:
             reason = getattr(err, "reason", err)
             raise ConnectorError(f"{where} could not reach the control plane: {reason}") from None
@@ -84,26 +85,28 @@ class Api:
             raise ConnectorError(f"{where} returned an unexpected response shape.")
         return payload
 
-    def _detail(self, err, redact: tuple) -> str:
+    def _detail(self, err, redact: tuple) -> tuple:
+        """(text to append to the message, the reply's detail.code or None)."""
         try:
             detail = json.loads(err.read(65536)).get("detail")
         except (ValueError, AttributeError, OSError, http.client.HTTPException):
-            return ""
+            return "", None
         finally:
             err.close()
         # Validation errors echo the request body, so lists and other objects are never shown:
         # only a plain string, or a {code, message} object's code and message.
+        code = None
         if isinstance(detail, dict):
             code, message = detail.get("code"), detail.get("message")
             if not isinstance(code, str) or not _CODE.fullmatch(code):
-                return ""
+                return "", None
             detail = f"{code}: {message}" if isinstance(message, str) and message else code
         if not isinstance(detail, str):
-            return ""
+            return "", None
         for secret in (self._token, *redact):
             if secret:
                 detail = detail.replace(secret, "[redacted]")
-        return " - " + "".join(c for c in detail if c.isprintable())[:300]
+        return " - " + "".join(c for c in detail if c.isprintable())[:300], code
 
 
 def require_str(payload: dict, key: str, label: str) -> str:

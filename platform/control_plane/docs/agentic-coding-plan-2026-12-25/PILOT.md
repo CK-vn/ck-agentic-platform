@@ -19,13 +19,13 @@ Read-only discovery of the dev environment, reported on 2026-12-27, found two ex
 
 ### Rehearsal without a model gateway
 
-Kiro sessions need no gateway binding. With the pilot and MCP route enabled, both subjects allowlisted, and a published policy assigned to Kiro CLI with the two MCP tools, run these parts:
+Kiro sessions need no gateway binding. With the pilot and MCP route enabled, the developer allowlisted, and a published Kiro CLI policy allowing both MCP tools, run these parts:
 
 1. Steps 1 and 2: enrollment, MCP allow and deny, and Kiro's native-route spec.
 2. The `draft_pr_preview` table in step 4, asked in the open Kiro session. It needs a second person as approver. Without one, stop at the `pending` row and record approval as not rehearsed.
 3. The Kiro row of step 5, then step 6 for the two Kiro sessions.
 
-Label the result as an MCP and evidence rehearsal. It shows nothing about Claude, Codex or model-gateway control.
+Label the result as an MCP and evidence rehearsal. Record the Kiro MCP decisions and session export as evidence for this rehearsal.
 
 ## Rehearse
 
@@ -61,6 +61,8 @@ The panel names below are on the Devices & Sessions tab. Select a session to see
    ```
 
    Expect `Enrolled device <id>` (client) and the device under **Connected devices**. Each session timeline starts with `device_enrolled` (`control_plane`). Record the output of `claude --version`, `codex --version` and `kiro-cli --version`.
+
+For a quick acceptance check after enrollment, run `"$CK" accept kiro`. It checks one allowed MCP call, one denial, session closure, and refusal of the same grant after revoke. After Secure approves the model integrations, repeat with `accept claude` and `accept codex`, using `--outside-model ALIAS` to check a served model outside that session's allowlist. The `run` steps below exercise the installed clients. [Connector acceptance options](../../scripts/coding-connector/README.md#pilot-acceptance)
 
 ### 2. Kiro: MCP allow and deny, then native inference
 
@@ -169,7 +171,7 @@ The pilot enforces explicit MCP tool lists and the configured model and session-
 
 ## Local verification
 
-Model denial is not part of the live rehearsal, because the connector refuses model overrides. Show it with this local run and label it simulated. Run the disposable LiteLLM smoke with Docker and the local LiteLLM v1.106.6 and PostgreSQL 15 images:
+Use `accept --outside-model` for a live model denial on an approved integration. For a local demonstration with generated traffic and a synthetic upstream, run the disposable LiteLLM smoke with Docker and the local LiteLLM v1.106.6 and PostgreSQL 15 images:
 
 ```sh
 python3 platform/control_plane/scripts/coding-connector/tests/smoke_gateway.py

@@ -7,12 +7,17 @@ The script creates and cleans up a disposable proxy, database, and provider.
 import json
 from pathlib import Path
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from uuid import uuid4
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from ckcoding import accept  # noqa: E402
 
 suffix = uuid4().hex[:8]
 network = "ck-coding-spike-" + suffix
@@ -123,7 +128,15 @@ try:
         request = {**request, "model": model, "stream": True}
         allowed, output = api(url, key, request)
         denied, _ = api(url, key, {**request, "model": "outside-pilot"})
+        # The `ck-coding accept` probes, against the same live key: this model's peer is served but not allowed.
+        probes = accept.Probes("claude-code" if harness == "claude" else "codex-cli", {
+            "model_gateway": {"base_url": base, "model": model, "api_key": key}, "mcp_gateway": None,
+        }, "pilot-codex" if harness == "claude" else "pilot-claude")
+        accepted = probes.allow()
         deleted, _ = api("/key/delete", payload={"keys": [key_id]})
+        accepted = probes.refused() and accepted
+        if not accepted:
+            raise RuntimeError(f"{harness}: acceptance probes failed\n{gateway_logs()}")
         revoked, _ = api(url, key, request)
         print(harness, "stream", allowed, "SSE frames", output.count(b"data:"), "disallowed model", denied,
               "delete", deleted, "revoked credential", revoked, flush=True)

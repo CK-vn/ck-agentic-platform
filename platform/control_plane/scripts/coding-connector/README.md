@@ -13,6 +13,7 @@ in a governed session. It needs macOS and Python 3.9 or later, with no packages 
 ./ck-coding run codex -- exec "explain this repository"
 ./ck-coding run kiro
 ./ck-coding verify-mcp                                 # check the MCP gateway; does not start Kiro
+./ck-coding accept kiro                                # allow, deny and revoke acceptance for one client
 ./ck-coding forget                                     # local only; an operator revokes on the server
 ```
 
@@ -37,6 +38,40 @@ PASS ck_verify_unregistered_tool: denied (tool_not_allowed)
 It prints no credential or tool content, and both calls appear in the session's evidence. A pass
 shows that the gateway enforces those two decisions. It does not show that Kiro loads the server,
 or limit Kiro's other tools.
+
+## Pilot acceptance
+
+`./ck-coding accept {kiro,claude,codex}` uses your enrollment to open one scoped session, calls the
+issued gateways itself, closes the session and calls them again with the same credentials. It starts
+no client and reads or writes no provider settings. The client must be installed, because its version
+is reported. Exit 0 and `ACCEPTED` mean every check that ran passed; read the `SKIP` and `NOTE` lines.
+
+| Check | Passes when |
+|---|---|
+| MCP allow and deny (the `verify-mcp` checks) | as described above |
+| Model, issued alias (claude, codex) | one minimal Messages or Responses request is answered |
+| Model, unregistered name | refused with 401 or 403 |
+| Model outside allowlist, with `--outside-model ALIAS` | the served alias is refused with 401 or 403 |
+| Session close | the control plane answers `revoked` |
+| MCP after revoke | 403 `coding_session_inactive` |
+| Model after revoke | 401 |
+
+- Run `accept kiro` first. It needs only the MCP integration, with `onboarding_standard` in the
+  policy. Claude and Codex also need an approved model integration; without one the session is
+  refused and nothing is checked.
+- Refusing an unregistered model name does not show that the key's allowlist is enforced. For that,
+  ask the operator for an alias the gateway serves that your policy does not include.
+- An outage, a server error or any other status after revoke is a failure, not a refusal. A route
+  that never accepted the credential is skipped rather than counted as revoked.
+- The model requests are billed to the session key (output capped at 1 token for Claude, 16 for
+  Codex). All calls appear in the session's evidence. Output contains no credential or reply content.
+- `--await-revoke 300` prints the session ID and waits for an operator to revoke it from the control
+  plane, then checks that both routes are refused before closing. The connector cannot see who
+  revoked, so confirm it in the session timeline. Without an MCP gateway it polls with model
+  requests every few seconds.
+
+It does not show how a client behaves: streaming, tool use, interruption and what each client can
+reach still need a rehearsal with `run`.
 
 ## What a session changes
 
@@ -115,11 +150,13 @@ version. There is no background heartbeat.
 python3 -B -m unittest discover -s tests -v                              # synthetic, loopback only
 CK_CODING_LIVE_KEYCHAIN=1 python3 -B -m unittest discover -s tests       # adds a throwaway Keychain item
 python3 -B tests/smoke_clients.py                                        # installed CLIs against a loopback stub
+python3 -B tests/smoke_gateway.py                                        # Docker: LiteLLM v1.106.6, synthetic provider
 ```
 
 The smoke script passed with Claude Code 2.1.358 (`-p`) and codex-cli 0.180.0 (`exec`): route,
 bearer headers, MCP tool listing and ignored repository settings. Kiro CLI 3.14.0 accepted the
-agent file with `agent validate`.
+agent file with `agent validate`. The gateway smoke runs the `accept` model checks against a real
+LiteLLM proxy.
 
 ## Needs live validation
 
