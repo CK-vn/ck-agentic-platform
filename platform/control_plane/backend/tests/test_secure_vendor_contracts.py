@@ -26,6 +26,9 @@ W0, W1 = NOW - timedelta(hours=1), NOW
 
 # --------------------------------------------------------------------------- LiteLLM
 
+#: v1.106.6 `/health/readiness` is unauthenticated and low-detail; version and callbacks are only
+#: on the authenticated `/health/readiness/details` (proxy/health_endpoints/_health_endpoints.py).
+PUBLIC_READINESS = {"status": "healthy", "db": "connected"}
 READINESS = {
     "status": "healthy", "db": "connected", "cache": None, "litellm_version": "1.106.6",
     "success_callbacks": ["langfuse_otel", "sync_deployment_callback_on_success"],
@@ -62,7 +65,8 @@ def litellm(binding=None, routes=None, **cfg):
 def test_litellm_capabilities_do_not_claim_enforcement_or_tracing_from_health():
     c, t, _ = litellm(routes={
         "/health/liveliness": json_response("I'm alive!"),
-        "/health/readiness": json_response(READINESS),
+        "/health/readiness": json_response(PUBLIC_READINESS),
+        "/health/readiness/details": json_response(READINESS),
         "/key/list": json_response({"keys": [], "total_count": 0}),
         "/spend/logs/v2": spend_page([]),
         "/guardrails/list": json_response({"guardrails": []}),
@@ -80,7 +84,8 @@ def test_litellm_capabilities_do_not_claim_enforcement_or_tracing_from_health():
 def test_litellm_capabilities_distinguish_permission_version_and_unsupported():
     c, _, _ = litellm(routes={
         "/health/liveliness": json_response("ok"),
-        "/health/readiness": json_response({**READINESS, "litellm_version": "1.100.0"}),
+        "/health/readiness": json_response(PUBLIC_READINESS),
+        "/health/readiness/details": json_response({**READINESS, "litellm_version": "1.100.0"}),
         "/key/list": json_response({"error": "x"}, status=403),
         "/spend/logs/v2": json_response({}, status=404),
         "/guardrails/list": json_response({}, status=401),
@@ -92,9 +97,38 @@ def test_litellm_capabilities_distinguish_permission_version_and_unsupported():
     assert caps["litellm.guardrails_api"].state is CapabilityState.PERMISSION_DENIED
 
 
-def test_litellm_capabilities_report_unavailable_not_unsupported_on_timeout():
-    c, _, _ = litellm(routes={"/health/readiness": TransportError("timeout")})
+def test_litellm_version_and_callbacks_come_from_the_authenticated_details_of_the_pinned_build():
+    c, t, _ = litellm(routes={
+        "/health/readiness": json_response(PUBLIC_READINESS),
+        "/health/readiness/details": json_response(READINESS),
+    })
     caps = c.capabilities().capabilities
+    assert caps["litellm.health"].state is CapabilityState.AVAILABLE
+    assert caps["litellm.version"].observed_version == "1.106.6"
+    assert caps["litellm.otel_callback_declared"].state is CapabilityState.AVAILABLE
+    sent = {urlsplit(call["url"]).path: call["headers"].get("Authorization") for call in t.calls}
+    assert sent["/health/readiness"] is None
+    assert sent["/health/readiness/details"] == "Bearer sk-test-master"
+
+
+def test_litellm_unreadable_details_are_not_reported_as_a_missing_callback():
+    c, _, _ = litellm(routes={
+        "/health/readiness": json_response(PUBLIC_READINESS),
+        "/health/readiness/details": json_response({}, status=401),
+    })
+    caps = c.capabilities().capabilities
+    assert caps["litellm.health"].state is CapabilityState.AVAILABLE
+    assert caps["litellm.version"].state is CapabilityState.PERMISSION_DENIED
+    assert caps["litellm.otel_callback_declared"].state is CapabilityState.PERMISSION_DENIED
+
+
+def test_litellm_capabilities_report_unavailable_not_unsupported_on_timeout():
+    c, _, _ = litellm(routes={
+        "/health/readiness": TransportError("timeout"),
+        "/health/readiness/details": TransportError("timeout"),
+    })
+    caps = c.capabilities().capabilities
+    assert caps["litellm.health"].state is CapabilityState.UNAVAILABLE
     assert caps["litellm.version"].state is CapabilityState.UNAVAILABLE
     assert caps["litellm.version"].reason == "timeout"
 

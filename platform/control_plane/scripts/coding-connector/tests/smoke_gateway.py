@@ -89,9 +89,13 @@ try:
             logs = gateway_logs()
             raise RuntimeError(logs or "gateway process exited during startup")
         try:
-            status, body = api("/health/readiness")
+            status, _ = api("/health/readiness")
             if status == 200:
-                print("gateway readiness", status, json.loads(body).get("litellm_version"), flush=True)
+                detail_status, details = api("/health/readiness/details")
+                version = json.loads(details).get("litellm_version") if detail_status == 200 else None
+                if not isinstance(version, str) or version.lstrip("v") != "1.106.6":
+                    raise RuntimeError(f"gateway did not report the pinned version (HTTP {detail_status})")
+                print("gateway readiness", status, version, flush=True)
                 break
         except OSError:
             pass

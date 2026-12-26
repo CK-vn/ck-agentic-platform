@@ -5,7 +5,8 @@ paid-tier feature). The master key is read through the injected resolver for the
 own secret, sent only to the binding's own endpoint, and never returned by any method.
 
 Endpoint shapes follow the v1.106 documentation:
-  GET /health/readiness              {"status","db","litellm_version","success_callbacks":[...]}
+  GET /health/readiness              {"status","db"}  (unauthenticated, low detail)
+  GET /health/readiness/details      {"status","db","litellm_version","success_callbacks":[...]}  (authenticated)
   GET /v1/models                     {"data":[{"id":...}]}
   GET /key/list, /guardrails/list    probed for availability only
   GET /spend/logs/v2                 {"data":[SpendLogs...],"total","page","page_size","total_pages"}
@@ -186,29 +187,35 @@ class LiteLLMClient:
         def put(name: str, state: CapabilityState, reason: Optional[str] = None, version: Optional[str] = None) -> None:
             caps[name] = Capability(name=name, state=state, reason=reason, observed_version=version)
 
-        callbacks: List[Any] = []
         try:
             body = get_json(self._transport, self._url("/health/readiness"), {}, self._cfg)
         except VendorFailure as exc:
             state, reason = (capability_state_for(exc.status) if exc.status else (CapabilityState.UNAVAILABLE, exc.code))
-            put("litellm.version", state, reason)
             put("litellm.health", state, reason)
         else:
-            version = body.get("litellm_version") if isinstance(body, dict) else None
+            healthy = isinstance(body, dict) and body.get("status") == "healthy"
+            put("litellm.health", CapabilityState.AVAILABLE if healthy else CapabilityState.UNAVAILABLE, None if healthy else "not_healthy")
+
+        # The pinned build reports version and callbacks only on the authenticated details route.
+        try:
+            details = self._get("/health/readiness/details")
+        except VendorFailure as exc:
+            unread = capability_state_for(exc.status) if exc.status else (CapabilityState.UNAVAILABLE, exc.code)
+            put("litellm.version", *unread)
+            put("litellm.otel_callback_declared", *unread)
+        else:
+            version = details.get("litellm_version") if isinstance(details, dict) else None
             if not isinstance(version, str) or not version:
                 put("litellm.version", CapabilityState.UNAVAILABLE, "version_not_reported")
             else:
                 v = version.lstrip("v")[:40]
                 put("litellm.version", CapabilityState.AVAILABLE if v == PINNED_VERSION else CapabilityState.VERSION_MISMATCH,
                     None if v == PINNED_VERSION else "not_pinned_version", v)
-            healthy = isinstance(body, dict) and body.get("status") == "healthy"
-            put("litellm.health", CapabilityState.AVAILABLE if healthy else CapabilityState.UNAVAILABLE, None if healthy else "not_healthy")
-            cb = body.get("success_callbacks") if isinstance(body, dict) else None
-            callbacks = cb if isinstance(cb, list) else []
-        declared = any(isinstance(c, str) and "langfuse" in c for c in callbacks)
-        # A declared callback is configuration, not evidence of delivery.
-        put("litellm.otel_callback_declared", CapabilityState.AVAILABLE if declared else CapabilityState.NOT_CONFIGURED,
-            "declared_not_verified" if declared else None)
+            cb = details.get("success_callbacks") if isinstance(details, dict) else None
+            declared = any(isinstance(c, str) and "langfuse" in c for c in (cb if isinstance(cb, list) else []))
+            # A declared callback is configuration, not evidence of delivery.
+            put("litellm.otel_callback_declared", CapabilityState.AVAILABLE if declared else CapabilityState.NOT_CONFIGURED,
+                "declared_not_verified" if declared else None)
 
         try:
             headers = self._headers()
