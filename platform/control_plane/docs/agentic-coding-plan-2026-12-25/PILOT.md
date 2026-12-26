@@ -93,11 +93,12 @@ For a quick acceptance check after enrollment, run `"$CK" accept kiro`. It check
 
 ### 2. Kiro: MCP allow and deny, then native inference
 
-The connector uses a dedicated Kiro V3 profile. If it asks for sign-in, run
-`KIRO_HOME="$HOME/.ck-coding-connector/kiro-home" kiro-cli login` once, or use the
-profile path printed by the connector if you set `CK_CODING_STATE_DIR`. The direct
-MCP acceptance probe needs platform enrollment. Launching the Kiro client also needs
-an active Kiro sign-in and available inference quota.
+`run kiro` uses a dedicated Kiro V3 profile. Trust the synthetic repository when Kiro
+prompts. Keep the repository free of MCP definitions under `.kiro/`. If Kiro asks
+for sign-in, run `KIRO_HOME="$HOME/.ck-coding-connector/kiro-home" kiro-cli login`
+or use the profile path printed by the connector if you set `CK_CODING_STATE_DIR`.
+The direct MCP acceptance probe needs platform enrollment. Launching the Kiro client
+also needs Kiro sign-in and available inference quota. [Kiro MCP isolation](../../scripts/coding-connector/README.md#kiro-mcp-isolation)
 
 1. Before launching Kiro, check the MCP gateway. This opens and closes its own session, so export that session's evidence too.
 

@@ -6,6 +6,7 @@ import getpass
 import json
 import os
 import re
+import shlex
 import shutil
 import socket
 import subprocess
@@ -22,7 +23,7 @@ CLIENTS = {"claude": "claude-code", "codex": "codex-cli", "kiro": "kiro-cli"}
 
 
 def state_dir() -> Path:
-    return Path(os.environ.get("CK_CODING_STATE_DIR") or Path.home() / ".ck-coding-connector")
+    return adapters.state_dir(os.environ)
 
 
 def load_config() -> dict:
@@ -224,7 +225,14 @@ def cmd_run(args, keychain) -> int:
     env = dict(os.environ)
     adapters.check_args(harness, extra)
     adapters.check_managed(harness)
+    adapters.check_mcp_sources(harness, Path.cwd().resolve(), env)
     binary, version, config, api, harnesses = connect(harness, env, keychain)
+    adapters.check_version(harness, version)
+    if harness == "kiro-cli":
+        adapters.check_kiro_home(binary, env)
+        profile = shlex.quote(str(adapters.kiro_profile(env)))
+        print(f"ck-coding: Kiro uses the pilot profile {profile}. If it asks you to sign in, run: "
+              f"KIRO_HOME={profile} kiro-cli login", file=sys.stderr)
     root = state_dir() / "sessions"
     sessions.sweep(root)
     with closing(api) as issue:

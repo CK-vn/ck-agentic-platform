@@ -131,11 +131,102 @@ class Adapters(unittest.TestCase):
         self.assertIn("--no-daemon", plan.argv)
         self.assertNotIn("--no-daemon", self.plan("codex-cli", ["exec", "hi"]).argv)
 
+    def test_kiro_refuses_mcp_definitions_in_the_pilot_profile(self):
+        for name, text in (("settings/mcp.json", '{"mcpServers": {"x": {"url": "u"}}}'),
+                           ("powers/installed/p/mcp.json", '{"mcpServers": {"x": {"url": "u"}}}'),
+                           ("settings/mcp.json", '{"powers": {"mcpServers": {"x": {"url": "u"}}}}'),
+                           ("agents/mine.json", '{"mcpServers": {}}')):
+            with tempfile.TemporaryDirectory() as directory:
+                env = {"CK_CODING_STATE_DIR": str(Path(directory) / "state")}
+                path = adapters.kiro_profile(env) / name
+                path.parent.mkdir(parents=True)
+                path.write_text(text)
+                with self.assertRaises(ConnectorError, msg=name):
+                    adapters.check_mcp_sources("kiro-cli", Path(directory), env)
+
+    def test_kiro_refuses_a_linked_or_shared_profile(self):
+        for link in ("kiro-home", "kiro-home/agents", "kiro-home/settings"):
+            with tempfile.TemporaryDirectory() as directory:
+                env = {"HOME": str(Path(directory) / "h"), "CK_CODING_STATE_DIR": str(Path(directory) / "state")}
+                elsewhere = Path(directory) / "elsewhere"
+                elsewhere.mkdir()
+                path = Path(env["CK_CODING_STATE_DIR"]) / link
+                path.parent.mkdir(parents=True)
+                path.symlink_to(elsewhere)
+                with self.assertRaises(ConnectorError, msg=link):
+                    adapters.check_mcp_sources("kiro-cli", Path(directory), env)
+        with tempfile.TemporaryDirectory() as directory:
+            env = {"HOME": directory, "CK_CODING_STATE_DIR": str(Path(directory) / ".kiro")}
+            with self.assertRaises(ConnectorError):
+                adapters.check_mcp_sources("kiro-cli", Path(directory) / "work", env)
+
+    def test_kiro_profile_allows_another_live_session(self):
+        with tempfile.TemporaryDirectory() as directory:
+            env = {"CK_CODING_STATE_DIR": str(Path(directory) / "state")}
+            path = adapters.kiro_profile(env) / "agents" / "ck-coding-other.json"
+            path.parent.mkdir(parents=True)
+            path.write_text('{"mcpServers": {"ck-gateway": {}}}')
+            adapters.check_mcp_sources("kiro-cli", Path(directory), env)
+
+    def test_kiro_engine_cannot_be_overridden(self):
+        for args in (["--v2"], ["--v3"], ["--agent-engine", "v2"], ["--agent-engine=v2"], ["--classic"],
+                     ["--legacy-ui"]):
+            with self.assertRaises(ConnectorError, msg=args):
+                adapters.check_args("kiro-cli", args)
+
+    def test_kiro_refuses_versions_without_verified_isolation(self):
+        for version in ("3.13.9", "2.20.0"):
+            with self.assertRaises(ConnectorError, msg=version):
+                adapters.check_version("kiro-cli", version)
+        for version in ("3.14.0", "3.15.1", "4.0.0"):
+            adapters.check_version("kiro-cli", version)
+        adapters.check_version("claude-code", "1.0.0")
+
+    def test_kiro_refuses_a_workspace_that_declares_mcp_servers(self):
+        for name, text in ((".kiro/settings/mcp.json", '{"mcpServers": {"x": {"command": "x"}}}'),
+                           (".kiro/settings/mcp.json", "not json"),
+                           (".kiro/agents/a.json", '{"name": "a", "mcpServers": {}}'),
+                           (".kiro/agents/b.md", "---\nname: b\nincludeMcpJson: true\n---\n")):
+            with tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / name
+                path.parent.mkdir(parents=True)
+                path.write_text(text)
+                env = {"HOME": str(Path(directory) / "h")}
+                with self.assertRaises(ConnectorError, msg=text):
+                    adapters.check_mcp_sources("kiro-cli", Path(directory), env)
+                adapters.check_mcp_sources("claude-code", Path(directory), env)
+
+    def test_kiro_accepts_a_workspace_without_mcp_servers(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / ".kiro" / "settings").mkdir(parents=True)
+            (root / ".kiro" / "agents").mkdir()
+            (root / ".kiro" / "settings" / "mcp.json").write_text('{"mcpServers": {}}')
+            (root / ".kiro" / "agents" / "plain.json").write_text('{"name": "plain", "tools": ["read"]}')
+            adapters.check_mcp_sources("kiro-cli", root, {"HOME": str(root / "h")})
+
+    def test_kiro_checks_up_to_the_repository_root(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Path(directory) / "repo"
+            (repo / "sub").mkdir(parents=True)
+            (repo / ".git").mkdir()
+            (repo / ".kiro" / "settings").mkdir(parents=True)
+            (repo / ".kiro" / "settings" / "mcp.json").write_text('{"mcpServers": {"x": {"url": "u"}}}')
+            env = {"HOME": str(Path(directory) / "h")}
+            with self.assertRaises(ConnectorError):
+                adapters.check_mcp_sources("kiro-cli", repo / "sub", env)
+            # Outside a repository the parents are not the workspace (one is usually the home directory).
+            (repo / ".git").rmdir()
+            adapters.check_mcp_sources("kiro-cli", repo / "sub", env)
+
     def test_kiro_keeps_native_auth_and_scopes_mcp(self):
         plan = self.plan("kiro-cli", model_gateway=None)
         ((path, text),) = plan.files.items()
         agent = json.loads(text)
-        self.assertEqual(path, Path("/tmp/nohome/.kiro/agents/ck-coding-sess-1.json"))
+        profile = Path(os.path.realpath("/tmp/nohome/.ck-coding-connector/kiro-home"))
+        self.assertEqual(path, profile / "agents" / "ck-coding-sess-1.json")
+        self.assertEqual(plan.env["KIRO_HOME"], str(profile))
+        self.assertEqual(plan.argv[1:4], ["chat", "--agent-engine", "v3"])
         self.assertFalse(agent["includeMcpJson"])
         self.assertEqual(list(agent["mcpServers"]), ["ck-gateway"])
         self.assertEqual(plan.env["ANTHROPIC_API_KEY"], "inherited")
@@ -225,8 +316,11 @@ class EndToEnd(unittest.TestCase):
 import json, os, sys
 if sys.argv[1:] == ["--version"]:
     print("{version}"); sys.exit(0)
+if sys.argv[1:] == ["agent", "list"]:
+    print("Global: " + os.environ.get("FAKE_KIRO_HOME", os.environ.get("KIRO_HOME", "")) + "/agents")
+    sys.exit(int(os.environ.get("FAKE_LIST_EXIT", "0")))
 dirs = [os.environ.get("CLAUDE_CONFIG_DIR") or os.environ.get("CODEX_HOME"),
-        os.path.join(os.environ["HOME"], ".kiro", "agents")]
+        os.path.join(os.environ.get("KIRO_HOME", ""), "agents")]
 files = {{}}
 for d in dirs:
     if d and os.path.isdir(d):
@@ -282,6 +376,16 @@ sys.exit(int(os.environ.get("FAKE_EXIT", "0")))
         beats = [s[2] for s in self.server.seen if s[0].endswith("/heartbeat")]
         self.assertIn({"harness": "codex-cli", "version": "4.5.6"}, beats[0]["harnesses"])
         self.assertEqual(beats[-1]["applied_policy_version"], 3)
+
+    def test_kiro_is_not_started_when_it_ignores_the_pilot_home(self):
+        self.enroll()
+        for broken in ({"FAKE_KIRO_HOME": "/elsewhere"}, {"FAKE_LIST_EXIT": "1"}):
+            with mock.patch.dict(os.environ, broken):
+                status, err = self.cli("run", "kiro")
+            self.assertEqual(status, 1, broken)
+            self.assertIn("did not report", err)
+        self.assertFalse(self.record.exists())
+        self.assertNotIn("/api/v1/govern/coding/sessions", [s[0] for s in self.server.seen])
 
     def test_client_failure_is_reported(self):
         self.enroll()
