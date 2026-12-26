@@ -547,6 +547,15 @@ class Accept(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("FAIL model outside allowlist other-served: accepted", out)
 
+    def test_invalid_key_does_not_prove_model_allowlist_enforcement(self):
+        normal = self.server.replies["messages"]
+        self.server.replies["messages"] = lambda body: (
+            (401, {}) if body["model"] == "other-served" else normal(body)
+        )
+        code, out = self.accept("claude", "--outside-model", "other-served")
+        self.assertEqual(code, 1)
+        self.assertIn("FAIL model outside allowlist other-served: denial unverified (401)", out)
+
     def test_unrelated_403_after_close_is_not_a_refusal(self):
         for route, reply in (("messages", (403, {})), ("mcp", (403, {"detail": {"code": "mcp_token_invalid"}}))):
             self.revoked.clear()

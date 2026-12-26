@@ -86,8 +86,8 @@ class Probes:
         try:
             self._model_request(model)
         except ConnectorError as err:
-            ok = err.status in (401, 403)
-            return report(ok, name, f"{'refused' if ok else 'no refusal'} ({_status(err)})")
+            ok = err.status == 403
+            return report(ok, name, f"{'refused' if ok else 'denial unverified'} ({_status(err)})")
         return report(False, name, "accepted")
 
     def _refusal(self, route: str) -> tuple:
@@ -98,7 +98,9 @@ class Probes:
             else:
                 self._model_request(self._model["model"])
         except ConnectorError as err:
-            if (err.status, err.code) == (403, _MCP_REVOKED) if route == "mcp" else err.status == 401:
+            expected = (403, _MCP_REVOKED) if route == "mcp" else (401, None)
+            observed = (err.status, err.code if route == "mcp" else None)
+            if observed == expected:
                 return True, f"refused ({_status(err)})"
             return False, f"no refusal ({_status(err)})"
         return False, "still accepted"
