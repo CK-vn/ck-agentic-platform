@@ -50,8 +50,8 @@ is reported. Exit 0 and `ACCEPTED` mean every check that ran passed; read the `S
 |---|---|
 | MCP allow and deny (the `verify-mcp` checks) | as described above |
 | Model, issued alias (claude, codex) | one minimal Messages or Responses request is answered |
-| Model, unregistered name | refused with 401 or 403 |
-| Model outside allowlist, with `--outside-model ALIAS` | the served alias is refused with 401 or 403 |
+| Model, unregistered name | refused with 403 |
+| Model outside allowlist, with `--outside-model ALIAS` | the served alias is refused with 403 |
 | Session close | the control plane answers `revoked` |
 | MCP after revoke | 403 `coding_session_inactive` |
 | Model after revoke | 401 |
@@ -63,8 +63,9 @@ is reported. Exit 0 and `ACCEPTED` mean every check that ran passed; read the `S
   ask the operator for an alias the gateway serves that your policy does not include.
 - An outage, a server error or any other status after revoke is a failure, not a refusal. A route
   that never accepted the credential is skipped rather than counted as revoked.
-- The model requests are billed to the session key (output capped at 1 token for Claude, 16 for
-  Codex). All calls appear in the session's evidence. Output contains no credential or reply content.
+- Accepted model requests are billed to the session key (output capped at 1 token for Claude, 16 for
+  Codex). Use the connector output for denial and revoke probes and the session evidence for MCP
+  decisions and recorded usage. Output contains no credential or reply content.
 - `--await-revoke 300` prints the session ID and waits for an operator to revoke it from the control
   plane, then checks that both routes are refused before closing. The connector cannot see who
   revoked, so confirm it in the session timeline. Without an MCP gateway it polls with model
