@@ -298,6 +298,20 @@ def test_a_stricter_policy_on_the_actual_key_still_governs_its_revoke(pilot, mod
     assert grant.binding.key_id in pilot.lite.keys
 
 
+def test_revoke_stays_pending_if_the_policy_evaluator_raises(pilot, monkeypatch):
+    from services import approval_policy_engine
+
+    grant = _issue(pilot)
+
+    def unavailable(**_):
+        raise RuntimeError("policy read failed")
+
+    monkeypatch.setattr(approval_policy_engine, "evaluate", unavailable)
+    result = pilot.gateway.revoke(grant.binding)
+    assert (result.state, result.code) == ("Pending", "policy_unavailable")
+    assert grant.binding.key_id in pilot.lite.keys
+
+
 @pytest.mark.parametrize("change", [
     {"owner": OTHER}, {"spec": {"alias": "console"}}, {"spec": {"alias": "ck-coding-session"}}, {"spec": {"models": ["nova-micro", "nova-lite"]}},
 ])

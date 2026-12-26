@@ -7,9 +7,9 @@ most privileged operation the engine has. Each change is a server-defined comman
     approval_policy:update   (includes disable: status -> "disabled")
     approval_policy:delete
 
-* The request carries only the policy CONTENT. The `after` row is built server-side from
-  validated fields; `mode` is never client-settable (an authored active policy is always
-  `require_approval`), so no request can author an auto-approve or deny.
+* The `after` row is built server-side from validated fields. General policy creation
+  requires approval. The coding-pilot endpoint derives an exact-scope auto-approval
+  for coding session keys. Neither endpoint accepts a client-supplied `mode`.
 * revision = hash(op, policy_id, BEFORE content, AFTER content). The executor re-reads the
   stored row; any edit since the request was made is a revision mismatch, and the write
   itself is conditional on the row still being the `before` it was approved against.

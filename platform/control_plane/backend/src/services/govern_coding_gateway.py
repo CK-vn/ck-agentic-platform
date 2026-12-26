@@ -384,8 +384,15 @@ class CodingGateway:
         then the revoke is an ordinary console-kind command and that rule decides it."""
         from services import approval_policy_engine as engine
 
-        v = engine.evaluate(kind="llm_gateway_key", resource_id=target, action="revoke")
-        stricter = not v.policy_read_ok or (v.governed and v.mode != engine.MODE_AUTO_APPROVE)
+        try:
+            v = engine.evaluate(kind="llm_gateway_key", resource_id=target, action="revoke")
+        except Exception as exc:
+            raise commands.PolicyUnavailable(
+                f"gateway key policy could not be evaluated ({type(exc).__name__})"
+            ) from None
+        if not v.policy_read_ok:
+            raise commands.PolicyUnavailable("gateway key policy could not be read")
+        stricter = v.governed and v.mode != engine.MODE_AUTO_APPROVE
         return routes.KEY_REVOKE_ACTION if stricter else routes.CODING_KEY_REVOKE_ACTION
 
     def _delete(self, actor: "commands.Actor", found: Any, binding: CodingBinding, key_id: str) -> CodingRevokeResult:
