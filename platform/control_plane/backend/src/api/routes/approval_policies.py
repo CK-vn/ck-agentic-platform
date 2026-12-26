@@ -360,13 +360,6 @@ def update_policy(
         raise HTTPException(status_code=400, detail="status must be 'active' or 'disabled'")
     before = _read_or_404(policy_id)
     after = {**(policy_gate.content(before) or {}), **updates, "policy_id": policy_id}
-    # An update keeps `mode`, so moving an auto-approval into or out of the coding-pilot scope,
-    # or widening it there, would grant a pre-approval the pilot endpoint never wrote.
-    if before.get("mode") == "auto_approve" \
-            and policy_gate.CODING_KEY_KIND in (before.get("resource_kind"), after.get("resource_kind")) \
-            and any(after.get(f) != before.get(f) for f in ("resource_kind", "resource_pattern", "action_pattern")):
-        raise HTTPException(status_code=400, detail="the scope of a coding-pilot auto-approval cannot be changed; "
-                                                    "disable or delete it and request a new one")
     return _policy_command(request, role, idempotency_key, "update", policy_id, before, after,
                            str(after.get("name") or policy_id))
 

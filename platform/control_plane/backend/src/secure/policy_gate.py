@@ -171,6 +171,17 @@ def _check_minimum(intent: "commands.CommandIntent") -> None:
 def submit(actor: Any, op: str, policy_id: str, before: Optional[Dict[str, Any]], after: Optional[Dict[str, Any]],
            idempotency_key: str, label: str) -> "commands.CommandIntent":
     """prepare -> server-minimum check -> strict audit. Writes no policy. Raises CommandError."""
+    if op == "update" and before is not None and after is not None:
+        from services.approval_policy_engine import MODE_AUTO_APPROVE
+
+        scope_fields = ("resource_kind", "resource_pattern", "action_pattern")
+        auto_approval = str(before.get("mode", "")).strip().lower() == MODE_AUTO_APPROVE
+        pilot_policy = CODING_KEY_KIND in (before.get("resource_kind"), after.get("resource_kind"))
+        if auto_approval and pilot_policy and any(before.get(k) != after.get(k) for k in scope_fields):
+            raise commands.InvalidRequest(
+                "the scope of a coding-pilot auto-approval cannot be changed; "
+                "disable or delete it and request a new one"
+            )
     action = OPS[op]
     require_minimum(op, policy_id)
     payload = {
