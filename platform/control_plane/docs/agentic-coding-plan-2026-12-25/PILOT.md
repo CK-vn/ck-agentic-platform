@@ -9,11 +9,36 @@ The Devices & Sessions tab is at `/govern/dev-tools?tab=pilot`. It uses the conn
 3. Set the pilot MCP API base URL and publish a policy from **Pilot policies**. Assign the harnesses to the policy, set the model aliases, enable pilot MCP tools, and add `onboarding_standard` and `draft_pr_preview` to the MCP allowlist. If the policy lists model aliases, include both the Claude and the Codex alias. To create an actual draft PR in the synthetic repository, configure the scoped GitHub integration and add `create_draft_pr`.
 4. For Kiro Enterprise profile evidence, supply the pilot profile ID and its Region. The optional readback displays the vendor-reported policy revision associated with that profile. Verify the enabled controls on the actual enrolled Kiro CLI separately.
 
+### Pre-approve session keys
+
+Each pilot integration needs two policies of kind `coding_gateway_key`, one for `create` and one for `revoke`. They cover coding session keys only. Console virtual keys (`llm_gateway_key`) keep their own approvals. A stricter `llm_gateway_key` or wildcard rule still applies to session keys.
+
+One admin requests each policy. A different admin approves it, in **Operate → Approvals** (`/operate/approvals`) or with the second call. Check that the request label names the expected verb and integration ID before voting. `API` is the deployment's API base ending in `/api/v1`. Each token is that admin's own Cognito token.
+
+```sh
+IID=sec-0123456789abcdef   # the verified integration
+for VERB in create revoke; do
+  curl -sS -X POST "$API/approval-policies/coding-pilot" \
+    -H "Authorization: Bearer $REQUESTER_TOKEN" -H "Content-Type: application/json" \
+    -H "Idempotency-Key: coding-pilot-$VERB-$IID" \
+    -d "{\"integration_id\": \"$IID\", \"verb\": \"$VERB\"}"
+  echo
+done
+
+# Second admin, once per approval_request_id printed above:
+curl -sS -X POST "$API/approval-requests/$REQUEST_ID/approve" \
+  -H "Authorization: Bearer $APPROVER_TOKEN" -H "Content-Type: application/json" -d '{}'
+```
+
+To withdraw a pre-approval, disable or delete the policy. Its scope cannot be edited.
+
+`llm_gateway_key` auto-approval policies no longer pre-approve the pilot. A deployment that had written them by hand needs the two policies above. Key commands already queued under `llm_gateway_key` can still be approved and run.
+
 ## Live prerequisites
 
 Read-only discovery of the dev environment, reported on 2026-12-27, found two existing LiteLLM v1.106.6 candidates, an empty Secure integration registry, and one admin and no operators in Cognito. Recheck these before scheduling a rehearsal.
 
-- Under the current unmatched approval policy, applying discovery and verifying a binding need a second admin to approve, and so does creating the exact model-key policies.
+- Under the current unmatched approval policy, applying discovery and verifying a binding need a second admin to approve, and so does creating the session-key pre-approvals.
 - Model steps 3 and 4 stay blocked until a named second person can give those approvals.
 - The pilot also needs a developer and a separate operator. The admin role counts as operator. Do not use two accounts held by one person to demonstrate separate approval.
 

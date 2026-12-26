@@ -5,8 +5,9 @@ revoke go through the existing gateway key commands (`secure.commands` gate, str
 in `api.routes.llm_gateway`); this module never calls `/key/generate` or `/key/delete` itself.
 
 "Server authorized" means two things, both checked before any key exists: the pilot is switched on in
-server configuration, and an approval policy explicitly auto-approves `llm_gateway_key` create AND revoke
-for the integration. Without the second, a session key could be issued that nobody can withdraw unattended.
+server configuration, and an exact-scope policy auto-approves `coding_gateway_key` create AND revoke
+for the integration (POST /approval-policies/coding-pilot). Without the second, a session key could be
+issued that nobody can withdraw unattended. A stricter `llm_gateway_key` decision still blocks issuance.
 
 Caller contract:
   1. `binding = reserve(request)` and persist it, BEFORE
@@ -32,7 +33,7 @@ from fastapi import HTTPException
 
 from api.routes import llm_gateway as routes  # importing it registers the key executors
 from core.rbac import Role
-from secure import commands
+from secure import commands, policy_gate
 from secure import gateway as gw
 from secure.access import same_principal
 from secure.clients import VendorFailure
@@ -212,14 +213,21 @@ class CodingGateway:
     def _preapproved(self, integration_id: str) -> None:
         from services import approval_policy_engine as engine
 
+        kind = policy_gate.CODING_KEY_KIND
         for resource, verb in ((integration_id, "create"), (f"{integration_id}/{'0' * 64}", "revoke")):
             try:
-                v = engine.evaluate(kind="llm_gateway_key", resource_id=resource, action=verb)
+                v = engine.evaluate(kind=kind, resource_id=resource, action=verb)
+                console = engine.evaluate(kind="llm_gateway_key", resource_id=resource, action=verb)
             except Exception:  # noqa: BLE001 - an unevaluated gate is not an approval
                 raise CodingGatewayError("policy_unreadable") from None
-            if not v.policy_read_ok:
+            if not (v.policy_read_ok and console.policy_read_ok):
                 raise CodingGatewayError("policy_unreadable")
-            if not (v.governed and v.mode == engine.MODE_AUTO_APPROVE):
+            exact = (v.snapshot.get("resource_kind"), v.snapshot.get("resource_pattern"), v.snapshot.get("action_pattern"))
+            if not (v.governed and v.mode == engine.MODE_AUTO_APPROVE
+                    and exact == (kind, policy_gate.coding_scope(integration_id, verb), verb)):
+                raise CodingGatewayError("policy_not_preapproved")
+            # A rule someone wrote for gateway keys that is stricter than auto-approval still applies.
+            if console.governed and console.mode != engine.MODE_AUTO_APPROVE:
                 raise CodingGatewayError("policy_not_preapproved")
 
     def _check(self, harness: str) -> Any:
@@ -265,7 +273,7 @@ class CodingGateway:
         return CodingBinding(
             session_id=request.session_id, developer=developer, harness=request.harness, integration_id=found.id,
             gateway_id=found.gateway_id, gateway_endpoint=found.gateway_endpoint,
-            key_alias=f"ck-coding-{digest[:40]}", model=allowed[0], reserved_at=self._clock().isoformat(),
+            key_alias=f"{routes.CODING_ALIAS_PREFIX}{digest[:40]}", model=allowed[0], reserved_at=self._clock().isoformat(),
         )
 
     def issue(self, request: CodingIssueRequest, binding: Optional[CodingBinding] = None) -> Optional[CodingModelGrant]:
@@ -283,7 +291,7 @@ class CodingGateway:
                    "write_only_fields": [routes.KEY_RECIPIENT]}
         try:
             intent = commands.prepare_command(
-                actor, routes.KEY_CREATE_ACTION, found.id, routes._create_revision(payload),
+                actor, routes.CODING_KEY_CREATE_ACTION, found.id, routes._create_revision(payload),
                 f"coding-issue-{binding.key_alias}", payload=payload,
                 label=f"{found.gateway_id}: coding session key",
                 justification=f"Issue a coding session key on gateway {found.gateway_id}",
@@ -366,16 +374,27 @@ class CodingGateway:
             return CodingRevokeResult("Confirmed", "no_key_found")
 
         actor = commands.Actor(commands.normalize_principal(requested_by or binding.developer), Role.VIEWER)
-        results = [self._delete(actor, found, key_id) for key_id in owned]
+        results = [self._delete(actor, found, binding, key_id) for key_id in owned]
         worst = next((r for state in ("Failed", "Pending") for r in results if r.state == state), results[0])
         return replace(worst, key_ids=tuple(owned))
 
-    def _delete(self, actor: "commands.Actor", found: Any, key_id: str) -> CodingRevokeResult:
-        payload = {"op": "revoke", "integration_id": found.id, "key_id": key_id, "owner": actor.principal}
+    @staticmethod
+    def _revoke_action(target: str) -> str:
+        """The session-key command, unless someone wrote a stricter gateway-key rule for this key:
+        then the revoke is an ordinary console-kind command and that rule decides it."""
+        from services import approval_policy_engine as engine
+
+        v = engine.evaluate(kind="llm_gateway_key", resource_id=target, action="revoke")
+        stricter = not v.policy_read_ok or (v.governed and v.mode != engine.MODE_AUTO_APPROVE)
+        return routes.KEY_REVOKE_ACTION if stricter else routes.CODING_KEY_REVOKE_ACTION
+
+    def _delete(self, actor: "commands.Actor", found: Any, binding: CodingBinding, key_id: str) -> CodingRevokeResult:
+        payload = {"op": "revoke", "integration_id": found.id, "key_id": key_id, "owner": actor.principal,
+                   "key_alias": binding.key_alias, "key_owner": binding.developer}
         intent_id, state, code = None, "Pending", "revoke_not_confirmed"
         try:
             intent = commands.prepare_command(
-                actor, routes.KEY_REVOKE_ACTION, f"{found.id}/{key_id}", routes._key_revision(payload),
+                actor, self._revoke_action(f"{found.id}/{key_id}"), f"{found.id}/{key_id}", routes._key_revision(payload),
                 f"coding-revoke-{uuid.uuid4().hex}", payload=payload,  # every attempt is its own audited command
                 label=f"{found.gateway_id}: revoke coding session key",
                 justification=f"Revoke a coding session key on gateway {found.gateway_id}",

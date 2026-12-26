@@ -49,6 +49,15 @@ OPS = {"create": ACTION_CREATE, "update": ACTION_UPDATE, "delete": ACTION_DELETE
 MIN_ROLE = "ADMIN"
 MIN_QUORUM = 1
 
+#: Coding-pilot session keys run under their own kind, so a pre-approval for them can never
+#: pre-approve a console virtual key. Only server code opens commands of this kind.
+CODING_KEY_KIND = "coding_gateway_key"
+
+
+def coding_scope(integration_id: str, verb: str) -> str:
+    """The only `resource_pattern` a session-key pre-approval may carry."""
+    return integration_id if verb == "create" else f"{integration_id}/*"
+
 SOURCE = "ck-approval-policy"
 REQUESTED = "secure.approval_policy.command.requested"
 STARTED = "secure.approval_policy.command.started"

@@ -37,7 +37,7 @@ from core.model_decision_store import (
     row_scope_use_case_id,
 )
 from core.use_case_scope import scope_item_attrs
-from secure import approval_review, commands
+from secure import approval_review, commands, policy_gate
 
 # IMPORTED, NOT REDECLARED, and NOT from `core.use_case_scope` - it is not there.
 # `models/govern_use_case_lifecycle.py:52-59` and `models/evaluations.py:14-27` both record
@@ -396,6 +396,8 @@ def create_request(
     """
     if not settings.APPROVAL_REQUESTS_TABLE_NAME:
         raise HTTPException(status_code=503, detail="APPROVAL_REQUESTS_TABLE_NAME not configured")
+    if req.resource_kind.strip() == policy_gate.CODING_KEY_KIND:
+        raise HTTPException(status_code=400, detail=f"{policy_gate.CODING_KEY_KIND} commands are opened by the server only")
     action = f"{req.resource_kind.strip()}:{req.action.strip()}"
     try:
         intent = commands.prepare_command(

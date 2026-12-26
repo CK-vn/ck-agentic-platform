@@ -12,9 +12,15 @@ from types import SimpleNamespace
 
 import pytest
 
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 from secure_gate_fakes import policy
-from test_secure_key_lifecycle import MASTER, NOW, OTHER, OWNER, PLAIN, env  # noqa: F401 - fixture
+from test_secure_key_lifecycle import AUTO, MASTER, NOW, OTHER, OWNER, PLAIN, _create, env  # noqa: F401 - fixture
 
+from api.routes import approval_requests
+from core import rbac
+from core.rbac import Role
+from secure import commands, policy_gate
 from secure import gateway as gw
 from secure.clients import TransportError
 from services import govern_coding_gateway as cg
@@ -30,9 +36,21 @@ ENV = {
 @pytest.fixture
 def pilot(env):  # noqa: F811
     _register(env, env.a.updated(verified_at=NOW))
+    env.gate.policies.policies = _approved(env.a.id) + _approved(env.b.id)
     env.clock = [NOW]
     env.gateway = _gateway(env, now=lambda: env.clock[0])
     return env
+
+
+def _preapproval(integration_id, verb, **over):
+    """The row the pilot pre-approval endpoint writes."""
+    return policy(**{"policy_id": f"pol-{verb}-{integration_id}", "resource_kind": "coding_gateway_key",
+                     "resource_pattern": policy_gate.coding_scope(integration_id, verb), "action_pattern": verb,
+                     "mode": "auto_approve", **over})
+
+
+def _approved(integration_id):
+    return [_preapproval(integration_id, "create"), _preapproval(integration_id, "revoke")]
 
 
 def _register(env, binding):
@@ -168,17 +186,127 @@ def test_an_unverified_integration_issues_nothing(pilot):
     assert pilot.gateway.readiness("claude-code").code == "integration_unverified"
 
 
+def _console(kind="llm_gateway_key", **over):
+    return policy(**{"policy_id": "pol-console", "resource_kind": kind, "action_pattern": "*", **over})
+
+
 @pytest.mark.parametrize("policies", [
-    [],
-    [policy(policy_id="p", resource_kind="llm_gateway_key", action_pattern="*")],
-    [policy(policy_id="p", resource_kind="llm_gateway_key", action_pattern="create", mode="auto_approve")],
+    lambda a, b: [],
+    lambda a, b: [AUTO],  # a wildcard auto-approval is not a pilot pre-approval
+    lambda a, b: [_preapproval(a, "create")],
+    lambda a, b: [_preapproval(a, "revoke")],
+    lambda a, b: _approved(b),
+    lambda a, b: [_preapproval(a, v, resource_kind="llm_gateway_key") for v in ("create", "revoke")],
+    lambda a, b: [_preapproval(a, v, resource_pattern="*") for v in ("create", "revoke")],
+    lambda a, b: [_preapproval(a, v, action_pattern="*") for v in ("create", "revoke")],
+    lambda a, b: _approved(a) + [_console()],  # a stricter console-key decision still applies
+    lambda a, b: _approved(a) + [_console(mode="deny", action_pattern="create")],
+    lambda a, b: _approved(a) + [_console(mode="deny", action_pattern="revoke")],
+    lambda a, b: _approved(a) + [_console(kind="*")],
 ])
-def test_issue_needs_preapproval_for_both_create_and_revoke(pilot, policies):
+def test_issue_needs_an_exact_preapproval_that_nothing_stricter_overrides(pilot, policies):
     binding = pilot.gateway.reserve(_request())
-    pilot.gate.policies.policies = policies
+    pilot.gate.policies.policies = policies(pilot.a.id, pilot.b.id)
     assert pilot.gateway.readiness("claude-code").code == "policy_not_preapproved"
     with pytest.raises(cg.CodingGatewayError):
         pilot.gateway.issue(_request(), binding)
+    assert not _generated(pilot)
+
+
+def test_a_broader_auto_approval_does_not_displace_the_exact_one(pilot):
+    pilot.gate.policies.policies = _approved(pilot.a.id) + [AUTO]
+    assert pilot.gateway.readiness("claude-code").ready
+
+
+def test_session_keys_run_as_their_own_commands(pilot):
+    grant = _issue(pilot)
+    assert pilot.gateway.revoke(grant.binding).state == "Confirmed"
+    actions = sorted(r["command_action"] for r in pilot.gate.table.rows.values())
+    assert actions == ["coding_gateway_key:create", "coding_gateway_key:revoke"]
+
+
+def test_pilot_preapproval_does_not_preapprove_console_keys(pilot):
+    out = _create(pilot)
+    assert out.status_code == 202 and not _generated(pilot)
+    (row,) = pilot.gate.table.rows.values()
+    assert (row["command_action"], row["status"]) == ("llm_gateway_key:create", "pending")
+
+
+def test_the_generic_request_route_cannot_open_a_session_key_command(pilot, monkeypatch):
+    monkeypatch.setattr(approval_requests.settings, "APPROVAL_REQUESTS_TABLE_NAME", "requests", raising=False)
+    monkeypatch.setattr(rbac, "_extract_role", lambda _r: Role.ADMIN)
+    app = FastAPI()
+    app.include_router(approval_requests.router)
+    for verb in ("create", "revoke"):
+        r = TestClient(app).post("/approval-requests", headers={"x-test-principal": OWNER}, json={
+            "resource_kind": "coding_gateway_key", "resource_id": pilot.a.id, "action": verb,
+            "resource_label": "forged", "justification": "forged"})
+        assert r.status_code == 400, r.text
+    assert not pilot.gate.table.rows
+
+
+def _run_coding(env, action, target, revision, payload, **transient):
+    actor = commands.Actor(OWNER, Role.VIEWER)
+    intent = commands.prepare_command(actor, action, target, revision, "idem-forged-0001", payload=payload)
+    return commands.dispatch(intent.intent_id, transient=transient)
+
+
+def _revoke_payload(env, key_id, **over):
+    return {"op": "revoke", "integration_id": env.a.id, "key_id": key_id, "owner": OWNER,
+            "key_alias": env.lite.keys[key_id]["key_alias"], "key_owner": OWNER, **over}
+
+
+def _forge_revoke(env, key_id, payload):
+    return _run_coding(env, cg.routes.CODING_KEY_REVOKE_ACTION, f"{env.a.id}/{key_id}",
+                       cg.routes._key_revision(payload), payload)
+
+
+def test_the_session_revoke_command_cannot_delete_a_console_key(pilot):
+    key_id = pilot.lite.add(1)
+    with pytest.raises(commands.DefinitiveFailure):
+        _forge_revoke(pilot, key_id, _revoke_payload(pilot, key_id))
+    assert key_id in pilot.lite.keys
+
+
+@pytest.mark.parametrize("over", [{"key_alias": "ck-coding-" + "b" * 40}, {"key_owner": OTHER}])
+def test_the_session_revoke_command_is_bound_to_the_persisted_alias_and_owner(pilot, over):
+    key_id = _issue(pilot).binding.key_id
+    with pytest.raises(commands.DefinitiveFailure):
+        _forge_revoke(pilot, key_id, _revoke_payload(pilot, key_id, **over))
+    assert key_id in pilot.lite.keys
+
+
+def test_a_key_already_deleted_when_the_revoke_runs_counts_as_revoked(pilot):
+    key_id = _issue(pilot).binding.key_id
+    payload = _revoke_payload(pilot, key_id)
+    revision = cg.routes._key_revision(payload)
+    intent = commands.prepare_command(commands.Actor(OWNER, Role.VIEWER), cg.routes.CODING_KEY_REVOKE_ACTION,
+                                      f"{pilot.a.id}/{key_id}", revision, "idem-deleted-0001", payload=payload)
+    pilot.lite.deleted[key_id] = pilot.lite.keys.pop(key_id)
+    lease = commands.claim_execution(intent.intent_id, revision)
+    assert cg.routes._execute_coding_revoke(lease) == {"status": "revoked", "key_id": key_id}
+    assert not [c for c in pilot.lite.calls if c["path"] == "/key/delete"]
+
+
+@pytest.mark.parametrize("mode, code", [("require_approval", "approval_required"), ("deny", "policy_denied")])
+def test_a_stricter_policy_on_the_actual_key_still_governs_its_revoke(pilot, mode, code):
+    grant = _issue(pilot)
+    pilot.gate.policies.policies.append(_console(
+        mode=mode, action_pattern="revoke", resource_pattern=f"{pilot.a.id}/{grant.binding.key_id}"))
+    result = pilot.gateway.revoke(grant.binding)
+    assert (result.state, result.code) == ("Pending", code)
+    assert grant.binding.key_id in pilot.lite.keys
+
+
+@pytest.mark.parametrize("change", [
+    {"owner": OTHER}, {"spec": {"alias": "console"}}, {"spec": {"alias": "ck-coding-session"}}, {"spec": {"models": ["nova-micro", "nova-lite"]}},
+])
+def test_the_session_create_command_refuses_a_key_that_is_not_a_session_key(pilot, change):
+    spec = pilot.gateway.config.spec("ck-coding-" + "a" * 40, ["nova-micro"]).model_dump()
+    payload = {"op": "create", "integration_id": pilot.a.id, "owner": OWNER,
+               "spec": {**spec, **change.get("spec", {})}, **{k: v for k, v in change.items() if k != "spec"}}
+    with pytest.raises(commands.DefinitiveFailure):
+        _run_coding(pilot, cg.routes.CODING_KEY_CREATE_ACTION, pilot.a.id, cg.routes._create_revision(payload), payload)
     assert not _generated(pilot)
 
 
@@ -238,7 +366,7 @@ def test_revoke_is_pending_when_the_delete_is_not_confirmed(pilot):
 
 def test_revoke_waits_for_approval_if_preapproval_was_withdrawn(pilot):
     grant = _issue(pilot)
-    pilot.gate.policies.policies = [policy(policy_id="p", resource_kind="llm_gateway_key", action_pattern="*")]
+    pilot.gate.policies.policies = []
     result = pilot.gateway.revoke(grant.binding)
     assert (result.state, result.code) == ("Pending", "approval_required") and result.approval_request_id
     assert grant.binding.key_id in pilot.lite.keys
