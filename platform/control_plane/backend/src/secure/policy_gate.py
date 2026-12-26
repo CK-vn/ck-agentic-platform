@@ -7,9 +7,9 @@ most privileged operation the engine has. Each change is a server-defined comman
     approval_policy:update   (includes disable: status -> "disabled")
     approval_policy:delete
 
-* The request carries only the policy CONTENT. The `after` row is built server-side from
-  validated fields; `mode` is never client-settable (an authored active policy is always
-  `require_approval`), so no request can author an auto-approve or deny.
+* The `after` row is built server-side from validated fields. General policy creation
+  requires approval. The coding-pilot endpoint derives an exact-scope auto-approval
+  for coding session keys. Neither endpoint accepts a client-supplied `mode`.
 * revision = hash(op, policy_id, BEFORE content, AFTER content). The executor re-reads the
   stored row; any edit since the request was made is a revision mismatch, and the write
   itself is conditional on the row still being the `before` it was approved against.
@@ -48,6 +48,15 @@ ACTION_DELETE = f"{KIND}:delete"
 OPS = {"create": ACTION_CREATE, "update": ACTION_UPDATE, "delete": ACTION_DELETE}
 MIN_ROLE = "ADMIN"
 MIN_QUORUM = 1
+
+#: Coding-pilot session keys run under their own kind, so a pre-approval for them can never
+#: pre-approve a console virtual key. Only server code opens commands of this kind.
+CODING_KEY_KIND = "coding_gateway_key"
+
+
+def coding_scope(integration_id: str, verb: str) -> str:
+    """The only `resource_pattern` a session-key pre-approval may carry."""
+    return integration_id if verb == "create" else f"{integration_id}/*"
 
 SOURCE = "ck-approval-policy"
 REQUESTED = "secure.approval_policy.command.requested"
@@ -162,6 +171,17 @@ def _check_minimum(intent: "commands.CommandIntent") -> None:
 def submit(actor: Any, op: str, policy_id: str, before: Optional[Dict[str, Any]], after: Optional[Dict[str, Any]],
            idempotency_key: str, label: str) -> "commands.CommandIntent":
     """prepare -> server-minimum check -> strict audit. Writes no policy. Raises CommandError."""
+    if op == "update" and before is not None and after is not None:
+        from services.approval_policy_engine import MODE_AUTO_APPROVE
+
+        scope_fields = ("resource_kind", "resource_pattern", "action_pattern")
+        auto_approval = str(before.get("mode", "")).strip().lower() == MODE_AUTO_APPROVE
+        pilot_policy = CODING_KEY_KIND in (before.get("resource_kind"), after.get("resource_kind"))
+        if auto_approval and pilot_policy and any(before.get(k) != after.get(k) for k in scope_fields):
+            raise commands.InvalidRequest(
+                "the scope of a coding-pilot auto-approval cannot be changed; "
+                "disable or delete it and request a new one"
+            )
     action = OPS[op]
     require_minimum(op, policy_id)
     payload = {

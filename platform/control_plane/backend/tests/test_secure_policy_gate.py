@@ -375,3 +375,83 @@ def test_a_policy_event_that_is_not_durable_stops_the_change_before_any_write(en
         assert _approve(env, rid).status_code == 502
         assert env.gate.table.rows[rid]["execution_state"] == "failed"
     assert env.table.writes == []
+
+
+# --------------------------------------------------------------------------- coding pilot pre-approval
+
+IID = "sec-0123456789abcdef"
+PILOT = "/approval-policies/coding-pilot"
+
+
+def _preapprove(env, verb, key=None, **body):
+    return env.client.post(PILOT, json={"integration_id": IID, "verb": verb, **body},
+                           headers=_h(key=key or f"idem-pilot-{verb}-0001"))
+
+
+@pytest.mark.parametrize("verb, resource", [("create", IID), ("revoke", f"{IID}/{'0' * 64}")])
+def test_pilot_preapproval_takes_effect_only_after_another_admin(env, verb, resource):
+    r = _preapprove(env, verb)
+    assert r.status_code == 202, r.text
+    rid = r.json()["approval_request_id"]
+    assert _approve(env, rid, REQUESTER).status_code == 403
+    assert env.table.writes == []
+    assert engine.evaluate(kind="coding_gateway_key", resource_id=resource, action=verb).mode == engine.MODE_REQUIRE_APPROVAL
+    assert _approve(env, rid).status_code == 200
+    (_, pid), = env.table.writes
+    row = env.table.rows[pid]
+    assert (row["resource_kind"], row["resource_pattern"], row["action_pattern"], row["mode"], row["status"]) == (
+        "coding_gateway_key", IID if verb == "create" else f"{IID}/*", verb, "auto_approve", "active")
+    assert engine.evaluate(kind="coding_gateway_key", resource_id=resource, action=verb).mode == engine.MODE_AUTO_APPROVE
+    other = resource.replace(IID, "sec-fedcba9876543210")
+    for kind, target in (("coding_gateway_key", other), ("llm_gateway_key", resource)):
+        assert engine.evaluate(kind=kind, resource_id=target, action=verb).mode == engine.MODE_REQUIRE_APPROVAL
+
+
+@pytest.mark.parametrize("body", [
+    {"integration_id": "*"}, {"integration_id": "sec-*"}, {"integration_id": IID + "*"},
+    {"integration_id": "sec-0123456789abcde?"}, {"integration_id": IID + "\n"}, {"verb": "*"}, {"verb": "rotate"},
+    {"resource_kind": "llm_gateway_key"}, {"mode": "auto_approve"}, {"resource_pattern": "*"},
+])
+def test_pilot_preapproval_accepts_only_an_exact_integration_and_verb(env, body):
+    r = env.client.post(PILOT, json={"integration_id": IID, "verb": "create", **body}, headers=_h(key="idem-pilot-bad-1"))
+    assert r.status_code == 422, r.text
+    assert env.table.writes == [] and not env.gate.table.rows
+
+
+def _written(env):
+    assert _approve(env, _preapprove(env, "create").json()["approval_request_id"]).status_code == 200
+    return env.table.writes[-1][1]
+
+
+@pytest.mark.parametrize("change", [
+    {"resource_kind": "llm_gateway_key"}, {"resource_kind": "*"}, {"resource_pattern": "*"}, {"action_pattern": "*"},
+])
+def test_a_pilot_preapproval_cannot_be_widened_or_moved(env, change):
+    pid = _written(env)
+    before = dict(env.table.rows[pid])
+    r = env.client.patch(f"/approval-policies/{pid}", json=change, headers=_h(key="idem-pilot-patch-1"))
+    assert r.status_code == 400, r.text
+    assert env.table.rows[pid] == before
+
+
+def test_a_pilot_preapproval_can_be_disabled(env):
+    pid = _written(env)
+    r = env.client.patch(f"/approval-policies/{pid}", json={"status": "disabled"}, headers=_h(key="idem-pilot-off-1"))
+    assert r.status_code == 202, r.text
+    assert _approve(env, r.json()["approval_request_id"]).status_code == 200
+    assert engine.evaluate(kind="coding_gateway_key", resource_id=IID, action="create").mode == engine.MODE_REQUIRE_APPROVAL
+
+
+def test_an_existing_auto_approval_cannot_be_moved_into_the_pilot_scope(env):
+    env.table.rows["p-auto"] = policy(policy_id="p-auto", mode="auto_approve", updated_at="t")
+    r = env.client.patch("/approval-policies/p-auto", json={"resource_kind": "coding_gateway_key"},
+                         headers=_h(key="idem-pilot-move-1"))
+    assert r.status_code == 400, r.text
+
+
+@pytest.mark.parametrize("verb", ["create", "revoke"])
+def test_the_reviewer_sees_the_integration_and_verb_before_voting(env, verb):
+    rid = _preapprove(env, verb).json()["approval_request_id"]
+    row = env.gate.table.rows[rid]
+    scope = f"coding_gateway_key:{verb} on {policy_gate.coding_scope(IID, verb)}"
+    assert scope in row["resource_label"] and scope in row["justification"]

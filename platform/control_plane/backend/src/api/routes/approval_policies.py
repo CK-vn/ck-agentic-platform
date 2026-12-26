@@ -21,13 +21,13 @@ import fnmatch
 import logging
 import uuid
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 
 import boto3
 from botocore.exceptions import ClientError
 from fastapi import APIRouter, Header, HTTPException, Request, Depends as RBACDepends
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from core import aws_clients
 from core.config import settings
@@ -164,6 +164,14 @@ class PolicyUpdate(BaseModel):
     status: Optional[str] = Field(default=None, description="active | disabled")
 
 
+class CodingPilotPreapproval(BaseModel):
+    """The only client inputs to a pre-approval: one registry integration and one verb."""
+
+    model_config = ConfigDict(extra="forbid")
+    integration_id: str = Field(..., pattern=r"^sec-[0-9a-f]{16}$")
+    verb: Literal["create", "revoke"]
+
+
 class PolicyMatchRequest(BaseModel):
     resource_kind: str
     resource_id: str
@@ -291,6 +299,43 @@ def create_policy(
     # A create is bound to "absent" (revision before=None) so a replay of the same key
     # after it ran still matches; the executor's write is conditional on absence.
     return _policy_command(request, role, key, "create", policy_id, None, after, after["name"])
+
+
+@router.post("/coding-pilot", status_code=202)
+def preapprove_coding_pilot_keys(
+    req: CodingPilotPreapproval,
+    request: Request,
+    role=RBACDepends(require_role(Role.ADMIN)),
+    idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
+):
+    """Request (202) auto-approval of coding-pilot session keys on one integration.
+
+    The one place a policy gets `mode=auto_approve` from the API. Everything but the
+    integration and verb is fixed here, and another ADMIN approves it like any policy change."""
+    from services import approval_policy_engine as engine
+
+    key = (idempotency_key or "").strip() or f"policy-{uuid.uuid4().hex}"
+    try:
+        policy_id = policy_gate.policy_id_for(commands.actor_from_request(request, role).principal, key)
+    except commands.CommandError as e:
+        raise _gate_error(e) from None
+    pattern = policy_gate.coding_scope(req.integration_id, req.verb)
+    # The name is the queue row's label and justification: it tells the reviewer the scope.
+    name = f"Auto-approve {policy_gate.CODING_KEY_KIND}:{req.verb} on {pattern}"
+    after: Dict[str, Any] = {
+        "policy_id": policy_id,
+        "name": name,
+        "description": f"Coding pilot session keys only: {req.verb} without a per-key approval on {req.integration_id}.",
+        "resource_kind": policy_gate.CODING_KEY_KIND,
+        "resource_pattern": pattern,
+        "action_pattern": req.verb,
+        "required_role": "ADMIN",
+        "quorum": 1,
+        "sla_hours": 24,
+        "status": "active",
+        "mode": engine.MODE_AUTO_APPROVE,
+    }
+    return _policy_command(request, role, key, "create", policy_id, None, after, name)
 
 
 @router.patch("/{policy_id}")

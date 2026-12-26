@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -34,8 +36,11 @@ _BLOCKED = {
     "codex-cli": {"-c", "--config", "-m", "--model", "-p", "--profile", "--oss", "--local-provider",
                   "--remote", "--remote-auth-token-env", "--cloud", "--env", "--enable", "-C", "--cd", "--worktree",
                   "--dangerously-bypass-approvals-and-sandbox", "--dangerously-bypass-hook-trust"},
-    "kiro-cli": {"--agent", "--cloud", "--repo", "-a", "--trust-all-tools", "--trust-tools"},
+    "kiro-cli": {"--agent", "--cloud", "--repo", "-a", "--trust-all-tools", "--trust-tools",
+                 "--agent-engine", "--v2", "--v3", "--classic", "--legacy-ui"},
 }
+# The oldest version whose MCP loading was observed with a separate KIRO_HOME.
+_MIN_VERSION = {"kiro-cli": (3, 14, 0)}
 # Claude reads "-p" as --print, so only Codex treats an attached value (-mfoo) as the short option.
 _ATTACHED = {"codex-cli": {"-c", "-m", "-p", "-C"}}
 # Management subcommands that act outside a governed coding session.
@@ -66,6 +71,73 @@ def check_args(harness: str, args: list) -> None:
             raise ConnectorError(f"'{attached or name}' would override the governed configuration and is not allowed.")
         if index == 0 and arg in _BLOCKED_COMMANDS[harness]:
             raise ConnectorError(f"'{arg}' is a client management command; run it with the client directly.")
+
+
+def check_version(harness: str, version: str) -> None:
+    minimum = _MIN_VERSION.get(harness)
+    if minimum and tuple(int(part) for part in re.match(r"(\d+)\.(\d+)\.(\d+)", version).groups()) < minimum:
+        raise ConnectorError(f"{BINARIES[harness]} {version} is older than {'.'.join(map(str, minimum))}, "
+                             "the first version checked for MCP isolation. Update it.")
+
+
+def _declares_mcp(path: Path) -> bool:
+    """Whether a workspace file could make Kiro start a server. Unreadable counts as yes."""
+    try:
+        text = path.read_text()
+        if path.name == "mcp.json":
+            config = json.loads(text)
+            return bool(config.get("mcpServers") or config.get("powers", {}).get("mcpServers"))
+    except (OSError, ValueError, AttributeError):
+        return True
+    return "mcpServers" in text or "includeMcpJson" in text
+
+
+def check_mcp_sources(harness: str, cwd: Path, env: dict) -> None:
+    """Refuse a Kiro launch where the project or the connector's Kiro home configures MCP servers."""
+    if harness != "kiro-cli":
+        return
+    profile = kiro_profile(env)
+    check_profile_location(env)
+    agents = [path for path in [*profile.glob("agents/**/*.json"), *profile.glob("agents/**/*.md")]
+              if not path.name.startswith("ck-coding-")]  # other live connector sessions
+    _refuse_mcp([*profile.glob("**/mcp.json"), *agents])
+    ancestors = [cwd, *cwd.parents]
+    root = next((index for index, directory in enumerate(ancestors) if (directory / ".git").exists()), 0)
+    for directory in ancestors[:root + 1]:
+        kiro = directory / ".kiro"
+        agents = [*kiro.glob("agents/**/*.json"), *kiro.glob("agents/**/*.md")]
+        _refuse_mcp([kiro / "settings" / "mcp.json", *agents])
+
+
+def _refuse_mcp(paths: list) -> None:
+    for path in paths:
+        if path.exists() and _declares_mcp(path):
+            raise ConnectorError(f"{path} configures MCP servers, which Kiro would run beside the governed "
+                                 "gateway. Remove them, or start from a directory without them.")
+
+
+def check_profile_location(env: dict) -> None:
+    """The connector writes into its profile, so it must not lead into another Kiro configuration."""
+    path = state_dir(env) / "kiro-home"
+    user = Path(os.path.realpath(Path(env.get("HOME") or os.path.expanduser("~")) / ".kiro"))
+    profile = kiro_profile(env)
+    if any(p.is_symlink() for p in (path, path / "agents", path / "settings")) or user in (profile, *profile.parents):
+        raise ConnectorError(f"The Kiro pilot profile {path} is a link to, or inside, another configuration. "
+                             "Remove the link, or set CK_CODING_STATE_DIR elsewhere.")
+
+
+def check_kiro_home(binary: str, env: dict) -> None:
+    """Require that this Kiro build reads its global configuration from KIRO_HOME. Starts no server."""
+    profile = kiro_profile(env)
+    profile.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        result = subprocess.run([binary, "agent", "list"], capture_output=True, text=True, timeout=30,
+                                env={**isolated_env(env), "KIRO_HOME": str(profile)})
+    except (OSError, subprocess.SubprocessError):
+        result = None
+    if not result or result.returncode or str(profile / "agents") not in result.stdout + result.stderr:
+        raise ConnectorError(f"{binary} did not report {profile} as its Kiro home, so the user's MCP servers "
+                             "cannot be kept out. Kiro was not started.")
 
 
 def isolated_env(parent: dict) -> dict:
@@ -179,12 +251,24 @@ def codex_plan(binary: str, session: dict, home: Path, args: list, parent: dict)
     return Plan([binary, *daemonless, *args], env, {home / "config.toml": "\n".join(lines) + "\n"})
 
 
-def kiro_home(parent: dict) -> Path:
-    return Path(parent.get("KIRO_HOME") or Path(parent.get("HOME") or os.path.expanduser("~")) / ".kiro")
+def state_dir(env: dict) -> Path:
+    home = Path(env.get("HOME") or os.path.expanduser("~"))
+    return Path(env.get("CK_CODING_STATE_DIR") or home / ".ck-coding-connector")
+
+
+def kiro_profile(env: dict) -> Path:
+    """The connector's own Kiro home. Kiro ignores a relative KIRO_HOME, so it is made absolute."""
+    return Path(os.path.realpath(state_dir(env) / "kiro-home"))
 
 
 def kiro_plan(binary: str, session: dict, home: Path, args: list, parent: dict) -> Plan:
-    """Native Kiro sign-in and inference; a throwaway agent supplies only the governed MCP server."""
+    """Native Kiro inference in the connector's Kiro home, plus a throwaway agent for this session.
+
+    Kiro 3.14.0 starts the global and workspace MCP servers even with includeMcpJson false, on both
+    engines. A separate KIRO_HOME leaves the user's global ones out; check_mcp_sources refuses any
+    defined in that home or the project. The engine is pinned because V2 cannot load this agent and
+    starts the configured servers anyway.
+    """
     mcp = session["mcp_gateway"]
     name = f"ck-coding-{session['session_id']}"
     agent = {
@@ -198,8 +282,10 @@ def kiro_plan(binary: str, session: dict, home: Path, args: list, parent: dict) 
     }
     env = {k: v for k, v in parent.items() if not k.startswith("CK_CODING_")}
     env[MCP_TOKEN_VAR] = mcp["token"]
-    argv = [binary, "chat", "--agent", name, "--require-mcp-startup", *args]
-    return Plan(argv, env, {kiro_home(parent) / "agents" / f"{name}.json": json.dumps(agent, indent=2)})
+    profile = kiro_profile(parent)
+    env["KIRO_HOME"] = str(profile)
+    argv = [binary, "chat", "--agent-engine", "v3", "--agent", name, "--require-mcp-startup", *args]
+    return Plan(argv, env, {profile / "agents" / f"{name}.json": json.dumps(agent, indent=2)})
 
 
 PLANNERS = {"claude-code": claude_plan, "codex-cli": codex_plan, "kiro-cli": kiro_plan}

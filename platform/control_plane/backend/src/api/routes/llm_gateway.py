@@ -1304,7 +1304,7 @@ from typing import Callable  # noqa: E402
 from fastapi import Header  # noqa: E402
 from fastapi.responses import JSONResponse  # noqa: E402
 
-from secure import audit  # noqa: E402
+from secure import audit, policy_gate  # noqa: E402
 from secure import commands  # noqa: E402
 from secure import gateway as gw  # noqa: E402
 from secure.access import same_principal  # noqa: E402
@@ -1316,6 +1316,11 @@ from secure.telemetry import correlate_usage  # noqa: E402
 KEY_CREATE_ACTION = "llm_gateway_key:create"
 KEY_REVOKE_ACTION = "llm_gateway_key:revoke"
 KEY_ROTATE_ACTION = "llm_gateway_key:rotate"
+#: Coding-pilot session keys: the same executors under a server-only kind (secure.policy_gate).
+CODING_KEY_CREATE_ACTION = f"{policy_gate.CODING_KEY_KIND}:create"
+CODING_KEY_REVOKE_ACTION = f"{policy_gate.CODING_KEY_KIND}:revoke"
+CODING_ALIAS_PREFIX = "ck-coding-"
+_CODING_ALIAS = re.compile(rf"{CODING_ALIAS_PREFIX}[0-9a-f]{{40}}")
 #: Not a secret: a marker that only the requester's own (re)submission supplies, so a key
 #: minted after approval is shown once to the person who asked for it, never to the
 #: approver whose vote triggered the dispatch.
@@ -1760,12 +1765,42 @@ def _execute_rotate(lease: "commands.ExecutionLease") -> Dict[str, Any]:
     })
 
 
+def _not_a_session_key() -> "commands.DefinitiveFailure":
+    return commands.DefinitiveFailure("not a coding session key", {"code": "not_a_session_key"}, 403)
+
+
+def _execute_coding_create(lease: "commands.ExecutionLease") -> Dict[str, Any]:
+    """One model, a session alias, owned by the requester. Anything else is a console key."""
+    spec, owner = lease.payload.get("spec") or {}, lease.payload.get("owner")
+    if (not _CODING_ALIAS.fullmatch(str(spec.get("alias") or "")) or len(spec.get("models") or []) != 1
+            or not isinstance(owner, str) or not same_principal(owner, lease.requested_by)):
+        raise _not_a_session_key()
+    return _execute_create(lease)
+
+
+def _execute_coding_revoke(lease: "commands.ExecutionLease") -> Dict[str, Any]:
+    """Deletes only the session key the intent names: same alias, same developer, CK-managed."""
+    p = lease.payload
+    info = _runtime().admin(_write_binding(p["integration_id"])).key_info(p["key_id"])
+    if info is None or info.get("status") == "deleted":
+        return {"status": "revoked", "key_id": p["key_id"]}  # gone already: nothing to delete
+    md = gw.metadata_of(info)
+    alias, owner = str(p.get("key_alias") or ""), md.get(gw.CK_OWNER)
+    if (not _CODING_ALIAS.fullmatch(alias) or info.get("key_alias") != alias
+            or md.get(gw.CK_MANAGED) is not True or md.get(gw.CK_INTEGRATION) != p["integration_id"]
+            or not isinstance(owner, str) or not same_principal(owner, str(p.get("key_owner") or ""))):
+        raise _not_a_session_key()
+    return _execute_revoke(lease)
+
+
 # Only the canonical module registers: a harness that exec's a private copy of this file
 # (tests/test_llm_gateway_master_key.py) must not re-point the process-wide executors.
 if __name__ == "api.routes.llm_gateway":
     commands.register_executor(KEY_CREATE_ACTION, _audited(_execute_create), _create_revision)
     commands.register_executor(KEY_REVOKE_ACTION, _audited(_execute_revoke), _key_revision)
     commands.register_executor(KEY_ROTATE_ACTION, _audited(_execute_rotate), _key_revision)
+    commands.register_executor(CODING_KEY_CREATE_ACTION, _audited(_execute_coding_create), _create_revision)
+    commands.register_executor(CODING_KEY_REVOKE_ACTION, _audited(_execute_coding_revoke), _key_revision)
 
 
 def _audit_requested(actor: "commands.Actor", intent: "commands.CommandIntent", details: Dict[str, Any]) -> None:
