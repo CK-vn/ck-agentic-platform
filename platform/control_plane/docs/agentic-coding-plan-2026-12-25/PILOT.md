@@ -18,19 +18,21 @@ One admin requests each policy. A different admin approves it, in **Operate → 
 ```sh
 IID=sec-0123456789abcdef   # the verified integration
 for VERB in create revoke; do
-  curl -sS -X POST "$API/approval-policies/coding-pilot" \
-    -H "Authorization: Bearer $REQUESTER_TOKEN" -H "Content-Type: application/json" \
+  printf 'header = "Authorization: Bearer %s"\n' "$REQUESTER_TOKEN" |
+    curl --config - -fsS -X POST "$API/approval-policies/coding-pilot" \
+    -H "Content-Type: application/json" \
     -H "Idempotency-Key: coding-pilot-$VERB-$IID" \
     -d "{\"integration_id\": \"$IID\", \"verb\": \"$VERB\"}"
   echo
 done
 
 # Second admin, once per approval_request_id printed above:
-curl -sS -X POST "$API/approval-requests/$REQUEST_ID/approve" \
-  -H "Authorization: Bearer $APPROVER_TOKEN" -H "Content-Type: application/json" -d '{}'
+printf 'header = "Authorization: Bearer %s"\n' "$APPROVER_TOKEN" |
+  curl --config - -fsS -X POST "$API/approval-requests/$REQUEST_ID/approve" \
+  -H "Content-Type: application/json" -d '{}'
 ```
 
-To withdraw a pre-approval, disable or delete the policy. Its scope cannot be edited.
+To withdraw a pre-approval, disable or delete the policy. Request a new policy with a fresh idempotency key if the scope changes.
 
 `llm_gateway_key` auto-approval policies no longer pre-approve the pilot. A deployment that had written them by hand needs the two policies above. Key commands already queued under `llm_gateway_key` can still be approved and run.
 
@@ -90,6 +92,12 @@ The panel names below are on the Devices & Sessions tab. Select a session to see
 For a quick acceptance check after enrollment, run `"$CK" accept kiro`. It checks one allowed MCP call, one denial, session closure, and refusal of the same grant after revoke. After Secure approves the model integrations, repeat with `accept claude` and `accept codex`, using `--outside-model ALIAS` to check a served model outside that session's allowlist. The `run` steps below exercise the installed clients. [Connector acceptance options](../../scripts/coding-connector/README.md#pilot-acceptance)
 
 ### 2. Kiro: MCP allow and deny, then native inference
+
+The connector uses a dedicated Kiro V3 profile. If it asks for sign-in, run
+`KIRO_HOME="$HOME/.ck-coding-connector/kiro-home" kiro-cli login` once, or use the
+profile path printed by the connector if you set `CK_CODING_STATE_DIR`. The direct
+MCP acceptance probe needs platform enrollment. Launching the Kiro client also needs
+an active Kiro sign-in and available inference quota.
 
 1. Before launching Kiro, check the MCP gateway. This opens and closes its own session, so export that session's evidence too.
 
