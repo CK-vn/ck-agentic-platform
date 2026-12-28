@@ -157,6 +157,9 @@ locals {
   # the configured binding (runtime/ck_secure_guardrails.py --ready).
   guardrail_startup = local.attach_gr ? "python3 /etc/litellm/ck_secure_guardrails.py --startup /etc/litellm/config.yaml && " : ""
   guardrail_ready   = local.attach_gr ? "&& python3 /etc/litellm/ck_secure_guardrails.py --ready /etc/litellm/config.yaml " : ""
+  # A private admission readback identifies the serving ECS task. Run one
+  # proxy worker in that task so its response identifies the serving process.
+  litellm_workers = local.private_mode ? 1 : 2
 }
 
 resource "aws_ecs_task_definition" "litellm" {
@@ -183,7 +186,7 @@ resource "aws_ecs_task_definition" "litellm" {
       # the litellm-database image, so no image rebuild is required.
       entryPoint = ["sh", "-c"]
       command = [
-        "mkdir -p /etc/litellm && python3 -c \"import boto3,os; v=boto3.client('ssm',region_name=os.environ['AWS_REGION_NAME']).get_parameter(Name=os.environ['LITELLM_CONFIG_PARAM'])['Parameter']['Value']; open('/etc/litellm/config.yaml','w').write(v)\" && ${local.guardrail_startup}exec litellm --config /etc/litellm/config.yaml --port 4000 --num_workers 2 --telemetry False"
+        "mkdir -p /etc/litellm && python3 -c \"import boto3,os; v=boto3.client('ssm',region_name=os.environ['AWS_REGION_NAME']).get_parameter(Name=os.environ['LITELLM_CONFIG_PARAM'])['Parameter']['Value']; open('/etc/litellm/config.yaml','w').write(v)\" && ${local.guardrail_startup}exec litellm --config /etc/litellm/config.yaml --port 4000 --num_workers ${local.litellm_workers} --telemetry False"
       ]
 
       logConfiguration = {

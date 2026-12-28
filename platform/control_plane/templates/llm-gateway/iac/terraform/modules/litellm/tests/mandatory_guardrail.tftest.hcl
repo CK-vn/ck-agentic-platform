@@ -282,6 +282,10 @@ run "private_gateway_has_separate_ops_and_inference_rules" {
     error_message = "The published alias comes from the bank-approved model map."
   }
   assert {
+    condition     = strcontains(jsondecode(aws_ecs_task_definition.litellm.container_definitions)[0].command[0], "--num_workers 1 ")
+    error_message = "Protected private admission can identify the one serving worker in each ECS task."
+  }
+  assert {
     condition = {
       for statement in jsondecode(aws_iam_role_policy.ecs_task_bedrock.policy).Statement : statement.Sid => toset(flatten([statement.Resource]))
       if startswith(statement.Sid, "Invoke") || startswith(statement.Sid, "Apply")

@@ -95,6 +95,10 @@ protected readiness, key verification and revocation. Management paths from
 inference-only ranges receive 403. Install the bank's CA trust chain in both
 the backend and the approved clients.
 
+Private gateway tasks run one proxy worker each. Increase the ECS task count
+to scale the fleet. Protected admission checks the loaded configuration on
+each serving task before issuing a key.
+
 The private `models` map is keyed by approved LiteLLM alias. Each entry takes a
 geographic system inference `profile_arn` in the deployment account and region,
 and the full approved set of destination foundation `model_arns`. Planning reads
