@@ -1650,18 +1650,25 @@ def _definitive(exc: VendorFailure) -> bool:
     return exc.status is not None and 400 <= exc.status < 500 and exc.status not in (408, 429)
 
 
-def _revalidate(rt: GatewayRuntime, binding: IntegrationBinding, spec_fields: Dict[str, Any]) -> "gw.KeySpec":
-    """Bounds and model allowlist checked again at execution, not only before approval:
-    a model withdrawn from the gateway while the request waited is refused, not issued."""
+def _key_bounds(spec_fields: dict[str, Any]) -> gw.KeySpec:
     try:
-        spec = gw.KeySpec(**spec_fields)
+        return gw.KeySpec(**spec_fields)
     except Exception:
         raise commands.DefinitiveFailure("key bounds no longer valid", {"code": "bounds_invalid"}, 409) from None
+
+
+def _require_served_models(rt: GatewayRuntime, binding: IntegrationBinding, spec: gw.KeySpec) -> None:
+    """Refuse issuance if a requested model was withdrawn while the request waited."""
     served = rt.litellm(binding).list_models()
     if served.data is None:
         raise commands.DefinitiveFailure("served models unavailable", {"code": "models_unavailable"}, 503)
     if set(spec.models) - set(served.data):
         raise commands.DefinitiveFailure("a requested model is no longer served", {"code": "model_not_served"}, 409)
+
+
+def _revalidate(rt: GatewayRuntime, binding: IntegrationBinding, spec_fields: dict[str, Any]) -> gw.KeySpec:
+    spec = _key_bounds(spec_fields)
+    _require_served_models(rt, binding, spec)
     return spec
 
 
@@ -1795,8 +1802,10 @@ def _execute_coding_create(lease: "commands.ExecutionLease") -> Dict[str, Any]:
         raise _not_a_session_key()
     rt = _runtime()
     binding = _write_binding(p["integration_id"])
-    spec = _revalidate(rt, binding, spec_fields)
-    protected_coding = enforce_protected_issuance(lease, binding, spec)
+    spec = _key_bounds(spec_fields)
+    protected_coding = enforce_protected_issuance(
+        lease, binding, spec, validate_models=lambda: _require_served_models(rt, binding, spec),
+    )
     return _generate_key(rt, binding, spec, owner, protected_coding)
 
 

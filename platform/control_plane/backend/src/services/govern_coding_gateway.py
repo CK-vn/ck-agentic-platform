@@ -259,18 +259,23 @@ class CodingGateway:
         allowed = self.config.models.get(harness)
         if not allowed:
             raise CodingGatewayError("harness_not_configured")
+        protected = self.config.require_protected_gateway
         # The legacy hook refuses /v1/responses. Bank mode needs positive proof of route support.
-        if (not self.config.require_protected_gateway and harness == "codex-cli"
-                and any(g.scope == "global" for g in found.guardrail_bindings)):
+        if not protected and harness == "codex-cli" and any(g.scope == "global" for g in found.guardrail_bindings):
             raise CodingGatewayError("route_refused_by_guardrail")
+        if protected:
+            self._preapproved(found.id)
+            self._protected_check(found, harness, allowed[0], client_version, observe=observe)
+            if not observe:
+                # The executor will observe the routing before using the gateway credential.
+                return found
         served = routes._runtime().litellm(found).list_models()
         if served.data is None:
             raise CodingGatewayError("models_unavailable")
         if set(allowed) - set(served.data):
             raise CodingGatewayError("model_not_served")
-        self._preapproved(found.id)
-        if self.config.require_protected_gateway:
-            self._protected_check(found, harness, allowed[0], client_version, observe=observe)
+        if not protected:
+            self._preapproved(found.id)
         return found
 
     def readiness(self, harness: str, client_version: str = "") -> CodingReadiness:
@@ -475,11 +480,13 @@ def get_coding_gateway() -> CodingGateway:
 
 def enforce_protected_issuance(
     lease: commands.ExecutionLease, binding: IntegrationBinding, spec: gw.KeySpec,
+    *, validate_models: Callable[[], None],
 ) -> tuple[str, int] | None:
-    """Run after the Secure command lease is acquired and immediately before key generation."""
+    """Check routing before authenticated model discovery and recheck the lease before generation."""
     gateway = get_coding_gateway()
     admission = lease.payload.get("protected_admission")
     if not gateway.config.require_protected_gateway and admission is None:
+        validate_models()
         return None
     try:
         if (not isinstance(admission, dict) or lease.action != routes.CODING_KEY_CREATE_ACTION
@@ -499,6 +506,7 @@ def enforce_protected_issuance(
         revision, observed_at = gateway._protected_check(binding, harness, spec.models[0], version, observe=True)
         if observed_at is None:
             raise CodingGatewayError("protected_observation_unavailable")
+        validate_models()
         gateway._preapproved(binding.id)
         request = CodingIssueRequest(session_id, lease.requested_by, harness, version)
         _verify_session_reservation(gateway, binding, request, reserved_at, spec)

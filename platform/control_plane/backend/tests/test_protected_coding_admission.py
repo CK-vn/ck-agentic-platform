@@ -243,6 +243,7 @@ def test_bank_key_issuance_rejects_missing_or_drifted_provenance(bank, drift):
     with pytest.raises(cg.CodingGatewayError, match="protected_ingress_unconfirmed"):
         _issue(bank)
     assert len(bank.fleet.calls) == 2 and not _generated(bank)
+    assert bank.lite.paths() == ["/v1/models"]  # Readiness only, before the route drifted.
 
 
 @pytest.mark.parametrize("drift", ["listener", "deployment"])
@@ -259,6 +260,7 @@ def test_drift_during_readback_prevents_bank_key_issuance(bank, drift):
     with pytest.raises(cg.CodingGatewayError, match="protected_ingress_unconfirmed"):
         _issue(bank)
     assert len(bank.fleet.calls) == 2 and not _generated(bank)
+    assert not bank.lite.paths()
 
 
 def test_bank_uses_the_target_group_of_the_sampled_ecs_service(bank):
@@ -384,7 +386,64 @@ def test_partial_or_unauthenticated_fleet_denies_issuance(bank, field, value, re
     assert bank.gateway.readiness("codex-cli", VERSION).code == reason
     with pytest.raises(cg.CodingGatewayError, match=reason):
         _issue(bank)
+    assert "/v1/models" not in bank.lite.paths()
     assert not _generated(bank)
+
+
+def test_protected_readiness_and_issuance_list_models_only_after_observation(bank):
+    _approved(bank)
+    paths_during_readback = []
+    bank.fleet.on_readback = lambda: paths_during_readback.append(bank.lite.paths())
+
+    assert bank.gateway.readiness("codex-cli", VERSION).ready
+    assert paths_during_readback == [[], []]
+    assert bank.lite.paths() == ["/v1/models"]
+    assert bank.lite.calls[0]["auth"] == f"Bearer {MASTER}"
+
+    paths_during_readback.clear()
+    _issue(bank)
+
+    assert paths_during_readback == [["/v1/models"], ["/v1/models"]]
+    assert bank.lite.paths() == ["/v1/models", "/v1/models", "/key/generate"]
+    assert bank.lite.calls[1]["auth"] == f"Bearer {MASTER}"
+
+
+def test_protected_issuance_rechecks_freshness_after_model_lookup(bank, monkeypatch):
+    _approved(bank)
+    runtime = cg.routes._runtime()
+    original_client = runtime.litellm
+
+    def slow_models(binding):
+        client = original_client(binding)
+        original_list = client.list_models
+
+        def list_models():
+            result = original_list()
+            bank.clock[0] = NOW + protected.OBSERVATION_TTL
+            return result
+
+        monkeypatch.setattr(client, "list_models", list_models)
+        return client
+
+    monkeypatch.setattr(runtime, "litellm", slow_models)
+
+    with pytest.raises(cg.CodingGatewayError, match="protected_observation_stale"):
+        _issue(bank)
+
+    assert len(bank.fleet.calls) == 2
+    assert bank.lite.paths() == ["/v1/models"]
+
+
+def test_protected_issuance_refuses_a_model_withdrawn_after_readiness(bank):
+    _approved(bank)
+    assert bank.gateway.readiness("codex-cli", VERSION).ready
+    bank.lite.served = ["nova-micro"]
+
+    with pytest.raises(cg.CodingGatewayError, match="model_not_served"):
+        _issue(bank)
+
+    assert len(bank.fleet.calls) == 4
+    assert bank.lite.paths() == ["/v1/models", "/v1/models"]
 
 
 def test_qualification_required_for_both_clients_but_legacy_records_and_kiro_still_work(bank):
