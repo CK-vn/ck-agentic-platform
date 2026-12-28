@@ -119,7 +119,8 @@ class _ServingFleet:
     tasks: tuple[tuple[str, str, str], ...]
 
 
-def _serving_fleet(binding: IntegrationBinding, evidence: Qualification, ecs: Any, elb: Any) -> _ServingFleet:
+def _serving_fleet(binding: IntegrationBinding, evidence: Qualification, ecs: Any, elb: Any,
+                   verify_ingress: Callable[[Mapping[str, Any]], None] | None) -> _ServingFleet:
     response = ecs.describe_services(cluster=binding.cluster_arn, services=[binding.service_arn])
     service, = response["services"]
     name = binding.service_arn.rsplit("/", 1)[-1]
@@ -166,11 +167,14 @@ def _serving_fleet(binding: IntegrationBinding, evidence: Qualification, ecs: An
     if (len(addresses) != count or len(targets) != count or addresses != {(ip, port) for _, ip, _ in serving}
             or any(t["TargetHealth"]["State"] != "healthy" for t in targets)):
         raise ProtectedRouteError("protected_fleet_unsettled")
+    if verify_ingress is not None:
+        verify_ingress(service)
     return _ServingFleet(deployments[0]["id"], group, tuple(sorted(serving)))
 
 
 def observe(binding: IntegrationBinding, evidence: Qualification, readback: Callable[[str], Any],
-            now: Callable[[], datetime], aws_client: Callable[[str, str], Any]) -> datetime:
+            now: Callable[[], datetime], aws_client: Callable[[str, str], Any], *,
+            verify_ingress: Callable[[Mapping[str, Any]], None] | None = None) -> datetime:
     """Bound a new authenticated observation by live ECS/ALB snapshots and the approved tuple.
 
     The nonce makes cached readbacks unusable. Every task must answer through the bound
@@ -192,7 +196,7 @@ def observe(binding: IntegrationBinding, evidence: Qualification, readback: Call
             if (config.get("Version") != evidence.config_version or not isinstance(value, str) or not value
                     or sha256(value.encode("utf-8")).hexdigest() != evidence.config_sha256):
                 raise ProtectedRouteError("protected_config_mismatch")
-            return _serving_fleet(binding, evidence, ecs, elb)
+            return _serving_fleet(binding, evidence, ecs, elb, verify_ingress)
 
         fleet = snapshot()
         all_tasks = {arn for arn, _, _ in fleet.tasks}
@@ -234,11 +238,21 @@ def require_fresh(observed_at: datetime, now: datetime) -> None:
         raise ProtectedRouteError("protected_observation_stale")
 
 
-def observe_live(binding: IntegrationBinding, evidence: Qualification, now: Callable[[], datetime]) -> datetime:
+def observe_live(binding: IntegrationBinding, evidence: Qualification, now: Callable[[], datetime], *,
+                 require_private_ingress: bool = False) -> datetime:
     from core import aws_clients
 
     from .clients import AwsSecretResolver
     from .clients.litellm import LiteLLMClient
+    from .registry import AwsDeploymentSource, AwsInventory
+
+    def verify_ingress(service: Mapping[str, Any]) -> None:
+        # Re-read the trusted deployment for each live snapshot. Use the exact
+        # ECS response whose target group is checked against the serving tasks.
+        record = AwsDeploymentSource.from_control_plane().get_gateway_record(binding.gateway_id)
+        if not AwsInventory(aws_clients.client).confirms_private_binding(record, binding, service):
+            raise ProtectedRouteError("protected_ingress_unconfirmed")
 
     client = LiteLLMClient(binding, resolve_secret=AwsSecretResolver())
-    return observe(binding, evidence, client.protected_readback, now, aws_clients.client)
+    return observe(binding, evidence, client.protected_readback, now, aws_clients.client,
+                   verify_ingress=verify_ingress if require_private_ingress else None)

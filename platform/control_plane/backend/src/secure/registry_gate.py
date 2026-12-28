@@ -63,7 +63,6 @@ def build_registry(*, with_clients: bool):
     import os
 
     from core import aws_clients, region_config
-    from core.config import settings
     from .clients import AwsSecretResolver
     from .clients.langfuse import LangfuseClient, fetch_project_id
     from .clients.litellm import LiteLLMClient
@@ -77,9 +76,7 @@ def build_registry(*, with_clients: bool):
     region = region_config.table_region("SECURE_INTEGRATIONS")
     store = DynamoIntegrationStore(aws_clients.resource("dynamodb", region).Table(name)) if name else NotConfiguredStore()
     resolver = AwsSecretResolver()
-    deployments = AwsDeploymentSource(
-        aws_clients.resource("dynamodb", region_config.table_region("DEPLOYMENTS")).Table(settings.DEPLOYMENTS_TABLE_NAME)
-    )
+    deployments = AwsDeploymentSource.from_control_plane()
 
     def describe_secret(secret_region: str, secret_name: str) -> str:
         return aws_clients.client("secretsmanager", secret_region).describe_secret(SecretId=secret_name)["ARN"]

@@ -243,7 +243,11 @@ class CodingGateway:
             raise CodingGatewayError("harness_not_configured")
         try:
             evidence = protected_routes.qualification_for(found, protocol, alias, client_version, self._clock())
-            return protected_routes.observe_live(found, evidence, self._clock) if observe else None
+            if observe:
+                return protected_routes.observe_live(
+                    found, evidence, self._clock, require_private_ingress=self.config.require_protected_gateway,
+                )
+            return None
         except protected_routes.ProtectedRouteError as exc:
             raise CodingGatewayError(exc.code) from None
 
