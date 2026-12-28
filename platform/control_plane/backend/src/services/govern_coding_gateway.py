@@ -35,6 +35,7 @@ from fastapi import HTTPException
 from api.routes import llm_gateway as routes  # importing it registers the key executors
 from core.aws_clients import RoleAssumptionError
 from core.rbac import Role
+from models.govern_coding import KIRO_HARNESSES
 from secure import commands, policy_gate, protected_routes
 from secure import gateway as gw
 from secure.access import same_principal
@@ -42,7 +43,6 @@ from secure.clients import VendorFailure
 from secure.contracts import IntegrationBinding, SourceMeta, SourceResult, unavailable
 from secure.registry import BindingInvalid, BindingNotFound, RegistryError
 
-NATIVE_HARNESS = "kiro-cli"  # Kiro inference stays on its native route; only its tools are governed
 _MODEL_ENV = {"claude-code": "CK_CODING_CLAUDE_MODELS", "codex-cli": "CK_CODING_CODEX_MODELS"}
 #: An issuance whose answer was lost cannot still be in flight after this.
 SETTLED_AFTER = timedelta(minutes=10)
@@ -279,7 +279,7 @@ class CodingGateway:
         return found
 
     def readiness(self, harness: str, client_version: str = "") -> CodingReadiness:
-        if harness == NATIVE_HARNESS:
+        if harness in KIRO_HARNESSES:
             on = self.config.enabled
             return CodingReadiness(on, "native_model_route" if on else "pilot_disabled", "native")
         try:
@@ -292,7 +292,7 @@ class CodingGateway:
 
     def reserve(self, request: CodingIssueRequest) -> Optional[CodingBinding]:
         """The binding to persist before `issue`. Reads only; None for a native-route harness."""
-        if request.harness == NATIVE_HARNESS:
+        if request.harness in KIRO_HARNESSES:
             return None
         found = self._integration(request.harness)
         return self._reservation(request, found)
@@ -312,7 +312,7 @@ class CodingGateway:
         )
 
     def issue(self, request: CodingIssueRequest, binding: Optional[CodingBinding] = None) -> Optional[CodingModelGrant]:
-        if request.harness == NATIVE_HARNESS:
+        if request.harness in KIRO_HARNESSES:
             return None
         if binding is None:
             raise CodingGatewayError("binding_required")

@@ -1,7 +1,7 @@
 /** Presentational views for the Agentic Coding pilot. No fetching here. */
-import type { ReactNode } from 'react';
+import { useState, type ReactNode } from 'react';
 import type { Enrollment, PilotDevice, PilotEvent, PilotSession } from '../../../api/codingPilot';
-import { Button } from '../../ui/button';
+import { Button, buttonVariants } from '../../ui/button';
 import {
   formatTime, policyMatch, reported,
   type Failure, type Read,
@@ -41,6 +41,37 @@ export function ReadBody<T>({ read, empty, children }: { read: Read<T[]>; empty:
 export const TH = 'text-left text-xs font-medium text-slate-500 py-2 pr-4 whitespace-nowrap';
 export const TD = 'text-sm text-slate-700 py-2 pr-4 align-top';
 
+function EnrollmentCode({ enrollment, onDismiss }: { enrollment: Enrollment; onDismiss: () => void }) {
+  const [visible, setVisible] = useState(false);
+  const [copyStatus, setCopyStatus] = useState('');
+
+  async function copyCode() {
+    try {
+      await navigator.clipboard.writeText(enrollment.code);
+      setCopyStatus('Code copied.');
+    } catch {
+      setVisible(true);
+      setCopyStatus('Select and copy the code shown below.');
+    }
+  }
+
+  return (
+    <div className="mt-3 rounded-lg border border-blue-200 bg-blue-50 px-3 py-2">
+      <p className="text-xs text-slate-600">In the Kiro demo workspace, choose <strong>CK Gateway: Connect Kiro</strong> and paste the code.</p>
+      <p className="mt-1 text-xs text-slate-600">Expires {formatTime(enrollment.expires_at)}</p>
+      <div className="mt-2 flex flex-wrap items-center gap-2">
+        <Button size="sm" onClick={() => void copyCode()}>Copy code</Button>
+        <Button size="sm" variant="ghost" onClick={() => setVisible(value => !value)}>
+          {visible ? 'Mask code' : 'Show code'}
+        </Button>
+        <Button size="sm" variant="ghost" onClick={onDismiss}>Dismiss</Button>
+      </div>
+      {copyStatus && <p role="status" className="mt-1 text-xs text-slate-700">{copyStatus}</p>}
+      {visible && <code className="mt-1 block break-all text-sm font-semibold text-slate-900">{enrollment.code}</code>}
+    </div>
+  );
+}
+
 export function EnrollmentView({ name, onName, onSubmit, busy, enrollment, failure, onDismiss }: {
   name: string;
   onName: (value: string) => void;
@@ -52,6 +83,15 @@ export function EnrollmentView({ name, onName, onSubmit, busy, enrollment, failu
 }) {
   return (
     <Panel title="Enroll a device" note="Creates a one-time code tied to your login. The server decides its lifetime.">
+      <div className="mb-3 flex flex-wrap items-center gap-2">
+        <a className={buttonVariants({ variant: 'outline', size: 'sm' })} href="/downloads/ck-kiro.vsix" download>
+          Download CK Gateway for Kiro
+        </a>
+        <a className={buttonVariants({ variant: 'outline', size: 'sm' })} href="kiro://cloudkinetics.ck-kiro/workspace">
+          Open Kiro demo workspace
+        </a>
+      </div>
+      <p className="mb-3 text-xs text-slate-600">In Kiro Extensions, use <strong>Install from VSIX…</strong> once before opening the demo workspace.</p>
       <form
         className="flex flex-wrap items-end gap-2"
         onSubmit={e => { e.preventDefault(); onSubmit(); }}
@@ -70,14 +110,7 @@ export function EnrollmentView({ name, onName, onSubmit, busy, enrollment, failu
         </Button>
       </form>
       {failure && <div className="mt-3"><FailureNotice failure={failure} /></div>}
-      {enrollment && (
-        <div className="mt-3 rounded-lg border border-blue-200 bg-blue-50 px-3 py-2">
-          <div className="text-xs text-slate-600">Enter this code in the pilot connector on the device. It is not stored by this page.</div>
-          <code className="block text-lg font-semibold text-slate-900 mt-1 break-all">{enrollment.code}</code>
-          <div className="text-xs text-slate-600 mt-1">Expires {formatTime(enrollment.expires_at)}</div>
-          <Button variant="outline" size="sm" className="mt-2" onClick={onDismiss}>Hide code</Button>
-        </div>
-      )}
+      {enrollment && <EnrollmentCode key={enrollment.code} enrollment={enrollment} onDismiss={onDismiss} />}
     </Panel>
   );
 }

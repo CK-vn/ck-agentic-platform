@@ -30,7 +30,7 @@ export function SessionEvidencePanel({ session, version }: { session: PilotSessi
   const [failure, setFailure] = useState<Failure | null>(null);
   const [busy, setBusy] = useState(false);
   const [exportCoverage, setExportCoverage] = useState<string[] | null>(null);
-  const nativeKiro = session.harness === 'kiro-cli';
+  const nativeKiro = session.harness === 'kiro-cli' || session.harness === 'kiro-ide';
   const sessionId = session.session_id;
 
   useEffect(() => {

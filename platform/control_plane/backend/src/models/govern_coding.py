@@ -12,7 +12,8 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from models.govern_harness_policy import ToolTier
 
-Harness = Literal["claude-code", "codex-cli", "kiro-cli"]
+Harness = Literal["claude-code", "codex-cli", "kiro-cli", "kiro-ide"]
+KIRO_HARNESSES = frozenset({"kiro-cli", "kiro-ide"})
 
 
 class _Body(BaseModel):
@@ -46,7 +47,7 @@ class PolicyPublish(_Body):
     expected_version: int = Field(ge=0)
     display_name: str = Field(min_length=1, max_length=128)
     #: Harnesses this revision is assigned to.
-    harnesses: List[Harness] = Field(min_length=1, max_length=3)
+    harnesses: List[Harness] = Field(min_length=1, max_length=4)
     #: Allowed gateway models. Empty leaves the gateway's own allowlist as the only limit.
     models: List[str] = Field(default_factory=list, max_length=20)
     #: Reserved policy metadata. The pilot enforces the explicit MCP tool lists.

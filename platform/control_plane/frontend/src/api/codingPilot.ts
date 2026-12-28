@@ -10,7 +10,7 @@ import client from './client';
 
 const BASE = '/api/v1/govern/coding';
 
-export type HarnessId = 'claude-code' | 'codex-cli' | 'kiro-cli';
+export type HarnessId = 'claude-code' | 'codex-cli' | 'kiro-cli' | 'kiro-ide';
 
 export interface PilotDevice {
   device_id: string;
