@@ -162,7 +162,8 @@ class Model(Quiet):
         self.reply(200, "".join(f"event: {e['type']}\ndata: {json.dumps(e)}\n\n" for e in events).encode(), "text/event-stream")
 
     def serve_responses(self, body):
-        continued = any(item.get("type") == "function_call_output" for item in body["input"])
+        inputs = body["input"]
+        continued = isinstance(inputs, list) and any(item.get("type") == "function_call_output" for item in inputs)
         if continued:
             item = {"type": "message", "id": "msg_final", "role": "assistant", "status": "completed",
                     "content": [{"type": "output_text", "text": S.model_text, "annotations": []}]}
