@@ -8,6 +8,7 @@ reader are untouched on every path that must not write.
 
 from __future__ import annotations
 
+import hashlib
 import json
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -23,7 +24,7 @@ from core.rbac import Role
 from models.govern_audit import AuditEvent
 from secure import audit, commands, registry_gate
 from secure.contracts import CapabilityState, IntegrationBinding
-from secure.registry import IntegrationRegistry, Rollout, StoreError
+from secure.registry import IntegrationRegistry, Rollout, StaleTarget, StoreError
 from secure_fixtures import ACCOUNT, NOW, FakeStore, make_binding
 from secure_gate_fakes import install_gate, policy
 from test_secure_registry import FakeClient, FakeDeployments, FakeInventory, FakeLangfuse, LF, ecs_match, record
@@ -489,3 +490,134 @@ def test_a_crash_after_the_durable_started_event_is_unknown_and_reconcilable_nev
     with pytest.raises(commands.CommandError):
         commands.dispatch(intent)
     assert env.store.puts == [] and env.edges.probes == 0
+
+
+# --------------------------------------------------------------------------- targeted discovery (one gateway_id)
+
+BETA = make_binding("gw-beta", "us-west-2").id
+
+
+def discover_call(env, **body):
+    headers = {"x-test-role": "admin", "x-test-principal": REQUESTER}
+    return env.client.post("/api/v1/secure/integrations/discover", headers=headers, json=body)
+
+
+def move(env, index, host):
+    env.edges.records[index]["outputs"]["gateway_endpoint"] = f"https://{host}.moved.example.com"
+
+
+def targeted_pending(env, gateway_id="gw-beta"):
+    r = discover_call(env, apply=True, gateway_id=gateway_id)
+    assert r.status_code == 202, r.text
+    return r.json()["approval_request_id"]
+
+
+def test_targeted_preview_reports_only_the_selected_gateway_and_writes_nothing(env):
+    r = discover_call(env, gateway_id="gw-beta")
+    assert r.status_code == 200, r.text
+    assert [(c["gateway_id"], c["action"]) for c in r.json()["candidates"]] == [("gw-beta", "create")]
+    no_registry_write(env)
+    assert env.gate.table.rows == {} and env.audit.events == []
+
+
+def test_targeted_apply_writes_only_the_selected_gateway_beside_a_pending_unrelated_change(env):
+    move(env, 0, "gw-alpha")  # the default plan would update alpha as well
+    before = dict(env.store.items[A.id])
+    r = discover_call(env, apply=True, gateway_id="gw-beta")
+    assert r.status_code == 202, r.text
+    assert r.json()["gateway_id"] == "gw-beta" and r.json()["entries"] == 1
+    intent = r.json()["approval_request_id"]
+    row = env.gate.table.rows[intent]
+    assert commands.payload_of(row)["gateway_id"] == "gw-beta"
+    assert [e["integration_id"] for e in commands.payload_of(row)["entries"]] == [BETA]
+    # the approval queue shows the label, never the payload
+    assert row["resource_label"] == "Apply integration discovery for gateway gw-beta only"
+    assert "gw-beta" in row["justification"]
+    approve(env, intent)
+    result = commands.dispatch(intent)
+    assert result["code"] == "applied" and result["written"] == BETA
+    assert env.store.put_calls == [BETA] and env.store.items[A.id] == before
+    assert env.audit.kinds == ["requested", "started", "succeeded"]
+    assert all(json.loads(e.decision_context)["gateway_id"] == "gw-beta" for e in env.audit.events)
+
+
+def test_an_unrelated_change_after_approval_does_not_stale_a_targeted_plan(env):
+    intent = targeted_pending(env)
+    approve(env, intent)
+    move(env, 0, "gw-alpha")
+    assert commands.dispatch(intent)["written"] == BETA
+    assert env.store.put_calls == [BETA]
+
+
+@pytest.mark.parametrize("change", ["moved", "removed"])
+def test_a_stale_targeted_plan_is_409_with_zero_writes(env, change):
+    intent = targeted_pending(env)
+    approve(env, intent)
+    if change == "moved":
+        move(env, 1, "gw-beta")
+    else:
+        env.reg._deployments = FakeDeployments(env.edges.records[0])
+    with pytest.raises(commands.RevisionMismatch):
+        commands.dispatch(intent)
+    assert env.gate.table.rows[intent]["execution_state"] == commands.EXEC_NONE
+    assert env.store.put_calls == [] and env.audit.kinds == ["requested"]
+
+
+def test_a_targeted_plan_that_moves_between_claim_and_write_is_a_definite_409(env):
+    intent = targeted_pending(env)
+    approve(env, intent)
+    lease = commands.claim_execution(intent, env.gate.table.rows[intent]["command_revision"])
+    move(env, 1, "gw-beta")
+    with pytest.raises(commands.DefinitiveFailure) as e:
+        registry_gate._execute_discover(lease)
+    assert e.value.status_code == 409 and e.value.result["code"] == "requires_new_approval"
+    assert env.store.put_calls == [] and env.audit.kinds[-2:] == ["started", "stale"]
+
+
+def test_targeted_and_default_requests_for_the_same_single_write_stay_separate_approvals(env):
+    alpha = env.reg.plan_discovery(gateway_id="gw-alpha").plan_digest
+    with pytest.raises(StaleTarget):  # a targeted digest cannot authorise the full plan
+        env.reg.apply_discovery(expected_digest=alpha)
+    assert env.store.put_calls == []
+    env.reg.apply_discovery(expected_digest=alpha, gateway_id="gw-alpha")
+    env.store.put_calls.clear()
+    default, targeted = pending(env, "discover"), targeted_pending(env)
+    rows = env.gate.table.rows
+    assert commands.payload_of(rows[default])["entries"] == commands.payload_of(rows[targeted])["entries"]
+    assert default != targeted and rows[default]["command_revision"] != rows[targeted]["command_revision"]
+    assert targeted_pending(env) == targeted  # the same request replays its own intent
+
+
+def test_a_default_request_keeps_the_original_plan_digest_and_payload(env):
+    """Approvals requested before gateway_id existed must still match the replanned digest."""
+    r = discover_call(env, apply=True)
+    plan = env.reg.plan_discovery()
+    rows = [[e.integration_id, e.action, e.expected_version, e.identity_sha256] for e in plan.entries]
+    legacy = hashlib.sha256(json.dumps(rows, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    assert r.json()["plan_digest"] == legacy and "gateway_id" not in r.json()
+    row = env.gate.table.rows[r.json()["approval_request_id"]]
+    assert sorted(commands.payload_of(row)) == ["entries", "op", "plan_digest"]
+    assert row["resource_label"] == "Apply integration discovery"
+
+
+@pytest.mark.parametrize("apply", [False, True])
+@pytest.mark.parametrize("gateway_id", ["gw-missing", "gw", "GW-BETA", " gw-beta"])
+def test_a_gateway_id_that_matches_no_deployed_gateway_exactly_is_404(env, apply, gateway_id):
+    r = discover_call(env, apply=apply, gateway_id=gateway_id)
+    assert r.status_code == 404 and r.json()["detail"]["code"] == "gateway_not_found", r.text
+    no_registry_write(env)
+    assert env.gate.table.rows == {} and env.audit.events == []
+
+
+def test_an_empty_gateway_id_is_rejected_not_treated_as_every_gateway(env):
+    assert discover_call(env, apply=True, gateway_id="").status_code == 422
+    assert env.gate.table.rows == {}
+
+
+def test_a_targeted_gateway_with_nothing_to_apply_says_why(env):
+    del env.edges.records[1]["outputs"]["gateway_endpoint"]
+    r = discover_call(env, apply=True, gateway_id="gw-beta")
+    assert r.status_code == 200 and r.json()["status"] == "nothing_to_apply", r.text
+    assert r.json()["gateway_id"] == "gw-beta"
+    assert [(c["gateway_id"], c["reason"]) for c in r.json()["candidates"]] == [("gw-beta", "endpoint_missing")]
+    assert env.gate.table.rows == {}

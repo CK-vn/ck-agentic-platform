@@ -122,6 +122,8 @@ def get_integration(
 class DiscoverRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     apply: bool = False  # default is a read-only preview
+    #: Exact deployment id. Limits the preview and the apply to that gateway; omitted means all.
+    gateway_id: Optional[str] = Field(default=None, min_length=1, max_length=128)
 
 
 class TargetVersion(BaseModel):
@@ -163,13 +165,13 @@ def _pending(intent: "commands.CommandIntent", extra: dict) -> JSONResponse:
 
 
 def _submit(request: Request, role: Role, action: str, target: str, revision: str, payload: dict, label: str,
-            idempotency_key: Optional[str], extra: dict) -> Any:
+            idempotency_key: Optional[str], extra: dict, scope_note: str = "") -> Any:
     """prepare -> strict audit -> (dispatch if auto-approved). Never writes the registry itself."""
     actor = commands.actor_from_request(request, role)
     try:
         intent = commands.prepare_command(
             actor, action, target, revision, _key(idempotency_key, action, target, revision),
-            payload=payload, label=label, justification=f"{action} on {target}",
+            payload=payload, label=label, justification=f"{action} on {target}{scope_note}",
         )
     except commands.CommandError as exc:
         raise _gate_http(exc) from None
@@ -227,21 +229,34 @@ def discover(
     make_registry: Callable[[], IntegrationRegistry] = Depends(get_discovery_registry_factory),
     idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
 ) -> Any:
-    """Preview (default) or request an approved apply of exactly the previewed plan."""
+    """Preview (default) or request an approved apply of exactly the previewed plan.
+
+    `gateway_id` limits both to the one deployed gateway with exactly that id."""
+    gateway_id = req.gateway_id
     try:
-        plan = make_registry().plan_discovery()  # read-only
+        plan = make_registry().plan_discovery(gateway_id=gateway_id)  # read-only
     except RegistryError as exc:
         raise _fail(exc) from None
+    if gateway_id is not None and not plan.candidates:
+        raise HTTPException(status_code=404, detail={
+            "code": "gateway_not_found",
+            "message": "No deployed llm-gateway has exactly this gateway_id. Nothing was written.",
+        })
     if not req.apply:
-        logger.info("secure.integrations.discover actor=%r apply=False", authenticated_principal(request))
+        logger.info("secure.integrations.discover actor=%r apply=False gateway_id=%r",
+                    authenticated_principal(request), gateway_id)
         return plan.report()
+    scope = {} if gateway_id is None else {"gateway_id": gateway_id}
     if not plan.entries:
-        return {"status": "nothing_to_apply", "plan_digest": plan.plan_digest, "applied": False}
+        why = {} if gateway_id is None else {**scope, "candidates": [c.model_dump() for c in plan.candidates]}
+        return {"status": "nothing_to_apply", "plan_digest": plan.plan_digest, "applied": False, **why}
+    only = "" if gateway_id is None else f" for gateway {gateway_id} only"
     entries = [{"integration_id": e.integration_id, "action": e.action, "expected_version": e.expected_version} for e in plan.entries]
     return _submit(
         request, role, registry_gate.ACTION_DISCOVER, registry_gate.TARGET_REGISTRY, plan.plan_digest,
-        {"op": "discover", "plan_digest": plan.plan_digest, "entries": entries}, "Apply integration discovery",
-        idempotency_key, {"plan_digest": plan.plan_digest, "entries": len(entries)},
+        {"op": "discover", "plan_digest": plan.plan_digest, "entries": entries, **scope},
+        f"Apply integration discovery{only}", idempotency_key,
+        {"plan_digest": plan.plan_digest, "entries": len(entries), **scope}, scope_note=only,
     )
 
 

@@ -4,6 +4,7 @@ Actions (`<kind>:<verb>`, no policy needed: an unmatched action is fail-closed
 `require_approval` / ADMIN in `approval_policy_engine.evaluate`):
 
 * `integration:discover` target `integration-registry`, revision = discovery `plan_digest`
+  (a payload `gateway_id` limits the replan and the writes to that one gateway)
 * `integration:verify`   target `<integration id>`,     revision = hash(id, binding_version)
 * `integration:qualify_protected_route`                revision = hash(id, binding_version, qualification)
 * `integration:reconcile` target `<integration id>`,    revision = hash(id, binding_version)
@@ -122,7 +123,7 @@ def _qualification_current_revision(payload: Dict[str, Any]) -> str:
 
 
 def _discover_revision(payload: Dict[str, Any]) -> str:
-    return registry_provider().plan_discovery().plan_digest
+    return registry_provider().plan_discovery(gateway_id=payload.get("gateway_id")).plan_digest
 
 
 def _binding_current_revision(payload: Dict[str, Any]) -> str:
@@ -174,10 +175,11 @@ def _unknown(lease, code: str, detail: Dict[str, Any]) -> RegistryCommandUnknown
 
 
 def _execute_discover(lease: "commands.ExecutionLease") -> Dict[str, Any]:
-    digest = lease.payload["plan_digest"]
-    _started(lease, {"plan_digest": digest})
+    digest, gateway_id = lease.payload["plan_digest"], lease.payload.get("gateway_id")
+    scope = {} if gateway_id is None else {"gateway_id": gateway_id}
+    _started(lease, {"plan_digest": digest, **scope})
     try:
-        report = registry_provider().apply_discovery(expected_digest=digest)
+        report = registry_provider().apply_discovery(expected_digest=digest, gateway_id=gateway_id)
     except StaleTarget as exc:
         if not exc.written:
             raise _no_write(lease, REQUIRES_NEW_APPROVAL, 409, event=audit.STALE) from None
@@ -189,8 +191,8 @@ def _execute_discover(lease: "commands.ExecutionLease") -> Dict[str, Any]:
                        | {"failed": _ids([f"{f.integration_id}:{f.code}" for f in exc.failed])}) from None
     except RegistryError as exc:  # plan phase: nothing was written
         raise _no_write(lease, exc.code, 503) from None
-    result = {"code": "applied", "written": _ids(report.written), "confirmed_after_error": _ids(report.confirmed_after_error), "plan_digest": digest}
-    result["audit"] = _finished(audit.SUCCEEDED, lease, {"outcome": "applied", "written": _ids(report.written)})
+    result = {"code": "applied", "written": _ids(report.written), "confirmed_after_error": _ids(report.confirmed_after_error), "plan_digest": digest, **scope}
+    result["audit"] = _finished(audit.SUCCEEDED, lease, {"outcome": "applied", "written": _ids(report.written), **scope})
     return result
 
 

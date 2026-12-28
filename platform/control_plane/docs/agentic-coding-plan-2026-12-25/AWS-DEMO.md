@@ -8,15 +8,13 @@ Developer dùng Claude Code và Codex trên macOS. Website CK là nơi cấp mã
 
 ## Điều kiện chạy trên AWS
 
-Ngày 28/12/2026, website CK đã phục vụ frontend của `994d27f` và ECS chạy backend của cùng commit. Smoke từ CloudFront xác nhận đường xác thực và từ chối mã enrollment sai. Chưa chạy luồng có đăng nhập trên website AWS.
-
-| Hạng mục | Kết quả kiểm tra và việc cần hoàn tất |
+| Hạng mục | Điều kiện để bắt đầu rehearsal |
 | --- | --- |
-| Website, API và xác thực | CloudFront phục vụ website và chuyển tiếp API. `/api/v1/ping` trả 200. Yêu cầu không có token đến `/api/v1/govern/coding/sessions` trả 401. Smoke này xác nhận đường tới lớp xác thực. |
-| Enrollment | Bảng DynamoDB cho coding và các route cho connector đã có. Pilot đã bật với một Cognito subject trong allowlist. Cần xác nhận người trình bày có quyền tương ứng và đăng ký thiết bị qua web. |
-| Danh tính | Cognito có một admin được bật tại thời điểm kiểm tra. Cần một người thứ hai có vai trò admin để duyệt Secure binding và quyền cấp, thu hồi key. Dùng tài khoản developer riêng để minh họa giới hạn quyền và tài khoản operator để thu hồi. |
-| Gateway | Secure registry đang trống. Chưa có integration ID, alias Claude, alias Codex hay budget được cấu hình cho coding pilot. Cần một binding riêng cho gateway demo, hỗ trợ Messages và Responses, cùng HTTPS laptop có thể truy cập. |
-| Upstream | Demo local đã chạy với upstream giả lập. Trên AWS, cần một binding dành riêng cho hai alias giả lập để tách lưu lượng demo khỏi các gateway Bedrock hiện có. |
+| Website, API và xác thực | CloudFront phục vụ website và chuyển tiếp API. `/api/v1/ping` trả 200. Yêu cầu không có token đến `/api/v1/govern/coding/sessions` trả 401. |
+| Enrollment | Coding pilot đã bật. Subject của người trình bày có trong allowlist. Dùng một mã mới do web tạo để kiểm tra connector có thể đăng ký thiết bị. |
+| Danh tính | Hai CK Admin dùng phiên đăng nhập riêng để yêu cầu và duyệt Secure binding, quyền cấp và thu hồi key. Developer đăng ký laptop và Operator có quyền thu hồi phiên. |
+| Gateway | Binding riêng cho gateway demo hỗ trợ Messages và Responses, có HTTPS laptop truy cập được. Coding pilot có integration ID, alias Claude, alias Codex và budget. |
+| Upstream | Hai alias dùng upstream giả lập của gateway demo riêng. |
 | Quyền cấp, thu hồi | Admin thứ nhất yêu cầu hai pre-approval `coding_gateway_key` cho đúng integration. Admin thứ hai duyệt. Mỗi lần thu hồi phải kiểm tra một yêu cầu mới bằng grant cũ. |
 | Guardrail protected | Demo này dùng dữ liệu giả lập. Buổi pilot ngân hàng yêu cầu quy trình qualification riêng. Codex 0.180.0 cần encrypted reasoning và route protected hiện từ chối dạng yêu cầu đó. |
 
@@ -35,13 +33,15 @@ Tạo một deployment LiteLLM mới từ template đã review và image overlay
 | `postgres_instance_count` | `1` cho buổi rehearsal |
 | Guardrail và Langfuse | Để trống. Task chỉ có upstream giả lập trên loopback. |
 
+Khi deployment hoàn tất, dùng `POST /api/v1/secure/integrations/discover` với `{"gateway_id":"<deployment-id>"}` để xem trước riêng binding demo. Đối chiếu ID trong kết quả rồi dùng cùng `gateway_id` và `"apply":true` để gửi yêu cầu. Admin thứ hai duyệt trong **Operate → Approvals**. Sau đó yêu cầu **Verify** cho binding demo và duyệt từ phiên còn lại.
+
 Sau khi Secure binding được xác minh, cấu hình `CodingGatewayIntegrationId` bằng ID của binding đó, `CodingClaudeModels=pilot-claude`, `CodingCodexModels=pilot-codex` và `CodingKeyTtl=1h`. Thiết lập budget và quota phù hợp với buổi demo. Dùng chính grant mới cấp để thử cả `/v1/messages` và `/v1/responses` trước khi mời khách dùng. Các token và chi phí trên màn hình là số liệu từ yêu cầu giả lập.
 
 ## Chuẩn bị trước buổi demo
 
 1. Chuẩn bị repo [demo-onboarding](demo-onboarding) trong một thư mục Git trên laptop. Kiểm tra `claude --version` và `codex --version` rồi ghi lại hai phiên bản vào biên bản.
 2. Đăng nhập website bằng tài khoản Developer và mở một browser profile khác đăng nhập Operator. IAM xác nhận cả hai subject có trong allowlist.
-3. Hai admin hoàn tất **Secure → Integrations** và **Operate → Approvals** cho binding demo. Sau khi AWS cấu hình xong, Operator mở **Pilot policies** để kiểm tra policy hiện hành có hai harness và đúng alias. Nếu trình diễn bước MCP, bật công cụ `onboarding_standard` và `draft_pr_preview`.
+3. Hai admin hoàn tất **Secure → Integrations** và **Operate → Approvals** cho binding demo. Sau khi AWS cấu hình xong, Operator mở **Pilot policies** và dùng **New policy** nếu chưa có policy. Gán Claude Code và Codex, điền `pilot-claude, pilot-codex` rồi publish. Nếu trình diễn MCP, bật MCP và thêm `onboarding_standard, draft_pr_preview` vào danh sách cho phép.
 4. Mở hai terminal trong bản repo demo. Dùng connector từ checkout CK và một thư mục state mới trên mỗi terminal để tránh ảnh hưởng đến enrollment đã có trên laptop.
 
 ```sh

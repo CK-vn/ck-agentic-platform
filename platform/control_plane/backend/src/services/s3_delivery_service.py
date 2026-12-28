@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import logging
+from decimal import Decimal
 from pathlib import Path
 from typing import Dict, Any
 
@@ -14,6 +15,25 @@ from core import region_config
 from secure.secrets import TEMPLATE_SECRET_INPUTS, find_raw_secret_parameters
 
 logger = logging.getLogger(__name__)
+
+
+def _tfvars_json(value: Any, depth: int = 0) -> str:
+    """Encode JSON parameters without rounding Decimal values read from DynamoDB."""
+    if isinstance(value, Decimal):
+        if not value.is_finite():
+            raise ValueError("Terraform parameters require finite decimal values")
+        return str(value)
+    if isinstance(value, dict) and value:
+        items = [json.dumps(key) + ": " + _tfvars_json(item, depth + 1) for key, item in value.items()]
+        start, end = "{", "}"
+    elif isinstance(value, (list, tuple)) and value:
+        items = [_tfvars_json(item, depth + 1) for item in value]
+        start, end = "[", "]"
+    else:
+        return json.dumps(value)
+    indent = "  " * depth
+    child_indent = "\n" + indent + "  "
+    return start + child_indent + ("," + child_indent).join(items) + "\n" + indent + end
 
 
 class DeliveredKey(str):
@@ -83,7 +103,7 @@ class S3DeliveryService:
             if fpath.endswith(".tf"):
                 tf_dirs.add(str(Path(fpath).parent))
 
-        tfvars_content = json.dumps(parameters, indent=2).encode("utf-8")
+        tfvars_content = _tfvars_json(parameters).encode("utf-8")
 
         # Always place tfvars at root for custom deploy.sh scripts
         files["deploy.auto.tfvars.json"] = tfvars_content
