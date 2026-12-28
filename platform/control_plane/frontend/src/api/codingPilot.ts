@@ -108,6 +108,7 @@ export interface KiroProfilePolicy {
   observed_at?: string;
   region?: string;
   enforcing_revision?: number;
+  latest_revision?: number;
 }
 
 export interface Enrollment {
