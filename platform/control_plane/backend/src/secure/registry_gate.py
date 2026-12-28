@@ -1,10 +1,11 @@
-"""Approval-gated execution of the three integration-registry mutations.
+"""Approval-gated execution of integration-registry mutations.
 
 Actions (`<kind>:<verb>`, no policy needed: an unmatched action is fail-closed
 `require_approval` / ADMIN in `approval_policy_engine.evaluate`):
 
 * `integration:discover` target `integration-registry`, revision = discovery `plan_digest`
 * `integration:verify`   target `<integration id>`,     revision = hash(id, binding_version)
+* `integration:qualify_protected_route`                revision = hash(id, binding_version, qualification)
 * `integration:reconcile` target `<integration id>`,    revision = hash(id, binding_version)
 
 Flow: the route computes the read-only plan / loads the binding, `prepare_command` persists
@@ -27,7 +28,7 @@ from __future__ import annotations
 import logging
 from typing import Any, Callable, Dict, List, Optional
 
-from . import audit, commands
+from . import audit, commands, protected_routes
 from .registry import (
     BindingInvalid, BindingNotFound, IntegrationRegistry, PartialApply, RegistryError, StaleTarget, StoreError, WriteOutcomeUnknown,
 )
@@ -36,6 +37,7 @@ logger = logging.getLogger(__name__)
 
 ACTION_DISCOVER = "integration:discover"
 ACTION_VERIFY = "integration:verify"
+ACTION_QUALIFY = "integration:qualify_protected_route"
 ACTION_RECONCILE = "integration:reconcile"
 TARGET_REGISTRY = "integration-registry"
 REQUIRES_NEW_APPROVAL = "requires_new_approval"
@@ -110,6 +112,16 @@ registry_provider: Callable[[], IntegrationRegistry] = _build_command_registry
 
 def binding_revision(integration_id: str, binding_version: int) -> str:
     return commands.revision_of({"integration_id": integration_id, "binding_version": int(binding_version)})
+
+
+def qualification_revision(integration_id: str, binding_version: int, evidence: dict) -> str:
+    return commands.revision_of({"integration_id": integration_id, "binding_version": binding_version,
+                                 "qualification": evidence})
+
+
+def _qualification_current_revision(payload: Dict[str, Any]) -> str:
+    binding = registry_provider().get_binding(payload["integration_id"])
+    return qualification_revision(binding.id, binding.binding_version, payload["qualification"])
 
 
 def _discover_revision(payload: Dict[str, Any]) -> str:
@@ -213,6 +225,53 @@ def _execute_verify(lease: "commands.ExecutionLease") -> Dict[str, Any]:
     )
 
 
+def qualification_approval_allowed(intent: commands.CommandIntent) -> bool:
+    """Qualification must be reviewed by an admin independent of its requester."""
+    from services.approval_policy_engine import MODE_REQUIRE_APPROVAL
+
+    return intent.required_role == "ADMIN" and intent.row.get("policy_mode") == MODE_REQUIRE_APPROVAL
+
+
+def _execute_qualify(lease: "commands.ExecutionLease") -> Dict[str, Any]:
+    from datetime import datetime, timezone
+
+    from pydantic import ValidationError
+
+    p = lease.payload
+    try:
+        intent = commands.get_intent(lease.intent_id)
+    except commands.CommandError as exc:
+        raise _no_write(lease, exc.code, exc.status_code) from None
+    if not qualification_approval_allowed(intent) or not intent.row.get("approvers"):
+        raise _no_write(lease, "protected_approval_required", 403)
+
+    def publish():
+        registry = registry_provider()
+        version = int(p["expected_version"])
+        binding = registry.get_binding(p["integration_id"])
+        if binding.binding_version != version:
+            raise StaleTarget()
+        if binding.verified_at is None:
+            raise RegistryError("integration_unverified")
+        now = lambda: datetime.now(timezone.utc)  # noqa: E731
+        try:
+            evidence = protected_routes.Qualification.model_validate(p["qualification"])
+            protected_routes.validate_qualification(binding, evidence, now())
+            observed_at = protected_routes.observe_live(binding, evidence, now)
+            commands.verify_executed(lease.intent_id, lease.revision, lease.lease_id)
+            protected_routes.require_fresh(observed_at, now())
+        except ValidationError:
+            raise RegistryError("protected_qualification_invalid") from None
+        except (protected_routes.ProtectedRouteError, commands.CommandError) as exc:
+            raise RegistryError(exc.code) from None
+        approved = protected_routes.ApprovedQualification(
+            evidence=evidence, binding_identity=protected_routes.binding_identity(binding), approval_id=lease.intent_id,
+        )
+        return registry.publish_protected_qualification(binding.id, approved, expected_version=version)
+
+    return _single(lease, publish, lambda b: {"binding_version": b.binding_version})
+
+
 def _execute_reconcile(lease: "commands.ExecutionLease") -> Dict[str, Any]:
     p = lease.payload
     return _single(
@@ -223,4 +282,5 @@ def _execute_reconcile(lease: "commands.ExecutionLease") -> Dict[str, Any]:
 
 commands.register_executor(ACTION_DISCOVER, _execute_discover, _discover_revision)
 commands.register_executor(ACTION_VERIFY, _execute_verify, _binding_current_revision)
+commands.register_executor(ACTION_QUALIFY, _execute_qualify, _qualification_current_revision)
 commands.register_executor(ACTION_RECONCILE, _execute_reconcile, _binding_current_revision)

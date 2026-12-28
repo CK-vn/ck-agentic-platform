@@ -1572,7 +1572,10 @@ def _key_fingerprint(info: Dict[str, Any]) -> Dict[str, Any]:
 
 def _create_revision(payload: Dict[str, Any]) -> str:
     b = _write_binding(payload["integration_id"])
-    return commands.revision_of({"binding_version": b.binding_version, "spec": payload["spec"], "owner": payload["owner"]})
+    revision = {"binding_version": b.binding_version, "spec": payload["spec"], "owner": payload["owner"]}
+    if "protected_admission" in payload:
+        revision["protected_admission"] = payload["protected_admission"]
+    return commands.revision_of(revision)
 
 
 def _key_revision(payload: Dict[str, Any]) -> str:
@@ -1667,6 +1670,10 @@ def _execute_create(lease: "commands.ExecutionLease") -> Dict[str, Any]:
     rt = _runtime()
     binding = _write_binding(p["integration_id"])
     spec = _revalidate(rt, binding, p["spec"])
+    if lease.action == CODING_KEY_CREATE_ACTION:
+        from services.govern_coding_gateway import enforce_protected_issuance
+
+        enforce_protected_issuance(lease, binding, spec.models[0])
     try:
         out = rt.admin(binding).generate(spec, owner=p["owner"])
     except VendorFailure as exc:

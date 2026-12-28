@@ -176,6 +176,7 @@ coding_parameter_env = {
     'CodingPilotSubjects': ('CODING_PILOT_SUBJECTS', 'Comma-separated Cognito subject IDs authorized for the pilot'),
     'CodingGatewayIntegrationId': ('CK_CODING_GATEWAY_INTEGRATION_ID', 'Secure registry integration ID approved for the pilot'),
     'CodingCodexGatewayIntegrationId': ('CK_CODING_CODEX_GATEWAY_INTEGRATION_ID', 'Optional approved Codex integration ID for a gateway that serves Responses'),
+    'CodingRequireProtectedGateway': ('CK_CODING_REQUIRE_PROTECTED_GATEWAY', 'Require live protected gateway evidence for Claude and Codex coding sessions'),
     'CodingClaudeModels': ('CK_CODING_CLAUDE_MODELS', 'Comma-separated Claude model aliases on that gateway'),
     'CodingCodexModels': ('CK_CODING_CODEX_MODELS', 'Comma-separated Codex model aliases on that gateway'),
     'CodingKeyMaxBudgetUsd': ('CK_CODING_KEY_MAX_BUDGET_USD', 'Maximum USD budget for each pilot session credential'),
@@ -190,6 +191,7 @@ coding_parameter_env = {
 }
 for name, (_, description) in coding_parameter_env.items():
     params[name] = {'Type': 'String', 'Default': '', 'Description': description}
+params['CodingRequireProtectedGateway'].update(Default='false', AllowedValues=['true', 'false'])
 params['CodingKeyTtl'].update(Default='1h', AllowedValues=['1h', '1d'])
 # ECS requires string environment values. The gateway also validates each bound at startup.
 params['CodingKeyRpm'].update(Default='60', AllowedPattern=r'(?:[1-9][0-9]{0,3}|10000)')

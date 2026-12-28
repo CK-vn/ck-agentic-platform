@@ -4,8 +4,8 @@ Reads (`list_integrations`, `get_binding`, `probe_binding`) never write. A faile
 unconfigured store is reported as such; it is never replaced by a synthetic binding, and
 nothing is auto-created because a GET found the table empty.
 
-Writes happen only in `apply_discovery(expected_digest=...)`, `verify(expected_version=...)` and
-`reconcile(expected_version=...)`. Each is bound to the exact target the caller approved and
+Writes happen through discovery, verification, qualification or reconciliation. Each write
+is bound to the exact target the caller approved and
 raises `StaleTarget` (HTTP 409 `requires_new_approval`) instead of writing when it has moved.
 `discover()` / `plan_discovery()` are read-only previews. The routes reach the writers only through
 `secure.registry_gate` executors, after approval and a strict durable audit event. Discovery works from existing deployment records and real
@@ -35,6 +35,7 @@ from .contracts import (
     CapabilityReport, IntegrationBinding, PrivateGatewayOutputs, PublicIntegration, SourceMeta, SourceResult,
     derive_integration_id, empty, is_integration_id, live, not_configured, parse_arn, partial, unavailable,
 )
+from .protected_routes import ApprovedQualification
 
 MAX_PAGE = 100
 DEFAULT_PAGE = 50
@@ -540,6 +541,15 @@ class IntegrationRegistry:
         binding = self._load_expected(integration_id, expected_version)
         report = self._probe(binding)
         updated = binding.updated(capabilities=report, verified_at=self._now(), binding_version=expected_version + 1)
+        self._save_expected(updated)
+        return updated
+
+    def publish_protected_qualification(self, integration_id: str, qualification: ApprovedQualification, *,
+                                        expected_version: int) -> IntegrationBinding:
+        """Persist the approval executor's verified qualification with a conditional write."""
+        binding = self._load_expected(integration_id, expected_version)
+        qualifications = {**binding.protected_qualifications, qualification.evidence.protocol: qualification}
+        updated = binding.updated(protected_qualifications=qualifications, binding_version=expected_version + 1)
         self._save_expected(updated)
         return updated
 

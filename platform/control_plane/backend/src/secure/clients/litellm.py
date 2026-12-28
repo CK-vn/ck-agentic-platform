@@ -10,6 +10,7 @@ Endpoint shapes follow the v1.106 documentation:
   GET /v1/models                     {"data":[{"id":...}]}
   GET /key/list, /guardrails/list    probed for availability only
   GET /spend/logs/v2                 {"data":[SpendLogs...],"total","page","page_size","total_pages"}
+  GET /ck/protected-readiness        CK overlay only, authenticated live route marker
 
 They are contract fixtures until the canary lane confirms them against the pinned image;
 a 404 is reported as `unsupported` rather than falling back to another API.
@@ -74,6 +75,11 @@ class LiteLLMClient:
 
     def _get(self, path: str, **params: Any) -> Any:
         return get_json(self._transport, self._url(path, **params), self._headers(), self._cfg)
+
+    def protected_readback(self, nonce: str) -> Any:
+        return get_json(self._transport, self._url("/ck/protected-readiness", nonce=nonce),
+                        {**self._headers(), "Cache-Control": "no-store"},
+                        ClientConfig(timeout_s=min(self._cfg.timeout_s, 2.0), max_bytes=4096))
 
     # ------------------------------------------------------------------ models
 
