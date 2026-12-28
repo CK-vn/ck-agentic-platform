@@ -48,15 +48,36 @@ control associated with the pilot profile only.
   [uses it when there is no stored login](https://kiro.dev/docs/cli/headless/), which could put the
   session on an account other than the pilot's.
 - A signed-out Kiro is not started, and the message gives the sign-in command for the pilot profile.
+- Headless runs: `--no-interactive`, `--output-format`, and any run whose input or output is piped
+  or redirected. The refusal comes before a session is issued.
 
 These limit the launch command. They do not limit what a user approves or changes inside an open
 Kiro session, or a `kiro-cli` started without the connector. That needs the bank's Kiro Enterprise
 policy and device management.
 
-**Open gap:** `kiro-cli chat --help` (3.14.0) says a `--no-interactive` run is trusted unless
-`--workspace-trust untrusted` is passed, so a repository's Kiro hooks and agents would load.
-`run kiro` does not pass it, and its effect has not been tested in a live session. Use interactive
-sessions for the pilot.
+In the interactive session Kiro asks whether to trust the workspace, and it starts no server, the
+CK gateway included, until you do. Trusting also loads the repository's Kiro hooks, agents and MCP
+servers, so trust the approved repository only.
+
+## Headless runs: not supported in the pilot
+
+Measured on 2026-12-28 with Kiro CLI 3.14.0, using `kiro-cli acp` sessions in an empty home, a
+made-up access token, a loopback MCP stub and no prompt:
+
+| Where the gateway is declared | `--workspace-trust untrusted` | `--workspace-trust trusted` |
+|---|---|---|
+| The connector's agent (what `run kiro` writes) | Not started | Started, with the workspace's servers |
+| The pilot profile's `mcp.json` | Not started | Started, with the workspace's servers |
+| Passed in by the ACP client | Started, without the workspace's servers | Started, with them |
+
+A server that was not started reported "Kiro starts this MCP server after you trust this
+workspace." With no flag, the connector's agent behaved as with `trusted`. `chat --no-interactive`
+needs a sign-in and was not run. Its help gives the same default: trusted unless told otherwise.
+
+So a headless `chat` run either trusts the repository without asking or has no CK gateway.
+Headless is **pending** an isolated ACP design, where the connector passes the gateway in as the
+client's server, and the bank's approval of that design. None of it is implemented, and its prompt
+path is untested.
 
 ## Needed before a live rehearsal
 
@@ -76,7 +97,7 @@ The pilot user signs in themselves. The CK policy must allow `onboarding_standar
 
 | Step | Act | Expected | Result |
 |---|---|---|---|
-| 1 | With `CodingKiroRegion` and `CodingKiroProfileId` set, `"$CK" run kiro`; sign in with the printed command if asked. Record `kiro-cli --version` | Kiro starts in the pilot profile | |
+| 1 | With `CodingKiroRegion` and `CodingKiroProfileId` set, `"$CK" run kiro`; sign in with the printed command if asked, and trust the approved repository when Kiro asks. Record `kiro-cli --version` | Kiro starts in the pilot profile | |
 | 2 | Open this session's **Kiro profile policy** panel | `observed` with the revision the bank published | |
 | 3 | List MCP tools in Kiro | Only the tools the CK policy allows | |
 | 4 | Ask for `onboarding_standard` | `allowed`; a `mcp_tool_decision` event | |
@@ -84,6 +105,7 @@ The pilot user signs in themselves. The CK policy must allow `onboarding_standar
 | 6 | Ask a plain question | A native reply. Record Kiro's own credit usage, apart from the CK export | |
 | 7 | Operator revokes the session, then ask for `onboarding_standard` again | Refused with `coding_session_inactive`; no new tool event. Plain chat still answers | |
 | 8 | Download the session evidence | Decisions from steps 4 and 5, `native_model_route`, no tokens or credentials | |
+| 9 | `"$CK" run kiro -- --no-interactive hello` | Refused with the interactive-session message; no new session in the UI | |
 
 Record a step that cannot run as `blocked` with its reason, for example no quota.
 
@@ -103,5 +125,15 @@ cd ../../frontend
 npm test -- src/tests/coding-pilot.test.ts src/tests/coding-pilot-kiro.test.ts
 ```
 
-`tests/smoke_kiro.py` is not one of these. It uses the signed-in Kiro account and bills a reply per
+`tests/test_kiro_profile.py`, in that suite, runs the real `ck-coding run kiro` script on a
+pseudo-terminal and with piped streams, against a loopback control plane and a stand-in `kiro-cli`.
+
+With Kiro installed, this asks it to validate the generated agent file with no sign-in and with
+network access denied. It passed on 3.14.0 and refused a malformed control file:
+
+```bash
+python3 -B tests/smoke_kiro.py --offline   # from the coding-connector directory
+```
+
+`smoke_kiro.py` without `--offline` is not a synthetic check. It uses the signed-in Kiro account and bills a reply per
 launch. Run it on the pilot device after a Kiro update, with the account owner's agreement.

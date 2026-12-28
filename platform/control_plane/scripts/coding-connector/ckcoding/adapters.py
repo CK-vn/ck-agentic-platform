@@ -10,6 +10,7 @@ import os
 import re
 import shlex
 import subprocess
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -74,17 +75,36 @@ def _bundles_trust_all(arg: str) -> bool:
     return False
 
 
+def at_terminal() -> bool:
+    try:
+        return sys.stdin.isatty() and sys.stdout.isatty()
+    except (AttributeError, ValueError):  # a missing or closed stream
+        return False
+
+
+# Headless Kiro 3.14.0 trusts the workspace without asking, and --workspace-trust untrusted
+# also withholds the MCP server of the connector's own agent. Neither is a governed session.
+_HEADLESS = {"--no-interactive", "--output-format"}
+_INTERACTIVE_ONLY = ("Governed Kiro runs only as an interactive session; headless runs are not supported yet. "
+                     "Run `ck-coding run kiro` in a terminal, without --no-interactive or --output-format, "
+                     "and without piping or redirecting its input or output.")
+
+
 def check_args(harness: str, args: list) -> None:
     blocked = _BLOCKED[harness]
     for index, arg in enumerate(args):
         if arg == "--":
-            return
+            break
         name = arg.split("=", 1)[0]
+        if harness == "kiro-cli" and name in _HEADLESS:
+            raise ConnectorError(_INTERACTIVE_ONLY)
         attached = arg[:2] if len(arg) > 2 and arg[:2] in _ATTACHED.get(harness, ()) else None
         if name in blocked or attached or (harness == "kiro-cli" and _bundles_trust_all(arg)):
             raise ConnectorError(f"'{attached or name}' would override the governed configuration and is not allowed.")
         if index == 0 and arg in _BLOCKED_COMMANDS[harness]:
             raise ConnectorError(f"'{arg}' is a client management command; run it with the client directly.")
+    if harness == "kiro-cli" and not at_terminal():
+        raise ConnectorError(_INTERACTIVE_ONLY)
 
 
 def check_version(harness: str, version: str) -> None:
