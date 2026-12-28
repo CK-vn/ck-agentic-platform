@@ -164,7 +164,7 @@ run "a_tag_instead_of_a_digest_is_refused" {
 run "an_image_released_from_other_sources_is_refused" {
   command = plan
   variables {
-    overlay_release = { repository = "ck-secure-litellm-overlay", source_tag = "v1.106.6-ck-98b7852ea200", digest = "sha256:1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a" }
+    overlay_release = { repository = "ck-secure-litellm-overlay", source_tag = "v1.106.6-ck-000000000000", digest = "sha256:1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a" }
   }
   expect_failures = [null_resource.released_image]
 }
