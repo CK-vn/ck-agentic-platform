@@ -19,8 +19,12 @@ WHY A SUBCLASS AND NOT THE NATIVE `guardrail: bedrock`. Read against the v1.106.
   starts without it. `validate_config` + `startup_check` below run before the proxy and exit
   non-zero instead, and the container health check requires the marker this class writes
   when the proxy really instantiated it.
-* An ApplyGuardrail 200 whose body carries `Output.__type: ...Exception` does not raise in the
-  native hook: the request proceeds unscanned. Here it is a 503 (fail closed).
+* The native hook merges the answers of a request it had to split, and only a BLOCKED assessment
+  stops it: an answer with no verdict, or an `Output.__type: ...Exception` in a 200, passes as
+  allowed, and `outputs` replace the text whatever the action was. Here every answer is judged on
+  its own before the merge, and text is replaced only on an explicit ANONYMIZED verdict.
+* The native error and log entries carry the assessments. Here they name the policy binding, the
+  action and the usage, never what was found.
 * A default-on guardrail can be switched off per key/team by `disable_global_guardrails` or
   `opted_out_global_guardrails` metadata. A mandatory control ignores both.
 * A request's `guardrails: [{name: {extra_body: ...}}]` merges into the ApplyGuardrail body,
@@ -31,6 +35,9 @@ WHY A SUBCLASS AND NOT THE NATIVE `guardrail: bedrock`. Read against the v1.106.
   before the first chunk is released.
 * The proxy refuses unsupported routes and content. This overlay scans chat completions,
   Messages and the explicit, stateless subset of Responses HTTP.
+* On /chat/completions the native hook scans message text and nothing else. Tool definitions, tool
+  calls and results, reasoning and token probabilities are refused in both directions.
+* A client fallback may be a whole second request that no hook sees. Here it may only name models.
 * On /v1/messages the native hook scans the text of `messages` and nothing else: `system`, tool
   definitions, tool calls and results, and every non-streaming reply pass unscanned. Here the
   whole exchange is scanned, see "Claude Messages" below.
@@ -62,6 +69,7 @@ from litellm.exceptions import ModifyResponseException
 from litellm.proxy.common_utils.callback_utils import add_guardrail_to_applied_guardrails_header
 from litellm.proxy.common_utils.sse_keepalive import keepalive_ping_has_fired
 from litellm.proxy.guardrails.anthropic_sse import anthropic_sse_error_frames
+from litellm.llms.bedrock.base_aws_llm import run_aws_signing
 from litellm.proxy.guardrails.guardrail_hooks.bedrock_guardrails import BedrockGuardrail
 from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.utils import Choices, Message, ModelResponse
@@ -103,29 +111,133 @@ def _is_block(exc: BaseException) -> bool:
     )
 
 
+# ------------------------------------------------------------------ one ApplyGuardrail answer
+
+
+def _policy_actions(assessments: List[Any]) -> Iterator[Tuple[str, Any]]:
+    """(policy, action) of everything a guardrail policy reported."""
+    for assessment in assessments:
+        for policy, body in assessment.items():
+            if policy.endswith("Policy") and body is not None:
+                for items in body.values():
+                    for item in items if isinstance(items, list) else ():
+                        yield policy, item.get("action")
+
+
+def _verdict(answer: Any) -> str:
+    """allowed | anonymized | blocked, as one answer states it. An answer that says neither, or contradicts itself, is an outage.
+    An intervention counts as masking only when every policy that acted says ANONYMIZED; anything else that intervened blocks."""
+    try:
+        action, outputs = answer.get("action"), answer.get("outputs") or answer.get("output") or []
+        actions = list(_policy_actions(answer.get("assessments") or []))
+        if answer.get("Output") or action not in ("NONE", "GUARDRAIL_INTERVENED") or not isinstance(outputs, list):
+            raise _unavailable()
+    except (AttributeError, TypeError):
+        raise _unavailable() from None
+    if any(done == "BLOCKED" for _, done in actions):
+        return "blocked"
+    masked = any(done == "ANONYMIZED" for _, done in actions)
+    if action == "NONE":
+        if outputs or masked:
+            raise _unavailable()
+        return "allowed"
+    explained = all(done == "NONE" or (done == "ANONYMIZED" and policy == "sensitiveInformationPolicy") for policy, done in actions)
+    return "anonymized" if masked and explained else "blocked"
+
+
+# ------------------------------------------------------------------ plain-text chat (/chat/completions)
+#
+# The native hook scans message text here, so a request or reply that carries anything else is refused.
+
+_FALLBACKS = ("fallbacks", "context_window_fallbacks", "content_policy_fallbacks")
+_OVERRIDES = ("router_settings_override", "user_config", "extra_body")
+_CHAT_ROLES = frozenset({"system", "developer", "user", "assistant"})
+#: Read by the gateway and not part of what the model is asked.
+_CHAT_GATEWAY = frozenset({"messages", "metadata", "litellm_metadata", "guardrails", "cache", "tags"})
+#: The other parameters that may be an object or a list, and the only values they may have.
+_CHAT_STRUCTURES = {
+    "stop": lambda v: isinstance(v, list) and all(isinstance(t, str) for t in v),
+    "stream_options": lambda v: isinstance(v, dict) and all(isinstance(on, bool) for on in v.values()),
+    "logit_bias": lambda v: isinstance(v, dict) and all(k.isdigit() and isinstance(n, (int, float)) for k, n in v.items()),
+    "response_format": lambda v: v in ({"type": "text"}, {"type": "json_object"}),
+    "thinking": lambda v: v == {"type": "disabled"},
+    "modalities": lambda v: v == ["text"],
+}
+
+
+def _has_text(value: Any) -> bool:
+    left = [value]
+    while left:
+        v = left.pop()
+        if isinstance(v, str) and v.strip():
+            return True
+        left.extend(v.values() if isinstance(v, dict) else v if isinstance(v, (list, tuple)) else ())
+    return False
+
+
 def _text_parts_only(messages: Any) -> bool:
     """True when every message carries text only and at least one has text to scan."""
     if not isinstance(messages, list) or not messages:
         return False
     found = False
     for m in messages:
-        if not isinstance(m, dict):
+        if not isinstance(m, dict) or m.get("role") not in _CHAT_ROLES or m.get("tool_calls") or m.get("function_call"):
+            return False
+        if not isinstance(m.get("name"), (str, type(None))) or not _nothing_else(m, ("role", "content", "name")):
             return False
         content = m.get("content")
-        if content is None:
-            if m.get("tool_calls") or m.get("function_call"):
-                return False  # tool-call arguments are not scanned by ApplyGuardrail here
-            continue
-        if isinstance(content, str):
-            found = found or bool(content.strip())
-            continue
-        if not isinstance(content, list):
-            return False
-        for part in content:
-            if not (isinstance(part, dict) and part.get("type") == "text" and isinstance(part.get("text"), str)):
+        for part in content if isinstance(content, list) else ():
+            if not (isinstance(part, dict) and part.get("type") == "text" and isinstance(part.get("text"), str) and _nothing_else(part, ("type", "text"))):
                 return False
             found = found or bool(part["text"].strip())
+        if not isinstance(content, (str, list, type(None))):
+            return False
+        found = found or (isinstance(content, str) and bool(content.strip()))
     return found
+
+
+def _nothing_else(node: Dict[str, Any], known: Tuple[str, ...]) -> bool:
+    """No text outside the known fields, except a cache mark."""
+    mark = node.get("cache_control")
+    marked = isinstance(mark, dict) and all(isinstance(v, str) and _is_structural(k, v) for k, v in mark.items())
+    return not _has_text([v for k, v in node.items() if k not in known and not (k == "cache_control" and marked)])
+
+
+def _names_models(value: Any) -> bool:
+    """Fallbacks that only name models: `["m"]`, `[{"model": "m"}]` or `[{"m": ["n"]}]`. The router copies any other field of an
+    entry over the scanned request, `messages` included."""
+    def name(item: Any) -> bool:
+        return isinstance(item, str) or (isinstance(item, dict) and set(item) == {"model"} and isinstance(item["model"], str))
+    return isinstance(value, list) and all(name(item) or (isinstance(item, dict) and bool(item) and all(
+        isinstance(targets, list) and all(map(name, targets)) for targets in item.values())) for item in value)
+
+
+def _require_one_request(fields: Dict[str, Any]) -> None:
+    if any(fields.get(k) for k in _OVERRIDES) or any(fields.get(k) and not _names_models(fields[k]) for k in _FALLBACKS):
+        raise _unsupported("a fallback or override that replaces parts of the request")
+
+
+def _require_plain_chat(data: Dict[str, Any]) -> None:
+    sent = (data.get("proxy_server_request") or {}).get("body")  # what the client sent, without the proxy's own fields
+    fields = {k: data.get(k, v) for k, v in sent.items()} if isinstance(sent, dict) else data
+    _require_one_request(fields)
+    for name, value in fields.items():
+        if not value or name in _CHAT_GATEWAY or name in _FALLBACKS or name == "proxy_server_request":
+            continue
+        if (isinstance(value, (dict, list)) or name in ("tools", "functions")) and not _CHAT_STRUCTURES.get(name, lambda _: False)(value):
+            raise _unsupported("tools or other structured parameters on chat completions")
+
+
+def _require_plain_reply(reply: Any) -> None:
+    if not isinstance(reply, ModelResponse):
+        raise _unreadable()
+    for choice in reply.choices:
+        fields = choice.model_dump()
+        message = fields.pop("message", None)
+        if not isinstance(message, dict) or not isinstance(message.pop("content", None), (str, type(None))) or message.get("tool_calls") or message.get("function_call"):
+            raise _unsupported("a chat reply that is not text")
+        if _has_text([v for k, v in (*message.items(), *fields.items()) if k not in ("role", "index", "finish_reason")]):
+            raise _unsupported("a chat reply with more than message text")
 
 
 # ------------------------------------------------------------------ Claude Messages (/v1/messages)
@@ -192,6 +304,14 @@ class _Refusal(Exception):
 
 def _unsupported(what: str) -> _Refusal:
     return _Refusal(400, "ck_guardrail_unscannable_content", f"The mandatory guardrail cannot scan {what}; this exchange was refused")
+
+
+def _unavailable() -> _Refusal:
+    return _Refusal(503, "ck_guardrail_unavailable", "The mandatory guardrail did not return a verdict")
+
+
+def _unmaskable() -> _Refusal:
+    return _Refusal(400, _UNMASKABLE, "The guardrail asked to mask content that cannot be rewritten safely; this exchange was refused")
 
 
 def _unreadable() -> _Refusal:
@@ -331,6 +451,7 @@ def _request_exchange(data: Dict[str, Any]) -> _Exchange:
     messages, system, tools = data.get("messages"), data.get("system"), data.get("tools")
     if not isinstance(sent, dict) or not isinstance(messages, list):
         raise _unsupported("a request without messages")
+    _require_one_request(sent)
     for m in messages:
         content = m.get("content") if isinstance(m, dict) else m
         if not isinstance(m, dict) or not isinstance(content, (str, list, type(None))):
@@ -549,9 +670,6 @@ class CKSecureBedrockGuardrail(BedrockGuardrail):
                                        logging_event_type=None):
         result = await super().make_bedrock_api_request(source=source, messages=messages, response=response,
                                                         request_data=request_data, logging_event_type=logging_event_type)
-        marker = (result or {}).get("Output") if isinstance(result, dict) else None
-        if isinstance(marker, dict) and "Exception" in str(marker.get("__type", "")):
-            raise _refuse(503, "ck_guardrail_unavailable", "The mandatory guardrail did not return a verdict")
         if request_data is not None:
             _outcome(request_data, source, "anonymized" if _masked(result) else "allowed")
         return result
@@ -567,6 +685,50 @@ class CKSecureBedrockGuardrail(BedrockGuardrail):
         ):
             raise _refuse(503, "ck_guardrail_unavailable", "The mandatory guardrail did not return a verdict for every chunk")
         return BedrockGuardrail._merge_bedrock_guardrail_responses(chunk_results)
+
+    async def _post_apply_guardrail_content(self, content, base_request_data, credentials, aws_region_name, api_key, request_data,
+                                            event_type, start_time, completed_chunk_usages):
+        """One ApplyGuardrail call. The native hook splits, retries and merges around this, so only a judged answer reaches the
+        merge, and it holds nothing but the action, the masked text and the usage."""
+        request = await run_aws_signing(self._prepare_request, credentials=credentials, data={**base_request_data, "content": content},
+                                        optional_params=self.optional_params, aws_region_name=aws_region_name)
+        try:
+            reply = await self._sign_and_post(prepared_request=request, request_data=request_data, event_type=event_type,
+                                              start_time=start_time, log_transport_failure=False)
+            status, said = reply.status_code, None
+        except HTTPException as exc:
+            status, said = exc.status_code, exc.detail
+        if status != 200:  # the native hook reads this text to decide whether to split
+            raise HTTPException(status, "The content is too large for one guardrail call" if self._is_input_too_large_error(said)
+                                else "The guardrail service refused the call")
+        answer = reply.json()
+        verdict = _verdict(answer)
+        usage = {k: n for k, n in (answer.get("usage") or {}).items() if type(n) is int}
+        judged = {"action": "NONE" if verdict == "allowed" else "GUARDRAIL_INTERVENED", "usage": usage}
+        if verdict == "blocked":
+            self._log_apply_guardrail_attempt(httpx_response=reply, json_response=judged, request_data=request_data, event_type=event_type,
+                                              start_time=start_time, aws_region_name=aws_region_name, completed_chunk_usages=completed_chunk_usages)
+            raise self._get_http_exception_for_blocked_guardrail(answer)
+        completed_chunk_usages.append(usage)
+        if verdict == "anonymized":
+            masked = [o.get("text") if isinstance(o, dict) else None for o in answer.get("outputs") or answer.get("output") or []]
+            if len(masked) != len(content) or not all(isinstance(t, str) for t in masked):
+                raise _unmaskable()
+            judged["outputs"] = [{"text": t} for t in masked]
+        return judged
+
+    def _should_raise_guardrail_blocked_exception(self, response) -> bool:
+        return _verdict(response) == "blocked"
+
+    def _get_http_exception_for_blocked_guardrail(self, response, request_data=None) -> HTTPException:
+        return HTTPException(400, {"error": "Violated guardrail policy", "code": "ck_guardrail_blocked",
+                                   "guardrailIdentifier": self.guardrailIdentifier, "guardrailVersion": self.guardrailVersion})
+
+    def add_standard_logging_guardrail_information_to_request_data(self, guardrail_json_response, *args, tracing_detail=None, **kw) -> None:
+        answer = guardrail_json_response if isinstance(guardrail_json_response, dict) else {}
+        detail = {k: v for k, v in (tracing_detail or {}).items() if k.startswith(("guardrail_action", "guardrail_usage", "guardrail_cost"))}
+        super().add_standard_logging_guardrail_information_to_request_data(
+            {k: answer[k] for k in ("action", "usage") if k in answer}, *args, tracing_detail=detail or None, **kw)
 
     # ---------------------------------------------------------------- hooks
 
@@ -593,6 +755,10 @@ class CKSecureBedrockGuardrail(BedrockGuardrail):
                           "Only text messages can be scanned by the mandatory guardrail; this request was refused")
         _pin_cache_namespace(data, self.ck_namespace)
         _stamp(data, self)
+        try:
+            _require_plain_chat(data)
+        except _Refusal as exc:
+            raise self._refused(exc, data, "INPUT") from None  # in both modes, as on every route
         if self.ck_mode == "observe":
             probe = copy.deepcopy({"messages": data["messages"]})
             probe["metadata"] = data.setdefault("metadata", {})
@@ -601,15 +767,8 @@ class CKSecureBedrockGuardrail(BedrockGuardrail):
             return data
         try:
             return await super().async_pre_call_hook(user_api_key_dict, cache, data, call_type)
-        except HTTPException as exc:
-            if _is_block(exc):
-                _outcome(data, "INPUT", "blocked")
-                raise
-            _outcome(data, "INPUT", "error")
-            raise _refuse(503, "ck_guardrail_unavailable", "The mandatory guardrail could not evaluate the request") from None
-        except Exception:
-            _outcome(data, "INPUT", "error")
-            raise _refuse(503, "ck_guardrail_unavailable", "The mandatory guardrail could not evaluate the request") from None
+        except Exception as exc:  # noqa: BLE001 - every failure to reach a verdict refuses the request
+            raise self._refused(exc, data, "INPUT") from None
 
     async def async_post_call_success_hook(self, data: dict, user_api_key_dict, response):
         if current_exchange.get() is not None:
@@ -632,20 +791,12 @@ class CKSecureBedrockGuardrail(BedrockGuardrail):
                 self._terminal(data, exc)
                 raise
         if self.ck_mode == "observe":
-            await self._observe(lambda: super(CKSecureBedrockGuardrail, self).async_post_call_success_hook(
-                data, user_api_key_dict, copy.deepcopy(response)), data, "OUTPUT")
+            await self._observe(lambda: self._chat_reply(user_api_key_dict, copy.deepcopy(response), data), data, "OUTPUT")
             return response
         try:
-            return await super().async_post_call_success_hook(data, user_api_key_dict, response)
-        except (HTTPException, ModifyResponseException) as exc:
-            if _is_block(exc):
-                _outcome(data, "OUTPUT", "blocked")
-                raise
-            _outcome(data, "OUTPUT", "error")
-            raise _refuse(503, "ck_guardrail_unavailable", "The mandatory guardrail could not evaluate the response") from None
-        except Exception:
-            _outcome(data, "OUTPUT", "error")
-            raise _refuse(503, "ck_guardrail_unavailable", "The mandatory guardrail could not evaluate the response") from None
+            return await self._chat_reply(user_api_key_dict, response, data)
+        except Exception as exc:  # noqa: BLE001 - every failure to reach a verdict withholds the reply
+            raise self._refused(exc, data, "OUTPUT") from None
 
     async def async_post_call_streaming_iterator_hook(self, user_api_key_dict, response, request_data: dict
                                                       ) -> AsyncGenerator[Any, None]:
@@ -685,15 +836,11 @@ class CKSecureBedrockGuardrail(BedrockGuardrail):
             return
         if self.ck_mode == "observe":
             chunks = [c async for c in response]
-            await self._observe(lambda: _drain(super(CKSecureBedrockGuardrail, self).async_post_call_streaming_iterator_hook(
-                user_api_key_dict, _replay(copy.deepcopy(chunks)), request_data)), request_data, "OUTPUT")
+            await self._observe(lambda: self._chat_chunks(user_api_key_dict, copy.deepcopy(chunks), request_data), request_data, "OUTPUT")
             for c in chunks:
                 yield c
             return
-        # enforce: the parent buffers the whole stream (streams_incrementally is False), scans,
-        # then yields. A failure before the first yield reaches the client as an error.
-        async with contextlib.aclosing(super().async_post_call_streaming_iterator_hook(
-                user_api_key_dict, response, request_data)) as guarded:
+        async with contextlib.aclosing(self._chat_stream(user_api_key_dict, response, request_data)) as guarded:
             async for chunk in guarded:
                 yield chunk
 
@@ -756,6 +903,27 @@ class CKSecureBedrockGuardrail(BedrockGuardrail):
         texts = extract_output(exchange.output)
         await self._judge("OUTPUT", _responses_exchange(texts, MAX_OUTPUT_CHARS), data)
         add_guardrail_to_applied_guardrails_header(request_data=data, guardrail_name=self.guardrail_name)
+
+    # ---------------------------------------------------------------- /chat/completions
+
+    async def _chat_reply(self, auth: Any, response: Any, data: dict) -> None:
+        _require_plain_reply(response)  # the native hook skips a reply without text, tool calls included
+        await super().async_post_call_success_hook(data, auth, response)
+
+    async def _chat_chunks(self, auth: Any, chunks: List[Any], data: dict) -> List[Any]:
+        """The chunks to release: the native hook assembles the reply the same way, scans it and sends what it assembled."""
+        _require_plain_reply(litellm.stream_chunk_builder(chunks=chunks))
+        guarded = super().async_post_call_streaming_iterator_hook(auth, _replay(chunks), data)
+        return [c async for c in guarded]
+
+    async def _chat_stream(self, auth: Any, response: Any, data: dict) -> AsyncGenerator[Any, None]:
+        chunks = [c async for c in response]
+        try:
+            released = await self._chat_chunks(auth, chunks, data)
+        except Exception as exc:  # noqa: BLE001 - raised before the first chunk, so the client gets an error and no text
+            raise self._refused(exc, data, "OUTPUT") from None
+        for c in released:
+            yield c
 
     # ---------------------------------------------------------------- /v1/messages
 
@@ -872,13 +1040,13 @@ class CKSecureBedrockGuardrail(BedrockGuardrail):
         if action == "NONE":
             return []
         if action != "GUARDRAIL_INTERVENED":
-            raise _Refusal(503, "ck_guardrail_unavailable", "The mandatory guardrail did not return a verdict")
+            raise _unavailable()
         if current_exchange.get() is not None:
             raise _Refusal(400, _UNMASKABLE, "The mandatory guardrail intervened in a Responses exchange that cannot be rewritten")
         masked = [o.get("text") if isinstance(o, dict) else None for o in result.get("outputs") or []]
         changes = [(slot, new) for slot, old, new in zip(exchange.slots, texts, masked) if new != old]
         if len(masked) != len(texts) or None in masked or (changes and not exchange.text_only) or any(slot is None for slot, _ in changes):
-            raise _Refusal(400, _UNMASKABLE, "The guardrail asked to mask content that cannot be rewritten safely; this exchange was refused")
+            raise _unmaskable()
         return [(*slot, new) for slot, new in changes]
 
     def _refused(self, exc: BaseException, data: dict, source: str) -> HTTPException:

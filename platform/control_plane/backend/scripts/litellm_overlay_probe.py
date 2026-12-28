@@ -60,13 +60,13 @@ def check(name: str, ok: bool, detail: str = "") -> bool:
 class State:
     def __init__(self):
         self.lock = threading.Lock()
-        self.mode = "normal"          # normal | http_500 | exception_in_200 | missing_version
+        self.mode = "normal"          # normal | http_500 | exception_in_200 | missing_version | no_verdict_after_split
         self.scans = []               # (source, text)
         self.scan_bodies = []
         self.model_bodies = []
         self.model_text = "the answer"
         self.model_parts = None
-        self.model_tool = None        # /v1/messages: the arguments of one tool call, as the JSON pieces the provider streams
+        self.model_tool = None        # the arguments of one tool call, as the JSON pieces the provider streams
 
     def reset(self, **kw):
         with self.lock:
@@ -121,6 +121,10 @@ class Bedrock(Quiet):
         with S.lock:
             S.scans.append((body.get("source"), text))
             S.scan_bodies.append({"body": body, "auth": self.headers.get("Authorization", "")})
+        if S.mode == "no_verdict_after_split" and body.get("source") == "INPUT":  # two items: too large together, then one answer without a verdict
+            if len(body["content"]) > 1:
+                return self.reply(400, {"message": "Input is too long"})
+            return self.reply(200, {} if "second" in text else verdict(text))
         self.reply(200, verdict(text))
 
 
@@ -139,8 +143,9 @@ class Model(Quiet):
                                               "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}) + "\n\n"
             frames = "".join(frame({"content": p}) for p in (S.model_parts or [S.model_text])) + frame({}, "stop") + "data: [DONE]\n\n"
             return self.reply(200, frames.encode(), "text/event-stream")
+        call = [{"id": "call_1", "type": "function", "function": {"name": "read_note", "arguments": "".join(S.model_tool)}}] if S.model_tool else None
         self.reply(200, {"id": "x", "object": "chat.completion", "created": 1, "model": "m",
-                         "choices": [{"index": 0, "message": {"role": "assistant", "content": S.model_text}, "finish_reason": "stop"}],
+                         "choices": [{"index": 0, "message": {"role": "assistant", "content": S.model_text, "tool_calls": call}, "finish_reason": "stop"}],
                          "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}})
 
 
@@ -527,6 +532,33 @@ def responses_checks():
           and [s for s, _ in S.scans] == ["INPUT", "OUTPUT"], f"{st} {wire[:170]}")
 
 
+def answer_checks():
+    """Each guardrail answer counts on its own, chat carries text only, a fallback carries no second request, errors carry no findings."""
+    turns = [{"role": "user", "content": "the first turn"}, {"role": "user", "content": "the second turn"}]
+    for path, model in (("/chat/completions", "m"), ("/v1/messages", "claude")):
+        S.reset(mode="no_verdict_after_split")
+        st, text = post(path, {"model": model, "max_tokens": 9, "messages": turns, "caching": False})
+        check(f"answers: one missing verdict in a split request refuses all of it: {path}", st == 503 and "ck_guardrail_unavailable" in text and S.model_bodies == [] and len(S.scans) >= 1,
+              f"{st} scans={S.scans} model={len(S.model_bodies)} {text[:120]}")
+
+        S.reset()
+        st, text = post(path, {"model": model, "max_tokens": 9, "messages": turns, "caching": False, "fallbacks": [{"model": model, "messages": [{"role": "user", "content": "another request"}]}]})
+        check(f"answers: a client fallback with its own messages is refused: {path}", st == 400 and "ck_guardrail_unscannable_content" in text and S.model_bodies == [] and S.scans == [], f"{st} {text[:160]}")
+
+        S.reset()
+        st, text = post(path, {"model": model, "max_tokens": 9, "messages": [{"role": "user", "content": "please BLOCKME"}], "caching": False})
+        check(f"answers: a policy error names the binding and none of the findings: {path}", st == 400 and "ck_guardrail_blocked" in text and GID in text
+              and not any(t in text for t in ("Sorry, blocked.", "topicPolicy", "assessments")), f"{st} {text[:200]}")
+
+    S.reset()
+    st, text = chat("hello there", tools=[{"type": "function", "function": {"name": "read_note", "parameters": {"type": "object"}}}])
+    check("chat: tool definitions are refused before the model", st == 400 and "ck_guardrail_unscannable_content" in text and S.model_bodies == [], f"{st} {text[:160]}")
+
+    S.reset(model_tool=['{"q": "synthetic argument"}'])
+    st, text = chat("hello there")
+    check("chat: a tool call in the reply is withheld", st == 400 and "ck_guardrail_unscannable_content" in text and "synthetic argument" not in text and len(S.model_bodies) == 1, f"{st} {text[:160]}")
+
+
 def main():
     if not EXPECT_SHA or not EXPECT_PIN_SHA:
         print("setup error: pass the git sha256 of ck_secure_guardrails.py and of litellm-upstream.json", file=sys.stderr)
@@ -546,6 +578,7 @@ def main():
         proxy_checks()
         messages_checks()
         responses_checks()
+        answer_checks()
     finally:
         if proc is not None:
             proc.terminate()

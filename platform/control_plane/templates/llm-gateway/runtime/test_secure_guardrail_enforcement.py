@@ -92,6 +92,7 @@ class Edges:
 
     def __init__(self, router, *, llm_text="the answer", stream_parts=None):
         self.llm_bodies, self.scans = [], []
+        self.reply = None  # a whole chat message, or the deltas of a streamed one, instead of `llm_text`
         self.verdict = self.default_verdict
         router.post(LLM_URL).mock(side_effect=self._llm(llm_text, stream_parts))
         router.post(url__regex=APPLY_URL).mock(side_effect=self._apply)
@@ -119,13 +120,13 @@ class Edges:
             if json.loads(req.content).get("stream"):
                 frames = "".join(
                     "data: " + json.dumps({"id": "s", "object": "chat.completion.chunk", "created": 1, "model": "m",
-                                           "choices": [{"index": 0, "delta": {"content": p}, "finish_reason": None}]}) + "\n\n"
-                    for p in (parts or [text]))
+                                           "choices": [{"index": 0, "delta": d, "finish_reason": None}]}) + "\n\n"
+                    for d in (self.reply or [{"content": p} for p in (parts or [text])]))
                 frames += "data: " + json.dumps({"id": "s", "object": "chat.completion.chunk", "created": 1, "model": "m",
                                                  "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}) + "\n\ndata: [DONE]\n\n"
                 return httpx.Response(200, text=frames, headers={"content-type": "text/event-stream"})
             return httpx.Response(200, json={"id": "x", "object": "chat.completion", "created": 1, "model": "m",
-                                             "choices": [{"index": 0, "message": {"role": "assistant", "content": text}, "finish_reason": "stop"}],
+                                             "choices": [{"index": 0, "message": {"role": "assistant", "content": text}, "finish_reason": "stop", **(self.reply or {})}],
                                              "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}})
         return handler
 
@@ -948,7 +949,7 @@ DENIED_INPUTS = {
     "stop-sequence": _nested(stop_sequences=["BLOCKME"]),
     "tool-choice": claude_code(tool_choice={"type": "tool", "name": "BLOCKME"}),
     "structured-output-schema": claude_code(output_config={"effort": "medium", "format": {"type": "json_schema", "schema": {"description": "BLOCKME"}}}),
-    "unknown-top-level-field": _nested(extra_body={"prompt": "BLOCKME"}),
+    "unknown-top-level-field": _nested(synthetic_field={"prompt": "BLOCKME"}),
     "name-under-a-counter": _nested(temperature={"BLOCKME": 1}),
     "number-under-a-counter": _nested(top_k={"x": ["BLOCKME", 5]}),
     "enumeration-that-is-text": claude_code(output_config={"effort": "BLOCKME"}),
@@ -1311,6 +1312,280 @@ def test_observe_mode_records_messages_verdicts_and_changes_nothing(proxy):
         data, whole, released = asyncio.run(run())
     assert data["messages"][-1]["content"] == "please BLOCKME" and released == frames and (whole or reply)["content"] == [text(PII)]
     assert data["metadata"]["ck_guardrail"]["input"] == data["metadata"]["ck_guardrail"]["output"] == "would_block"
+
+
+# ----------------------------------------------------------------------------- every guardrail answer is judged on its own
+
+
+def answer(action="NONE", outputs=(), **policies):
+    return {"action": action, "outputs": [{"text": t} for t in outputs], "assessments": [policies] if policies else []}
+
+
+INTERVENED, SENSITIVE = "GUARDRAIL_INTERVENED", {"piiEntities": [{"type": "EMAIL", "match": "a@b.co", "action": "ANONYMIZED"}]}
+NO_VERDICT = {  # one item was scanned; the answer does not say, or contradicts itself
+    "empty": {}, "null-action": {"action": None, "outputs": [], "assessments": []}, "unknown-action": answer("ALLOW"), "not-an-object": [],
+    "outputs-without-an-intervention": answer(outputs=["REWRITTEN"]), "legacy-output-without-an-intervention": {"action": "NONE", "output": [{"text": "REWRITTEN"}]},
+    "anonymized-without-an-intervention": answer(sensitiveInformationPolicy=SENSITIVE), "assessments-not-a-list": {**answer(), "assessments": {"a": 1}},
+    "assessment-not-an-object": {**answer(), "assessments": ["x"]}, "policy-not-an-object": answer(topicPolicy=["x"]), "outputs-not-a-list": {**answer(), "outputs": {"text": "x"}},
+}
+POLICY_BLOCK = {  # an intervention is masked only when every policy that acted says ANONYMIZED
+    "no-assessments": answer(INTERVENED, ["REWRITTEN"]), "no-action-in-the-assessment": answer(INTERVENED, ["REWRITTEN"], topicPolicy={"topics": [{"name": "t"}]}),
+    "only-inactive-policies": answer(INTERVENED, ["REWRITTEN"], sensitiveInformationPolicy={"piiEntities": [{"type": "EMAIL", "action": "NONE"}]}),
+    "unknown-policy-action": answer(INTERVENED, ["REWRITTEN"], sensitiveInformationPolicy={"regexes": [{"name": "r", "action": "REPLACED"}]}),
+    "masking-from-another-policy": answer(INTERVENED, ["REWRITTEN"], wordPolicy={"customWords": [{"match": "w", "action": "ANONYMIZED"}]}),
+    "masking-next-to-an-unknown-policy": answer(INTERVENED, ["REWRITTEN"], sensitiveInformationPolicy=SENSITIVE, futurePolicy={"items": [{"action": "DENIED"}]}),
+    "block-in-an-unknown-policy": answer(INTERVENED, ["REWRITTEN"], futurePolicy={"items": [{"action": "BLOCKED"}]}),
+    "block-without-an-intervention": answer(topicPolicy={"topics": [{"name": "t", "action": "BLOCKED"}]}),
+}
+PIECE = "synthetic line " * 1000
+
+
+def in_pieces(client, route, edges, odd, where):
+    # Two long items the service only takes one at a time; the item starting with `where` gets the answer under test.
+    def verdict(source, scanned):
+        if source == "INPUT" and len(scanned) > 20_000:
+            return httpx.Response(400, json={"message": "Input is too long: the maximum input size in text units was exceeded"})
+        return httpx.Response(200, json=odd) if source == "INPUT" and scanned.startswith(where) else answer()
+    edges.verdict = verdict
+    turns = [{"role": "user", "content": "first " + PIECE}, {"role": "user", "content": "second " + PIECE}]
+    if route == "chat":
+        return client.post("/chat/completions", headers=AUTH, json={"model": "m", "caching": False, "messages": turns})
+    return post_messages(client, _nested(messages=turns))
+
+
+def upstream_calls(e):
+    return e.llm_bodies + getattr(e, "sent", [])
+
+
+@pytest.mark.parametrize("where", ["first", "second"])
+@pytest.mark.parametrize("route", ["chat", "messages"])
+def test_one_bad_answer_among_good_ones_is_never_merged_away(proxy, route, where):
+    client, _ = proxy
+    for name, odd in {**NO_VERDICT, **POLICY_BLOCK}.items():
+        with respx.mock(assert_all_called=False) as r:
+            e = (Edges if route == "chat" else ClaudeEdges)(r)
+            resp = in_pieces(client, route, e, odd, where)
+        assert upstream_calls(e) == [], name
+        assert "REWRITTEN" not in resp.text, name
+        if name in NO_VERDICT:
+            assert resp.status_code == 503 and "ck_guardrail_unavailable" in resp.text and "Violated" not in resp.text, (name, resp.text)
+        else:
+            assert resp.status_code == 400 and "Violated guardrail policy" in resp.text, (name, resp.text)
+
+
+@pytest.mark.parametrize("route", ["chat", "messages"])
+def test_a_mask_in_one_piece_lands_on_its_own_message(proxy, route):
+    client, _ = proxy
+    with respx.mock(assert_all_called=False) as r:
+        e = (Edges if route == "chat" else ClaudeEdges)(r)
+        resp = in_pieces(client, route, e, answer(INTERVENED, ["second {MASKED}"], sensitiveInformationPolicy=SENSITIVE), "second")
+    assert resp.status_code == 200, resp.text
+    sent = (e.llm_bodies or [b for _, b in e.sent])[0]["messages"]
+    assert [m["content"] for m in sent] == ["first " + PIECE, "second {MASKED}"]
+
+
+@pytest.mark.parametrize("outputs", [[], ["one", "two"]], ids=["none", "too-many"])
+def test_chat_masks_that_do_not_line_up_are_refused(proxy, outputs):
+    client, _ = proxy
+    with respx.mock(assert_all_called=False) as r:
+        e = Edges(r)
+        e.verdict = lambda source, scanned: answer(INTERVENED, outputs, sensitiveInformationPolicy=SENSITIVE)
+        resp = chat(client, EMAIL)
+    assert resp.status_code == 400 and "ck_guardrail_unmaskable_content" in resp.text and e.llm_bodies == []
+
+
+@pytest.mark.parametrize("stream", [True, False], ids=["stream", "whole"])
+@pytest.mark.parametrize("odd,shown", [(NO_VERDICT["empty"], "ck_guardrail_unavailable"), (NO_VERDICT["outputs-without-an-intervention"], "ck_guardrail_unavailable"),
+                                       (POLICY_BLOCK["no-assessments"], "Violated guardrail policy")], ids=["no-verdict", "unasked-rewrite", "unexplained"])
+def test_chat_output_needs_an_explicit_verdict(proxy, odd, shown, stream):
+    client, _ = proxy
+    with respx.mock(assert_all_called=False) as r:
+        e = Edges(r, llm_text="withheld")
+        e.verdict = lambda source, scanned: answer() if source == "INPUT" else httpx.Response(200, json=odd)
+        resp = chat(client, "hello there", stream=stream)
+    assert shown in resp.text and "withheld" not in resp.text and "REWRITTEN" not in resp.text and len(e.llm_bodies) == 1
+
+
+# ----------------------------------------------------------------------------- client fallbacks
+
+
+HIDDEN = [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}]}]
+FALLBACKS = {
+    "messages-override": {"fallbacks": [{"model": "m", "messages": [{"role": "user", "content": "synthetic replacement"}]}]},
+    "unscannable-override": {"fallbacks": [{"model": "m", "messages": HIDDEN}]}, "nested": {"fallbacks": [{"m": [{"model": "m", "messages": HIDDEN}]}]},
+    "extra-parameter": {"fallbacks": [{"model": "m", "extra_body": {"messages": HIDDEN}}]}, "not-a-list": {"fallbacks": {"model": "m"}},
+    "context-window": {"context_window_fallbacks": [{"m": [{"model": "m", "messages": HIDDEN}]}]}, "number": {"fallbacks": [1]},
+    "content-policy": {"content_policy_fallbacks": [{"m": [{"model": "m", "messages": HIDDEN}]}]}, "null-model": {"fallbacks": [{"model": None}]},
+    "router-settings": {"router_settings_override": {"fallbacks": [{"m": [{"model": "m", "messages": HIDDEN}]}]}},
+    "extra-body": {"extra_body": {"messages": HIDDEN}},
+}
+
+
+@pytest.mark.parametrize("route", ["chat", "messages"])
+@pytest.mark.parametrize("extra", FALLBACKS.values(), ids=FALLBACKS.keys())
+def test_a_client_fallback_cannot_carry_a_second_request(proxy, route, extra):
+    client, _ = proxy
+    with respx.mock(assert_all_called=False) as r:
+        e = (Edges if route == "chat" else ClaudeEdges)(r)
+        asked = _nested(messages=[{"role": "user", "content": "hello there"}], **extra)
+        resp = chat(client, "hello there", **extra) if route == "chat" else post_messages(client, asked)
+    assert resp.status_code == 400 and "ck_guardrail_unscannable_content" in resp.text, resp.text
+    assert upstream_calls(e) == [] and e.scans == []
+
+
+@pytest.mark.parametrize("names", [["m"], [{"model": "m"}], [{"claude": ["m"]}]], ids=["name", "model", "mapping"])
+def test_a_fallback_that_only_names_models_still_works(proxy, names):
+    client, _ = proxy
+    with respx.mock(assert_all_called=False) as r:
+        e = ClaudeEdges(r)
+        whole = chat(client, "hello there", stream=True, fallbacks=names)
+        asked = post_messages(client, _nested(messages=[{"role": "user", "content": "hello there"}], fallbacks=names))
+    assert whole.status_code == asked.status_code == 200 and len(e.llm_bodies) == len(e.sent) == 1, asked.text
+
+
+# ----------------------------------------------------------------------------- chat completions carry text only
+
+
+FUNCTION = {"name": "synthetic_tool", "description": "Synthetic", "parameters": {"type": "object", "properties": {}}}
+CALL = {"id": "call_1", "type": "function", "function": {"name": "synthetic_tool", "arguments": "{}"}}
+USER = {"role": "user", "content": "hello there"}
+CHAT_TOOL_INPUTS = {
+    "tools": {"tools": [{"type": "function", "function": FUNCTION}]}, "functions": {"functions": [FUNCTION]},
+    "tools-as-text": {"tools": "synthetic"}, "named-tool-choice": {"tool_choice": {"type": "function", "function": {"name": "synthetic_tool"}}},
+    "named-function-call": {"function_call": {"name": "synthetic_tool"}}, "web-search": {"web_search_options": {"user_location": {"type": "approximate"}}},
+    "json-schema": {"response_format": {"type": "json_schema", "json_schema": {"name": "n", "schema": {"type": "object"}}}},
+    "audio": {"modalities": ["text", "audio"], "audio": {"voice": "v", "format": "wav"}}, "prediction": {"prediction": {"type": "content", "content": "synthetic"}},
+    "tool-call-next-to-text": {"messages": [USER, {"role": "assistant", "content": "calling", "tool_calls": [CALL]}, USER]},
+    "tool-call-alone": {"messages": [USER, {"role": "assistant", "content": None, "tool_calls": [CALL]}, USER]},
+    "function-call-next-to-text": {"messages": [USER, {"role": "assistant", "content": "calling", "function_call": CALL["function"]}, USER]},
+    "tool-result": {"messages": [USER, {"role": "tool", "tool_call_id": "call_1", "content": "synthetic result"}]},
+    "function-result": {"messages": [USER, {"role": "function", "name": "synthetic_tool", "content": "synthetic result"}]},
+    "reasoning": {"messages": [USER, {"role": "assistant", "content": "hi", "reasoning_content": "synthetic"}, USER]},
+    "unknown-message-field": {"messages": [{**USER, "attachment": {"text": "synthetic"}}]}, "no-role": {"messages": [{"content": "hello there"}]},
+    "text-part-with-a-payload": {"messages": [{"role": "user", "content": [{"type": "text", "text": "hi", "source": {"data": "AAAA"}}]}]},
+}
+
+
+@pytest.mark.parametrize("extra", CHAT_TOOL_INPUTS.values(), ids=CHAT_TOOL_INPUTS.keys())
+def test_tool_shaped_chat_input_is_refused(proxy, extra):
+    client, _ = proxy
+    with respx.mock(assert_all_called=False) as r:
+        e = Edges(r)
+        resp = client.post("/chat/completions", headers=AUTH, json={"model": "m", "caching": False, "messages": [USER], **extra})
+    assert resp.status_code == 400 and "ck_guardrail_unscannable_content" in resp.text, resp.text
+    assert e.llm_bodies == [] and e.scans == []
+
+
+CHAT_TOOL_OUTPUTS = {
+    "tool-call": {"content": None, "tool_calls": [{"index": 0, **CALL}]}, "tool-call-next-to-text": {"content": "withheld", "tool_calls": [{"index": 0, **CALL}]},
+    "function-call": {"content": "withheld", "function_call": CALL["function"]}, "reasoning": {"content": "withheld", "reasoning_content": "synthetic reasoning"},
+}
+
+
+@pytest.mark.parametrize("stream", [True, False], ids=["stream", "whole"])
+@pytest.mark.parametrize("fields", CHAT_TOOL_OUTPUTS.values(), ids=CHAT_TOOL_OUTPUTS.keys())
+def test_tool_shaped_chat_output_is_withheld(proxy, fields, stream):
+    client, _ = proxy
+    with respx.mock(assert_all_called=False) as r:
+        e = Edges(r)
+        e.reply = [{"role": "assistant", **fields}] if stream else {"message": {"role": "assistant", **fields}}
+        resp = chat(client, "hello there", stream=stream)
+    assert "ck_guardrail_unscannable_content" in resp.text and len(e.llm_bodies) == 1, resp.text
+    assert not any(t in resp.text for t in ("withheld", "synthetic_tool", "synthetic reasoning", "call_1"))
+    assert stream or resp.status_code == 400
+
+
+def test_chat_token_probabilities_are_withheld_because_they_repeat_the_unmasked_text(proxy):
+    client, _ = proxy
+    with respx.mock(assert_all_called=False) as r:
+        e = Edges(r)
+        e.reply = {"logprobs": {"content": [{"token": "a@b.co", "logprob": -0.1, "bytes": None, "top_logprobs": []}]}}
+        resp = chat(client, "hello there", logprobs=True)
+    assert resp.status_code == 400 and "ck_guardrail_unscannable_content" in resp.text and "a@b.co" not in resp.text
+
+
+@pytest.mark.parametrize("stream", [True, False], ids=["stream", "whole"])
+def test_plain_text_chat_keeps_its_ordinary_settings(proxy, stream):
+    client, _ = proxy
+    settings = {"stop": ["END"], "logit_bias": {"50256": -100}, "response_format": {"type": "text"}, "tools": [], "tool_choice": "none", "temperature": 0,
+                "user": "synthetic-user", "metadata": {"spend_logs_metadata": {"ck_is_test": True}}, **({"stream_options": {"include_usage": True}} if stream else {})}
+    messages = [{"role": "system", "content": [{**text("Be brief"), **CACHED}]}, {"role": "user", "content": "hi", "name": "synthetic_user"},
+                {"role": "assistant", "content": "hello", "refusal": None, "annotations": [], "tool_calls": None, "function_call": None}, USER]
+    with respx.mock(assert_all_called=False) as r:
+        e = Edges(r)
+        resp = client.post("/chat/completions", headers=AUTH, json={"model": "m", "caching": False, "stream": stream, "messages": messages, **settings})
+    assert resp.status_code == 200 and "the answer" in resp.text, resp.text
+    assert [s for s, _ in e.scans] == ["INPUT", "OUTPUT"] and len(e.llm_bodies) == 1
+
+
+def test_observe_mode_records_tool_shaped_chat_output_and_delivers_it(proxy):
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.types.utils import Choices, Message, ModelResponse
+
+    g = _guardrail(mode="observe")
+    reply = ModelResponse(choices=[Choices(index=0, message=Message(role="assistant", content="hi", tool_calls=[CALL]))])
+    data = {"model": "m", "messages": [USER], "metadata": {}}
+    with respx.mock(assert_all_called=False) as r:
+        e = Edges(r)
+        out = asyncio.run(g.async_post_call_success_hook(data, UserAPIKeyAuth(), reply))
+    assert out is reply and out.choices[0].message.tool_calls and data["metadata"]["ck_guardrail"]["output"] == "error" and e.scans == []
+
+
+# ----------------------------------------------------------------------------- errors and logs name the policy, not its findings
+
+
+VENDOR = ("VENDOR-TOPIC", "VENDOR-MATCH", "VENDOR-MESSAGE", "VENDOR-ERROR")
+
+
+@pytest.mark.parametrize("route", ["chat", "messages"])
+@pytest.mark.parametrize("source", ["INPUT", "OUTPUT"])
+@pytest.mark.parametrize("kind", ["blocked", "anonymized", "service-error"])
+def test_errors_and_logs_carry_no_assessment_contents(proxy, caplog, route, source, kind):
+    import logging
+
+    client, _ = proxy
+    found = {"topicPolicy": {"topics": [{"name": "VENDOR-TOPIC", "type": "DENY", "action": "BLOCKED"}]},
+             "wordPolicy": {"customWords": [{"match": "VENDOR-MATCH", "action": "BLOCKED"}]}}
+    said = {"blocked": answer(INTERVENED, ["VENDOR-MESSAGE"], **found), "service-error": httpx.Response(400, json={"message": "VENDOR-ERROR"}),
+            "anonymized": answer(INTERVENED, sensitiveInformationPolicy={"regexes": [{"name": "VENDOR-TOPIC", "match": "VENDOR-MATCH", "regex": "VENDOR-MATCH", "action": "ANONYMIZED"}]})}[kind]
+    kept, loggers = [], [logging.getLogger(n) for n in ("LiteLLM Proxy", "LiteLLM", "LiteLLM Router")]
+
+    class Keep(litellm.integrations.custom_logger.CustomLogger):
+        async def async_post_call_success_hook(self, data, user_api_key_dict, response):
+            kept.append(json.dumps({k: data.get(k) for k in ("metadata", "litellm_metadata")}, default=str))
+
+        async def async_post_call_failure_hook(self, request_data, original_exception, user_api_key_dict, traceback_str=None):
+            kept.append(json.dumps({k: request_data.get(k) for k in ("metadata", "litellm_metadata")}, default=str) + str(original_exception) + str(traceback_str))
+    keep, levels = Keep(), [log.level for log in loggers]
+    litellm.callbacks.append(keep)
+    for log in loggers:
+        log.addHandler(caplog.handler)
+        log.setLevel(logging.DEBUG)
+    try:
+        with respx.mock(assert_all_called=False) as r:
+            ClaudeEdges(r)
+
+            def reported(req):
+                asked = json.loads(req.content)
+                if asked["source"] != source:
+                    return httpx.Response(200, json=answer())
+                if isinstance(said, httpx.Response):
+                    return said
+                return httpx.Response(200, json={**said, "outputs": [{"text": "VENDOR-MESSAGE"}] if kind == "blocked" else [c["text"] for c in asked["content"]]})
+            r.routes[1].mock(side_effect=reported)
+            body = {"messages": [{"role": "user", "content": f"a fresh question {route} {source} {kind}"}], "stream": False}
+            resp = post_messages(client, _nested(**body)) if route == "messages" else client.post("/chat/completions", headers=AUTH, json={"model": "claude", "caching": False, **body})
+    finally:
+        litellm.callbacks.remove(keep)
+        for log, level in zip(loggers, levels):
+            log.removeHandler(caplog.handler)
+            log.setLevel(level)
+    assert resp.status_code == {"blocked": 400, "anonymized": 200, "service-error": 503}[kind], resp.text
+    if kind == "blocked":
+        assert "ck_guardrail_blocked" in resp.text and "Violated guardrail policy" in resp.text and GID in resp.text
+    assert caplog.text and "standard_logging_guardrail_information" in "".join(kept)
+    for place in (resp.text, caplog.text, *kept):
+        assert not [m for m in VENDOR if m in place], [line for line in place.splitlines() if "VENDOR" in line][:3]
 
 
 # ----------------------------------------------------------------------------- SDK byte identity (review R3)
