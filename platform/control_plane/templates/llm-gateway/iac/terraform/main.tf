@@ -174,8 +174,9 @@ module "litellm" {
   master_key            = var.master_key
   master_key_secret_arn = var.master_key_secret_arn
 
-  enabled_models  = var.enabled_models
-  litellm_version = var.litellm_version
+  enabled_models        = var.enabled_models
+  litellm_version       = var.litellm_version
+  synthetic_coding_demo = var.synthetic_coding_demo
 
   litellm_desired_count   = var.litellm_desired_count
   postgres_instance_count = var.postgres_instance_count

@@ -35,9 +35,15 @@ variable "environment" {
   type        = string
   default     = "dev"
   validation {
-    condition     = contains(["dev", "staging", "prod"], var.environment)
-    error_message = "environment must be one of: dev, staging, prod."
+    condition     = contains(["dev", "staging", "prod", "coding-demo"], var.environment)
+    error_message = "environment must be one of: dev, staging, prod, coding-demo."
   }
+}
+
+variable "synthetic_coding_demo" {
+  description = "Use the task-local synthetic Messages and Responses provider in a dedicated coding-demo deployment."
+  type        = bool
+  default     = false
 }
 
 variable "vpc_cidr" {

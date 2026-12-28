@@ -78,27 +78,30 @@ resource "aws_iam_role_policy" "ecs_task_bedrock" {
   policy = jsonencode({
     Version = "2012-10-17"
     Statement = concat([
-      {
-        Sid    = "InvokeBedrockModelsAndProfiles"
-        Effect = "Allow"
-        Action = local.private_mode ? ["bedrock:InvokeModel", "bedrock:InvokeModelWithResponseStream"] : [
-          "bedrock:InvokeModel",
-          "bedrock:InvokeModelWithResponseStream",
-          "bedrock:Converse",
-          "bedrock:ConverseStream",
-        ]
-        Resource = local.private_mode ? [for profile in data.aws_bedrock_inference_profile.private_models : profile.inference_profile_arn] : [
-          "arn:aws:bedrock:*::foundation-model/*",
-          "arn:aws:bedrock:*:*:inference-profile/*",
-          "arn:aws:bedrock:*:*:application-inference-profile/*",
-        ]
-      },
-      {
-        Sid      = "ApplyBedrockGuardrails"
-        Effect   = "Allow"
-        Action   = ["bedrock:ApplyGuardrail"]
-        Resource = local.private_mode ? local.private_guardrail_arn : "*"
-      },
+      for statement in [
+        {
+          Sid    = "InvokeBedrockModelsAndProfiles"
+          Effect = "Allow"
+          Action = local.private_mode ? ["bedrock:InvokeModel", "bedrock:InvokeModelWithResponseStream"] : [
+            "bedrock:InvokeModel",
+            "bedrock:InvokeModelWithResponseStream",
+            "bedrock:Converse",
+            "bedrock:ConverseStream",
+          ]
+          Resource = local.private_mode ? [for profile in data.aws_bedrock_inference_profile.private_models : profile.inference_profile_arn] : [
+            "arn:aws:bedrock:*::foundation-model/*",
+            "arn:aws:bedrock:*:*:inference-profile/*",
+            "arn:aws:bedrock:*:*:application-inference-profile/*",
+          ]
+        },
+        {
+          Sid      = "ApplyBedrockGuardrails"
+          Effect   = "Allow"
+          Action   = ["bedrock:ApplyGuardrail"]
+          Resource = local.private_mode ? local.private_guardrail_arn : "*"
+        },
+      ] : statement if !var.synthetic_coding_demo
+      ], [
       {
         Sid      = "ReadConfigParameter"
         Effect   = "Allow"
@@ -171,13 +174,14 @@ resource "aws_ecs_task_definition" "litellm" {
   execution_role_arn       = aws_iam_role.ecs_execution_role.arn
   task_role_arn            = aws_iam_role.ecs_task_role.arn
 
-  container_definitions = jsonencode([
+  container_definitions = jsonencode(concat([
     {
       name      = "litellm"
       image     = local.overlay_image
       essential = true
 
       portMappings = [{ containerPort = 4000, protocol = "tcp" }]
+      dependsOn    = var.synthetic_coding_demo ? [{ containerName = "synthetic-upstream", condition = "HEALTHY" }] : []
 
       # The stock litellm-database image has no bootstrap that knows about
       # LITELLM_CONFIG_PARAM, so /etc/litellm/config.yaml never exists and the
@@ -206,7 +210,7 @@ resource "aws_ecs_task_definition" "litellm" {
         { name = "REDIS_SSL", value = "True" },
         { name = "LITELLM_CONFIG_PARAM", value = aws_ssm_parameter.config.name },
         { name = "AWS_REGION_NAME", value = data.aws_region.current.region },
-        { name = "STORE_MODEL_IN_DB", value = "True" },
+        { name = "STORE_MODEL_IN_DB", value = var.synthetic_coding_demo ? "False" : "True" },
         # Disable browser-facing surfaces on the LLM Gateway CloudFront URL.
         # LiteLLM's Swagger UI, ReDoc, and OpenAPI JSON are world-readable
         # by default — they don't leak virtual keys, but they enumerate the
@@ -248,7 +252,21 @@ resource "aws_ecs_task_definition" "litellm" {
         startPeriod = 60
       }
     }
-  ])
+    ], var.synthetic_coding_demo ? [{
+      name        = "synthetic-upstream"
+      image       = local.overlay_image
+      essential   = true
+      entryPoint  = ["python3", "-c"]
+      command     = [file("${path.module}/synthetic-upstream.py")]
+      environment = [{ name = "CK_SYNTHETIC_BIND_HOST", value = "127.0.0.1" }]
+      healthCheck = {
+        command     = ["CMD", "python3", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:9000/health', timeout=3).close()"]
+        interval    = 10
+        timeout     = 5
+        retries     = 3
+        startPeriod = 10
+      }
+  }] : []))
 
   runtime_platform {
     cpu_architecture = "X86_64"

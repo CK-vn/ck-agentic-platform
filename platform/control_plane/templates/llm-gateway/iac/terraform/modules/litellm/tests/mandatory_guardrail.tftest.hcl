@@ -83,6 +83,55 @@ variables {
   overlay_release = { repository = "ck-secure-litellm-overlay", source_tag = "v1.106.6-ck-98b7852ea200", digest = "sha256:1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a" }
 }
 
+run "synthetic_coding_demo_limits_the_task_to_its_local_upstream" {
+  command = plan
+  variables {
+    environment           = "coding-demo"
+    enabled_models        = []
+    synthetic_coding_demo = true
+    litellm_desired_count = 1
+  }
+  assert {
+    condition = {
+      for route in yamldecode(aws_ssm_parameter.config.value).model_list :
+      route.model_name => route.litellm_params.api_base
+      } == {
+      pilot-claude = "http://127.0.0.1:9000"
+      pilot-codex  = "http://127.0.0.1:9000/v1"
+    }
+    error_message = "The coding-demo routes must use the local responder."
+  }
+  assert {
+    condition     = length(jsondecode(aws_ecs_task_definition.litellm.container_definitions)) == 2
+    error_message = "The coding-demo responder must share the LiteLLM task."
+  }
+  assert {
+    condition     = !strcontains(aws_iam_role_policy.ecs_task_bedrock.policy, "bedrock:")
+    error_message = "The synthetic gateway must have no Bedrock permissions."
+  }
+}
+
+run "synthetic_coding_demo_refuses_existing_environment_configuration" {
+  command = plan
+  variables {
+    environment           = "prod"
+    enabled_models        = []
+    synthetic_coding_demo = true
+    litellm_desired_count = 1
+  }
+  expect_failures = [aws_ssm_parameter.config]
+}
+
+run "synthetic_coding_demo_refuses_a_real_model_list" {
+  command = plan
+  variables {
+    environment           = "coding-demo"
+    synthetic_coding_demo = true
+    litellm_desired_count = 1
+  }
+  expect_failures = [aws_ssm_parameter.config]
+}
+
 run "binds_numeric_version_default_on_pre_and_post_call" {
   command = plan
   variables {

@@ -8,8 +8,17 @@ locals {
     for alias, profile in local.private_models : alias => split("/", profile.profile_arn)[1]
   } : { for model in distinct(var.enabled_models) : model => model }
 
+  synthetic_routes = var.synthetic_coding_demo ? [
+    { model_name = "pilot-claude", litellm_params = {
+      model = "anthropic/claude-sonnet-4-5", api_base = "http://127.0.0.1:9000", api_key = "synthetic"
+    } },
+    { model_name = "pilot-codex", litellm_params = {
+      model = "openai/gpt-5", api_base = "http://127.0.0.1:9000/v1", api_key = "synthetic"
+    } },
+  ] : []
+
   litellm_config = yamlencode({
-    model_list = [
+    model_list = concat(local.synthetic_routes, [
       for alias in(local.private_mode ? keys(local.model_targets) : var.enabled_models) : {
         model_name = alias
         litellm_params = {
@@ -23,14 +32,14 @@ locals {
           drop_params            = true
           additional_drop_params = ["tool_choice"]
         }
-      }
-    ]
+      } if !var.synthetic_coding_demo
+    ])
 
     litellm_settings = {
       drop_params = true
       set_verbose = false
       json_logs   = true
-      cache       = true
+      cache       = !var.synthetic_coding_demo
       cache_params = merge({
         type = "redis"
         host = aws_elasticache_replication_group.redis.primary_endpoint_address
@@ -106,6 +115,13 @@ resource "aws_ssm_parameter" "config" {
   tags = merge(local.common_tags, { Name = "${local.tag_name} Config" })
 
   lifecycle {
+    precondition {
+      condition = var.synthetic_coding_demo == (var.environment == "coding-demo") && (!var.synthetic_coding_demo || (
+        !local.private_mode && !local.attach_gr && !local.attach_lf && !var.require_mandatory_guardrail &&
+        length(var.enabled_models) == 0 && var.litellm_desired_count == 1
+      ))
+      error_message = "The coding-demo environment requires an isolated synthetic gateway with one task, an empty Bedrock model list, and no guardrail or Langfuse attachment."
+    }
     precondition {
       condition = !local.private_mode || (
         var.require_mandatory_guardrail && var.guardrail_mode == "enforce" &&

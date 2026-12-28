@@ -53,7 +53,8 @@ def release(template: Path, digest: str = RELEASED, **changes) -> dict:
 # ----------------------------------------------------------------------------- a registry somebody else can push to
 
 
-def stub_registry(tmp_path: Path, *, images: dict, denied: bool = False, pushed: str = RELEASED, push_exit: int = 0):
+def stub_registry(tmp_path: Path, *, images: dict, denied: bool = False, pushed: str = RELEASED, push_exit: int = 0,
+                  media_type: str = "application/vnd.docker.distribution.manifest.v2+json"):
     """`images`: digest -> tag. Answers describe-images by digest or by tag, as ECR does."""
     bin_ = tmp_path / "bin"
     bin_.mkdir(exist_ok=True)
@@ -75,6 +76,11 @@ if "describe-images" in a:
     hit = [d for d, t in images.items() if (d if kind == "imageDigest" else t) == value]
     if not hit: sys.stderr.write("ImageNotFoundException\\n"); sys.exit(254)
     print(hit[0] if "--query" in a else json.dumps({{"imageDetails": [{{"imageDigest": hit[0]}}]}})); sys.exit(0)
+if "batch-get-image" in a:
+    if {denied!r}: sys.stderr.write("AccessDeniedException\\n"); sys.exit(254)
+    images = json.load(open({str(state)!r}))
+    digest = next(x.split("=", 1)[1] for x in a if x.startswith("imageDigest="))
+    print(digest + "\\t" + {media_type!r} if digest in images else "None"); sys.exit(0)
 sys.exit(99)
 """)
     (bin_ / "docker").write_text(f"""#!/usr/bin/env python3
@@ -89,12 +95,13 @@ if a[0] == "cp" and a[1].startswith("fakectr:/etc/litellm/"):
 if a[0] == "login": sys.stdin.read()
 if a[0] == "push":
     if {push_exit!r}: sys.exit({push_exit!r})
-    images = json.load(open({str(state)!r})); images[{pushed!r}] = a[1].rsplit(":", 1)[1]
+    tag = a[-1].rsplit(":", 1)[1]
+    images = json.load(open({str(state)!r})); images[{pushed!r}] = tag
     json.dump(images, open({str(state)!r}, "w"))
+    print(tag + ": digest: " + {pushed!r} + " size: 4833")
 if a[0] == "create": print("fakectr")
 if a[:2] == ["image", "inspect"]:
-    if "RepoDigests" in " ".join(a): print(a[-1].rsplit(":", 1)[0] + "@" + {pushed!r}); print("example.com/other@" + {PLANTED!r})
-    else: print("sha256:local-id")
+    print("sha256:local-id")
 """)
     for f in bin_.iterdir():
         f.chmod(f.stat().st_mode | stat.S_IEXEC)
@@ -271,6 +278,7 @@ def test_a_release_pushes_the_verified_image_and_records_the_digest_docker_repor
     assert record == {"repository": "ck-secure-litellm-overlay", "source_tag": source_tag(template), "digest": RELEASED}
     kinds = [c.split()[1] for c in calls if c.startswith("docker ")]
     assert kinds.index("build") < kinds.index("start") < kinds.index("push") and kinds.count("build") == 1  # what was probed is what is pushed
+    assert any(c.startswith("docker push --platform linux/amd64 ") for c in calls)
     assert not [c for c in calls if "imageTag=" in c]  # the digest never comes from looking a tag up
 
 
@@ -285,15 +293,21 @@ def test_a_failed_probe_releases_nothing(template, tmp_path):
     assert (cp / "templates" / "llm-gateway" / RECORD).read_text() == before
 
 
-def test_a_refused_push_or_an_unconfirmed_digest_records_nothing(template, tmp_path):
-    r, _, record = run_release(tmp_path, template, push_exit=1)
-    assert r.returncode != 0 and record["digest"] == ""
+@pytest.mark.parametrize("registry", [
+    {"push_exit": 1},
+    {"denied": True},
+    {"media_type": "application/vnd.oci.image.index.v1+json"},
+], ids=["push-refused", "lookup-refused", "image-index"])
+def test_a_failed_release_preserves_the_previous_record(template, tmp_path, registry):
+    prior = release(template, digest="sha256:" + "2a" * 32)
+    r, _, record = run_release(tmp_path, template, **registry)
+    assert r.returncode != 0 and record == prior
 
 
 def test_a_release_covers_every_region_named(template, tmp_path):
     r, calls, _ = run_release(tmp_path, template, "us-east-1", "eu-west-1")
     assert r.returncode == 0, r.stderr
-    pushes = [c.split()[2].split("/")[0] for c in calls if c.startswith("docker push ")]
+    pushes = [c.split()[-1].split("/")[0] for c in calls if c.startswith("docker push ")]
     assert pushes == [REGISTRY, REGISTRY.replace("us-east-1", "eu-west-1")]
 
 
