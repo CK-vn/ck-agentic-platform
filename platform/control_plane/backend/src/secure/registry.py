@@ -412,9 +412,12 @@ def identity_sha256(binding: IntegrationBinding) -> str:
     return hashlib.sha256(_canonical({f: getattr(binding, f) for f in _IDENTITY}).encode()).hexdigest()
 
 
-def digest_entries(entries: List[PlanEntry]) -> str:
+def digest_entries(entries: List[PlanEntry], gateway_id: Optional[str] = None) -> str:
+    """A targeted plan also binds the selected id. Without one the digest is unchanged, so
+    approvals requested for the full plan still match."""
     rows = [[e.integration_id, e.action, e.expected_version, e.identity_sha256] for e in sorted(entries, key=lambda e: e.integration_id)]
-    return hashlib.sha256(_canonical(rows).encode()).hexdigest()
+    bound = rows if gateway_id is None else {"gateway_id": gateway_id, "entries": rows}
+    return hashlib.sha256(_canonical(bound).encode()).hexdigest()
 
 
 _DIGEST = re.compile(r"^[0-9a-f]{64}$")
@@ -649,8 +652,11 @@ class IntegrationRegistry:
         """Read-only preview. Never writes."""
         return self.plan_discovery().report()
 
-    def plan_discovery(self) -> DiscoveryPlan:
-        """Resolve every candidate and bind the would-be writes into a digest. Side-effect free."""
+    def plan_discovery(self, *, gateway_id: Optional[str] = None) -> DiscoveryPlan:
+        """Resolve every candidate and bind the would-be writes into a digest. Side-effect free.
+
+        `gateway_id` limits the plan to the deployed gateway with exactly that deployment id;
+        other gateways are not resolved and so cannot be written."""
         if self._deployments is None:
             raise RegistryError("discovery_not_configured")
         try:
@@ -659,7 +665,8 @@ class IntegrationRegistry:
             raise RegistryError("deployments_unreadable") from None
         prepared = []
         for r in records:
-            if r.get("template_id") == GATEWAY_TEMPLATE and is_deployed(r):
+            selected = gateway_id is None or r.get("deployment_id") == gateway_id
+            if selected and r.get("template_id") == GATEWAY_TEMPLATE and is_deployed(r):
                 region, reason = deployment_region(r)
                 prepared.append((r, region, reason))
         prepared.sort(key=lambda t: (t[1] or "", str(t[0].get("deployment_id"))))
@@ -682,9 +689,10 @@ class IntegrationRegistry:
                 ))
         candidates.sort(key=lambda c: c.integration_id or "")
         entries.sort(key=lambda e: e.integration_id)
-        return DiscoveryPlan(entries=tuple(entries), plan_digest=digest_entries(entries), candidates=tuple(candidates), bindings=bindings)
+        return DiscoveryPlan(entries=tuple(entries), plan_digest=digest_entries(entries, gateway_id),
+                             candidates=tuple(candidates), bindings=bindings)
 
-    def apply_discovery(self, *, expected_digest: str) -> DiscoveryReport:
+    def apply_discovery(self, *, expected_digest: str, gateway_id: Optional[str] = None) -> DiscoveryReport:
         """Write the plan the approval was bound to, and only that plan.
 
         Re-plans from live inventory and store state. If the digest differs (a candidate
@@ -695,7 +703,7 @@ class IntegrationRegistry:
         raises PartialApply, ambiguous when a timeout could not be resolved by read-back."""
         if not isinstance(expected_digest, str) or not _DIGEST.match(expected_digest):
             raise StaleTarget()
-        plan = self.plan_discovery()
+        plan = self.plan_discovery(gateway_id=gateway_id)
         if plan.plan_digest != expected_digest:
             raise StaleTarget()
         written: List[str] = []
