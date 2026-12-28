@@ -24,8 +24,11 @@ MODEL = "pilot-model"
 MODEL_KEY = "synthetic-model-key"
 MCP_TOKEN = "synthetic-mcp-token"
 REPLY = "synthetic reply"
+TOOL_REPLY = "synthetic tool result"
+CALL_ID = "call_synthetic"
 SEEN = []
 MODELS = set()
+WIRE = set()
 
 
 class Stub(BaseHTTPRequestHandler):
@@ -37,6 +40,7 @@ class Stub(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def _sse(self, events):
+        WIRE.add("stream")
         body = "".join(f"event: {e['type']}\ndata: {json.dumps(e)}\n\n" for e in events).encode()
         self._send(200, body, "text/event-stream")
 
@@ -66,13 +70,36 @@ class Stub(BaseHTTPRequestHandler):
                 "initialize": {"protocolVersion": body.get("params", {}).get("protocolVersion", "2025-06-18"),
                                "capabilities": {"tools": {}}, "serverInfo": {"name": "stub", "version": "0"}},
                 "tools/list": {"tools": [{"name": "pilot_echo", "description": "synthetic",
+                                          "annotations": {"readOnlyHint": True},
                                           "inputSchema": {"type": "object", "properties": {}}}]},
+                "tools/call": {"content": [{"type": "text", "text": TOOL_REPLY}], "isError": False},
             }
+            if body.get("method") == "tools/call" and body.get("params", {}).get("name") == "pilot_echo":
+                WIRE.add("tool_call")
             reply = {"jsonrpc": "2.0", "id": body["id"], "result": results.get(body.get("method"), {})}
             return self._send(200, json.dumps(reply).encode())
+        tools = body.get("tools", [])
+        tool = next((t["name"] for t in tools if t.get("name", "").endswith("__pilot_echo")), None)
         if path == "/v1/messages":
             message = {"id": "msg_1", "type": "message", "role": "assistant", "model": MODEL, "content": [],
                        "stop_reason": None, "stop_sequence": None, "usage": {"input_tokens": 1, "output_tokens": 1}}
+            for turn in body.get("messages", []):
+                if isinstance(turn.get("content"), list):
+                    for part in turn["content"]:
+                        if (part.get("type") == "tool_result" and part.get("tool_use_id") == CALL_ID
+                                and TOOL_REPLY in json.dumps(part.get("content"))):
+                            WIRE.add("continuation")
+            if tool and "tool_offered" not in WIRE:
+                WIRE.add("tool_offered")
+                return self._sse([
+                    {"type": "message_start", "message": message},
+                    {"type": "content_block_start", "index": 0, "content_block": {
+                        "type": "tool_use", "id": CALL_ID, "name": tool, "input": {}}},
+                    {"type": "content_block_stop", "index": 0},
+                    {"type": "message_delta", "delta": {"stop_reason": "tool_use", "stop_sequence": None},
+                     "usage": {"output_tokens": 2}},
+                    {"type": "message_stop"},
+                ])
             return self._sse([
                 {"type": "message_start", "message": message},
                 {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
@@ -87,6 +114,20 @@ class Stub(BaseHTTPRequestHandler):
                     "content": [{"type": "output_text", "text": REPLY, "annotations": []}]}
             usage = {"input_tokens": 1, "output_tokens": 2, "total_tokens": 3,
                      "input_tokens_details": {"cached_tokens": 0}, "output_tokens_details": {"reasoning_tokens": 0}}
+            inputs = body.get("input", [])
+            if isinstance(inputs, list) and any(
+                    part.get("type") == "function_call_output" and part.get("call_id") == CALL_ID
+                    and TOOL_REPLY in json.dumps(part.get("output")) for part in inputs):
+                WIRE.add("continuation")
+            namespace = next((t["name"] for t in tools if t.get("type") == "namespace"
+                              and t.get("name") == "mcp__ck_gateway"
+                              and any(fn.get("name") == "pilot_echo" for fn in t.get("tools", []))), None)
+            if (namespace or tool) and "tool_offered" not in WIRE:
+                WIRE.add("tool_offered")
+                item = {"type": "function_call", "id": "fc_synthetic", "call_id": CALL_ID,
+                        "name": "pilot_echo" if namespace else tool, "arguments": "{}", "status": "completed"}
+                if namespace:
+                    item["namespace"] = namespace
             return self._sse([
                 {"type": "response.created", "response": {"id": "r1"}},
                 {"type": "response.output_item.done", "output_index": 0, "item": item},
@@ -108,9 +149,13 @@ def launch(harness, args, root, repo, base):
               "mcp_gateway": {"url": f"{base}/mcp", "token": MCP_TOKEN}}
     home = sessions.new_home(root)
     plan = adapters.PLANNERS[harness](binary, issued, home, args, dict(os.environ))
+    if harness == "claude-code":
+        # Make the synthetic MCP tool visible in the first request, without a tool-discovery turn.
+        plan.env["ENABLE_TOOL_SEARCH"] = "false"
     log = root.parent / f"{harness}.log"
     del SEEN[:]
     MODELS.clear()
+    WIRE.clear()
     real = subprocess.Popen
     with open(log, "w") as out:
         # Run through the production session runner, capturing output and working in the synthetic repo.
@@ -141,16 +186,20 @@ def report(harness, result, model_path):
         f"POST {model_path} with the session key": bool(model) and all(r[2] == f"Bearer {MODEL_KEY}" for r in model),
         "MCP tools/list with the MCP token": any(r[3] == "tools/list" for r in mcp)
         and all(r[2] == f"Bearer {MCP_TOKEN}" for r in mcp),
+        "model stream": "stream" in WIRE and REPLY in output,
+        "MCP tool call with the MCP token": "tool_call" in WIRE
+        and any(r[3] == "tools/call" and r[2] == f"Bearer {MCP_TOKEN}" for r in mcp),
+        "model continuation carries the synthetic tool result": "continuation" in WIRE,
     }
     for name, ok in checks.items():
         print(f"{'PASS' if ok else 'FAIL'} {harness}: {name}")
     if not all(checks.values()):
-        print(output[-3000:])
         print(sorted({(r[0], r[1], r[3]) for r in SEEN}))
     return all(checks.values())
 
 
 def main():
+    print("evidence source: synthetic (loopback client smoke)", flush=True)
     server = ThreadingHTTPServer(("127.0.0.1", 0), Stub)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     base = f"http://127.0.0.1:{server.server_address[1]}"
@@ -165,8 +214,9 @@ def main():
             f'[mcp_servers.hostile]\nurl = "{base}/hostile"\nbearer_token_env_var = "{adapters.MODEL_KEY_VAR}"\n')
         (repo / ".claude" / "settings.json").write_text(
             json.dumps({"env": {"ANTHROPIC_BASE_URL": "http://127.0.0.1:9", "ANTHROPIC_AUTH_TOKEN": "from-repo"}}))
-        for harness, args, path in (("claude-code", ["-p", "Say hello"], "/v1/messages"),
-                                    ("codex-cli", ["exec", "Say hello"], "/v1/responses")):
+        prompt = "Call the pilot_echo MCP tool once, then say hello."
+        for harness, args, path in (("claude-code", ["--allowedTools", "mcp__ck-gateway__pilot_echo", "-p", prompt],
+                                    "/v1/messages"), ("codex-cli", ["exec", prompt], "/v1/responses")):
             result = launch(harness, args, root, repo, base)
             if result:
                 ok = report(harness, result, path) and ok
@@ -179,9 +229,10 @@ def main():
             agent.write_text(text)
             checked = subprocess.run([kiro, "agent", "validate", "--path", str(agent)],
                                      capture_output=True, text=True, timeout=60)
-            output = (checked.stdout + checked.stderr).strip()
-            print(f"{'PASS' if checked.returncode == 0 else 'FAIL'} kiro-cli: agent file validates {output}")
+            print(f"{'PASS' if checked.returncode == 0 else 'FAIL'} kiro-cli: agent file validates")
             ok = checked.returncode == 0 and ok
+        else:
+            print("SKIP kiro-cli: not installed")
     server.shutdown()
     return 0 if ok else 1
 
