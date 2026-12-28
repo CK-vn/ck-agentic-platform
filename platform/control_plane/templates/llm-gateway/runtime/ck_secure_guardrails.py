@@ -33,6 +33,11 @@ WHY A SUBCLASS AND NOT THE NATIVE `guardrail: bedrock`. Read against the v1.106.
   audio, batches...) and messages with non-text parts pass through it unscanned. Here they are
   refused, so only `acompletion`/`completion` (/chat/completions) and `anthropic_messages`
   (/v1/messages) are served on a protected gateway.
+* On /v1/messages the native hook scans the text of `messages` and nothing else: `system`, tool
+  definitions, tool calls and results, and every non-streaming reply pass unscanned. Here the
+  whole exchange is scanned, see "Claude Messages" below.
+* /v1/messages/count_tokens runs no guardrail hook and sends the conversation to the provider's
+  counting API. Here tokens are always counted inside the gateway.
 * The response-cache key is partitioned by guardrail id, version and binding revision; a
   client-supplied cache namespace is dropped.
 
@@ -41,18 +46,26 @@ Outcomes (`metadata.ck_guardrail`): allowed | blocked | anonymized | would_block
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import copy
 import json
 import os
 import re
 import sys
-from typing import Any, AsyncGenerator, Dict, List, Optional
+import time
+from typing import Any, AsyncGenerator, Dict, Iterator, List, Optional, Tuple
 
 from fastapi import HTTPException
 
+import litellm
 from litellm.exceptions import ModifyResponseException
+from litellm.proxy.common_utils.callback_utils import add_guardrail_to_applied_guardrails_header
+from litellm.proxy.common_utils.sse_keepalive import keepalive_ping_has_fired
+from litellm.proxy.guardrails.anthropic_sse import anthropic_sse_error_frames
 from litellm.proxy.guardrails.guardrail_hooks.bedrock_guardrails import BedrockGuardrail
+from litellm.types.guardrails import GuardrailEventHooks
+from litellm.types.utils import Choices, Message, ModelResponse
 
 PINNED_LITELLM = "1.106.6"
 GUARDRAIL_CLASS = "ck_secure_guardrails.CKSecureBedrockGuardrail"
@@ -74,6 +87,8 @@ def _is_block(exc: BaseException) -> bool:
     """A policy verdict, not a service failure: the native hook raises 400 with this detail."""
     if isinstance(exc, ModifyResponseException):
         return True
+    if isinstance(exc, _Refusal):
+        return exc.code == _UNMASKABLE
     detail = getattr(exc, "detail", None)
     return getattr(exc, "status_code", None) == 400 and isinstance(detail, dict) and detail.get("error") == "Violated guardrail policy"
 
@@ -103,12 +118,365 @@ def _text_parts_only(messages: Any) -> bool:
     return found
 
 
-def _system_text_ok(data: Dict[str, Any]) -> bool:
-    """/v1/messages carries `system` outside `messages`; it must be text so it is scanned."""
-    system = data.get("system")
-    if system is None or isinstance(system, str):
-        return True
-    return isinstance(system, list) and all(isinstance(p, dict) and p.get("type") == "text" for p in system)
+# ------------------------------------------------------------------ Claude Messages (/v1/messages)
+#
+# Every string, number and field name of a request or reply is scanned unless it is a documented structural value: a known
+# `type`, `role` or setting, an API identifier, a counter. An unfamiliar value is therefore scanned, never skipped. What a
+# text scanner cannot judge is refused: images, documents, redacted reasoning, tools or context work the provider runs on its
+# own side, remote MCP. A reply is read to its end, rebuilt from the parsed events and released only after the verdict, so what
+# the client receives is what was scanned. Masking rewrites text-only exchanges, as before; an exchange that carries tools or
+# reasoning is refused instead, because a rewritten tool call is a different tool call.
+
+MAX_INPUT_CHARS = 1_000_000
+MAX_OUTPUT_CHARS = 600_000
+MAX_STREAM_BYTES = 32 * 1024 * 1024
+MAX_NODES = 200_000
+MAX_DEPTH = 64
+STREAM_SECONDS = 600  # reading one reply from the model
+SCAN_SECONDS = 120  # one verdict, including the native hook's own splitting and throttle retries
+
+_UNMASKABLE = "ck_guardrail_unmaskable_content"
+_TOO_LARGE = "ck_guardrail_payload_too_large"
+_INPUT_BLOCKS = frozenset({"text", "thinking", "tool_use", "tool_result"})
+_OUTPUT_BLOCKS = frozenset({"text", "thinking", "tool_use"})
+#: Delta type -> the block it belongs to and the field its pieces are joined on (None: each one stands alone).
+_DELTAS = {"text_delta": ("text", "text"), "citations_delta": ("text", None), "input_json_delta": ("tool_use", "partial_json"),
+           "thinking_delta": ("thinking", "thinking"), "signature_delta": ("thinking", "signature")}
+_CONTEXT_EDITS = frozenset({"clear_thinking_20251015", "clear_tool_uses_20250919"})
+_PROVIDER_SIDE = ("mcp_servers", "container", "compaction")
+_GATEWAY_ONLY = frozenset({"model", "cache", "caching", "guardrails", "litellm_metadata", "tags", "api_key"})
+_STRUCTURAL = {
+    "type": _INPUT_BLOCKS | _CONTEXT_EDITS | set(_DELTAS) | {
+        "message", "message_start", "message_delta", "message_stop", "content_block_start", "content_block_delta", "content_block_stop",
+        "tool_reference", "custom", "ephemeral", "adaptive", "enabled", "disabled", "auto", "any", "tool", "none", "direct", "json_schema"},
+    "role": {"user", "assistant", "system"},
+    "effort": {"low", "medium", "high", "xhigh", "max"},
+    "display": {"omitted", "summarized"},
+    "keep": {"all"},
+    "ttl": {"5m", "1h"},
+    "speed": {"standard", "fast"},
+    "inference_geo": {"global", "us", "not_available"},
+    "service_tier": {"auto", "standard_only", "standard", "priority", "batch"},
+    "stop_reason": {"end_turn", "max_tokens", "stop_sequence", "tool_use", "pause_turn", "refusal", "model_context_window_exceeded"},
+}
+#: Names whose own number is a limit, a position or a count. Anything nested under them is read like everything else.
+_COUNTERS = frozenset("""budget_tokens cache_creation_input_tokens cache_read_input_tokens cleared_input_tokens cleared_thinking_turns
+    cleared_tool_uses ephemeral_1h_input_tokens ephemeral_5m_input_tokens estimated_tokens index input_tokens max_tokens output_tokens
+    temperature thinking_tokens top_k top_p total_tokens web_fetch_requests web_search_requests""".split())
+_FIELDS = frozenset(_STRUCTURAL) | _COUNTERS | set("""applied_edits cache_control cache_creation caller container citations clear_at_least clear_tool_inputs
+    content content_block context_management defer_loading delta description disable_parallel_tool_use eager_input_streaming edits
+    exclude_tools format id input input_schema is_error message messages metadata model name
+    output_config output_format output_tokens_details partial_json reasoning_effort schema server_tool_use signature stop_details stop_sequence stop_sequences stream
+    strict system text thinking tool_choice tool_name tool_use_id tools trigger usage user user_id value""".split())
+_UUID = r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
+_IDENTIFIER = re.compile(rf"(?:toolu|msg|call)_[A-Za-z0-9_]{{1,80}}|(?:chatcmpl-)?{_UUID}|[0-9a-f]{{64}}")
+_IDENTITY_FIELDS = frozenset({"device_id", "account_uuid", "session_id", "cc_entrypoint"})
+_ENTRYPOINTS = frozenset({"cli", "sdk-cli", "sdk-ts", "sdk-py", "claude-vscode"})
+
+
+class _Refusal(Exception):
+    def __init__(self, status: int, code: str, message: str) -> None:
+        super().__init__(code)
+        self.status, self.code, self.message = status, code, message
+
+
+def _unsupported(what: str) -> _Refusal:
+    return _Refusal(400, "ck_guardrail_unscannable_content", f"The mandatory guardrail cannot scan {what}; this exchange was refused")
+
+
+def _unreadable() -> _Refusal:
+    return _Refusal(502, "ck_guardrail_unreadable_response", "The model reply was cut short or malformed and was withheld")
+
+
+def _too_large_reply() -> _Refusal:
+    return _Refusal(400, "ck_guardrail_response_too_large", "The model reply is larger than the mandatory guardrail can scan and was withheld")
+
+
+def _strict_json(text: str, **kw: Any) -> Dict[str, Any]:
+    """An object with no repeated names: two parsers may disagree on which one counts."""
+    def pairs(items):
+        if len({k for k, _ in items}) != len(items):
+            raise ValueError("repeated name")
+        return dict(items)
+    try:
+        value = json.loads(text, object_pairs_hook=pairs, **kw)
+    except (ValueError, RecursionError):
+        raise _unreadable() from None
+    if not isinstance(value, dict):
+        raise _unreadable()
+    return value
+
+
+def _is_structural(name: str, value: str) -> bool:
+    if name in ("id", "tool_use_id"):
+        return _IDENTIFIER.fullmatch(value) is not None
+    if name == "user_id":  # Claude Code sends its device and session identifiers as a JSON string
+        try:
+            parts = _strict_json(value)
+        except _Refusal:
+            return False
+        return set(parts) <= _IDENTITY_FIELDS and all(
+            isinstance(v, str) and (not v or _IDENTIFIER.fullmatch(v) or (k == "cc_entrypoint" and v in _ENTRYPOINTS)) for k, v in parts.items())
+    return value in _STRUCTURAL.get(name, ())
+
+
+class _Exchange:
+    """The text of one request or reply, in order, each with the place a masked version may be written back to."""
+
+    def __init__(self, limit: int, too_large: _Refusal) -> None:
+        self.texts: List[str] = []
+        self.slots: List[Optional[Tuple[Any, Any]]] = []
+        self.text_only = True
+        self._limit, self._too_large, self._chars, self._nodes = limit, too_large, 0, 0
+
+    def _tick(self, depth: int) -> None:
+        self._nodes += 1
+        if depth > MAX_DEPTH or self._nodes > MAX_NODES:
+            raise self._too_large
+
+    def add(self, text: str, slot: Optional[Tuple[Any, Any]] = None) -> None:
+        if not text.strip():
+            return  # ApplyGuardrail rejects blank items
+        self._chars += len(text)
+        if self._chars > self._limit:
+            raise self._too_large
+        self.texts.append(text)
+        self.slots.append(slot)
+
+    def tree(self, *heading: str, tree: Any) -> None:
+        """Tool arguments and schemas are the caller's own JSON: names and values are all scanned, decoded, one per line."""
+        self.add("\n".join([*heading, *self._lines(tree, 1)]))
+
+    def _lines(self, node: Any, depth: int) -> Iterator[str]:
+        self._tick(depth)
+        for name, value in node.items() if isinstance(node, dict) else ((None, v) for v in node):
+            if isinstance(value, (dict, list)):
+                if name is not None:
+                    yield str(name)
+                yield from self._lines(value, depth + 1)
+            else:
+                self._tick(depth)
+                yield str(value) if name is None else f"{name}: {value}"
+
+    def fields(self, node: Dict[str, Any], skip: Any = (), depth: int = 1) -> None:
+        """Everything in an API object that is not a structural value."""
+        self._tick(depth)
+        for name, value in node.items():
+            if name in skip:
+                continue
+            if name not in _FIELDS:
+                self.add(str(name))
+            self._value(node, name, name, value, depth + 1)
+
+    def _value(self, holder: Any, at: Any, name: str, value: Any, depth: int) -> None:
+        if isinstance(value, dict):
+            self.fields(value, depth=depth)
+        elif isinstance(value, list):
+            self._tick(depth)
+            for i, item in enumerate(value):
+                self._value(value, i, "", item, depth + 1)
+        elif isinstance(value, str):
+            if not _is_structural(name, value):
+                self.add(value, (holder, at))
+        elif isinstance(value, (int, float)):
+            if not isinstance(value, bool) and name not in _COUNTERS:
+                self.add(str(value))
+        elif value is not None:
+            raise _unsupported("a value that is not JSON")
+
+    def block(self, block: Any, allowed: Any) -> None:
+        kind = block.get("type") if isinstance(block, dict) else None
+        if not isinstance(kind, str) or kind not in allowed:
+            raise _unsupported("a content block that is not text or a tool exchange")
+        self.text_only = self.text_only and kind == "text"
+        done: Tuple[str, ...] = ()
+        if kind == "text":
+            if not isinstance(block.get("text"), str):
+                raise _unsupported("a text block without text")
+        elif kind == "tool_use":
+            if not isinstance(block.get("name"), str) or not isinstance(block.get("input"), dict):
+                raise _unsupported("a tool call without a name and an input object")
+            self.tree(block["name"], tree=block["input"])
+            done = ("name", "input")
+        elif kind == "tool_result" and isinstance(block.get("content"), (list, dict)):
+            for inner in block["content"] if isinstance(block["content"], list) else [block["content"]]:
+                self.block(inner, ("text", "tool_reference"))
+            done = ("content",)
+        self.fields(block, skip=done)
+
+    def tool(self, tool: Any) -> None:
+        if not isinstance(tool, dict) or tool.get("type") not in (None, "custom"):
+            raise _unsupported("a tool the provider runs")
+        described = tool.get("description")
+        if not isinstance(tool.get("name"), str) or not isinstance(tool.get("input_schema"), dict) or not isinstance(described, (str, type(None))):
+            raise _unsupported("a tool without a name and an input schema")
+        self.text_only = False
+        self.tree(tool["name"], described or "", tree=tool["input_schema"])
+        self.fields(tool, skip=("name", "description", "input_schema"))
+
+
+def _request_exchange(data: Dict[str, Any]) -> _Exchange:
+    x = _Exchange(MAX_INPUT_CHARS, _Refusal(413, _TOO_LARGE, "The request is larger than the mandatory guardrail can scan"))
+    sent = (data.get("proxy_server_request") or {}).get("body")  # what the client sent, without the proxy's own fields
+    messages, system, tools = data.get("messages"), data.get("system"), data.get("tools")
+    if not isinstance(sent, dict) or not isinstance(messages, list):
+        raise _unsupported("a request without messages")
+    for m in messages:
+        content = m.get("content") if isinstance(m, dict) else m
+        if not isinstance(m, dict) or not isinstance(content, (str, list, type(None))):
+            raise _unsupported("a message that is not text or content blocks")
+        for b in content if isinstance(content, list) else ():
+            x.block(b, _INPUT_BLOCKS)
+        x.fields(m, skip=("content",) if isinstance(content, list) else ())
+    if not x.texts:
+        raise _unsupported("a request without text")
+    if isinstance(system, str):
+        x.add(system, (data, "system"))
+    elif system is not None:
+        for b in system if isinstance(system, list) else [system]:
+            x.block(b, ("text",))
+    if not isinstance(tools, (list, type(None))):
+        raise _unsupported("tools that are not a list")
+    for t in tools or ():
+        x.tool(t)
+    if any(data.get(k) for k in _PROVIDER_SIDE):
+        raise _unsupported("remote MCP servers, containers or provider-side compaction")
+    managed = data.get("context_management")
+    edits = managed.get("edits") if isinstance(managed, dict) else managed
+    if edits and not (isinstance(edits, list) and all(isinstance(e, dict) and str(e.get("type")) in _CONTEXT_EDITS for e in edits)):
+        raise _unsupported("context the provider rewrites")
+    client_fields = set(sent) - _GATEWAY_ONLY - {"messages", "system", "tools", "metadata"}
+    x.fields(data, skip=set(data) - client_fields)
+    metadata, sent_metadata = data.get("metadata"), sent.get("metadata")
+    if isinstance(metadata, dict) and isinstance(sent_metadata, dict):
+        x.fields(metadata, skip=set(metadata) - set(sent_metadata))
+    return x
+
+
+def _reply_exchange(reply: Any) -> _Exchange:
+    """`reply` is a Messages response object, or the rebuilt events of a stream."""
+    x = _Exchange(MAX_OUTPUT_CHARS, _too_large_reply())
+    if isinstance(reply, dict):
+        if reply.get("type") != "message" or not isinstance(reply.get("content"), list):
+            raise _unsupported("a reply that is not a message")
+        for b in reply["content"]:
+            x.block(b, _OUTPUT_BLOCKS)
+        x.fields(reply, skip=("content",))
+        return x
+    for event in reply:
+        done: Tuple[str, ...] = ()
+        if event["type"] == "content_block_start":
+            x.block(event["content_block"], _OUTPUT_BLOCKS)
+            done = ("content_block",)
+        elif event["type"] == "content_block_delta" and "partial_json" in event["delta"]:
+            arguments = event["delta"]["partial_json"]
+            if arguments:
+                x.tree(tree=_strict_json(arguments, parse_int=str, parse_float=str))  # numbers as written on the wire
+            x.fields(event["delta"], skip=("partial_json",))
+            done = ("delta",)
+        x.fields(event, skip=done)
+    return x
+
+
+async def _read_stream(response: Any) -> bytes:
+    chunks, size = [], 0
+    async for chunk in response:
+        if not isinstance(chunk, (bytes, str)):
+            raise _unreadable()
+        chunks.append(chunk.encode() if isinstance(chunk, str) else chunk)
+        size += len(chunks[-1])
+        if size > MAX_STREAM_BYTES:
+            raise _too_large_reply()
+    return b"".join(chunks)
+
+
+def _sse_events(raw: bytes) -> Iterator[Dict[str, Any]]:
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raise _unreadable() from None
+    for frame in text.replace("\r\n", "\n").replace("\r", "\n").split("\n\n"):
+        name, data = None, []
+        for line in frame.split("\n"):
+            field, _, value = line.partition(":")
+            if field == "event":
+                name = value.strip()
+            elif field == "data":
+                data.append(value)
+            elif field:  # an empty field is a blank line or a comment, and comments are not passed on
+                raise _unreadable()
+        if name is None and not data:
+            continue
+        event = _strict_json("\n".join(data))
+        if name not in (None, event.get("type")):
+            raise _unreadable()
+        yield event
+
+
+def _rebuild_stream(raw: bytes) -> List[Dict[str, Any]]:
+    """The events to release: the upstream ones, with the pieces of each block joined so they are scanned and sent whole."""
+    events: List[Dict[str, Any]] = []
+    joined: Dict[str, Tuple[Dict[str, Any], List[str]]] = {}
+    block: Optional[Dict[str, Any]] = None
+    index, state = -1, "new"
+    for event in _sse_events(raw):
+        kind = event.get("type")
+        if kind == "ping":
+            continue
+        if kind == "error":
+            raise _Refusal(502, "ck_guardrail_upstream_error", "The model stream reported an error and was withheld")
+        if kind == "message_start" and state == "new" and isinstance(event.get("message"), dict) and not event["message"].get("content"):
+            state = "open"
+        elif state != "open":
+            raise _unreadable()
+        elif kind == "content_block_start" and block is None and isinstance(event.get("content_block"), dict) \
+                and type(event.get("index")) is int and event["index"] > index:
+            block, index, joined = event["content_block"], event["index"], {}
+        elif kind == "content_block_delta" and block is not None and event.get("index") == index and isinstance(event.get("delta"), dict):
+            delta = event["delta"]
+            owner, field = _DELTAS.get(str(delta.get("type")), (None, None))
+            if owner is None or owner != block.get("type"):
+                raise _unreadable()
+            if field is not None:
+                if not isinstance(delta.get(field), str) or block.get("input" if field == "partial_json" else field):
+                    raise _unreadable()  # content both in the block's start and in its deltas would be scanned in two halves
+                if field in joined:
+                    joined[field][1].append(delta[field])
+                    continue
+                joined[field] = (delta, [delta[field]])
+        elif kind == "content_block_stop" and block is not None and event.get("index") == index:
+            for field, (delta, pieces) in joined.items():
+                delta[field] = "".join(pieces)
+            block = None
+        elif kind == "message_stop" and block is None:
+            state = "done"
+        elif kind != "message_delta" or block is not None:
+            raise _unreadable()
+        events.append(event)
+    if state != "done":
+        raise _unreadable()
+    return events
+
+
+def _count_tokens_locally() -> None:
+    """Keep token counting inside the gateway: the provider's counting API would receive the conversation unscanned."""
+    proxy = sys.modules.get("litellm.proxy.proxy_server")
+    if proxy is None:
+        return  # not inside the proxy: nothing serves the route
+    count = proxy.count_request_tokens
+    if getattr(count, "ck_local_only", False):
+        return
+
+    async def local_only(request, call_endpoint=False, **kw):
+        return await count(request=request, call_endpoint=False, **kw)
+    local_only.ck_local_only = True  # type: ignore[attr-defined]
+
+    async def refused(*_: Any, **__: Any) -> None:
+        raise _refuse(400, "ck_guardrail_unsupported_route", "the Bedrock token counting route sends unscanned content to the provider; use /v1/messages/count_tokens")
+    from litellm.proxy.pass_through_endpoints import llm_passthrough_endpoints as passthrough
+    passthrough.handle_bedrock_count_tokens  # a release without it must not start: the route would go somewhere else
+    passthrough.handle_bedrock_count_tokens = refused
+    proxy.count_request_tokens = local_only
 
 
 class CKSecureBedrockGuardrail(BedrockGuardrail):
@@ -136,6 +504,7 @@ class CKSecureBedrockGuardrail(BedrockGuardrail):
         self.ck_binding_revision = ck_binding_revision
         self.ck_mode = ck_mode
         self.ck_namespace = cache_namespace(gid, version, ck_binding_revision)
+        _count_tokens_locally()
         with open(MARKER, "w") as fh:  # read by the container health check
             json.dump({"guardrail_id": gid, "version": version, "revision": ck_binding_revision, "mode": ck_mode}, fh)
 
@@ -181,13 +550,15 @@ class CKSecureBedrockGuardrail(BedrockGuardrail):
         if str(call_type) not in SUPPORTED_CALL_TYPES:
             raise _refuse(400, "ck_guardrail_unsupported_route",
                           f"This gateway enforces a mandatory guardrail; {call_type} requests cannot be scanned and are refused")
-        if not _text_parts_only(data.get("messages")) or not _system_text_ok(data):
+        if str(call_type) == "anthropic_messages":
+            return await self._messages_input(data)
+        if not _text_parts_only(data.get("messages")):
             raise _refuse(400, "ck_guardrail_unscannable_content",
                           "Only text messages can be scanned by the mandatory guardrail; this request was refused")
         _pin_cache_namespace(data, self.ck_namespace)
         _stamp(data, self)
         if self.ck_mode == "observe":
-            probe = copy.deepcopy({k: data[k] for k in ("messages", "system") if k in data})
+            probe = copy.deepcopy({"messages": data["messages"]})
             probe["metadata"] = data.setdefault("metadata", {})
             await self._observe(lambda: super(CKSecureBedrockGuardrail, self).async_pre_call_hook(
                 user_api_key_dict, cache, probe, call_type), data, "INPUT")
@@ -205,6 +576,8 @@ class CKSecureBedrockGuardrail(BedrockGuardrail):
             raise _refuse(503, "ck_guardrail_unavailable", "The mandatory guardrail could not evaluate the request") from None
 
     async def async_post_call_success_hook(self, data: dict, user_api_key_dict, response):
+        if isinstance(response, dict):  # /v1/messages replies are plain dicts, which the native hook skips
+            return await self._messages_reply(data, response)
         if self.ck_mode == "observe":
             await self._observe(lambda: super(CKSecureBedrockGuardrail, self).async_post_call_success_hook(
                 data, user_api_key_dict, copy.deepcopy(response)), data, "OUTPUT")
@@ -223,6 +596,22 @@ class CKSecureBedrockGuardrail(BedrockGuardrail):
 
     async def async_post_call_streaming_iterator_hook(self, user_api_key_dict, response, request_data: dict
                                                       ) -> AsyncGenerator[Any, None]:
+        source, started = response.__aiter__(), time.monotonic()
+        chat = str(getattr(user_api_key_dict, "request_route", None) or "").endswith("/chat/completions")
+        try:  # the deadline covers the first item too: this release waits up to its 6000 s request timeout for it
+            first = await asyncio.wait_for(source.__anext__(), None if chat or self.ck_mode == "observe" else STREAM_SECONDS)
+        except StopAsyncIteration:
+            return
+        except asyncio.TimeoutError as exc:
+            for frame in self._withheld(exc, request_data, started):
+                yield frame
+            return
+        response = _replay([first], source)
+        if isinstance(first, (bytes, str, dict)):  # /v1/messages arrives as Anthropic SSE frames, not chunk objects
+            async with contextlib.aclosing(self._messages_stream(response, request_data, started)) as guarded:
+                async for chunk in guarded:
+                    yield chunk
+            return
         if self.ck_mode == "observe":
             chunks = [c async for c in response]
             await self._observe(lambda: _drain(super(CKSecureBedrockGuardrail, self).async_post_call_streaming_iterator_hook(
@@ -237,18 +626,153 @@ class CKSecureBedrockGuardrail(BedrockGuardrail):
             async for chunk in guarded:
                 yield chunk
 
+    # ---------------------------------------------------------------- /v1/messages
+
+    async def _messages_input(self, data: dict) -> dict:
+        exchange = problem = None
+        try:
+            exchange = _request_exchange(data)
+        except _Refusal as exc:
+            problem = exc
+        _pin_cache_namespace(data, self.ck_namespace)  # after reading: both write into the metadata
+        _stamp(data, self)
+        observing = self.ck_mode == "observe"
+        if problem is not None and not (observing and problem.code == _TOO_LARGE):
+            raise self._refused(problem, data, "INPUT")  # unsupported content is refused in both modes, as on every route
+        if observing:
+            await self._observe(lambda: self._judge("INPUT", exchange, data), data, "INPUT")
+            return data
+        try:
+            _apply_masks(await self._judge("INPUT", exchange, data))
+        except Exception as exc:  # noqa: BLE001 - every failure to reach a verdict refuses the request
+            raise self._refused(exc, data, "INPUT") from None
+        add_guardrail_to_applied_guardrails_header(request_data=data, guardrail_name=self.guardrail_name)
+        return data
+
+    async def _messages_reply(self, data: dict, response: dict) -> None:
+        if self.ck_mode == "observe":
+            async def scan():
+                await self._judge("OUTPUT", _reply_exchange(response), data)
+            return await self._observe(scan, data, "OUTPUT")
+        try:
+            _apply_masks(await self._judge("OUTPUT", _reply_exchange(response), data))
+        except Exception as exc:  # noqa: BLE001
+            raise self._refused(exc, data, "OUTPUT") from None
+        add_guardrail_to_applied_guardrails_header(request_data=data, guardrail_name=self.guardrail_name)
+
+    async def _messages_stream(self, response: Any, data: dict, started: float) -> AsyncGenerator[Any, None]:
+        if self.ck_mode == "observe":
+            async with contextlib.aclosing(self._observed_stream(response, data, started)) as observed:
+                async for chunk in observed:
+                    yield chunk
+            return
+        try:
+            frames = [f"event: {e['type']}\ndata: {json.dumps(e)}\n\n".encode() for e in await self._judged_events(response, data, started)]
+        except Exception as exc:  # noqa: BLE001 - every failure to reach a verdict withholds the reply
+            frames = self._withheld(exc, data, started)
+        for frame in frames:
+            yield frame
+
+    async def _judged_events(self, response: Any, data: dict, started: float) -> List[Dict[str, Any]]:
+        left = max(0.0, STREAM_SECONDS - (time.monotonic() - started))
+        events = _rebuild_stream(await asyncio.wait_for(_read_stream(response), left))
+        _apply_masks(await self._judge("OUTPUT", _reply_exchange(events), data))
+        return events
+
+    def _withheld(self, exc: Exception, data: dict, started: float) -> List[bytes]:
+        """What the client gets instead of a stream. A policy block is an SSE error event, as the native hook sends it. Any other
+        refusal keeps its HTTP status, unless a keepalive ping has already sent the headers (one second early: the proxy's
+        timer started before this one)."""
+        refusal = self._refused(exc, data, "OUTPUT")
+        blocked = _is_block(refusal)
+        if not blocked and not keepalive_ping_has_fired(time.monotonic() - started + 1, litellm.anthropic_sse_ping_interval_seconds):
+            raise refusal from None
+        return list(anthropic_sse_error_frames(refusal.detail["error"] if blocked else f"{refusal.detail['code']}: {refusal.detail['error']}"))
+
+    async def _observed_stream(self, response: Any, data: dict, started: float) -> AsyncGenerator[Any, None]:
+        """Observe mode never withholds: at the size or time limit the reply is recorded as not scanned and passed through."""
+        source, end, step = response.__aiter__(), object(), None
+        chunks, size, last = [], 0, None
+        try:
+            while size <= MAX_STREAM_BYTES:
+                step = asyncio.ensure_future(anext(source, end))
+                await asyncio.wait({step}, timeout=max(0.0, STREAM_SECONDS - (time.monotonic() - started)))
+                if not step.done():
+                    break  # the read stays pending: cancelling it would end the client's stream
+                last, step = step.result(), None
+                if last is end:
+                    break
+                chunks.append(last)
+                size += len(last) if isinstance(last, (bytes, str)) else MAX_STREAM_BYTES + 1  # not a frame: nothing to judge
+            if last is end:
+                await self._observe(lambda: self._judged_events(_replay(chunks), data, time.monotonic()), data, "OUTPUT")
+            else:
+                _outcome(data, "OUTPUT", "error")
+            for c in chunks:
+                yield c
+            while last is not end:
+                last = await (step or anext(source, end))
+                step = None
+                if last is not end:
+                    yield last
+        finally:
+            if step is not None:
+                step.cancel()
+
+    async def _judge(self, source: str, exchange: _Exchange, data: dict) -> List[Tuple[Any, Any, str]]:
+        """The masks to apply for an allowed exchange. Raises for every other verdict, and when there is none."""
+        if exchange is None:
+            raise _Refusal(413, _TOO_LARGE, "The request was not scanned")
+        texts = exchange.texts
+        if not texts:
+            _outcome(data, source, "allowed")
+            return []
+        scanned: Dict[str, Any] = {"messages": [{"role": "user", "content": [{"type": "text", "text": t} for t in texts]}]}
+        if source == "OUTPUT":  # the native hook reads replies from chat choices, and grounding from the request
+            scanned = {"messages": data.get("messages"), "response": ModelResponse(
+                choices=[Choices(index=i, message=Message(role="assistant", content=t)) for i, t in enumerate(texts)])}
+        result = await asyncio.wait_for(self.make_bedrock_api_request(
+            source=source, request_data=data, logging_event_type=GuardrailEventHooks.pre_call if source == "INPUT" else GuardrailEventHooks.post_call,
+            **scanned), SCAN_SECONDS)
+        action = result.get("action") if isinstance(result, dict) else None
+        if action == "NONE":
+            return []
+        if action != "GUARDRAIL_INTERVENED":
+            raise _Refusal(503, "ck_guardrail_unavailable", "The mandatory guardrail did not return a verdict")
+        masked = [o.get("text") if isinstance(o, dict) else None for o in result.get("outputs") or []]
+        changes = [(slot, new) for slot, old, new in zip(exchange.slots, texts, masked) if new != old]
+        if len(masked) != len(texts) or None in masked or (changes and not exchange.text_only) or any(slot is None for slot, _ in changes):
+            raise _Refusal(400, _UNMASKABLE, "The guardrail asked to mask content that cannot be rewritten safely; this exchange was refused")
+        return [(*slot, new) for slot, new in changes]
+
+    def _refused(self, exc: BaseException, data: dict, source: str) -> HTTPException:
+        blocked = _is_block(exc)
+        _outcome(data, source, "blocked" if blocked else "error")
+        if isinstance(exc, _Refusal):
+            return _refuse(exc.status, exc.code, exc.message)
+        if blocked and isinstance(exc, HTTPException):
+            return exc
+        return _refuse(503, "ck_guardrail_unavailable",
+                       f"The mandatory guardrail could not evaluate the {'request' if source == 'INPUT' else 'response'}")
+
     async def _observe(self, run, data: dict, source: str) -> None:
         try:
             await run()
-        except (HTTPException, ModifyResponseException) as exc:
+        except Exception as exc:  # noqa: BLE001 - observe mode records and never blocks
             _outcome(data, source, "would_block" if _is_block(exc) else "error")
-        except Exception:  # noqa: BLE001 - observe mode records and never blocks
-            _outcome(data, source, "error")
 
 
-async def _replay(chunks: List[Any]):
+def _apply_masks(changes: List[Tuple[Any, Any, str]]) -> None:
+    for holder, at, masked in changes:
+        holder[at] = masked
+
+
+async def _replay(chunks: List[Any], rest: Any = None):
     for c in chunks:
         yield c
+    if rest is not None:
+        async for c in rest:
+            yield c
 
 
 async def _drain(gen) -> None:
