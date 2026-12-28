@@ -767,8 +767,12 @@ def test_a_request_the_service_only_takes_in_pieces_is_still_scanned_to_the_end(
         if len(scanned) > 20_000:
             return httpx.Response(400, json={"message": "Input is too long: the maximum input size in text units was exceeded"})
         return Edges.default_verdict(source, scanned)
-    turns = [{"role": "assistant", "content": [tool_use({})]}, {"role": "user", "content": [tool_result("synthetic line " * 6000)]},
-             {"role": "user", "content": "BLOCKME" if verdict == "denied" else "go on"}]
+    turns = [
+        {"role": "assistant", "content": [tool_use({})]},
+        {"role": "user", "content": [tool_result("synthetic line " * 1000)]},
+        *({"role": "user", "content": "synthetic line " * 1000} for _ in range(5)),
+        {"role": "user", "content": "BLOCKME" if verdict == "denied" else "go on"},
+    ]
     with respx.mock(assert_all_called=False) as r:
         e = ClaudeEdges(r)
         e.verdict = limited
