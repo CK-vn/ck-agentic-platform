@@ -41,6 +41,7 @@ from botocore.exceptions import ClientError
 
 from core import aws_clients
 from core.config import settings
+from models.govern_coding import KIRO_HARNESSES
 
 logger = logging.getLogger(__name__)
 
@@ -392,7 +393,7 @@ class CodingService:
             raise CodingError(409, "no_policy_assigned")
         policy = self._revision(assignment["policy_id"], assignment["version"])
         mcp_required = policy["mcp_enabled"]
-        if harness == "kiro-cli" and not mcp_required:
+        if harness in KIRO_HARNESSES and not mcp_required:
             raise CodingError(409, "mcp_not_enabled_by_policy")
         if mcp_required:
             from services.govern_coding_mcp import CodingMcpAccess
@@ -409,7 +410,7 @@ class CodingService:
         if not readiness.ready:
             raise CodingError(503, _reason(readiness, "gateway_not_ready"))
         native = readiness.model_route == "native"
-        if native and harness != "kiro-cli":
+        if native and harness not in KIRO_HARNESSES:
             raise CodingError(503, "gateway_route_invalid")
         if not native and policy["models"] and readiness.model not in policy["models"]:
             raise CodingError(409, "model_not_allowed_by_policy")

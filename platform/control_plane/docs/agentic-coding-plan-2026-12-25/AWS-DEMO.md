@@ -1,6 +1,6 @@
 # Demo Agentic Coding trên website CK
 
-[Kịch bản local](DEMO.md) · [Runbook vận hành](PILOT.md)
+[Kịch bản Kiro IDE qua giao diện](KIRO-IDE-DEMO.md) · [Kịch bản local](DEMO.md) · [Runbook vận hành](PILOT.md)
 
 Mở `/govern/dev-tools?tab=pilot` trên website CK của môi trường demo.
 

@@ -21,6 +21,7 @@ from api.routes.govern_coding import (
     PilotUser, _CodingRoute, _bearer, get_service, require_device, require_pilot_developer, require_pilot_operator,
 )
 from core import aws_clients, region_scope
+from models.govern_coding import KIRO_HARNESSES
 from services.govern_coding_decisions import (
     DECISION_CURSOR_MAX_LENGTH, DECISION_WINDOW, DecisionEvidence, authorized_decision_log_groups,
     decode_decision_cursor, encode_decision_cursor, read_model_decisions,
@@ -182,7 +183,7 @@ def session_kiro_policy(
     svc: CodingService = Depends(get_service),
 ):
     row = svc.session(session_id, user.own_records_only)
-    if row["harness"] != "kiro-cli":
+    if row["harness"] not in KIRO_HARNESSES:
         return {"state": "not_configured", "reason": "not_a_kiro_session"}
     return read_kiro_enterprise_policy()
 

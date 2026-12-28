@@ -1,0 +1,34 @@
+{
+  "name": "ck-kiro",
+  "displayName": "CK Gateway for Kiro",
+  "description": "Enroll a demo laptop and use CK-governed MCP in Kiro IDE.",
+  "publisher": "cloudkinetics",
+  "version": "0.1.0",
+  "license": "Apache-2.0",
+  "engines": { "vscode": "^1.100.0" },
+  "repository": { "type": "git", "url": "https://github.com/CK-vn/ck-agentic-platform.git" },
+  "categories": ["Other"],
+  "main": "./extension.js",
+  "extensionKind": ["ui"],
+  "activationEvents": ["onUri"],
+  "contributes": {
+    "commands": [
+      { "command": "ckKiro.workspace", "title": "CK Gateway: Open Kiro Demo Workspace" },
+      { "command": "ckKiro.connect", "title": "CK Gateway: Connect Kiro" },
+      { "command": "ckKiro.end", "title": "CK Gateway: End Kiro Session" }
+    ],
+    "configuration": {
+      "title": "CK Gateway for Kiro",
+      "properties": {
+        "ckKiro.site": {
+          "type": "string",
+          "scope": "application",
+          "default": "https://djanb8qw0jwun.cloudfront.net",
+          "description": "Trusted CK website for device enrollment."
+        }
+      }
+    }
+  },
+  "files": ["extension.js", "gateway.js", "README.md", "LICENSE", "NOTICE"],
+  "scripts": { "test": "node --test" }
+}

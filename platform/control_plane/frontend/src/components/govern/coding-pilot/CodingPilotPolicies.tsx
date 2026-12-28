@@ -7,6 +7,7 @@ import { describeFailure } from './codingPilotModel';
 const harnesses: { id: HarnessId; label: string }[] = [
   { id: 'claude-code', label: 'Claude Code' },
   { id: 'codex-cli', label: 'Codex CLI' },
+  { id: 'kiro-ide', label: 'Kiro IDE' },
   { id: 'kiro-cli', label: 'Kiro CLI' },
 ];
 const fields = 'w-full rounded-md border border-input bg-background px-3 py-2 text-sm';

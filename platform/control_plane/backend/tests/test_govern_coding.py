@@ -24,6 +24,7 @@ from moto import mock_aws
 from api.routes import govern_coding as routes, govern_coding_evidence
 from core import rbac
 from core.config import settings
+from models.govern_coding import KIRO_HARNESSES
 from services import govern_coding_service as svc
 
 BASE = "/govern/coding"
@@ -65,7 +66,7 @@ class FakeGateway:
         self.ready = Ready()
 
     def readiness(self, harness, version):
-        if harness == "kiro-cli":
+        if harness in KIRO_HARNESSES:
             return Ready(model_route="native", model=None)
         return self.ready
 
@@ -464,18 +465,26 @@ def test_binding_is_persisted_before_the_key_is_issued(http, gw):
     assert seen[0]["state"] == "issuing" and seen[0]["binding"]["stage"] == "reserved"
 
 
-def test_native_route_makes_no_gateway_calls(http, gw, monkeypatch):
+@pytest.mark.parametrize("harness", sorted(KIRO_HARNESSES))
+def test_native_route_makes_no_gateway_calls(http, gw, monkeypatch, harness):
     monkeypatch.setenv("CK_CODING_MCP_API_BASE_URL", "https://api.example.test/api/v1")
-    publish(http, mcp_enabled=True)
-    body = open_session(http, enroll(http), "kiro-cli").json()
+    publish(http, harnesses=(harness,), mcp_enabled=True, allowed_tools=["onboarding_standard"])
+    body = open_session(http, enroll(http), harness).json()
     assert body["model_route"] == "native" and "model_gateway" not in body
-    r = http.post(f"{BASE}/sessions/{body['session_id']}/revoke", headers=who("op"))
-    assert r.json() == {"state": "revoked"} and gw.calls == []
+    path = f"{BASE}/sessions/{body['session_id']}"
+    headers = who(body["mcp_gateway"]["token"])
+    call = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "onboarding_standard"}}
+    result = http.post(f"{path}/mcp", headers=headers, json=call)
+    assert result.json()["result"]["isError"] is False
+    assert http.post(f"{path}/revoke", headers=who("op")).json() == {"state": "revoked"}
+    assert http.post(f"{path}/mcp", headers=headers, json=call).status_code == 403
+    assert gw.calls == []
 
 
-def test_kiro_refuses_model_only_policy(http, gw):
-    publish(http)
-    result = open_session(http, enroll(http), "kiro-cli")
+@pytest.mark.parametrize("harness", sorted(KIRO_HARNESSES))
+def test_kiro_refuses_model_only_policy(http, gw, harness):
+    publish(http, harnesses=(harness,))
+    result = open_session(http, enroll(http), harness)
     assert result.status_code == 409
     assert result.json()["detail"]["code"] == "mcp_not_enabled_by_policy"
     assert http.get(f"{BASE}/sessions", headers=who("op")).json()["items"] == []

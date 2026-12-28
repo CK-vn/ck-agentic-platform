@@ -123,6 +123,16 @@ jobs:
           npm run build
           grep -rqF "$VITE_COGNITO_CLIENT_ID" dist/assets
           jq -n --arg commit "$SHA" --arg run "$GITHUB_RUN_ID" '{commit: $commit, run: $run}' > dist/build-info.json
+      - name: Package the CK Gateway extension for Kiro
+        run: |
+          connector=../scripts/coding-connector/kiro
+          node --test "$connector/gateway.test.js"
+          mkdir -p dist/downloads
+          cp ../../../LICENSE ../../../NOTICE "$connector/"
+          (
+            cd "$connector"
+            npx --yes @vscode/vsce@4.1.1 package --no-dependencies --out ../../../frontend/dist/downloads/ck-kiro.vsix
+          )
       - id: upload
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
