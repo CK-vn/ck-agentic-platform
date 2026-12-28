@@ -7,22 +7,29 @@ from hashlib import sha256
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
-from api.routes import secure_integrations
+from api.routes import llm_gateway, secure_integrations
 from botocore.exceptions import ClientError
 from core import aws_clients, rbac
 from core.rbac import Role
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 from secure import approval_review, commands, registry_gate
 from secure import protected_routes as protected
 from secure.clients import HttpResponse, litellm
-from secure_gate_fakes import policy
+from secure.contracts import IntegrationBinding
+from secure.registry import (
+    PARTITION_KEY,
+    DynamoIntegrationStore,
+    IntegrationRegistry,
+    StoreError,
+)
+from secure_gate_fakes import fake_request, policy
 from services import govern_coding_gateway as cg
 from test_govern_coding_gateway import _gateway, _generated, _register, _request, pilot  # noqa: F401
-from test_secure_key_lifecycle import MASTER, NOW, OTHER, OWNER, _json, env  # noqa: F401
+from test_secure_key_lifecycle import AUTO, MASTER, NOW, OTHER, OWNER, _json, env  # noqa: F401
 
 DIGEST = "sha256:" + "a" * 64
-VERSION = "codex-cli 0.96.0"
+VERSION = "0.180.0"
 GUARDRAIL = {"scope": "global", "scope_id": "gateway", "guardrail_id": "test-guardrail", "numeric_version": 4,
              "revision": 7, "mode": "enforce", "input_enabled": True, "output_enabled": True}
 
@@ -156,10 +163,10 @@ def test_bank_exact_tuple_all_serving_tasks_and_recheck_after_claim(bank):
 
 
 @pytest.mark.parametrize("field,value,reason", [
-    ("integration_id", "sec-0000000000000000", "protected_qualification_mismatch"),
+    ("integration_id", "sec-0000000000000000", "protected_qualification_missing"),
     ("client_version", "other version", "protected_qualification_mismatch"),
     ("model_alias", "other-alias", "protected_qualification_mismatch"),
-    ("protocol", "anthropic_messages", "protected_qualification_mismatch"),
+    ("protocol", "anthropic_messages", "protected_qualification_missing"),
     ("image_digest", "sha256:" + "b" * 64, "protected_image_mismatch"),
     ("guardrail_revision", 8, "protected_guardrail_mismatch"),
     ("guardrail_version", 5, "protected_guardrail_mismatch"),
@@ -215,10 +222,6 @@ def test_qualification_required_for_both_clients_but_legacy_records_and_kiro_sti
         with pytest.raises(cg.CodingGatewayError, match="protected_qualification_missing"):
             _issue(bank, harness=harness)
     assert bank.gateway.readiness("kiro-cli", VERSION).model_route == "native"
-    record = bank.store.items[bank.a.id]
-    previous_schema = json.loads(record["binding_json"])
-    previous_schema.pop("protected_qualifications")
-    record["binding_json"] = json.dumps(previous_schema)
     legacy = _gateway(bank)
     assert legacy.readiness("claude-code").ready and not bank.fleet.calls
     assert legacy.readiness("codex-cli").code == "route_refused_by_guardrail"
@@ -226,7 +229,7 @@ def test_qualification_required_for_both_clients_but_legacy_records_and_kiro_sti
 
 def test_claude_can_issue_with_its_own_messages_qualification(bank):
     evidence = bank.qualification.model_copy(update={"protocol": "anthropic_messages", "model_alias": "nova-micro",
-                                                      "client_version": "2.1.0 (Claude Code)"})
+                                                      "client_version": "2.1.0"})
     approval = protected.ApprovedQualification(evidence=evidence, binding_identity=protected.binding_identity(bank.a),
                                                 approval_id="cmd-" + "2" * 32)
     _register(bank, bank.a.updated(protected_qualifications={"anthropic_messages": approval}))
@@ -342,3 +345,103 @@ def test_secure_verify_cannot_publish_when_binding_moves_during_readback(bank, q
     with pytest.raises(commands.DefinitiveFailure, match="requires_new_approval"):
         commands.dispatch(intent_id)
     assert not bank.store.put_calls
+
+
+def test_dynamo_qualification_is_a_versioned_sibling_and_legacy_binding_can_revoke(bank, monkeypatch):
+    import boto3
+    from moto import mock_aws
+
+    with mock_aws():
+        ddb = boto3.resource("dynamodb", region_name=bank.a.region)
+        table = ddb.create_table(
+            TableName="secure-integrations", BillingMode="PAY_PER_REQUEST",
+            AttributeDefinitions=[{"AttributeName": k, "AttributeType": "S"} for k in ("pk", "sk")],
+            KeySchema=[{"AttributeName": "pk", "KeyType": "HASH"}, {"AttributeName": "sk", "KeyType": "RANGE"}],
+        )
+        store = DynamoIntegrationStore(table)
+        registry = IntegrationRegistry(store, now=lambda: NOW)
+        key = {"pk": PARTITION_KEY, "sk": bank.a.id}
+        store.put(bank.a)
+        before = table.get_item(Key=key)["Item"]
+        published = registry.publish_protected_qualification(bank.a.id, _approved(bank), expected_version=1)
+        after = table.get_item(Key=key)["Item"]
+
+        for item in (before, after):
+            legacy = json.loads(item["binding_json"])
+            assert set(legacy) == set(IntegrationBinding.model_fields) - {"protected_qualifications"}
+            assert legacy["binding_version"] == item["binding_version"]
+        assert "protected_qualifications_json" not in before
+        envelope = json.loads(after["protected_qualifications_json"])
+        assert envelope["schema_version"] == 1 and envelope["binding_version"] == after["binding_version"] == 2
+        assert registry.get_binding(bank.a.id) == published
+
+        # A stale concurrent write cannot replace either the binding or its qualification.
+        with pytest.raises(StoreError, match="store_conflict"):
+            store.put(bank.a.updated(binding_version=2))
+        assert table.get_item(Key=key)["Item"] == after
+
+        monkeypatch.setattr(llm_gateway, "_registry", lambda: registry)
+        grant = _issue(bank)
+
+        class LegacyStore(DynamoIntegrationStore):
+            @staticmethod
+            def _record(item):
+                return {"id": item["sk"], "binding_json": item["binding_json"]}
+
+        legacy_registry = IntegrationRegistry(LegacyStore(table), now=lambda: NOW)
+        assert not legacy_registry.get_binding(bank.a.id).protected_qualifications
+        monkeypatch.setattr(llm_gateway, "_registry", lambda: legacy_registry)
+        assert _gateway(bank).revoke(grant.binding).state == "Confirmed"
+
+
+@pytest.mark.parametrize("damage", ["invalid_json", "stale", "unknown_schema", "item_version", "inline_only"])
+def test_unusable_qualification_metadata_cannot_authorize_issuance(bank, damage):
+    approved = _approved(bank)
+    grant = _issue(bank)
+    record = bank.store.items[bank.a.id]
+    attribute = "protected_qualifications_json"
+    envelope = json.loads(record[attribute])
+    if damage == "invalid_json":
+        record[attribute] = "{"
+    elif damage == "stale":
+        record["binding_json"] = bank.a.updated(binding_version=2).model_dump_json(exclude={"protected_qualifications"})
+        record["binding_version"] = 2
+    elif damage == "unknown_schema":
+        record[attribute] = json.dumps({**envelope, "schema_version": 2})
+    elif damage == "item_version":
+        record["binding_version"] = 2
+    else:
+        del record[attribute]
+        record["binding_json"] = bank.a.updated(protected_qualifications={"openai_responses": approved}).model_dump_json()
+
+    bank.fleet.calls.clear()
+    assert bank.gateway.readiness("codex-cli", VERSION).code == "protected_qualification_missing"
+    request = replace(_request(session="another-session", harness="codex-cli"), client_version=VERSION)
+    with pytest.raises(cg.CodingGatewayError, match="protected_qualification_missing"):
+        bank.gateway.issue(request, bank.gateway.reserve(request))
+    assert len(_generated(bank)) == 1 and not bank.fleet.calls
+    assert bank.gateway.revoke(grant.binding).state == "Confirmed"
+
+
+def test_console_cannot_rotate_a_coding_session_key_even_with_a_preexisting_intent(bank):
+    _approved(bank)
+    grant = _issue(bank)
+    key_id = grant.binding.key_id
+    bank.gate.policies.policies.append(AUTO)
+    count = len(bank.gate.table.rows)
+    with pytest.raises(HTTPException) as denied:
+        llm_gateway.rotate_binding_key(bank.a.id, key_id, fake_request(OWNER), "rotate-session-01", Role.OPERATOR)
+    assert denied.value.status_code == 403 and denied.value.detail["code"] == "coding_key_rotation_forbidden"
+    assert len(bank.gate.table.rows) == count
+
+    payload = {"op": "rotate", "integration_id": bank.a.id, "key_id": key_id, "owner": OWNER,
+               "write_only_fields": [llm_gateway.KEY_RECIPIENT]}
+    intent = commands.prepare_command(
+        commands.Actor(OWNER, Role.OPERATOR), llm_gateway.KEY_ROTATE_ACTION, f"{bank.a.id}/{key_id}",
+        llm_gateway._key_revision(payload), "old-rotate-session-01", payload=payload,
+    )
+    with pytest.raises(commands.DefinitiveFailure) as blocked:
+        commands.dispatch(intent.intent_id, transient={llm_gateway.KEY_RECIPIENT: True})
+    assert blocked.value.result["code"] == "coding_key_rotation_forbidden"
+    assert len(_generated(bank)) == 1 and "/key/delete" not in bank.lite.paths()
+    assert bank.gateway.revoke(grant.binding).state == "Confirmed"

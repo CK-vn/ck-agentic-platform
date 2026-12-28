@@ -23,6 +23,7 @@ from core.rbac import Role
 from secure import commands, policy_gate
 from secure import gateway as gw
 from secure.clients import TransportError
+from secure.registry import _binding_storage_fields
 from services import govern_coding_gateway as cg
 
 ENV = {
@@ -54,7 +55,7 @@ def _approved(integration_id):
 
 
 def _register(env, binding):
-    env.store.items[binding.id] = {"id": binding.id, "binding_json": binding.model_dump_json()}
+    env.store.items[binding.id] = {"id": binding.id, **_binding_storage_fields(binding)}
 
 
 def _gateway(env, now=None, **overrides):
