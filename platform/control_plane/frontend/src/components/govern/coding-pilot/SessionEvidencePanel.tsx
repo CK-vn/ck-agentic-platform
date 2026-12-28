@@ -5,10 +5,31 @@ import { FailureNotice, Panel } from './CodingPilotViews';
 import { describeFailure, type Failure, type Read } from './codingPilotModel';
 import { KiroPolicyView } from './KiroPolicyView';
 
+const EVIDENCE_SOURCES = {
+  events: 'Session events',
+  gateway_usage: 'Model usage',
+  gateway_decisions: 'Gateway decisions',
+};
+
+export function evidenceCoverage(evidence: Record<string, unknown>): string[] {
+  if (evidence.complete === true) return [];
+  const coverage = evidence.coverage;
+  if (!coverage || typeof coverage !== 'object') return ['See the JSON for source details.'];
+  const messages = Object.entries(EVIDENCE_SOURCES).flatMap(([key, label]) => {
+    const source = (coverage as Record<string, unknown>)[key];
+    if (!source || typeof source !== 'object' || !('state' in source) || typeof source.state !== 'string') return [];
+    if (['complete', 'live', 'empty', 'not_applicable'].includes(source.state)) return [];
+    const reason = 'reason' in source && typeof source.reason === 'string' ? source.reason : source.state;
+    return [`${label} · ${reason.replaceAll('_', ' ')}`];
+  });
+  return messages.length ? messages : ['See the JSON for source details.'];
+}
+
 export function SessionEvidencePanel({ session, version }: { session: PilotSession; version: number }) {
   const [kiro, setKiro] = useState<Read<KiroProfilePolicy>>({ status: 'loading' });
   const [failure, setFailure] = useState<Failure | null>(null);
   const [busy, setBusy] = useState(false);
+  const [exportCoverage, setExportCoverage] = useState<string[] | null>(null);
   const nativeKiro = session.harness === 'kiro-cli';
   const sessionId = session.session_id;
 
@@ -25,6 +46,7 @@ export function SessionEvidencePanel({ session, version }: { session: PilotSessi
   const download = async () => {
     setBusy(true);
     setFailure(null);
+    setExportCoverage(null);
     try {
       const evidence = await codingPilotApi.getEvidence(sessionId);
       const url = URL.createObjectURL(new Blob([JSON.stringify(evidence, null, 2)], { type: 'application/json' }));
@@ -33,6 +55,7 @@ export function SessionEvidencePanel({ session, version }: { session: PilotSessi
       link.download = `coding-session-${sessionId}.json`;
       link.click();
       window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      setExportCoverage(evidenceCoverage(evidence));
     } catch (cause) {
       setFailure(describeFailure(cause));
     } finally {
@@ -49,10 +72,22 @@ export function SessionEvidencePanel({ session, version }: { session: PilotSessi
           {kiro.status === 'ok' && <KiroPolicyView policy={kiro.data} />}
         </Panel>
       )}
-      <Panel title="Session evidence" note="Download enrollment, session, tool and observed model events as JSON. The export reports gateway coverage and pagination.">
+      <Panel title="Session evidence" note="Download this session's events and model usage as JSON.">
         <Button size="sm" variant="outline" type="button" disabled={busy} onClick={() => void download()}>
           {busy ? 'Preparing evidence…' : 'Download evidence'}
         </Button>
+        {exportCoverage && (
+          <div role="status" className="mt-2 text-sm text-muted-foreground">
+            {exportCoverage.length ? (
+              <>
+                <p>Partial evidence downloaded.</p>
+                <ul className="mt-1 list-disc pl-5">
+                  {exportCoverage.map(message => <li key={message}>{message}</li>)}
+                </ul>
+              </>
+            ) : <p>Evidence downloaded.</p>}
+          </div>
+        )}
         {failure && <FailureNotice failure={failure} />}
       </Panel>
     </>

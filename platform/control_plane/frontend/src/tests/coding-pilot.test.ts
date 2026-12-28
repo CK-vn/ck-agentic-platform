@@ -10,6 +10,7 @@ import { DevicesView } from '../components/govern/coding-pilot/CodingPilotViews'
 import { RevokeView } from '../components/govern/coding-pilot/RevokePanel';
 import { UsageView } from '../components/govern/coding-pilot/UsagePanel';
 import { ApprovalsView } from '../components/govern/coding-pilot/ApprovalsPanel';
+import { evidenceCoverage } from '../components/govern/coding-pilot/SessionEvidencePanel';
 
 const answer = (data: unknown) => Promise.resolve({ data }) as never;
 const noop = () => {};
@@ -86,6 +87,16 @@ describe('coding pilot rules', () => {
     expect(usageNotice('unavailable', 'gateway_unavailable')?.text).toContain('unknown, not zero');
     expect(usageNotice('not_configured', 'native_model_route')?.text).toContain('native route');
     expect(usageNotice('live')).toBeNull();
+  });
+
+  it('identifies incomplete evidence sources without inventing missing decisions', () => {
+    expect(evidenceCoverage({ complete: false, coverage: {
+      events: { state: 'complete' },
+      gateway_usage: { state: 'partial', reason: 'page_limit' },
+      gateway_decisions: { state: 'unknown', reason: 'decisions_not_observed' },
+    } })).toEqual(['Model usage · page limit', 'Gateway decisions · decisions not observed']);
+    expect(evidenceCoverage({ complete: false })).toEqual(['See the JSON for source details.']);
+    expect(evidenceCoverage({ complete: true })).toEqual([]);
   });
 });
 
