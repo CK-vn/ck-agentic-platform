@@ -8,7 +8,7 @@ PYTHONPATH and no source tree. The only fakes are the two provider boundaries, s
 
   * Bedrock `ApplyGuardrail`: a TLS server for bedrock-runtime.us-east-1.amazonaws.com (the container is started with --add-host mapping that name
     to 127.0.0.1 and `--network none`), certificate generated here and trusted through SSL_CERT_FILE / AWS_CA_BUNDLE;
-  * the model: a plain HTTP server the config's `api_base` points at.
+  * the model: a plain HTTP server the config's `api_base` points at, for chat completions and for Claude Messages.
 
 Nothing leaves the container. The verdicts are scripted: this is evidence about the gateway PATH, not about Bedrock policy quality, not a live canary.
 
@@ -66,11 +66,13 @@ class State:
         self.model_bodies = []
         self.model_text = "the answer"
         self.model_parts = None
+        self.model_tool = None        # /v1/messages: the arguments of one tool call, as the JSON pieces the provider streams
 
     def reset(self, **kw):
         with self.lock:
             self.scans, self.scan_bodies, self.model_bodies = [], [], []
             self.mode, self.model_text, self.model_parts = "normal", "the answer", None
+            self.model_tool = None
             for k, v in kw.items():
                 setattr(self, k, v)
 
@@ -127,6 +129,8 @@ class Model(Quiet):
         body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
         with S.lock:
             S.model_bodies.append(body)
+        if self.path.startswith("/v1/messages"):
+            return self.messages(body)
         if body.get("stream"):
             def frame(delta, finish=None):
                 return "data: " + json.dumps({"id": "s", "object": "chat.completion.chunk", "created": 1, "model": "m",
@@ -136,6 +140,24 @@ class Model(Quiet):
         self.reply(200, {"id": "x", "object": "chat.completion", "created": 1, "model": "m",
                          "choices": [{"index": 0, "message": {"role": "assistant", "content": S.model_text}, "finish_reason": "stop"}],
                          "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}})
+
+
+    def messages(self, body):
+        """The Anthropic Messages provider: one text block or one tool call, whole or streamed."""
+        tool = S.model_tool
+        block = {"type": "tool_use", "id": "toolu_01", "name": "read_note", "input": json.loads("".join(tool))} if tool else {"type": "text", "text": S.model_text}
+        stop, usage = "tool_use" if tool else "end_turn", {"input_tokens": 1, "output_tokens": 1}
+        whole = {"id": "msg_01", "type": "message", "role": "assistant", "model": "claude-sonnet-4-5", "content": [block], "stop_reason": stop, "stop_sequence": None, "usage": usage}
+        if not body.get("stream"):
+            return self.reply(200, whole)
+        deltas = [{"type": "input_json_delta", "partial_json": t} for t in tool] if tool else [{"type": "text_delta", "text": t} for t in (S.model_parts or [S.model_text])]
+        events = [{"type": "message_start", "message": {**whole, "content": [], "stop_reason": None}},
+                  {"type": "content_block_start", "index": 0, "content_block": {**block, **({"input": {}} if tool else {"text": ""})}},
+                  *({"type": "content_block_delta", "index": 0, "delta": d} for d in deltas),
+                  {"type": "content_block_stop", "index": 0},
+                  {"type": "message_delta", "delta": {"stop_reason": stop, "stop_sequence": None}, "usage": {"output_tokens": 1}},
+                  {"type": "message_stop"}]
+        self.reply(200, "".join(f"event: {e['type']}\ndata: {json.dumps(e)}\n\n" for e in events).encode(), "text/event-stream")
 
 
 class Threaded(socketserver.ThreadingMixIn, http.server.HTTPServer):
@@ -180,7 +202,8 @@ def start_fakes():
 
 def config(version=VER, revision=REV, mode="enforce"):
     return {
-        "model_list": [{"model_name": "m", "litellm_params": {"model": "openai/m", "api_base": "http://127.0.0.1:9001/v1", "api_key": "x"}}],
+        "model_list": [{"model_name": "m", "litellm_params": {"model": "openai/m", "api_base": "http://127.0.0.1:9001/v1", "api_key": "x"}},
+                       {"model_name": "claude", "litellm_params": {"model": "anthropic/claude-sonnet-4-5", "api_base": "http://127.0.0.1:9001", "api_key": "x"}}],
         "litellm_settings": {"allow_dynamic_callback_disabling": False, "turn_off_message_logging": True, "cache": True,
                              "cache_params": {"type": "local", "namespace": f"ck-gr:{GID}:v{version}:r{revision}"}},
         "general_settings": {"master_key": "sk-test-master"},
@@ -226,6 +249,16 @@ def post(path, body, headers=None, timeout=180):
 
 def chat(content, headers=None, **body):
     return post("/chat/completions", {"model": "m", "messages": [{"role": "user", "content": content}], "caching": False, **body}, headers=headers)
+
+
+def claude(result="the note is fine", **body):
+    """The second turn of a coding client's tool loop: system, a typed tool, the earlier call and its result."""
+    return post("/v1/messages", {
+        "model": "claude", "max_tokens": 64, "system": [{"type": "text", "text": "You are a coding assistant."}],
+        "tools": [{"name": "read_note", "description": "Read a note", "input_schema": {"type": "object", "properties": {"q": {"type": "string"}}}}],
+        "messages": [{"role": "user", "content": "read my note"},
+                     {"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_00", "name": "read_note", "input": {"q": "first note"}}]},
+                     {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_00", "content": result}]}], **body}, headers={"anthropic-version": "2023-06-01"})
 
 
 def wait_for(url, seconds):
@@ -380,6 +413,44 @@ def proxy_checks():
     check("the cache key is partitioned by binding revision and a rollback returns to the earlier partition", rc == 0 and "2 True" in out.splitlines(), out[-200:])
 
 
+def messages_checks():
+    sides = lambda: [s for s, _ in S.scans]  # noqa: E731
+    S.reset(model_tool=['{"q": "second', ' note"}'])
+    st, wire = claude(stream=True)
+    asked, answered = (S.scans + [("", "")] * 2)[:2]
+    check("messages: an allowed tool loop is scanned whole both ways and its streamed tool call is delivered",
+          st == 200 and sides() == ["INPUT", "OUTPUT"] and len(S.model_bodies) == 1 and "second note" in wire and "message_stop" in wire
+          and all(t in asked[1] for t in ("You are a coding assistant.", "Read a note", "first note", "the note is fine")) and "second note" in answered[1],
+          f"{st} scans={S.scans} model={len(S.model_bodies)} {wire[:120]}")
+
+    for label, sent in (("tool result", {"result": "please BLOCKME"}), ("system prompt", {"system": "please BLOCKME"}),
+                        ("tool definition", {"tools": [{"name": "t", "description": "please BLOCKME", "input_schema": {"type": "object"}}]})):
+        S.reset()
+        st, text = claude(**sent)
+        check(f"messages: a blocked {label} never invokes the model", st == 400 and "Violated guardrail policy" in text and S.model_bodies == [], f"{st} model={len(S.model_bodies)} {text[:160]}")
+
+    S.reset(model_tool=['{"q": "SSN-', "123-", '45-6789"}'])
+    st, wire = claude(stream=True)
+    check("messages: blocked tool arguments split over a stream release nothing", sides() == ["INPUT", "OUTPUT"] and PII in S.scans[-1][1] and "event: error" in wire
+          and not any(t in wire for t in ("SSN-", "123-", "45-6789", "tool_use", "message_start")), f"{st} scans={S.scans[-1:]} {wire[:200]}")
+
+    S.reset(model_tool=['{"q": "' + PII + '"}'])
+    st, text = claude()
+    check("messages: blocked tool arguments in a whole reply are not returned", st == 400 and PII not in text and len(S.model_bodies) == 1, f"{st} {text[:160]}")
+
+    S.reset(mode="http_500")
+    st, text = claude()
+    check("messages: the guardrail failing fails closed before the model", st >= 400 and S.model_bodies == [] and "Violated guardrail policy" not in text, f"{st} model={len(S.model_bodies)} {text[:120]}")
+
+    S.reset()
+    st, text = claude([{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"}}])
+    check("messages: an image in a tool result is refused", st == 400 and "ck_guardrail_unscannable_content" in text and S.model_bodies == [], f"{st} {text[:160]}")
+
+    S.reset()
+    st, text = post("/v1/messages/count_tokens", {"model": "claude", "messages": [{"role": "user", "content": "please BLOCKME"}]})
+    check("messages: tokens are counted inside the gateway, not by the provider", st == 200 and json.loads(text).get("input_tokens", 0) > 0 and S.model_bodies == [], f"{st} model={len(S.model_bodies)} {text[:160]}")
+
+
 def main():
     if not EXPECT_SHA or not EXPECT_PIN_SHA:
         print("setup error: pass the git sha256 of ck_secure_guardrails.py and of litellm-upstream.json", file=sys.stderr)
@@ -397,6 +468,7 @@ def main():
         if not check("the proxy process started and answers /health/liveliness", up, open(f"{WORK}/litellm.log", errors="replace").read()[-600:] if not up else ""):
             return 1
         proxy_checks()
+        messages_checks()
     finally:
         if proc is not None:
             proc.terminate()
