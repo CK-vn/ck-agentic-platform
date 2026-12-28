@@ -762,6 +762,28 @@ class AwsDeploymentSource:
     def __init__(self, table: Any, max_pages: int = 20):
         self._t, self._max = table, max_pages
 
+    @classmethod
+    def from_control_plane(cls) -> AwsDeploymentSource:
+        from core import aws_clients, region_config
+        from core.config import settings
+
+        dynamodb = aws_clients.resource("dynamodb", region_config.table_region("DEPLOYMENTS"))
+        return cls(dynamodb.Table(settings.DEPLOYMENTS_TABLE_NAME))
+
+    def get_gateway_record(self, deployment_id: str) -> Optional[Mapping[str, Any]]:
+        """Read the exact deployment row for an already identified registry binding."""
+        return self._t.get_item(
+            Key={"pk": f"DEPLOY#{deployment_id}", "sk": "META"},
+            ConsistentRead=True,
+            ProjectionExpression=(
+                "deployment_id, template_id, #status, aws_region, #region, aws_account, #outputs, "
+                "#parameters.private_ingress.admin_cidrs"
+            ),
+            ExpressionAttributeNames={
+                "#status": "status", "#region": "region", "#outputs": "outputs", "#parameters": "parameters",
+            },
+        ).get("Item")
+
     def _scan(self, template_id: str) -> List[Dict[str, Any]]:
         from boto3.dynamodb.conditions import Attr
 
@@ -888,6 +910,41 @@ class AwsInventory:
                  private_transport: Transport = default_transport):
         self._client, self._max = client, max_pages
         self._private_transport = private_transport
+
+    def confirms_private_binding(self, record: Optional[Mapping[str, Any]], binding: IntegrationBinding,
+                                 service: Mapping[str, Any]) -> bool:
+        """Prove private routing to the ECS service and target group in the caller's live snapshot."""
+        if (not binding.verified_at or not record or not is_deployed(record)
+                or record.get("template_id") != GATEWAY_TEMPLATE or record.get("deployment_id") != binding.gateway_id
+                or deployment_region(record) != (binding.region, None)
+                or (service.get("clusterArn"), service.get("serviceArn")) != (binding.cluster_arn, binding.service_arn)):
+            return False
+        account = record.get("aws_account")
+        if not _in_account(binding.service_arn, "ecs", r"service/[\w-]+/[\w-]+", binding.region, account):
+            return False
+        outputs, params = record.get("outputs"), record.get("parameters")
+        if (not isinstance(outputs, Mapping) or not isinstance(params, Mapping)
+                or outputs.get("ingress_mode") != PRIVATE_INGRESS or outputs.get("cloudfront_distribution_id")
+                or outputs.get("gateway_endpoint") != binding.gateway_endpoint
+                or outputs.get("master_key_secret_arn") != binding.master_secret_arn):
+            return False
+        recorded_service = outputs.get("cluster_arn"), outputs.get("service_arn")
+        if recorded_service != (None, None) and recorded_service != (binding.cluster_arn, binding.service_arn):
+            return False
+        param = outputs.get("config_parameter_arn")
+        name = outputs.get("config_parameter_name")
+        if not param and isinstance(name, str) and name:
+            param = _ssm_arn_from_name(name, binding.master_secret_arn)
+        if param != binding.config_parameter_arn:
+            return False
+        ops_sources = _private_ops_sources(params)
+        if not ops_sources:
+            return False
+        try:
+            evidence = PrivateGatewayOutputs.model_validate(outputs)
+        except ValidationError:
+            return False
+        return self._confirms_private(service, evidence, binding.region, account, ops_sources)
 
     def find_ecs_service(self, rec: Mapping[str, Any]) -> Union[EcsMatch, str]:
         region, reason = deployment_region(rec)

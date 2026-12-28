@@ -4,6 +4,7 @@ import json
 from dataclasses import replace
 from datetime import timedelta
 from hashlib import sha256
+from unittest.mock import Mock
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
@@ -19,6 +20,7 @@ from secure.clients import HttpResponse, litellm
 from secure_gate_fakes import policy
 from services import govern_coding_gateway as cg
 from test_govern_coding_gateway import _gateway, _generated, _register, _request, pilot  # noqa: F401
+from test_secure_discovery_inputs import OTHER_TG, TG, private_aws, private_record  # noqa: F401
 from test_secure_key_lifecycle import MASTER, NOW, OTHER, OWNER, _json, env  # noqa: F401
 
 DIGEST = "sha256:" + "a" * 64
@@ -109,8 +111,9 @@ class Fleet:
 
 
 @pytest.fixture
-def bank(pilot, monkeypatch):  # noqa: F811 - imported pytest fixture
+def bank(pilot, monkeypatch, private_aws):  # noqa: F811 - imported pytest fixtures
     pilot.fleet = Fleet(pilot.a)
+    pilot.fleet.group = TG
     pilot.qualification = protected.Qualification(
         integration_id=pilot.a.id, protocol="openai_responses", model_alias="nova-lite", client_version=VERSION,
         image_digest=DIGEST, guardrail_id=GUARDRAIL["guardrail_id"], guardrail_version=4, guardrail_revision=7,
@@ -121,7 +124,27 @@ def bank(pilot, monkeypatch):  # noqa: F811 - imported pytest fixture
     pilot.gateway = _gateway(pilot, now=lambda: pilot.clock[0], CK_CODING_REQUIRE_PROTECTED_GATEWAY="true")
     _register(pilot, pilot.a)
     monkeypatch.setattr(cg, "get_coding_gateway", lambda: pilot.gateway)
-    monkeypatch.setattr(aws_clients, "client", pilot.fleet.client)
+    pilot.private_ingress = private_aws
+    pilot.deployment = private_record(True)
+    pilot.deployment["outputs"].update(
+        gateway_endpoint=pilot.a.gateway_endpoint, cluster_arn=pilot.a.cluster_arn,
+        service_arn=pilot.a.service_arn, config_parameter_arn=pilot.a.config_parameter_arn,
+        master_key_secret_arn=pilot.a.master_secret_arn,
+    )
+    private_aws.alias["Name"] = urlsplit(pilot.a.gateway_endpoint).hostname + "."
+    pilot.deployment_table = Mock(spec=["get_item"])
+    pilot.deployment_table.get_item.side_effect = lambda **kw: {"Item": pilot.deployment} if pilot.deployment else {}
+    dynamodb = Mock(spec=["Table"])
+    dynamodb.Table.return_value = pilot.deployment_table
+    monkeypatch.setattr(aws_clients, "resource", lambda service, region: dynamodb)
+    private_aws.clients["elbv2"].describe_target_health.side_effect = lambda **kw: pilot.fleet.describe_target_health(**kw)
+
+    def aws_client(service, region):
+        if service in ("elbv2", "route53"):
+            return private_aws.clients[service]
+        return pilot.fleet.client(service, region)
+
+    monkeypatch.setattr(aws_clients, "client", aws_client)
     monkeypatch.setattr(litellm, "default_transport", pilot.fleet.readback)
     return pilot
 
@@ -151,8 +174,67 @@ def test_bank_exact_tuple_all_serving_tasks_and_recheck_after_claim(bank):
     bank.fleet.on_readback = assert_claimed
     grant = _issue(bank)
     assert len(bank.fleet.calls) == 4 and len(_generated(bank)) == 1
+    reads = bank.deployment_table.get_item.call_args_list
+    assert len(reads) == 4  # Before and after both readiness and claimed issuance.
+    for call in reads:
+        assert call.kwargs["Key"] == {"pk": f"DEPLOY#{bank.a.gateway_id}", "sk": "META"}
+        assert call.kwargs["ConsistentRead"] is True
+        assert call.kwargs["ProjectionExpression"]
+    assert bank.private_ingress.clients["elbv2"].describe_rules.call_count == 4
     bank.fleet.http_status = 503
+    bank.deployment = None
     assert bank.gateway.revoke(grant.binding).state == "Confirmed"
+    assert bank.deployment_table.get_item.call_count == len(reads)
+
+
+@pytest.mark.parametrize("drift", ["missing_row", "wrong_deployment", "wrong_endpoint", "wrong_service",
+                                   "public_ingress", "wrong_target_group", "wrong_dns"])
+def test_bank_key_issuance_rejects_missing_or_drifted_provenance(bank, drift):
+    _approved(bank)
+    assert bank.gateway.readiness("codex-cli", VERSION).ready
+
+    if drift == "missing_row":
+        bank.deployment = None
+    elif drift == "wrong_deployment":
+        bank.deployment["deployment_id"] = "gw-other"
+    elif drift == "wrong_endpoint":
+        bank.deployment["outputs"]["gateway_endpoint"] = "https://other.example.test"
+    elif drift == "wrong_service":
+        bank.deployment["outputs"]["service_arn"] = bank.a.service_arn + "-other"
+    elif drift == "public_ingress":
+        bank.deployment["outputs"]["ingress_mode"] = "cloudfront"
+    elif drift == "wrong_target_group":
+        bank.private_ingress.rules[1]["Actions"][0]["TargetGroupArn"] = OTHER_TG
+    else:
+        bank.private_ingress.alias["AliasTarget"]["DNSName"] = "wrong.example.test."
+
+    with pytest.raises(cg.CodingGatewayError, match="protected_ingress_unconfirmed"):
+        _issue(bank)
+    assert len(bank.fleet.calls) == 2 and not _generated(bank)
+
+
+@pytest.mark.parametrize("drift", ["listener", "deployment"])
+def test_drift_during_readback_prevents_bank_key_issuance(bank, drift):
+    _approved(bank)
+
+    def change_route():
+        if drift == "listener":
+            bank.private_ingress.rules[1]["Actions"][0]["TargetGroupArn"] = OTHER_TG
+        else:
+            bank.deployment = None
+
+    bank.fleet.on_readback = change_route
+    with pytest.raises(cg.CodingGatewayError, match="protected_ingress_unconfirmed"):
+        _issue(bank)
+    assert len(bank.fleet.calls) == 2 and not _generated(bank)
+
+
+def test_bank_uses_the_target_group_of_the_sampled_ecs_service(bank):
+    _approved(bank)
+    bank.fleet.group = OTHER_TG
+    assert bank.gateway.readiness("codex-cli", VERSION).code == "protected_ingress_unconfirmed"
+    bank.private_ingress.clients["elbv2"].describe_target_groups.assert_called_once_with(TargetGroupArns=[OTHER_TG])
+    assert not bank.fleet.calls and not _generated(bank)
 
 
 @pytest.mark.parametrize("field,value,reason", [
@@ -222,6 +304,7 @@ def test_qualification_required_for_both_clients_but_legacy_records_and_kiro_sti
     legacy = _gateway(bank)
     assert legacy.readiness("claude-code").ready and not bank.fleet.calls
     assert legacy.readiness("codex-cli").code == "route_refused_by_guardrail"
+    assert not bank.deployment_table.get_item.called
 
 
 def test_claude_can_issue_with_its_own_messages_qualification(bank):
