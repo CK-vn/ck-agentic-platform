@@ -80,7 +80,7 @@ variables {
   litellm_version       = "v1.106.6"
   master_key_secret_arn = "arn:aws:secretsmanager:us-east-1:111122223333:secret:gw-master-AbCdEf"
   # A release of the current sources. The committed record may hold no digest yet.
-  overlay_release = { repository = "ck-secure-litellm-overlay", source_tag = "v1.106.6-ck-c5afc19a3594", digest = "sha256:1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a" }
+  overlay_release = { repository = "ck-secure-litellm-overlay", source_tag = "v1.106.6-ck-adda78af4292", digest = "sha256:1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a" }
 }
 
 run "binds_numeric_version_default_on_pre_and_post_call" {
@@ -148,7 +148,7 @@ run "ecs_runs_the_released_digest_and_no_tag" {
 run "an_unreleased_image_is_refused" {
   command = plan
   variables {
-    overlay_release = { repository = "ck-secure-litellm-overlay", source_tag = "v1.106.6-ck-c5afc19a3594", digest = "" }
+    overlay_release = { repository = "ck-secure-litellm-overlay", source_tag = "v1.106.6-ck-adda78af4292", digest = "" }
   }
   expect_failures = [null_resource.released_image]
 }
@@ -156,7 +156,7 @@ run "an_unreleased_image_is_refused" {
 run "a_tag_instead_of_a_digest_is_refused" {
   command = plan
   variables {
-    overlay_release = { repository = "ck-secure-litellm-overlay", source_tag = "v1.106.6-ck-c5afc19a3594", digest = "v1.106.6-ck-c5afc19a3594" }
+    overlay_release = { repository = "ck-secure-litellm-overlay", source_tag = "v1.106.6-ck-adda78af4292", digest = "v1.106.6-ck-adda78af4292" }
   }
   expect_failures = [null_resource.released_image]
 }
