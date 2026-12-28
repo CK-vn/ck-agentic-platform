@@ -37,6 +37,7 @@ _BLOCKED = {
                   "--remote", "--remote-auth-token-env", "--cloud", "--env", "--enable", "-C", "--cd", "--worktree",
                   "--dangerously-bypass-approvals-and-sandbox", "--dangerously-bypass-hook-trust"},
     "kiro-cli": {"--agent", "--cloud", "--repo", "-a", "--trust-all-tools", "--trust-tools",
+                 "--trust-workspace", "--workspace-trust",
                  "--agent-engine", "--v2", "--v3", "--classic", "--legacy-ui"},
 }
 # The oldest version whose MCP loading was observed with a separate KIRO_HOME.
@@ -60,6 +61,18 @@ class Plan:
     files: dict = field(default_factory=dict)  # Path -> text, written 0600 and removed after the run
 
 
+def _bundles_trust_all(arg: str) -> bool:
+    """Kiro accepts bundled short flags, so -ra is --resume --trust-all-tools."""
+    if not arg.startswith("-") or arg.startswith("--"):
+        return False
+    for flag in arg[1:]:
+        if flag == "a":
+            return True
+        if flag in "dfw=":  # these take the rest of the argument as their value
+            return False
+    return False
+
+
 def check_args(harness: str, args: list) -> None:
     blocked = _BLOCKED[harness]
     for index, arg in enumerate(args):
@@ -67,7 +80,7 @@ def check_args(harness: str, args: list) -> None:
             return
         name = arg.split("=", 1)[0]
         attached = arg[:2] if len(arg) > 2 and arg[:2] in _ATTACHED.get(harness, ()) else None
-        if name in blocked or attached:
+        if name in blocked or attached or (harness == "kiro-cli" and _bundles_trust_all(arg)):
             raise ConnectorError(f"'{attached or name}' would override the governed configuration and is not allowed.")
         if index == 0 and arg in _BLOCKED_COMMANDS[harness]:
             raise ConnectorError(f"'{arg}' is a client management command; run it with the client directly.")
@@ -280,7 +293,8 @@ def kiro_plan(binary: str, session: dict, home: Path, args: list, parent: dict) 
         "mcpServers": {MCP_SERVER: {"url": mcp["url"],
                                     "headers": {"Authorization": "Bearer ${%s}" % MCP_TOKEN_VAR}}},
     }
-    env = {k: v for k, v in parent.items() if not k.startswith("CK_CODING_")}
+    # Without a stored login Kiro would sign in with an inherited API key, as whichever account owns it.
+    env = {k: v for k, v in parent.items() if not k.startswith("CK_CODING_") and k != "KIRO_API_KEY"}
     env[MCP_TOKEN_VAR] = mcp["token"]
     profile = kiro_profile(parent)
     env["KIRO_HOME"] = str(profile)
