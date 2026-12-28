@@ -20,7 +20,8 @@ be established is an error, never a default.
 Wiring (both in the image): this file in the proxy's site-packages, so the worker can import
 it, and LITELLM_WORKER_STARTUP_HOOKS=ck_protected_readiness:install. Pinned v1.106.6 runs the
 hook in every worker before it loads the config. Nothing here logs a request, a credential or
-a value it read.
+a value it read: a caller without the master key is refused before LiteLLM's authentication
+would log it, and the access log keeps this route without its query.
 """
 
 from __future__ import annotations
@@ -29,6 +30,7 @@ import asyncio
 import hashlib
 import http.client
 import json
+import logging
 import os
 import re
 import secrets
@@ -96,12 +98,14 @@ def install() -> None:
         return config
 
     proxy_server.ProxyConfig._get_config_from_file = recording_read
-    proxy_server.app.add_api_route(PATH, protected_readiness, methods=["GET"], include_in_schema=False)
+    logging.getLogger("uvicorn.access").addFilter(_drop_query)
+    # In this order: LiteLLM's authentication only ever sees the master key on this route.
+    proxy_server.app.add_api_route(PATH, protected_readiness, methods=["GET"], include_in_schema=False,
+                                   dependencies=[Depends(_require_master_key), Depends(user_api_key_auth)])
     _installed = True
 
 
-async def protected_readiness(request: Request, _auth: Any = Depends(user_api_key_auth)) -> JSONResponse:
-    _require_master_key(request)
+async def protected_readiness(request: Request) -> JSONResponse:
     params = request.query_params.multi_items()
     if len(params) != 1 or params[0][0] != "nonce" or not _NONCE.fullmatch(params[0][1]):
         raise _refuse(400, "ck_readiness_invalid_request")
@@ -129,15 +133,27 @@ def _refuse(status: int, code: str) -> HTTPException:
     return HTTPException(status_code=status, detail={"code": code})
 
 
-def _require_master_key(request: Request) -> None:
-    """On top of LiteLLM's own authentication, which admits any valid key (and, on a proxy
+async def _require_master_key(request: Request) -> None:
+    """Ahead of LiteLLM's own authentication, which admits any valid key (and, on a proxy
     with no master key, anybody): only the integration master credential reads this."""
     master = proxy_server.master_key
     if not isinstance(master, str) or not master:
         raise _refuse(503, "ck_readiness_auth_unavailable")
-    presented = request.headers.get("authorization", "")
+    presented = request.headers.get("authorization")
+    if presented is None:
+        raise _refuse(401, "ck_readiness_unauthenticated")
     if not secrets.compare_digest(presented.encode(), f"Bearer {master}".encode()):
         raise _refuse(403, "ck_readiness_forbidden")
+
+
+def _drop_query(record: logging.LogRecord) -> bool:
+    """uvicorn.access args are (client, method, path with query, HTTP version, status)."""
+    args = record.args
+    if isinstance(args, tuple) and len(args) == 5:
+        path = str(args[2]).partition("?")[0]
+        if path.endswith(PATH):
+            record.args = (*args[:2], path, *args[3:])
+    return True
 
 
 def _read_bytes(path: Optional[str]) -> Optional[bytes]:

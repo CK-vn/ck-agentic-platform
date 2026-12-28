@@ -150,11 +150,14 @@ def assert_refused(response, *statuses):
 
 def test_master_credential_reads_the_live_process_state(gw):
     response = read(gw)
+    # Whatever the guardrail beside this file accepts today: Responses joins the list with its call type.
+    accepted = type(gw.guardrail).async_pre_call_hook.__globals__["SUPPORTED_CALL_TYPES"]
+    protocols = ["anthropic_messages", "openai_responses"] if "aresponses" in accepted else ["anthropic_messages"]
 
     assert response.status_code == 200, response.text
     assert response.json() == {
         "nonce": NONCE, "task_arn": TASK_ARN, "guardrail_id": GID, "guardrail_version": 3,
-        "guardrail_revision": REV, "mode": "enforce", "protocols": ["anthropic_messages"],
+        "guardrail_revision": REV, "mode": "enforce", "protocols": protocols,
         "config_sha256": hashlib.sha256(gw.config.read_bytes()).hexdigest(),
     }
     assert type(response.json()["guardrail_version"]) is int
@@ -243,7 +246,7 @@ def open_auth(gw):
 @pytest.mark.parametrize("headers", [{}, {"Authorization": "Bearer "}, {"Authorization": "Bearer None"},
                                      {"Authorization": "Bearer sk-wrong-0000000000000000000000"}])
 def test_the_route_checks_the_master_key_even_when_the_proxy_admits_the_caller(gw, open_auth, headers):
-    assert_refused(read(gw, headers=headers), 403)
+    assert_refused(read(gw, headers=headers), 401, 403)
 
 
 @pytest.mark.parametrize("master", [None, ""])
@@ -268,6 +271,43 @@ def test_no_credential_reaches_the_logs(gw, monkeypatch, caplog, capfd):
 
     output = caplog.text + "".join(capfd.readouterr())
     assert MASTER not in output and virtual not in output and wrong not in output
+
+
+def test_a_refused_credential_never_reaches_the_proxys_auth_logging(gw, monkeypatch, caplog, capfd):
+    """LiteLLM logs an error, with the hash of an unknown key, for every credential it refuses."""
+    from litellm.proxy._types import LitellmUserRoles, hash_token
+
+    wrong = "sk-wrong-key-never-issued-0000000004"
+    virtual = virtual_key(gw, monkeypatch, "sk-ordinary-model-key-000000000003", LitellmUserRoles.INTERNAL_USER)
+    with caplog.at_level(logging.DEBUG):
+        for headers in ({}, {"Authorization": f"Bearer {wrong}"}, virtual):
+            read(gw, headers=headers)
+
+    output = caplog.text + "".join(capfd.readouterr())
+    assert hash_token(wrong) not in output
+    assert not [r for r in caplog.records if r.name.startswith("LiteLLM") and r.levelno >= logging.ERROR]
+
+
+@pytest.mark.parametrize("target,logged", [
+    (f"{PATH}?nonce={NONCE}", PATH),
+    (f"/prefix{PATH}?nonce={NONCE}&token=sk-oops", f"/prefix{PATH}"),
+    ("/v1/models?team=a", "/v1/models?team=a"),
+])
+def test_the_access_log_keeps_this_route_but_not_its_query(gw, target, logged):
+    lines = []
+    handler = logging.Handler()
+    handler.emit = lambda record: lines.append(record.getMessage())
+    access = logging.getLogger("uvicorn.access")
+    level = access.level
+    access.addHandler(handler)
+    access.setLevel(logging.INFO)
+    try:
+        access.info('%s - "%s %s HTTP/%s" %d', "10.0.0.1:5", "GET", target, "1.1", 200)  # uvicorn's own shape
+    finally:
+        access.removeHandler(handler)
+        access.setLevel(level)
+
+    assert lines == [f'10.0.0.1:5 - "GET {logged} HTTP/1.1" 200']
 
 
 # ------------------------------------------------------------------ strict request
