@@ -2,7 +2,8 @@ import { useEffect, useState } from 'react';
 import { codingPilotApi, type KiroProfilePolicy, type PilotSession } from '../../../api/codingPilot';
 import { Button } from '../../ui/button';
 import { FailureNotice, Panel } from './CodingPilotViews';
-import { describeFailure, formatTime, type Failure, type Read } from './codingPilotModel';
+import { describeFailure, type Failure, type Read } from './codingPilotModel';
+import { KiroPolicyView } from './KiroPolicyView';
 
 export function SessionEvidencePanel({ session, version }: { session: PilotSession; version: number }) {
   const [kiro, setKiro] = useState<Read<KiroProfilePolicy>>({ status: 'loading' });
@@ -45,14 +46,7 @@ export function SessionEvidencePanel({ session, version }: { session: PilotSessi
         <Panel title="Kiro profile policy" note="Source: Kiro Enterprise Management. Profile configuration and device observations are measured separately.">
           {kiro.status === 'loading' && <p className="text-sm text-muted-foreground">Reading profile policy…</p>}
           {kiro.status === 'error' && <FailureNotice failure={kiro.failure} />}
-          {kiro.status === 'ok' && (
-            <p className="text-sm">
-              {kiro.data.state === 'observed'
-                ? `Vendor reports enforcing revision ${kiro.data.enforcing_revision} in ${kiro.data.region}.`
-                : (kiro.data.reason ?? kiro.data.state).replaceAll('_', ' ')}
-              {kiro.data.observed_at && <span className="ml-2 text-muted-foreground">{formatTime(kiro.data.observed_at)}</span>}
-            </p>
-          )}
+          {kiro.status === 'ok' && <KiroPolicyView policy={kiro.data} />}
         </Panel>
       )}
       <Panel title="Session evidence" note="Download enrollment, session, tool and observed model events as JSON. The export reports gateway coverage and pagination.">

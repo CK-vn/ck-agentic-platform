@@ -47,12 +47,17 @@ def _page(region: str, cursor: str | None) -> dict[str, Any]:
 
 
 def read_kiro_enterprise_policy() -> dict[str, Any]:
-    """Profile-side configuration evidence. Client application is verified separately."""
+    """Profile-side configuration evidence. No vendor read reports what a device applied.
+
+    `enforcing_revision` is the oldest revision any profile associated with the control is still
+    serving in this Region, so a shared control can report less than this profile has.
+    """
     region = os.environ.get("CK_CODING_KIRO_REGION", "").strip()
     profile = os.environ.get("CK_CODING_KIRO_PROFILE_ID", "").strip()
     result: dict[str, Any] = {
         "source": "kiro_enterprise_management",
         "observed_at": datetime.now(timezone.utc),
+        "device_applied": "unverified",
     }
     if not region or not profile:
         return {**result, "state": "not_configured"}
@@ -73,7 +78,11 @@ def read_kiro_enterprise_policy() -> dict[str, Any]:
                 revision = resource.get("enforcingRevision")
                 if type(revision) is not int or revision < 1:
                     return {**result, "state": "unverified", "reason": "enforcing_revision_missing"}
-                return {**result, "state": "observed", "region": region, "enforcing_revision": revision}
+                observed = {**result, "state": "observed", "region": region, "enforcing_revision": revision}
+                latest = resource.get("latestRevision")
+                if type(latest) is int and latest >= revision:
+                    observed["latest_revision"] = latest
+                return observed
             cursor = page.get("nextToken")
             if not cursor:
                 return {**result, "state": "unverified", "reason": "profile_policy_not_observed"}

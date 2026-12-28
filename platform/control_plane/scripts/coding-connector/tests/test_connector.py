@@ -344,7 +344,8 @@ sys.exit(int(os.environ.get("FAKE_EXIT", "0")))
     def cli(self, *argv, stdin=""):
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), \
-                mock.patch("sys.stdin", io.StringIO(stdin)), mock.patch.object(adapters, "MANAGED_FILES", {}):
+                mock.patch("sys.stdin", io.StringIO(stdin)), mock.patch.object(adapters, "MANAGED_FILES", {}), \
+                mock.patch.object(adapters, "at_terminal", lambda: True):
             status = cli.main(list(argv), keychain=self.keychain)
         for secret in SECRETS:
             self.assertNotIn(secret, out.getvalue() + err.getvalue())
