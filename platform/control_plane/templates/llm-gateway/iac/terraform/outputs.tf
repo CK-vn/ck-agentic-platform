@@ -1,5 +1,5 @@
 output "gateway_endpoint" {
-  description = "Public gateway endpoint (CloudFront HTTPS). Use as LLM_GATEWAY_BASE_URL for agents."
+  description = "Gateway HTTPS origin. Use as LLM_GATEWAY_BASE_URL for agents."
   value       = module.litellm.gateway_endpoint
 }
 
@@ -24,7 +24,7 @@ output "cloudfront_distribution_id" {
 }
 
 output "alb_dns_name" {
-  description = "Internal ALB DNS (reachable only from CloudFront edges with x-origin-verify header)"
+  description = "AWS ALB DNS name used to verify the ingress chain."
   value       = module.litellm.alb_dns_name
 }
 
@@ -71,4 +71,24 @@ output "service_arn" {
 output "config_parameter_arn" {
   description = "SSM parameter ARN holding the rendered LiteLLM config.yaml"
   value       = module.litellm.config_parameter_arn
+}
+
+output "ingress_mode" {
+  description = "Ingress convention used by Secure discovery."
+  value       = module.litellm.ingress_mode
+}
+
+output "alb_arn" {
+  description = "Private gateway ALB ARN used by Secure discovery."
+  value       = module.litellm.alb_arn
+}
+
+output "private_dns_zone_id" {
+  description = "Private hosted zone ID used by Secure discovery."
+  value       = module.litellm.private_dns_zone_id
+}
+
+output "private_certificate_arn" {
+  description = "Private gateway TLS certificate ARN used by Secure discovery."
+  value       = module.litellm.private_certificate_arn
 }

@@ -187,3 +187,21 @@ variable "tags" {
   type        = map(string)
   default     = {}
 }
+variable "private_ingress" {
+  description = "Optional bank-approved private gateway network, PKI and Bedrock profiles. Null uses public CloudFront."
+  type = object({
+    subnet_ids               = set(string)
+    hostname                 = string
+    hosted_zone_id           = string
+    hosted_zone_name         = string
+    certificate_arn          = string
+    inference_cidrs          = set(string)
+    admin_cidrs              = set(string)
+    create_bedrock_endpoints = optional(bool, true)
+    models = map(object({
+      profile_arn = string
+      model_arns  = set(string)
+    }))
+  })
+  default = null
+}

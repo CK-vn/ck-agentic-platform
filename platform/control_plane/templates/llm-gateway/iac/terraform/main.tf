@@ -1,5 +1,5 @@
 terraform {
-  required_version = ">= 1.0"
+  required_version = ">= 1.3"
   required_providers {
     aws     = { source = "hashicorp/aws", version = ">= 5.0" }
     random  = { source = "hashicorp/random", version = ">= 3.1" }
@@ -23,7 +23,9 @@ provider "aws" {
 # -----------------------------------------------------------------------------
 
 locals {
+  private_mode     = var.private_ingress != null
   use_existing_vpc = var.existing_vpc_id != ""
+  create_vpc       = !local.use_existing_vpc && !local.private_mode
 }
 
 data "aws_availability_zones" "available" {
@@ -36,7 +38,7 @@ data "aws_vpc" "existing" {
 }
 
 data "aws_subnets" "existing_public" {
-  count = local.use_existing_vpc ? 1 : 0
+  count = local.use_existing_vpc && !local.private_mode ? 1 : 0
   filter {
     name   = "vpc-id"
     values = [var.existing_vpc_id]
@@ -48,7 +50,7 @@ data "aws_subnets" "existing_public" {
 }
 
 data "aws_subnets" "existing_private" {
-  count = local.use_existing_vpc ? 1 : 0
+  count = local.use_existing_vpc && !local.private_mode ? 1 : 0
   filter {
     name   = "vpc-id"
     values = [var.existing_vpc_id]
@@ -60,7 +62,7 @@ data "aws_subnets" "existing_private" {
 }
 
 resource "aws_vpc" "main" {
-  count                = local.use_existing_vpc ? 0 : 1
+  count                = local.create_vpc ? 1 : 0
   cidr_block           = var.vpc_cidr
   enable_dns_hostnames = true
   enable_dns_support   = true
@@ -69,13 +71,13 @@ resource "aws_vpc" "main" {
 }
 
 resource "aws_internet_gateway" "main" {
-  count  = local.use_existing_vpc ? 0 : 1
+  count  = local.create_vpc ? 1 : 0
   vpc_id = aws_vpc.main[0].id
   tags   = merge(var.tags, { Name = "${var.project_name}-igw" })
 }
 
 resource "aws_subnet" "public" {
-  count                   = local.use_existing_vpc ? 0 : 2
+  count                   = local.create_vpc ? 2 : 0
   vpc_id                  = aws_vpc.main[0].id
   cidr_block              = cidrsubnet(var.vpc_cidr, 8, count.index)
   availability_zone       = data.aws_availability_zones.available.names[count.index]
@@ -84,7 +86,7 @@ resource "aws_subnet" "public" {
 }
 
 resource "aws_subnet" "private" {
-  count             = local.use_existing_vpc ? 0 : 2
+  count             = local.create_vpc ? 2 : 0
   vpc_id            = aws_vpc.main[0].id
   cidr_block        = cidrsubnet(var.vpc_cidr, 8, count.index + 10)
   availability_zone = data.aws_availability_zones.available.names[count.index]
@@ -92,7 +94,7 @@ resource "aws_subnet" "private" {
 }
 
 resource "aws_route_table" "public" {
-  count  = local.use_existing_vpc ? 0 : 1
+  count  = local.create_vpc ? 1 : 0
   vpc_id = aws_vpc.main[0].id
 
   route {
@@ -103,26 +105,26 @@ resource "aws_route_table" "public" {
 }
 
 resource "aws_route_table_association" "public" {
-  count          = local.use_existing_vpc ? 0 : 2
+  count          = local.create_vpc ? 2 : 0
   subnet_id      = aws_subnet.public[count.index].id
   route_table_id = aws_route_table.public[0].id
 }
 
 resource "aws_eip" "nat" {
-  count  = local.use_existing_vpc ? 0 : 1
+  count  = local.create_vpc ? 1 : 0
   domain = "vpc"
   tags   = merge(var.tags, { Name = "${var.project_name}-nat-eip" })
 }
 
 resource "aws_nat_gateway" "main" {
-  count         = local.use_existing_vpc ? 0 : 1
+  count         = local.create_vpc ? 1 : 0
   allocation_id = aws_eip.nat[0].id
   subnet_id     = aws_subnet.public[0].id
   tags          = merge(var.tags, { Name = "${var.project_name}-nat" })
 }
 
 resource "aws_route_table" "private" {
-  count  = local.use_existing_vpc ? 0 : 1
+  count  = local.create_vpc ? 1 : 0
   vpc_id = aws_vpc.main[0].id
 
   route {
@@ -133,15 +135,15 @@ resource "aws_route_table" "private" {
 }
 
 resource "aws_route_table_association" "private" {
-  count          = local.use_existing_vpc ? 0 : 2
+  count          = local.create_vpc ? 2 : 0
   subnet_id      = aws_subnet.private[count.index].id
   route_table_id = aws_route_table.private[0].id
 }
 
 locals {
-  vpc_id             = local.use_existing_vpc ? var.existing_vpc_id : aws_vpc.main[0].id
-  private_subnet_ids = local.use_existing_vpc ? data.aws_subnets.existing_private[0].ids : aws_subnet.private[*].id
-  public_subnet_ids  = local.use_existing_vpc ? data.aws_subnets.existing_public[0].ids : aws_subnet.public[*].id
+  vpc_id             = local.create_vpc ? aws_vpc.main[0].id : var.existing_vpc_id
+  private_subnet_ids = local.private_mode ? sort(tolist(var.private_ingress.subnet_ids)) : local.use_existing_vpc ? data.aws_subnets.existing_private[0].ids : aws_subnet.private[*].id
+  public_subnet_ids  = local.private_mode ? [] : local.use_existing_vpc ? data.aws_subnets.existing_public[0].ids : aws_subnet.public[*].id
 }
 
 # -----------------------------------------------------------------------------
@@ -167,6 +169,7 @@ module "litellm" {
   vpc_id             = local.vpc_id
   private_subnet_ids = local.private_subnet_ids
   public_subnet_ids  = local.public_subnet_ids
+  private_ingress    = var.private_ingress
 
   master_key            = var.master_key
   master_key_secret_arn = var.master_key_secret_arn

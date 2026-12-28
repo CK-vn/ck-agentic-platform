@@ -3,10 +3,11 @@ data "aws_caller_identity" "current" {}
 data "aws_vpc" "vpc" { id = var.vpc_id }
 
 locals {
-  tag_name   = "${var.name}-${var.environment}"
-  enable_sso = var.cognito_user_pool_id != ""
-  attach_lf  = var.langfuse_host != "" && var.langfuse_public_key_secret_arn != "" && var.langfuse_secret_key_secret_arn != ""
-  attach_gr  = var.attach_guardrail_id != ""
+  tag_name     = "${var.name}-${var.environment}"
+  private_mode = var.private_ingress != null
+  enable_sso   = var.cognito_user_pool_id != ""
+  attach_lf    = var.langfuse_host != "" && var.langfuse_public_key_secret_arn != "" && var.langfuse_secret_key_secret_arn != ""
+  attach_gr    = var.attach_guardrail_id != ""
 
   common_tags = merge(var.tags, {
     Environment = var.environment
@@ -49,6 +50,12 @@ resource "random_bytes" "salt" { length = 32 }
 # Shared secret injected by CloudFront as x-origin-verify header; ALB rejects
 # requests that don't carry it, preventing direct-to-ALB access from the internet.
 resource "random_password" "origin_verify" {
+  count   = local.private_mode ? 0 : 1
   length  = 64
   special = false
+}
+
+moved {
+  from = random_password.origin_verify
+  to   = random_password.origin_verify[0]
 }

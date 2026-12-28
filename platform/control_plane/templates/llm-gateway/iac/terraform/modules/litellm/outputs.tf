@@ -1,31 +1,31 @@
 output "gateway_endpoint" {
-  description = "Public gateway endpoint (CloudFront). Use as LLM_GATEWAY_BASE_URL for agents."
-  value       = "https://${aws_cloudfront_distribution.litellm.domain_name}"
+  description = "Gateway HTTPS origin for inference and authorized control-plane callers."
+  value       = local.private_mode ? "https://${aws_route53_record.private_gateway[0].name}" : "https://${aws_cloudfront_distribution.litellm[0].domain_name}"
 }
 
 output "admin_ui_url" {
   description = "LiteLLM admin UI URL via CloudFront"
-  value       = "https://${aws_cloudfront_distribution.litellm.domain_name}/ui"
+  value       = local.private_mode ? null : "https://${aws_cloudfront_distribution.litellm[0].domain_name}/ui"
 }
 
 output "cloudfront_distribution_id" {
   description = "CloudFront distribution ID (for invalidations)"
-  value       = aws_cloudfront_distribution.litellm.id
+  value       = one(aws_cloudfront_distribution.litellm[*].id)
 }
 
 output "cloudfront_domain_name" {
   description = "CloudFront distribution domain name"
-  value       = aws_cloudfront_distribution.litellm.domain_name
+  value       = one(aws_cloudfront_distribution.litellm[*].domain_name)
 }
 
 output "alb_dns_name" {
-  description = "ALB DNS name (internal — reachable only from CloudFront edges with x-origin-verify header)"
+  description = "AWS ALB DNS name used to verify the ingress chain."
   value       = aws_lb.litellm.dns_name
 }
 
 output "origin_verify_secret" {
   description = "Shared secret for x-origin-verify header (used by CloudFront origin config)"
-  value       = random_password.origin_verify.result
+  value       = one(random_password.origin_verify[*].result)
   sensitive   = true
 }
 
@@ -67,4 +67,24 @@ output "service_arn" {
 output "config_parameter_arn" {
   description = "SSM parameter ARN holding the rendered LiteLLM config.yaml"
   value       = aws_ssm_parameter.config.arn
+}
+
+output "ingress_mode" {
+  description = "Ingress convention used by Secure discovery."
+  value       = local.private_mode ? "private_alb" : "cloudfront"
+}
+
+output "alb_arn" {
+  description = "Private gateway ALB ARN used by Secure discovery."
+  value       = local.private_mode ? aws_lb.litellm.arn : null
+}
+
+output "private_dns_zone_id" {
+  description = "Private hosted zone ID used by Secure discovery."
+  value       = one(aws_route53_record.private_gateway[*].zone_id)
+}
+
+output "private_certificate_arn" {
+  description = "Private gateway's configured TLS certificate ARN."
+  value       = local.private_mode ? aws_lb_listener.https[0].certificate_arn : null
 }
