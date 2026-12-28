@@ -627,7 +627,8 @@ def test_image_tag_matches_the_terraform_formula_over_the_runtime_files():
     import hashlib
 
     rt = TEMPLATE_DIR / "runtime"
-    files = ("Dockerfile", "ck_secure_guardrails.py", "litellm-upstream.json")
+    files = ("Dockerfile", "ck_secure_guardrails.py", "ck_coding_decision_event.py",
+             "ck_responses_parser.py", "ck_responses_wire.py", "litellm-upstream.json")
     inner = "".join(hashlib.sha256((rt / f).read_bytes()).hexdigest() for f in files)
     assert sg.expected_image_tag(str(TEMPLATE_DIR), "v1.106.6") == f"v1.106.6-ck-{hashlib.sha256(inner.encode()).hexdigest()[:12]}"
     ecr = (TEMPLATE_DIR / "iac/terraform/modules/litellm/ecr.tf").read_text()
@@ -729,7 +730,8 @@ def test_redeploy_archive_carries_the_runtime_overlay_where_terraform_reads_it_a
     # Terraform: local.runtime_dir = "${path.module}/../../../../runtime", path.module = iac/terraform/modules/litellm
     runtime_dir = posixpath.normpath(posixpath.join("iac/terraform/modules/litellm", "../../../../runtime"))
     assert runtime_dir == "runtime"
-    for f in ("Dockerfile", "ck_secure_guardrails.py", "litellm-upstream.json"):
+    for f in ("Dockerfile", "ck_secure_guardrails.py", "ck_coding_decision_event.py",
+              "ck_responses_parser.py", "ck_responses_wire.py", "litellm-upstream.json"):
         assert f"{runtime_dir}/{f}" in names
         # Byte-identical to the repo, so the image tag Terraform hashes is the one readback expects.
         assert z.read(f"{runtime_dir}/{f}") == (TEMPLATE_DIR / "runtime" / f).read_bytes(), f"{f} rewritten by packaging"

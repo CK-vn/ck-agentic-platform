@@ -25,7 +25,8 @@ PIN_NAME = "litellm-upstream.json"
 RELEASE_NAME = "litellm-overlay-release.json"
 IMAGE = "ghcr.io/berriai/litellm-database"
 #: What the tag hashes, in the order `local.runtime_sha` hashes it in ecr.tf.
-OVERLAY_FILES = ("Dockerfile", "ck_secure_guardrails.py", PIN_NAME)
+OVERLAY_FILES = ("Dockerfile", "ck_secure_guardrails.py", "ck_coding_decision_event.py",
+                 "ck_responses_parser.py", "ck_responses_wire.py", PIN_NAME)
 _VERSION = re.compile(r"v[0-9]+\.[0-9]+\.[0-9]+")
 _DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 _SHA = re.compile(r"[0-9a-f]{64}")

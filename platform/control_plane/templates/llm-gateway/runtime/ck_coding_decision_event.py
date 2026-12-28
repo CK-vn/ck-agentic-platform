@@ -21,18 +21,8 @@ _DENIED = frozenset({
 })
 
 
-def emit_decision(
-    auth: object, *, mode: str, revision: int, reason: str,
-) -> str | None:
-    """Return the server request ID if a standalone JSON log record was written."""
-    if mode != "enforce" or type(revision) is not int or revision < 1:
-        return None
-    if reason in _ALLOWED:
-        decision = "allow"
-    elif reason in _DENIED:
-        decision = "deny"
-    else:
-        return None
+def grant_scope(auth: object) -> tuple[str, str, str] | None:
+    """Read the issuing service's scope from the authenticated key only."""
     metadata = getattr(auth, "metadata", None)
     if not isinstance(metadata, Mapping) or metadata.get("ck_managed") is not True:
         return None
@@ -45,6 +35,25 @@ def emit_decision(
         or not isinstance(alias, str) or not _ALIAS.fullmatch(alias)
     ):
         return None
+    return session_id, integration_id, alias
+
+
+def emit_decision(
+    auth: object, *, mode: str, revision: int, reason: str,
+) -> str | None:
+    """Return the server request ID if a standalone JSON log record was written."""
+    if mode != "enforce" or type(revision) is not int or revision < 1:
+        return None
+    if reason in _ALLOWED:
+        decision = "allow"
+    elif reason in _DENIED:
+        decision = "deny"
+    else:
+        return None
+    scope = grant_scope(auth)
+    if scope is None:
+        return None
+    session_id, integration_id, alias = scope
 
     request_id = uuid4().hex
     record = {

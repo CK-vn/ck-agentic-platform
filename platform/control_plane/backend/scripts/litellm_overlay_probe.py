@@ -8,7 +8,7 @@ PYTHONPATH and no source tree. The only fakes are the two provider boundaries, s
 
   * Bedrock `ApplyGuardrail`: a TLS server for bedrock-runtime.us-east-1.amazonaws.com (the container is started with --add-host mapping that name
     to 127.0.0.1 and `--network none`), certificate generated here and trusted through SSL_CERT_FILE / AWS_CA_BUNDLE;
-  * the model: a plain HTTP server the config's `api_base` points at, for chat completions and for Claude Messages.
+  * the model: a plain HTTP server the config's `api_base` points at, for chat completions, Messages and Responses.
 
 Nothing leaves the container. The verdicts are scripted: this is evidence about the gateway PATH, not about Bedrock policy quality, not a live canary.
 
@@ -131,6 +131,8 @@ class Model(Quiet):
             S.model_bodies.append(body)
         if self.path.startswith("/v1/messages"):
             return self.messages(body)
+        if self.path == "/v1/responses":
+            return self.responses(body)
         if body.get("stream"):
             def frame(delta, finish=None):
                 return "data: " + json.dumps({"id": "s", "object": "chat.completion.chunk", "created": 1, "model": "m",
@@ -158,6 +160,24 @@ class Model(Quiet):
                   {"type": "message_delta", "delta": {"stop_reason": stop, "stop_sequence": None}, "usage": {"output_tokens": 1}},
                   {"type": "message_stop"}]
         self.reply(200, "".join(f"event: {e['type']}\ndata: {json.dumps(e)}\n\n" for e in events).encode(), "text/event-stream")
+
+    def responses(self, body):
+        continued = any(item.get("type") == "function_call_output" for item in body["input"])
+        if continued:
+            item = {"type": "message", "id": "msg_final", "role": "assistant", "status": "completed",
+                    "content": [{"type": "output_text", "text": S.model_text, "annotations": []}]}
+        else:
+            item = {"type": "function_call", "id": "fc_probe", "name": "lookup", "call_id": "call_probe",
+                    "arguments": json.dumps({"query": S.model_text}), "status": "completed"}
+        response = {"id": "resp_probe", "object": "response", "model": "m", "created_at": 1,
+                    "status": "completed", "output": [item]}
+        events = [
+            {"type": "response.created", "response": {**response, "status": "in_progress", "output": []}},
+            {"type": "response.output_item.done", "output_index": 0, "item": item},
+            {"type": "response.completed", "response": response},
+        ]
+        wire = "".join(f"event: {e['type']}\ndata: {json.dumps(e)}\n\n" for e in events)
+        self.reply(200, (wire + "data: [DONE]\n\n").encode(), "text/event-stream")
 
 
 class Threaded(socketserver.ThreadingMixIn, http.server.HTTPServer):
@@ -203,6 +223,8 @@ def start_fakes():
 def config(version=VER, revision=REV, mode="enforce"):
     return {
         "model_list": [{"model_name": "m", "litellm_params": {"model": "openai/m", "api_base": "http://127.0.0.1:9001/v1", "api_key": "x"}},
+                       {"model_name": "responses-native", "model_info": {"ck_responses_stateless": True},
+                        "litellm_params": {"model": "openai/m", "api_base": "http://127.0.0.1:9001/v1", "api_key": "x"}},
                        {"model_name": "claude", "litellm_params": {"model": "anthropic/claude-sonnet-4-5", "api_base": "http://127.0.0.1:9001", "api_key": "x"}}],
         "litellm_settings": {"allow_dynamic_callback_disabling": False, "turn_off_message_logging": True, "cache": True,
                              "cache_params": {"type": "local", "namespace": f"ck-gr:{GID}:v{version}:r{revision}"}},
@@ -306,7 +328,8 @@ def startup_checks():
     check("--startup refuses a DRAFT binding (exit 2) so the container never serves unguarded", rc == 2 and "refusing to start" in out, f"rc={rc} {out[-200:]}")
     # The same module beside a pin that names other SDK bytes: the version still matches, the content does not.
     os.makedirs(f"{WORK}/tampered", exist_ok=True)
-    shutil.copy(MOD, f"{WORK}/tampered/ck_secure_guardrails.py")
+    for name in ("ck_secure_guardrails.py", "ck_coding_decision_event.py", "ck_responses_parser.py", "ck_responses_wire.py"):
+        shutil.copy(f"{CFG_DIR}/{name}", f"{WORK}/tampered/{name}")
     pin = json.load(open(PIN_FILE))
     pin["sdk_files_sha256"] = {f: "0" * 64 for f in pin["sdk_files_sha256"]}
     write_config(f"{WORK}/tampered/litellm-upstream.json", pin)
@@ -373,10 +396,11 @@ def proxy_checks():
         st, text = chat("hello there")
         check(f"the guardrail failing ({mode}) fails closed before the model", st >= 400 and S.model_bodies == [] and "Violated guardrail policy" not in text, f"{st} model={len(S.model_bodies)} {text[:120]}")
 
-    for path, body in (("/v1/embeddings", {"model": "m", "input": "please BLOCKME"}), ("/v1/responses", {"model": "m", "input": "please BLOCKME"})):
-        S.reset()
-        st, text = post(path, body)
-        check(f"a route the guardrail cannot scan is refused: {path}", st == 400 and "ck_guardrail_unsupported_route" in text and S.model_bodies == [] and S.scans == [], f"{st} {text[:160]}")
+    S.reset()
+    st, text = post("/v1/embeddings", {"model": "m", "input": "please BLOCKME"})
+    check("a route the guardrail cannot scan is refused: /v1/embeddings",
+          st == 400 and "ck_guardrail_unsupported_route" in text and S.model_bodies == [] and S.scans == [],
+          f"{st} {text[:160]}")
 
     S.reset()
     st, text = chat([{"type": "text", "text": "read this"}, {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}])
@@ -451,6 +475,40 @@ def messages_checks():
     check("messages: tokens are counted inside the gateway, not by the provider", st == 200 and json.loads(text).get("input_tokens", 0) > 0 and S.model_bodies == [], f"{st} model={len(S.model_bodies)} {text[:160]}")
 
 
+def responses_checks():
+    path = "/v1/responses"
+    body = {"model": "responses-native", "store": False, "stream": True,
+            "input": [{"role": "user", "content": "synthetic prompt"}],
+            "tools": [{"type": "function", "name": "lookup", "description": "synthetic tool",
+                       "parameters": {"type": "object"}}]}
+    S.reset(model_text="synthetic argument")
+    st, wire = post(path, body)
+    first = st == 200 and "response.output_item.done" in wire and "synthetic argument" in wire
+    if first:
+        events = [json.loads(line[6:]) for line in wire.splitlines() if line.startswith("data: {")]
+        call = next(e["item"] for e in events if e["type"] == "response.output_item.done")
+        body["input"] += [call, {"type": "function_call_output", "call_id": call["call_id"],
+                                 "output": "synthetic tool result"}]
+        S.model_text = "synthetic final reply"
+        st, wire = post(path, body)
+    check("responses: the explicit tool round trip is scanned in both directions before release",
+          first and st == 200 and "synthetic final reply" in wire and "response.completed" in wire
+          and [s for s, _ in S.scans] == ["INPUT", "OUTPUT", "INPUT", "OUTPUT"]
+          and len(S.model_bodies) == 2 and "synthetic tool result" in S.scans[2][1], f"{st} {wire[:170]}")
+
+    S.reset()
+    st, text = post(path, {**body, "include": ["reasoning.encrypted_content"]})
+    check("responses: the Codex encrypted-reasoning include is denied before dispatch",
+          st == 400 and "ck_guardrail_responses_encrypted_reasoning" in text and not S.model_bodies and not S.scans,
+          f"{st} {text[:170]}")
+
+    S.reset(model_text=PII)
+    st, wire = post(path, {**body, "input": "synthetic prompt"})
+    check("responses: an output denial releases no tool event or arguments",
+          "ck_guardrail_blocked" in wire and "response.output_item" not in wire and PII not in wire
+          and [s for s, _ in S.scans] == ["INPUT", "OUTPUT"], f"{st} {wire[:170]}")
+
+
 def main():
     if not EXPECT_SHA or not EXPECT_PIN_SHA:
         print("setup error: pass the git sha256 of ck_secure_guardrails.py and of litellm-upstream.json", file=sys.stderr)
@@ -469,6 +527,7 @@ def main():
             return 1
         proxy_checks()
         messages_checks()
+        responses_checks()
     finally:
         if proc is not None:
             proc.terminate()

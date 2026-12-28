@@ -29,10 +29,8 @@ WHY A SUBCLASS AND NOT THE NATIVE `guardrail: bedrock`. Read against the v1.106.
 * Without `streaming_buffer_until_moderated`, native streaming scans incrementally and
   releases text before a verdict. Here the stream is always buffered to the end and scanned
   before the first chunk is released.
-* Routes the native hook cannot scan (responses, embeddings, text completion, MCP, images,
-  audio, batches...) and messages with non-text parts pass through it unscanned. Here they are
-  refused, so only `acompletion`/`completion` (/chat/completions) and `anthropic_messages`
-  (/v1/messages) are served on a protected gateway.
+* The proxy refuses unsupported routes and content. This overlay scans chat completions,
+  Messages and the explicit, stateless subset of Responses HTTP.
 * On /v1/messages the native hook scans the text of `messages` and nothing else: `system`, tool
   definitions, tool calls and results, and every non-streaming reply pass unscanned. Here the
   whole exchange is scanned, see "Claude Messages" below.
@@ -55,6 +53,7 @@ import re
 import sys
 import time
 from typing import Any, AsyncGenerator, Dict, Iterator, List, Optional, Tuple
+from weakref import WeakKeyDictionary
 
 from fastapi import HTTPException
 
@@ -67,9 +66,18 @@ from litellm.proxy.guardrails.guardrail_hooks.bedrock_guardrails import BedrockG
 from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.utils import Choices, Message, ModelResponse
 
+# LiteLLM executes the guardrail file by path and does not add its directory to sys.path.
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+try:
+    from ck_coding_decision_event import emit_decision, grant_scope
+    from ck_responses_parser import ResponsesShapeError, extract_output, extract_request
+    from ck_responses_wire import WireError, approve_upstream, current_exchange, install_wire_checks
+finally:
+    sys.path.pop(0)
+
 PINNED_LITELLM = "1.106.6"
 GUARDRAIL_CLASS = "ck_secure_guardrails.CKSecureBedrockGuardrail"
-SUPPORTED_CALL_TYPES = frozenset({"acompletion", "completion", "anthropic_messages"})
+SUPPORTED_CALL_TYPES = frozenset({"acompletion", "completion", "anthropic_messages", "aresponses"})
 MARKER = os.environ.get("CK_GUARDRAIL_MARKER", "/tmp/ck_guardrail_ready")
 _NUMERIC = re.compile(r"^[1-9][0-9]{0,7}$")
 _ID = re.compile(r"^[a-z0-9]{1,64}$")
@@ -90,7 +98,9 @@ def _is_block(exc: BaseException) -> bool:
     if isinstance(exc, _Refusal):
         return exc.code == _UNMASKABLE
     detail = getattr(exc, "detail", None)
-    return getattr(exc, "status_code", None) == 400 and isinstance(detail, dict) and detail.get("error") == "Violated guardrail policy"
+    return getattr(exc, "status_code", None) == 400 and isinstance(detail, dict) and (
+        detail.get("error") == "Violated guardrail policy" or detail.get("code") == "ck_guardrail_blocked"
+    )
 
 
 def _text_parts_only(messages: Any) -> bool:
@@ -504,7 +514,9 @@ class CKSecureBedrockGuardrail(BedrockGuardrail):
         self.ck_binding_revision = ck_binding_revision
         self.ck_mode = ck_mode
         self.ck_namespace = cache_namespace(gid, version, ck_binding_revision)
+        self._decision_requests = WeakKeyDictionary()
         _count_tokens_locally()
+        install_wire_checks()
         with open(MARKER, "w") as fh:  # read by the container health check
             json.dump({"guardrail_id": gid, "version": version, "revision": ck_binding_revision, "mode": ck_mode}, fh)
 
@@ -544,14 +556,38 @@ class CKSecureBedrockGuardrail(BedrockGuardrail):
             _outcome(request_data, source, "anonymized" if _masked(result) else "allowed")
         return result
 
+    @staticmethod
+    def _merge_bedrock_guardrail_responses(chunk_results):
+        # The SDK can omit a missing chunk action when a later chunk has a verdict.
+        if current_exchange.get() is not None and (
+            not chunk_results or any(
+                result.response.get("action") not in ("NONE", "GUARDRAIL_INTERVENED")
+                for result in chunk_results
+            )
+        ):
+            raise _refuse(503, "ck_guardrail_unavailable", "The mandatory guardrail did not return a verdict for every chunk")
+        return BedrockGuardrail._merge_bedrock_guardrail_responses(chunk_results)
+
     # ---------------------------------------------------------------- hooks
 
     async def async_pre_call_hook(self, user_api_key_dict, cache, data: dict, call_type):
-        if str(call_type) not in SUPPORTED_CALL_TYPES:
+        route = str(call_type)
+        if route not in SUPPORTED_CALL_TYPES:
             raise _refuse(400, "ck_guardrail_unsupported_route",
                           f"This gateway enforces a mandatory guardrail; {call_type} requests cannot be scanned and are refused")
-        if str(call_type) == "anthropic_messages":
-            return await self._messages_input(data)
+        if route in ("anthropic_messages", "aresponses"):
+            scope = grant_scope(user_api_key_dict)
+            log_object = data.get("litellm_logging_obj")
+            if self.ck_mode == "enforce" and scope is not None and log_object is not None:
+                self._decision_requests[log_object] = user_api_key_dict
+            try:
+                if self.ck_mode == "enforce" and scope is not None and data.get("model") != scope[2]:
+                    raise _refuse(403, "coding_model_not_allowed", "The coding grant does not allow this model")
+                return await (self._responses_input(data, user_api_key_dict) if route == "aresponses"
+                              else self._messages_input(data))
+            except Exception as exc:
+                self._terminal(data, exc)
+                raise
         if not _text_parts_only(data.get("messages")):
             raise _refuse(400, "ck_guardrail_unscannable_content",
                           "Only text messages can be scanned by the mandatory guardrail; this request was refused")
@@ -576,8 +612,25 @@ class CKSecureBedrockGuardrail(BedrockGuardrail):
             raise _refuse(503, "ck_guardrail_unavailable", "The mandatory guardrail could not evaluate the request") from None
 
     async def async_post_call_success_hook(self, data: dict, user_api_key_dict, response):
+        if current_exchange.get() is not None:
+            try:
+                exchange = current_exchange.get()
+                if not isinstance(exchange.reply, dict):
+                    raise WireError()
+                await self._responses_reply(data)
+                self._terminal(data)
+                return exchange.reply
+            except Exception as exc:
+                self._terminal(data, exc)
+                raise self._refused(exc, data, "OUTPUT") from None
         if isinstance(response, dict):  # /v1/messages replies are plain dicts, which the native hook skips
-            return await self._messages_reply(data, response)
+            try:
+                result = await self._messages_reply(data, response)
+                self._terminal(data)
+                return result
+            except Exception as exc:
+                self._terminal(data, exc)
+                raise
         if self.ck_mode == "observe":
             await self._observe(lambda: super(CKSecureBedrockGuardrail, self).async_post_call_success_hook(
                 data, user_api_key_dict, copy.deepcopy(response)), data, "OUTPUT")
@@ -596,13 +649,31 @@ class CKSecureBedrockGuardrail(BedrockGuardrail):
 
     async def async_post_call_streaming_iterator_hook(self, user_api_key_dict, response, request_data: dict
                                                       ) -> AsyncGenerator[Any, None]:
+        exchange = current_exchange.get()
+        if exchange is not None:
+            try:
+                if not isinstance(exchange.reply, list):
+                    raise WireError()
+                # Consume the pinned iterator for usage bookkeeping. Release only the verified wire events.
+                async with asyncio.timeout(STREAM_SECONDS):
+                    await _drain_stream(response)
+                await self._responses_reply(request_data)
+                self._terminal(request_data)
+            except Exception as exc:
+                self._terminal(request_data, exc)
+                raise self._refused(exc, request_data, "OUTPUT") from None
+            for event in exchange.reply:
+                yield f"event: {event['type']}\ndata: {json.dumps(event, ensure_ascii=True)}\n\n".encode()
+            return
         source, started = response.__aiter__(), time.monotonic()
         chat = str(getattr(user_api_key_dict, "request_route", None) or "").endswith("/chat/completions")
         try:  # the deadline covers the first item too: this release waits up to its 6000 s request timeout for it
             first = await asyncio.wait_for(source.__anext__(), None if chat or self.ck_mode == "observe" else STREAM_SECONDS)
         except StopAsyncIteration:
+            self._terminal(request_data, _unreadable())
             return
         except asyncio.TimeoutError as exc:
+            self._terminal(request_data, exc)
             for frame in self._withheld(exc, request_data, started):
                 yield frame
             return
@@ -625,6 +696,66 @@ class CKSecureBedrockGuardrail(BedrockGuardrail):
                 user_api_key_dict, response, request_data)) as guarded:
             async for chunk in guarded:
                 yield chunk
+
+    async def async_post_call_failure_hook(self, request_data, original_exception, user_api_key_dict, traceback_str=None):
+        exchange = current_exchange.get()
+        if exchange is not None and exchange.problem is not None:
+            self._terminal(request_data, exchange.problem)
+            return self._refused(exchange.problem, request_data, "OUTPUT")
+        self._terminal(request_data, original_exception)
+        return None
+
+    def _terminal(self, data: dict, failure: BaseException | None = None) -> None:
+        log_object = data.get("litellm_logging_obj")
+        if log_object is None:
+            return
+        auth = self._decision_requests.pop(log_object, None)
+        if auth is None:
+            return
+        if failure is None:
+            outcomes = _meta(data).get("ck_guardrail", {})
+            reason = "ck_guardrail_anonymized" if "anonymized" in (outcomes.get("input"), outcomes.get("output")) else "ck_guardrail_allowed"
+        elif _is_block(failure):
+            reason = "ck_guardrail_blocked"
+        else:
+            detail = getattr(failure, "detail", None)
+            code = str(detail.get("code") if isinstance(detail, dict) else getattr(failure, "code", ""))
+            if code in {"coding_model_not_allowed", "ck_guardrail_unsupported_route"}:
+                reason = code
+            elif (code.startswith("ck_guardrail_responses_") or code in {
+                "ck_guardrail_unscannable_content", "ck_guardrail_unreadable_response", _TOO_LARGE,
+                "ck_guardrail_response_too_large",
+            }):
+                reason = "ck_guardrail_unscannable_content"
+            else:
+                reason = "ck_guardrail_unavailable"
+        emit_decision(auth, mode=self.ck_mode, revision=self.ck_binding_revision, reason=reason)
+
+    async def _responses_input(self, data: dict, auth: Any) -> dict:
+        from litellm.proxy.proxy_server import llm_router
+
+        _stamp(data, self)
+        exchange = current_exchange.get()
+        try:
+            if self.ck_mode != "enforce" or exchange is None:
+                raise WireError("ck_guardrail_unsupported_route", 400)
+            if exchange.problem is not None:
+                raise exchange.problem
+            texts = extract_request(exchange.body)
+            approve_upstream(exchange, data, llm_router, getattr(auth, "team_id", None))
+            await self._judge("INPUT", _responses_exchange(texts, MAX_INPUT_CHARS), data)
+        except Exception as exc:
+            raise self._refused(exc, data, "INPUT") from None
+        add_guardrail_to_applied_guardrails_header(request_data=data, guardrail_name=self.guardrail_name)
+        return data
+
+    async def _responses_reply(self, data: dict) -> None:
+        exchange = current_exchange.get()
+        if exchange.problem is not None:
+            raise exchange.problem
+        texts = extract_output(exchange.output)
+        await self._judge("OUTPUT", _responses_exchange(texts, MAX_OUTPUT_CHARS), data)
+        add_guardrail_to_applied_guardrails_header(request_data=data, guardrail_name=self.guardrail_name)
 
     # ---------------------------------------------------------------- /v1/messages
 
@@ -669,7 +800,10 @@ class CKSecureBedrockGuardrail(BedrockGuardrail):
         try:
             frames = [f"event: {e['type']}\ndata: {json.dumps(e)}\n\n".encode() for e in await self._judged_events(response, data, started)]
         except Exception as exc:  # noqa: BLE001 - every failure to reach a verdict withholds the reply
+            self._terminal(data, exc)
             frames = self._withheld(exc, data, started)
+        else:
+            self._terminal(data)
         for frame in frames:
             yield frame
 
@@ -739,6 +873,8 @@ class CKSecureBedrockGuardrail(BedrockGuardrail):
             return []
         if action != "GUARDRAIL_INTERVENED":
             raise _Refusal(503, "ck_guardrail_unavailable", "The mandatory guardrail did not return a verdict")
+        if current_exchange.get() is not None:
+            raise _Refusal(400, _UNMASKABLE, "The mandatory guardrail intervened in a Responses exchange that cannot be rewritten")
         masked = [o.get("text") if isinstance(o, dict) else None for o in result.get("outputs") or []]
         changes = [(slot, new) for slot, old, new in zip(exchange.slots, texts, masked) if new != old]
         if len(masked) != len(texts) or None in masked or (changes and not exchange.text_only) or any(slot is None for slot, _ in changes):
@@ -750,6 +886,11 @@ class CKSecureBedrockGuardrail(BedrockGuardrail):
         _outcome(data, source, "blocked" if blocked else "error")
         if isinstance(exc, _Refusal):
             return _refuse(exc.status, exc.code, exc.message)
+        if isinstance(exc, (WireError, ResponsesShapeError)):
+            status = exc.status if isinstance(exc, WireError) else (400 if source == "INPUT" else 502)
+            return _refuse(status, exc.code, "The mandatory guardrail could not verify this Responses exchange")
+        if blocked and current_exchange.get() is not None:
+            return _refuse(400, "ck_guardrail_blocked", "The mandatory guardrail refused this Responses exchange")
         if blocked and isinstance(exc, HTTPException):
             return exc
         return _refuse(503, "ck_guardrail_unavailable",
@@ -781,6 +922,19 @@ async def _drain(gen) -> None:
             pass
 
 
+async def _drain_stream(source) -> None:
+    async for _ in source:
+        pass
+
+
+def _responses_exchange(texts: Tuple[str, ...], limit: int) -> _Exchange:
+    exchange = _Exchange(limit, _Refusal(413, _TOO_LARGE, "The Responses exchange exceeds the scan limit"))
+    exchange.text_only = False  # the verified wire representation is immutable
+    for text in texts:
+        exchange.add(text)
+    return exchange
+
+
 def _masked(result: Any) -> bool:
     if not isinstance(result, dict) or result.get("action") != "GUARDRAIL_INTERVENED":
         return False
@@ -788,9 +942,11 @@ def _masked(result: Any) -> bool:
 
 
 def _meta(data: dict) -> dict:
-    meta = data.get("metadata")
+    # On Responses, "metadata" is an upstream API parameter.
+    field = "litellm_metadata" if current_exchange.get() is not None else "metadata"
+    meta = data.get(field)
     if not isinstance(meta, dict):
-        meta = data["metadata"] = {}
+        meta = data[field] = {}
     return meta
 
 

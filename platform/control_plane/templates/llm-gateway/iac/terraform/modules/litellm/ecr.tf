@@ -30,11 +30,14 @@ locals {
   # bytes. The Dockerfile, the source tag, secure.guardrails.expected_image_tag and
   # backend/scripts/verify-litellm-overlay-image.sh all read this file.
   upstream = jsondecode(file("${local.runtime_dir}/litellm-upstream.json"))
-  # Names the reviewed SOURCES: the Dockerfile, the module AND the pin. Anybody can compute it
+  # Names the reviewed SOURCES: the Dockerfile and every copied file. Anybody can compute it
   # and anybody with ECR rights can push under it, so it never selects or proves an image.
   runtime_sha = substr(sha256(join("", [
     filesha256("${local.runtime_dir}/Dockerfile"),
     filesha256("${local.runtime_dir}/ck_secure_guardrails.py"),
+    filesha256("${local.runtime_dir}/ck_coding_decision_event.py"),
+    filesha256("${local.runtime_dir}/ck_responses_parser.py"),
+    filesha256("${local.runtime_dir}/ck_responses_wire.py"),
     filesha256("${local.runtime_dir}/litellm-upstream.json"),
   ])), 0, 12)
   image_tag = "${local.upstream.version}-ck-${local.runtime_sha}"
