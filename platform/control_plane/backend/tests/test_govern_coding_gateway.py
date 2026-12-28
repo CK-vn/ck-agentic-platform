@@ -95,6 +95,8 @@ def test_issue_returns_a_bounded_key_for_the_session_on_the_configured_gateway(p
     assert body["models"] == ["nova-micro"] and body["max_budget"] == 2.0 and body["duration"] == "1h"
     assert body["rpm_limit"] and body["tpm_limit"]
     assert body["metadata"][gw.CK_OWNER] == OWNER and body["metadata"][gw.CK_INTEGRATION] == pilot.a.id
+    assert gw.CK_CODING_SESSION_ID not in body["metadata"] and gw.CK_CODING_MODEL_ALIAS not in body["metadata"]
+    assert grant.binding.guardrail_revision is None
     assert body["key_alias"] == grant.binding.key_alias
     assert grant.api_key == PLAIN and grant.model == "nova-micro" and grant.base_url == pilot.a.gateway_endpoint
     assert grant.binding.key_id in pilot.lite.keys

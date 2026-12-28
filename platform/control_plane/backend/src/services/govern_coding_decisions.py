@@ -14,6 +14,8 @@ client-provided IDs, session metadata or policy verdicts as decision records.
 
 from __future__ import annotations
 
+import base64
+import hmac
 import json
 import re
 from collections.abc import Callable, Mapping
@@ -23,7 +25,7 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol, TypedDict
 
 from botocore.exceptions import BotoCoreError, ClientError
 
-from secure.contracts import IntegrationBinding, parse_arn
+from secure.contracts import IntegrationBinding, is_integration_id, parse_arn
 
 if TYPE_CHECKING:
     from services.govern_coding_gateway import CodingBinding
@@ -33,13 +35,14 @@ DECISION_SOURCE = "gateway_decision"
 _STREAM_PREFIX = "litellm/litellm/"
 _TASK_STREAM = re.compile(fr"{_STREAM_PREFIX}[0-9a-f]{{32}}")
 _UUID4_HEX = re.compile(r"[0-9a-f]{12}4[0-9a-f]{3}[89ab][0-9a-f]{15}")
-_ALIAS = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}")
+_ALIAS = re.compile(r"[A-Za-z0-9][A-Za-z0-9 .:/_+-]{0,127}")
 _TIMESTAMP = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|\+00:00)", re.ASCII)
 _CURSOR = re.compile(r"[!-~]{1,4096}")
 _PAGE_LIMIT = 100
 _MAX_PAGES = 5
-_MAX_WINDOW = timedelta(days=30)
 _MAX_MESSAGE_CHARS = 8192
+DECISION_CURSOR_MAX_LENGTH = 6400
+DECISION_WINDOW = timedelta(days=30)
 
 # A small vocabulary keeps otherwise well-shaped log rows from exporting arbitrary text.
 _ALLOW_REASONS = frozenset({"ck_guardrail_allowed", "ck_guardrail_anonymized"})
@@ -78,6 +81,37 @@ class DecisionEvidence:
     next_cursor: str | None = None
     source_readable: bool = False
     scan_exhausted: bool = False
+
+
+def authorized_decision_log_groups(value: str) -> Mapping[str, str]:
+    """Parse the operator's explicit integration ID to log group ARN map."""
+    groups = json.loads(value, object_pairs_hook=_unique_fields) if value else {}
+    if not isinstance(groups, dict) or any(
+        not is_integration_id(key) or not isinstance(arn, str) or not arn for key, arn in groups.items()
+    ):
+        raise ValueError("invalid decision log group configuration")
+    return groups
+
+
+def _cursor_signature(secret: str, scope: tuple[str | int, ...], body: str) -> str:
+    payload = json.dumps(["ck.coding.decision-cursor.v1", scope, body], separators=(",", ":"))
+    return hmac.digest(secret.encode(), payload.encode(), "sha256").hex()
+
+
+def encode_decision_cursor(secret: str, scope: tuple[str | int, ...], end: datetime, token: str) -> str:
+    value = f"{end.isoformat()}\n{token}".encode()
+    body = base64.urlsafe_b64encode(value).decode("ascii")
+    return f"{body}.{_cursor_signature(secret, scope, body)}"
+
+
+def decode_decision_cursor(secret: str, scope: tuple[str | int, ...], cursor: str) -> tuple[datetime, str]:
+    if len(cursor) > DECISION_CURSOR_MAX_LENGTH or not cursor.isascii():
+        raise ValueError("invalid decision cursor")
+    body, _, signature = cursor.partition(".")
+    if not hmac.compare_digest(_cursor_signature(secret, scope, body), signature):
+        raise ValueError("invalid decision cursor")
+    stamp, token = base64.b64decode(body, altchars=b"-_", validate=True).decode().split("\n", 1)
+    return datetime.fromisoformat(stamp), token
 
 
 def _unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -193,7 +227,7 @@ def read_model_decisions(
     if (
         start.utcoffset() != timedelta(0) or end.utcoffset() != timedelta(0)
         or start < datetime(1970, 1, 1, tzinfo=UTC)
-        or not timedelta(0) < end - start <= _MAX_WINDOW
+        or not timedelta(0) < end - start <= DECISION_WINDOW
     ):
         return DecisionEvidence("unknown", "decision_window_invalid")
     if cursor is not None and not _CURSOR.fullmatch(cursor):
