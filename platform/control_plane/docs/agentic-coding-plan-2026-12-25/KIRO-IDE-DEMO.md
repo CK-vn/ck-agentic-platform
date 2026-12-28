@@ -15,12 +15,12 @@
 | --- | --- | --- |
 | 0:00 | Trên CK Developer, đặt tên `Kiro Demo Laptop`, chọn **Create enrollment code** rồi **Copy code**. | “Developer đăng ký laptop bằng một mã dùng một lần.” Mã được che mặc định. |
 | 1:00 | Trong cửa sổ demo Kiro, mở **Command Palette** từ menu **View**, chọn **CK Gateway: Connect Kiro** và dán mã. | Thông báo CK có session ID. Trên web **Refresh** hiện thiết bị với harness `kiro-ide` và phiên mới. |
-| 2:00 | Mở **Kiro Settings → MCP Servers → ck_gateway**. Mở menu của `onboarding_standard` và chọn **Test Tool**, nhập đối tượng rỗng nếu Kiro hỏi tham số. | Công cụ trả hai trường bắt buộc `name` và `email` của hồ sơ mẫu. |
+| 2:00 | Mở **Kiro Settings → MCP Servers → ck_gateway**. Xác nhận `onboarding_standard` có trong danh sách. Trong Kiro chat, gửi `Call ck_gateway onboarding_standard with empty arguments and show the required fields.` Duyệt nếu Kiro hỏi quyền gọi công cụ. | Công cụ trả hai trường bắt buộc `name` và `email` của hồ sơ mẫu. |
 | 3:00 | Trên CK Operator, mở đúng session ID. Xem sự kiện `mcp_tool_decision` cho `onboarding_standard`. | “Mỗi quyết định được gắn với phiên và revision policy.” **Model usage** hiển thị route native. |
-| 4:30 | Trên CK Operator, chọn **Revoke session** và đợi **Session revoked**. Giữ nguyên cửa sổ Kiro rồi **Test Tool** lần nữa. | Request mới tới công cụ CK bị từ chối. Nếu Kiro làm mới danh sách công cụ, cho khách xem server báo lỗi hoặc công cụ đã biến mất. |
+| 4:30 | Trên CK Operator, chọn **Revoke session** và đợi **Session revoked**. Giữ nguyên cửa sổ Kiro rồi gửi prompt mới yêu cầu gọi lại công cụ. | Request mới tới công cụ CK bị từ chối. Nếu Kiro làm mới danh sách công cụ, cho khách xem server báo lỗi hoặc công cụ đã biến mất. |
 | 6:00 | Tải JSON từ **Session evidence** nếu cần. Trong Kiro chọn **CK Gateway: End Kiro Session**. Trên CK thu hồi thiết bị demo. | Đối chiếu session ID, policy, quyết định allowed và trạng thái revoked. |
 
-Nếu Kiro dùng hội thoại trong demo, có thể gõ “Use the CK tool `onboarding_standard` to show the required fields for our synthetic example.” Dùng **Test Tool** để kiểm chứng trực tiếp transport MCP trong rehearsal.
+**Test Tool** trong menu công cụ điền sẵn prompt vào Kiro chat. Bấm gửi và đối chiếu sự kiện MCP trên CK để xác nhận Kiro thực sự gọi công cụ.
 
 ### Phần mở rộng khi có Operator riêng
 
