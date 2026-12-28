@@ -53,6 +53,11 @@ These limit the launch command. They do not limit what a user approves or change
 Kiro session, or a `kiro-cli` started without the connector. That needs the bank's Kiro Enterprise
 policy and device management.
 
+**Open gap:** `kiro-cli chat --help` (3.14.0) says a `--no-interactive` run is trusted unless
+`--workspace-trust untrusted` is passed, so a repository's Kiro hooks and agents would load.
+`run kiro` does not pass it, and its effect has not been tested in a live session. Use interactive
+sessions for the pilot.
+
 ## Needed before a live rehearsal
 
 - A bank Kiro Enterprise profile in `us-east-1` or `eu-central-1` with Enterprise Management, its
