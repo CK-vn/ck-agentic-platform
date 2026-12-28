@@ -8,7 +8,8 @@ segment before allowing the request or releasing any output. This parser never
 rewrites payload fields. Refuse when a masking verdict cannot be applied safely.
 
 The caller owns raw body limits, strict wire JSON/SSE decoding, and proving the
-exact upstream uses only explicit context. For SSE, bound the full stream and
+exact upstream uses only explicit context, including any state-bearing headers.
+For SSE, bound the full stream and
 validate the envelope, all events and deltas against the completed output before
 passing items here. Scanning only response.completed would leave earlier frames
 unchecked. Only release the stream after the complete output receives a verdict.
@@ -26,7 +27,7 @@ MAX_DEPTH = 24
 
 _NAME = re.compile(r"[A-Za-z0-9_-]{1,64}")
 _ID = re.compile(r"[A-Za-z0-9_.:-]{1,128}")
-_STATE_FIELDS = {"previous_response_id", "conversation", "prompt", "context_management"}
+_STATE_FIELDS = ("previous_response_id", "conversation", "prompt", "context_management")
 _REQUEST_FIELDS = {
     "model", "instructions", "input", "stream", "store", "tools", "tool_choice",
     "parallel_tool_calls", "include", "reasoning", "prompt_cache_key", "client_metadata",
@@ -77,29 +78,30 @@ def _bounded_json(value: object, path: str, limit: int = MAX_BYTES) -> None:
             if isinstance(node, str) and len(node) > remaining:
                 raise ResponsesShapeError("size_limit", path)
             try:
-                charge(len(json.dumps(node, ensure_ascii=False, allow_nan=False).encode("utf-8")))
-            except (UnicodeError, TypeError, ValueError) as exc:
-                if isinstance(exc, ResponsesShapeError):
-                    raise
+                encoded = json.dumps(node, ensure_ascii=False, allow_nan=False).encode("utf-8")
+            except (TypeError, ValueError):
                 raise ResponsesShapeError("unsupported_shape", path) from None
+            charge(len(encoded))
 
     visit(value, 0)
 
 
-def _object(value: Any, path: str, fields: set[str]) -> dict[str, Any]:
-    _require(isinstance(value, dict) and value.keys() <= fields, path)
+def _object(value: object, path: str, fields: set[str]) -> dict[str, Any]:
+    if not isinstance(value, dict) or not value.keys() <= fields:
+        raise ResponsesShapeError("unsupported_shape", path)
     return value
 
 
-def _text(value: Any, path: str) -> str:
-    _require(isinstance(value, str), path)
+def _text(value: object, path: str) -> str:
+    if not isinstance(value, str):
+        raise ResponsesShapeError("unsupported_shape", path)
     return value
 
 
-def _token(value: Any, path: str, pattern: re.Pattern[str] = _ID) -> str:
-    value = _text(value, path)
-    _require(pattern.fullmatch(value), path)
-    return value
+def _token(value: object, path: str, pattern: re.Pattern[str] = _ID) -> str:
+    text = _text(value, path)
+    _require(pattern.fullmatch(text), path)
+    return text
 
 
 def _json_object(value: object, path: str) -> dict[str, Any]:
@@ -115,12 +117,13 @@ def _json_object(value: object, path: str) -> dict[str, Any]:
         raise ResponsesShapeError("unsupported_shape", path)
 
     try:
-        parsed = json.loads(wire, object_pairs_hook=pairs, parse_constant=reject_constant)
+        parsed: object = json.loads(wire, object_pairs_hook=pairs, parse_constant=reject_constant)
     except RecursionError:
         raise ResponsesShapeError("size_limit", path) from None
     except ValueError:
         raise ResponsesShapeError("unsupported_shape", path) from None
-    _require(isinstance(parsed, dict), path)
+    if not isinstance(parsed, dict):
+        raise ResponsesShapeError("unsupported_shape", path)
     _bounded_json(parsed, path, MAX_TOOL_BYTES)
     return parsed
 
@@ -154,8 +157,9 @@ def _schema(value: Any, *, root: bool = False) -> None:
         _require(isinstance(properties, dict), path)
         if "required" in schema:
             required = schema["required"]
-            _require(isinstance(required, list) and all(isinstance(name, str) and name in properties
-                                                       for name in required), path)
+            _require(isinstance(required, list) and all(
+                isinstance(name, str) and name in properties for name in required
+            ), path)
             _require(len(set(required)) == len(required), path)
         if "additionalProperties" in schema:
             _require(isinstance(schema["additionalProperties"], bool), path)
@@ -199,9 +203,9 @@ def _tools(value: Any, texts: list[str], *, namespaced: bool = False) -> None:
             _json_text(tool["parameters"], texts)
 
 
-def _content(value: Any, kind: str, path: str, *, allow_string: bool) -> str:
+def _content(value: Any, kind: str, path: str, *, allow_string: bool) -> list[str]:
     if allow_string and isinstance(value, str):
-        return value
+        return [value]
     _require(isinstance(value, list) and value, path)
     pieces = []
     for part in value:
@@ -209,7 +213,9 @@ def _content(value: Any, kind: str, path: str, *, allow_string: bool) -> str:
         block = _object(part, path, fields)
         _require(block.get("type") == kind and block.get("annotations", []) == [], path)
         pieces.append(_text(block.get("text"), path))
-    return "".join(pieces)
+    if len(pieces) > 1:
+        pieces.append("".join(pieces))
+    return pieces
 
 
 def _items(value: Any, texts: list[str], *, output: bool) -> None:
@@ -237,7 +243,7 @@ def _items(value: Any, texts: list[str], *, output: bool) -> None:
             else:
                 _require(role in ("system", "developer", "user", "assistant"), path)
             block_kind = "output_text" if role == "assistant" else "input_text"
-            texts.append(_content(item.get("content"), block_kind, path, allow_string=not output))
+            texts.extend(_content(item.get("content"), block_kind, path, allow_string=not output))
         elif kind == "function_call":
             item = _object(raw, path, {"type", "id", "status", "call_id", "name", "namespace", "arguments"})
             call_id = _token(item.get("call_id"), path)
@@ -255,19 +261,29 @@ def _items(value: Any, texts: list[str], *, output: bool) -> None:
             pending.remove(call_id)
             result = item.get("output")
             _bounded_json(result, "input.tool_output", MAX_TOOL_BYTES)
-            texts.append(_content(result, "input_text", "input.tool_output", allow_string=True))
+            texts.extend(_content(result, "input_text", "input.tool_output", allow_string=True))
         else:
             raise ResponsesShapeError("unsupported_shape", path)
     if not output:
         _require(not pending, path)
 
 
+def _scan_segments(texts: list[str], path: str) -> tuple[str, ...]:
+    if sum(len(text.encode("utf-8")) for text in texts) > MAX_BYTES:
+        raise ResponsesShapeError("size_limit", path)
+    return tuple(texts)
+
+
 def extract_request(body: object) -> tuple[str, ...]:
     """Validate and extract all scanner segments for one explicit request."""
     _bounded_json(body, "request")
-    _require(isinstance(body, dict), "request")
-    if _STATE_FIELDS.intersection(body) or body.get("store") is not False:
-        raise ResponsesShapeError("implicit_state", "request")
+    if not isinstance(body, dict):
+        raise ResponsesShapeError("unsupported_shape", "request")
+    for key in _STATE_FIELDS:
+        if key in body:
+            raise ResponsesShapeError("implicit_state", key)
+    if body.get("store") is not False:
+        raise ResponsesShapeError("implicit_state", "store")
     request = _object(body, "request", _REQUEST_FIELDS)
     includes = request.get("include", [])
     _require(isinstance(includes, list), "include")
@@ -275,7 +291,8 @@ def extract_request(body: object) -> tuple[str, ...]:
         raise ResponsesShapeError("encrypted_reasoning", "include")
     _require(not includes, "include")
 
-    _require(_text(request.get("model"), "model").strip(), "model")
+    model = _text(request.get("model"), "model")
+    _require(model.strip(), "model")
     for key in ("stream", "parallel_tool_calls"):
         if key in request:
             _require(isinstance(request[key], bool), key)
@@ -293,6 +310,7 @@ def extract_request(body: object) -> tuple[str, ...]:
     else:
         _items(user_input, texts, output=False)
     _require(any(text.strip() for text in texts), "input")
+    texts.append(model)
     if "tools" in request:
         _tools(request["tools"], texts)
     if "prompt_cache_key" in request:
@@ -304,7 +322,7 @@ def extract_request(body: object) -> tuple[str, ...]:
                 _json_text(_json_object(value, "client_metadata.x-codex-turn-metadata"), texts)
             else:
                 texts.append(_token(value, "client_metadata"))
-    return tuple(texts)
+    return _scan_segments(texts, "request")
 
 
 def extract_output(items: object) -> tuple[str, ...]:
@@ -313,4 +331,4 @@ def extract_output(items: object) -> tuple[str, ...]:
     texts: list[str] = []
     _items(items, texts, output=True)
     _require(any(text.strip() for text in texts), "output")
-    return tuple(texts)
+    return _scan_segments(texts, "output")

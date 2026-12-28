@@ -50,10 +50,15 @@ def test_extract_completed_output_from_both_synthetic_sse_turns():
 
 
 def test_installed_profile_requests_encrypted_reasoning_even_with_store_false():
-    with pytest.raises(ResponsesShapeError) as caught:
-        extract_request(CAPTURE["initial_request"])
-    assert caught.value.code == "ck_guardrail_responses_encrypted_reasoning"
-    assert caught.value.path == "include"
+    request = deepcopy(CAPTURE["initial_request"])
+    assert request["store"] is False
+    for extra_items in ([], CAPTURE["continuation_items"]):
+        request["input"] += extra_items
+        assert not {"previous_response_id", "conversation"} & request.keys()
+        with pytest.raises(ResponsesShapeError) as caught:
+            extract_request(request)
+        assert caught.value.code == "ck_guardrail_responses_encrypted_reasoning"
+        assert caught.value.path == "include"
 
 
 def test_replayed_reasoning_is_refused_in_both_directions(explicit_request):
@@ -93,15 +98,18 @@ def test_extract_decoded_schema_arguments_and_text_result(explicit_request):
     result["output"] = "synthetic string output"
     explicit_request["input"] += [call, result]
     text = extract_request(explicit_request)
-    assert {"notes", "nested description", "synthetic enum", "key", "synthetic\targument", result["output"]} <= set(text)
+    assert {
+        "notes", "nested description", "synthetic enum", "key", "synthetic\targument", result["output"]
+    } <= set(text)
     assert "synthetic\targument" in extract_output([call])
 
 
 @pytest.mark.parametrize("state_key", ["previous_response_id", "conversation", "prompt", "context_management"])
 def test_no_implicit_state_fields_even_when_null(explicit_request, state_key):
     explicit_request[state_key] = None
-    with pytest.raises(ResponsesShapeError, match="ck_guardrail_responses_implicit_state"):
+    with pytest.raises(ResponsesShapeError, match="ck_guardrail_responses_implicit_state") as caught:
         extract_request(explicit_request)
+    assert caught.value.path == state_key
 
 
 @pytest.mark.parametrize("store_value", [None, 0, True, "false"])
@@ -225,4 +233,13 @@ def test_adjacent_text_fragments_are_scanned_together(explicit_request):
         {"type": "input_text", "text": "synthetic "},
         {"type": "input_text", "text": "joined"},
     ]
-    assert "synthetic joined" in extract_request(explicit_request)
+    assert {"synthetic ", "joined", "synthetic joined"} <= set(extract_request(explicit_request))
+
+
+def test_aggregate_scanner_limit_includes_rejoined_text(explicit_request):
+    explicit_request["input"][-1]["content"] = [
+        {"type": "input_text", "text": "a" * (MAX_BYTES // 3)},
+        {"type": "input_text", "text": "b" * (MAX_BYTES // 3)},
+    ]
+    with pytest.raises(ResponsesShapeError, match="ck_guardrail_responses_size_limit"):
+        extract_request(explicit_request)
