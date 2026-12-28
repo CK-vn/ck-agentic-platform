@@ -106,6 +106,11 @@ def require_pilot_subject(subject: str) -> None:
         raise CodingError(403, "not_in_coding_pilot")
 
 
+def _require_issuance_enabled() -> None:
+    if os.environ.get("CK_CODING_PAUSE_ISSUANCE", "").strip().lower() == "true":
+        raise CodingError(503, "coding_issuance_paused")
+
+
 # --------------------------------------------------------------------------- gateway seam
 
 
@@ -228,6 +233,7 @@ class CodingService:
     # -- enrollment and devices
 
     def create_enrollment(self, subject: str, device_name: str) -> Dict[str, str]:
+        _require_issuance_enabled()
         code = secrets.token_urlsafe(24)
         expires = now_epoch() + CODE_TTL_S
         self.table.put_item(Item={
@@ -246,6 +252,7 @@ class CodingService:
     def exchange(self, code: str, record: Mapping[str, Any]) -> Dict[str, str]:
         """Consume the code and create the device in one transaction."""
         require_pilot_subject(record["owner"])
+        _require_issuance_enabled()
         device_id, secret = uuid.uuid4().hex, secrets.token_urlsafe(32)
         token, expires = f"ckd_{device_id}.{secret}", now_epoch() + DEVICE_TTL_S
         consumed = {"Update": {
@@ -371,6 +378,7 @@ class CodingService:
                 for s in self._list("SESSION#") if owner is None or s["owner"] == owner]
 
     def open_session(self, device: Mapping[str, Any], harness: str, version: str) -> Dict[str, Any]:
+        _require_issuance_enabled()
         owner, device_id = device["owner"], device["device_id"]
         assignment = self._get(f"ASSIGN#{harness}")
         if not assignment:

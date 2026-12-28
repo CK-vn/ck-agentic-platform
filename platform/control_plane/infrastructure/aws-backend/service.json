@@ -109,6 +109,15 @@
         "false"
       ]
     },
+    "CodingPauseIssuance": {
+      "Type": "String",
+      "Default": "false",
+      "AllowedValues": [
+        "true",
+        "false"
+      ],
+      "Description": "Pause coding enrollment and session issuance while keeping pilot evidence and revocation available"
+    },
     "CodingPilotTenant": {
       "Type": "String",
       "Default": "",
@@ -2369,6 +2378,12 @@
                     "true",
                     "false"
                   ]
+                }
+              },
+              {
+                "Name": "CK_CODING_PAUSE_ISSUANCE",
+                "Value": {
+                  "Ref": "CodingPauseIssuance"
                 }
               }
             ],

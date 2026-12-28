@@ -22,6 +22,18 @@ or stdin, never from an argument. `--api-url` must be https (http is accepted fo
 `/api/v1` is appended when missing. State is in `~/.ck-coding-connector/`
 (`CK_CODING_STATE_DIR` overrides it).
 
+## Pilot access and offboarding
+
+Sign in through the deployment's approved Cognito identity provider to get an enrollment code.
+The server selects the pilot tenant and checks the Cognito subject allowlist. If enrollment,
+exchange, or launch reports `coding_issuance_paused`, wait for the operator to reopen issuance.
+Operators can still read session evidence and revoke grants during a pause.
+
+To offboard a user, the identity owner withdraws sign-in access and CK removes the subject from
+the pilot allowlist. The operator revokes every enrolled device and verifies that the issued
+model and MCP grants are refused. Run `./ck-coding forget` to clear the local enrollment on the
+Mac. See the [pilot offboarding runbook](../../docs/agentic-coding-plan-2026-12-25/PILOT.md#offboard-a-developer).
+
 ## Verify the MCP gateway
 
 On an enrolled Mac with Kiro CLI installed, `./ck-coding verify-mcp` opens a Kiro session, calls the
