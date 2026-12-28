@@ -18,6 +18,7 @@ a 404 is reported as `unsupported` rather than falling back to another API.
 
 from __future__ import annotations
 
+import hashlib
 import re
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -105,8 +106,15 @@ class LiteLLMClient:
         if not isinstance(row, dict):
             raise RowInvalid("not_an_object")
         rid = clean_id(row.get("request_id"))
-        if rid is None or (session_scoped and not _SESSION_REQUEST_ID.fullmatch(rid)):
+        if rid is None:
             raise RowInvalid("no_request_id")
+        if session_scoped:
+            if not rid.isascii() or not rid.isprintable():
+                raise RowInvalid("no_request_id")
+            if not _SESSION_REQUEST_ID.fullmatch(rid):
+                # Responses spend rows can carry a longer gateway envelope.
+                # Use a stable reference without exporting the embedded routing data.
+                rid = "gwreq-" + hashlib.sha256(rid.encode("ascii")).hexdigest()
         md = row.get("metadata") if isinstance(row.get("metadata"), dict) else {}
         # Named fields only. `metadata.additional_usage_values`, response bodies and any
         # other numeric field in the row are deliberately never read.

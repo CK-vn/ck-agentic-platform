@@ -185,6 +185,23 @@ def test_key_scoped_spend_drops_unbound_rows_even_if_vendor_ignores_filter():
     assert key_id not in result.model_dump_json()
 
 
+def test_key_scoped_spend_keeps_long_responses_usage_with_a_safe_reference():
+    key_id = "a" * 64
+    responses_id = "resp_" + "xY9_-" * 36 + "=="
+    row = spend_row(rid=responses_id, api_key=key_id, logical="client-content-canary")
+    client, _, _ = litellm(routes={"/spend/logs/v2": spend_page([row, row])})
+
+    result = client.list_usage(W0, W1, key_id=key_id)
+
+    assert result.state is SourceState.LIVE
+    first, retry = result.data
+    assert first.attempt_id == first.logical_request_id == retry.attempt_id
+    assert first.attempt_id.startswith("gwreq-")
+    assert first.total_tokens == 150
+    assert responses_id not in result.model_dump_json()
+    assert "client-content-canary" not in result.model_dump_json()
+
+
 @pytest.mark.parametrize(
     "response,reason",
     [
