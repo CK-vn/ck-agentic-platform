@@ -67,11 +67,12 @@ def test_a_new_deployment_names_the_bytes_it_uploaded(world):
 
 def test_a_redeploy_names_the_bytes_it_uploaded(world):
     did, _ = create(world)
+    precise = Decimal("0.12345678901234567890123456789012345678")
     world.deployments.update_item(
         Key={"pk": f"DEPLOY#{did}", "sk": "META"},
         UpdateExpression="SET #params.instance_count = :count, #params.thresholds = :thresholds",
         ExpressionAttributeNames={"#params": "parameters"},
-        ExpressionAttributeValues={":count": Decimal("1"), ":thresholds": [Decimal("0.5")]},
+        ExpressionAttributeValues={":count": Decimal("1"), ":thresholds": [precise]},
     )
     r = world.http.post(f"/deployments/{did}/redeploy", headers={"x-test-principal": ALICE, "Idempotency-Key": "idem-re-0001"})
     assert r.status_code == 202, r.text
@@ -79,9 +80,9 @@ def test_a_redeploy_names_the_bytes_it_uploaded(world):
     sent = world.sfn.inputs[-1]
     assert_bound(world, sent)
     with zipfile.ZipFile(io.BytesIO(stored(world, sent))) as bundle:
-        tfvars = json.loads(bundle.read("deploy.auto.tfvars.json"))
+        tfvars = json.loads(bundle.read("deploy.auto.tfvars.json"), parse_float=Decimal)
     assert type(tfvars["instance_count"]) is int and tfvars["instance_count"] == 1
-    assert tfvars["thresholds"] == [0.5]
+    assert tfvars["thresholds"] == [precise]
 
 
 def test_a_destroy_names_the_bytes_it_uploaded(world):
