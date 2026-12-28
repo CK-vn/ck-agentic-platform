@@ -104,11 +104,14 @@ and supply an enforcing guardrail ID and published version. Terraform creates Be
 interface endpoints by default. Set `create_bedrock_endpoints = false` within
 `private_ingress` when using bank-managed connectivity.
 
-The deployment pipeline must persist the Terraform outputs on the deployed
-`llm-gateway` row. Secure checks the row's AWS account, ECS service, target group,
-VPC, ALB, HTTPS listener, certificate selection, and private DNS alias against AWS
-inventory, then checks TLS and readiness from the backend. Pass the approved private
-zone ARNs in the backend stack's `SecurePrivateGatewayZoneArns` parameter, and scope
+The deployment pipeline must persist the Terraform outputs and the approved
+`private_ingress.admin_cidrs` input on the deployed `llm-gateway` row. Secure checks
+the row's AWS account, ECS service, target group, VPC, ALB, HTTPS listener,
+certificate selection, and private DNS alias against AWS inventory. It verifies
+that the recorded operations sources and the allowed inference routes forward
+only to the ECS target group, then checks TLS and readiness from the backend.
+Pass the approved private zone ARNs in the backend stack's
+`SecurePrivateGatewayZoneArns` parameter, and scope
 the existing secret and configuration permissions to this gateway. When enabling
 protected runtime readback, authorize `elasticloadbalancing:DescribeTargetHealth`
 for the bank control-plane role as part of readiness. The bank deploy role needs

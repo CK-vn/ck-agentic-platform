@@ -281,7 +281,7 @@ r['TaskRole']['Properties']['Policies'].append({'PolicyName':'SecureIntegrationD
 r['TaskRole']['Properties']['Policies'].append(iff('HasSecurePrivateGatewayZones', {
     'PolicyName':'SecurePrivateGatewayDiscovery','PolicyDocument':policy([
         stmt(['route53:GetHostedZone','route53:ListResourceRecordSets'], ref('SecurePrivateGatewayZoneArns')),
-        stmt(['elasticloadbalancing:DescribeListeners'], '*'),
+        stmt(['elasticloadbalancing:DescribeListeners','elasticloadbalancing:DescribeRules'], '*'),
     ]),
 }))
 # Write-only secret inputs created by the backend (lane B, secure/secrets.py). Fixed namespace and

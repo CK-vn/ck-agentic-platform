@@ -25,6 +25,7 @@ import json
 import re
 from dataclasses import dataclass, field
 from datetime import datetime
+from ipaddress import IPv4Network
 from typing import Any, Callable, Dict, List, Literal, Mapping, Optional, Protocol, Tuple, Union
 
 from pydantic import BaseModel, ValidationError
@@ -42,6 +43,16 @@ GATEWAY_TEMPLATE = "llm-gateway"
 FOUNDATION_TEMPLATE = "foundation-stack"
 PRIVATE_INGRESS = "private_alb"
 PRIVATE_OUTPUTS = ("private_dns_zone_id", "private_certificate_arn")
+# Matches the Terraform private_inference listener rules.
+_PRIVATE_INFERENCE_PATHS = {
+    "GET": ("/v1/models",),
+    "POST": ("/v1/chat/completions", "/v1/messages", "/v1/responses"),
+}
+_RULE_CONDITION_CONFIG = {
+    "http-request-method": "HttpRequestMethodConfig",
+    "path-pattern": "PathPatternConfig",
+    "source-ip": "SourceIpConfig",
+}
 
 # Fields that discovery owns. Everything else on a binding (guardrail bindings, revisions,
 # capabilities) is server-managed state that re-discovery must not overwrite.
@@ -774,6 +785,92 @@ def _in_account(arn: Any, service: str, resource: str, region: str, account: Any
     return (parsed.group(3), parsed.group(4)) == (region, account)
 
 
+def _private_ops_sources(params: Mapping[str, Any]) -> set[str]:
+    ingress = params.get("private_ingress")
+    cidrs = ingress.get("admin_cidrs") if isinstance(ingress, dict) else None
+    if not isinstance(cidrs, list) or not all(isinstance(cidr, str) and "/" in cidr for cidr in cidrs):
+        return set()
+    try:
+        networks = [IPv4Network(cidr, strict=False) for cidr in cidrs]
+    except ValueError:
+        return set()
+    return {str(network) for network in networks} if all(network.prefixlen for network in networks) else set()
+
+
+def _fixed_forbidden(actions: List[Mapping[str, Any]]) -> bool:
+    return (
+        len(actions) == 1 and actions[0].get("Type") == "fixed-response"
+        and actions[0].get("FixedResponseConfig", {}).get("StatusCode") == "403"
+    )
+
+
+def _forwards_only_to(actions: List[Mapping[str, Any]], target_group_arn: str) -> bool:
+    if len(actions) != 1 or actions[0].get("Type") != "forward":
+        return False
+    action = actions[0]
+    direct = action.get("TargetGroupArn")
+    if "ForwardConfig" not in action:
+        return direct == target_group_arn
+    groups = action["ForwardConfig"].get("TargetGroups") or []
+    return (
+        direct in (None, target_group_arn) and len(groups) == 1
+        and groups[0].get("TargetGroupArn") == target_group_arn and groups[0].get("Weight", 1) > 0
+    )
+
+
+def _rule_conditions(conditions: List[Mapping[str, Any]]) -> Optional[frozenset[Tuple[str, Tuple[str, ...]]]]:
+    values_by_field: Dict[str, Tuple[str, ...]] = {}
+    for condition in conditions:
+        name = condition.get("Field")
+        config_name = _RULE_CONDITION_CONFIG.get(name)
+        if not config_name or name in values_by_field:
+            return None
+        config = condition.get(config_name) or {}
+        legacy = condition.get("Values") or []
+        values = config.get("Values", legacy if name == "path-pattern" else [])
+        if (
+            condition.get("RegexValues") or config.get("RegexValues")
+            or not values or (legacy and sorted(legacy) != sorted(values))
+        ):
+            return None
+        values_by_field[name] = tuple(sorted(values))
+    return frozenset(values_by_field.items())
+
+
+def _confirms_private_rules(elb: Any, listener_arn: str, target_group_arn: str, ops_sources: set[str]) -> bool:
+    expected = {
+        frozenset({("http-request-method", (method,)), ("path-pattern", paths)})
+        for method, paths in _PRIVATE_INFERENCE_PATHS.items()
+    }
+    expected.update(frozenset({("source-ip", (cidr,))}) for cidr in ops_sources)
+    rule_count = len(expected) + 1  # DescribeRules includes the default rule.
+    if rule_count > 400:
+        return False
+    result = elb.describe_rules(ListenerArn=listener_arn, PageSize=rule_count)
+    rules = result.get("Rules") or []
+    if result.get("NextMarker") or len(rules) != rule_count or len({r.get("Priority") for r in rules}) != rule_count:
+        return False
+    default_seen = False
+    for rule in rules:
+        conditions = rule.get("Conditions") or []
+        actions = rule.get("Actions") or []
+        if rule.get("Transforms"):
+            return False
+        if rule.get("IsDefault") is True:
+            if default_seen or rule.get("Priority") != "default" or conditions or not _fixed_forbidden(actions):
+                return False
+            default_seen = True
+            continue
+        match = _rule_conditions(conditions)
+        if (
+            rule.get("IsDefault") is not False or match is None or match not in expected
+            or not _forwards_only_to(actions, target_group_arn)
+        ):
+            return False
+        expected.remove(match)
+    return default_seen and not expected
+
+
 class AwsInventory:
     """Resolve ECS from tagged inventory and read rollout state. `client(service, region)`."""
 
@@ -793,7 +890,8 @@ class AwsInventory:
         private = outputs.get("ingress_mode") == PRIVATE_INGRESS
         try:
             cluster, service_arn = outputs.get("cluster_arn"), outputs.get("service_arn")
-            if private and (bool(cluster) != bool(service_arn) or outputs.get("cloudfront_distribution_id")):
+            ops_sources = _private_ops_sources(params) if private else set()
+            if private and (not ops_sources or bool(cluster) != bool(service_arn) or outputs.get("cloudfront_distribution_id")):
                 return "endpoint_unconfirmed"
             if private and cluster and service_arn:
                 arns = [service_arn]
@@ -822,7 +920,7 @@ class AwsInventory:
                     expected_cluster = f"{parts[0].rsplit(':', 1)[0]}:cluster/{parts[1]}"
                     if svc.get("serviceArn") != arn or svc.get("clusterArn") != expected_cluster or (
                         cluster and cluster != expected_cluster
-                    ) or not self._confirms_private(svc, evidence, region, rec.get("aws_account")):
+                    ) or not self._confirms_private(svc, evidence, region, rec.get("aws_account"), ops_sources):
                         continue
                 elif not self._confirms(svc, outputs, region):
                     continue
@@ -852,7 +950,7 @@ class AwsInventory:
         return arns, None
 
     def _confirms_private(self, svc: Mapping[str, Any], evidence: PrivateGatewayOutputs,
-                          region: str, account: Any) -> bool:
+                          region: str, account: Any, ops_sources: set[str]) -> bool:
         lbs = svc.get("loadBalancers") or []
         if svc.get("status") != "ACTIVE" or len(lbs) != 1:
             return False
@@ -884,13 +982,15 @@ class AwsInventory:
         if listeners.get("NextMarker") or len(listeners.get("Listeners", [])) != 1:
             return False
         listener = listeners["Listeners"][0]
+        arn = listener.get("ListenerArn", "")
+        listener_prefix = evidence.alb_arn.replace(":loadbalancer/app/", ":listener/app/", 1) + "/"
         certificates = [cert.get("CertificateArn") for cert in listener.get("Certificates", [])]
-        actions = listener.get("DefaultActions") or []
         if (
             (listener.get("Protocol"), listener.get("Port"), certificates)
-            != ("HTTPS", 443, [evidence.private_certificate_arn]) or len(actions) != 1
-            or actions[0].get("Type") != "fixed-response"
-            or actions[0].get("FixedResponseConfig", {}).get("StatusCode") != "403"
+            != ("HTTPS", 443, [evidence.private_certificate_arn])
+            or not re.fullmatch(re.escape(listener_prefix) + r"[0-9a-f]+", arn)
+            or not _fixed_forbidden(listener.get("DefaultActions") or [])
+            or not _confirms_private_rules(elb, arn, tg_arn, ops_sources)
         ):
             return False
         return self._confirms_private_dns(evidence, region, lb["CanonicalHostedZoneId"])

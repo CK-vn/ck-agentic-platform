@@ -942,7 +942,8 @@
                     {
                       "Effect": "Allow",
                       "Action": [
-                        "elasticloadbalancing:DescribeListeners"
+                        "elasticloadbalancing:DescribeListeners",
+                        "elasticloadbalancing:DescribeRules"
                       ],
                       "Resource": "*"
                     }

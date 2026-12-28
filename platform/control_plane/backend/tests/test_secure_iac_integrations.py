@@ -94,7 +94,7 @@ def test_private_gateway_discovery_requires_approved_zone_arns():
     zone, listener = [statement for statement, _ in _statements(policy)]
     assert zone["Action"] == ["route53:GetHostedZone", "route53:ListResourceRecordSets"]
     assert zone["Resource"] == {"Ref": name}
-    assert listener["Action"] == ["elasticloadbalancing:DescribeListeners"]
+    assert listener["Action"] == ["elasticloadbalancing:DescribeListeners", "elasticloadbalancing:DescribeRules"]
     assert listener["Resource"] == "*"
 
 
