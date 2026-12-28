@@ -31,3 +31,15 @@ def test_coding_device_routes_are_narrow_and_require_opt_in():
     assert protected["RouteKey"] == "ANY /api/{proxy+}"
     assert protected["AuthorizationType"] == "JWT"
     assert service["Parameters"]["CodingPilotEnabled"]["Default"] == "false"
+
+
+def test_issuance_pause_is_opt_in_and_independent_of_pilot_enabled():
+    service = json.loads((ROOT / "service.json").read_text())
+    pause = service["Parameters"]["CodingPauseIssuance"]
+    assert pause["Type"] == "String"
+    assert pause["Default"] == "false"
+    assert pause["AllowedValues"] == ["true", "false"]
+    task = service["Resources"]["Task"]["Properties"]
+    env = {entry["Name"]: entry["Value"] for entry in task["ContainerDefinitions"][0]["Environment"]}
+    assert env["CK_CODING_PAUSE_ISSUANCE"] == {"Ref": "CodingPauseIssuance"}
+    assert env["CK_CODING_PILOT_ENABLED"] == {"Fn::If": ["HasCodingPilot", "true", "false"]}

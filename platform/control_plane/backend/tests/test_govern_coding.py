@@ -1,7 +1,7 @@
 """Pilot coding control plane: enrollment, device auth, tenant scope, policy, sessions, events.
 
-Synthetic fixtures only. DynamoDB is moto; JWT verification and the gateway adapter are the two
-injected boundaries.
+Synthetic fixtures only. DynamoDB uses moto. The JWT tests sign local tokens, and the gateway
+adapter is replaced with a fake.
 """
 
 from __future__ import annotations
@@ -10,15 +10,19 @@ import json
 import sys
 import types
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 import boto3
+import jwt
 import pytest
+from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from moto import mock_aws
 
-from api.routes import govern_coding as routes
+from api.routes import govern_coding as routes, govern_coding_evidence
+from core import rbac
 from core.config import settings
 from services import govern_coding_service as svc
 
@@ -87,6 +91,7 @@ class FakeGateway:
 
 @pytest.fixture
 def env(monkeypatch):
+    monkeypatch.delenv("CK_CODING_PAUSE_ISSUANCE", raising=False)
     for k, v in {"CODING_TABLE_NAME": "coding", "CODING_PILOT_TENANT": TENANT,
                  "CODING_PILOT_SUBJECTS": "sub-a, sub-b,sub-op", "AWS_REGION": "us-east-1",
                  "AWS_ACCESS_KEY_ID": "test", "AWS_SECRET_ACCESS_KEY": "test"}.items():
@@ -117,6 +122,7 @@ def gw(env):
 def http(env):
     app = FastAPI()
     app.include_router(routes.router)
+    app.include_router(govern_coding_evidence.router)
     return TestClient(app)
 
 
@@ -150,6 +156,116 @@ def state_of(http, session_id):
 
 
 # --- configuration and human identity ----------------------------------------
+
+
+@pytest.fixture(scope="module")
+def signing_key():
+    return rsa.generate_private_key(public_exponent=65537, key_size=2048)
+
+
+@pytest.mark.parametrize("invalid_claim", [None, "iss", "aud", "exp"])
+def test_pilot_checks_cognito_issuer_audience_and_expiry(env, http, signing_key, invalid_claim):
+    env.setattr(routes, "_decode_jwt", rbac._decode_jwt)
+    env.setattr(rbac, "_get_jwks_client", lambda _: None)
+    env.setattr(rbac, "_signing_key_for_token",
+                lambda *_: types.SimpleNamespace(key=signing_key.public_key()))
+    env.setattr(settings, "COGNITO_USER_POOL_ID", "us-east-1_synthetic")
+    env.setattr(settings, "COGNITO_REGION", "us-east-1")
+    env.setattr(settings, "COGNITO_CLIENT_ID", "synthetic-pilot-client")
+    now = datetime.now(timezone.utc)
+    claims = {"sub": "sub-op", "cognito:groups": ["operator"], "iss": rbac._issuer(),
+              "aud": settings.COGNITO_CLIENT_ID, "exp": now + timedelta(minutes=5)}
+    invalid_values = {"iss": "https://other-pool.invalid", "aud": "other-client",
+                      "exp": now - timedelta(minutes=5)}
+    if invalid_claim:
+        claims[invalid_claim] = invalid_values[invalid_claim]
+    token = jwt.encode(claims, signing_key, algorithm="RS256")
+
+    response = http.get(f"{BASE}/devices", headers=who(token))
+    if invalid_claim:
+        assert (response.status_code, response.json()) == (401, {"detail": {"code": "invalid_token"}})
+    else:
+        assert response.status_code == 200
+
+
+def test_pause_blocks_issuance_but_preserves_active_grants_and_operator_revoke(env, http, gw):
+    env.setenv("CK_CODING_MCP_API_BASE_URL", "https://api.example.test/api/v1")
+    device = enroll(http)
+    pending = http.post(f"{BASE}/enrollments", headers=who("dev-a"), json={"device_name": "spare"}).json()
+    assert publish(http, mcp_enabled=True).status_code == 200
+    active = open_session(http, device).json()
+    session_id = active["session_id"]
+    session_url = f"{BASE}/sessions/{session_id}"
+    mcp_headers = who(active["mcp_gateway"]["token"])
+    tools_list = {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
+    before = everything()
+
+    env.setenv("CK_CODING_PAUSE_ISSUANCE", "true")
+    for response in (
+        http.post(f"{BASE}/enrollments", headers=who("op"), json={"device_name": "blocked"}),
+        http.post(f"{BASE}/enrollments/exchange", json={"code": pending["code"]}),
+        open_session(http, device),
+    ):
+        assert (response.status_code, response.json()) == (503, {"detail": {"code": "coding_issuance_paused"}})
+    assert everything() == before
+    assert gw.names() == ["reserve", "issue"]
+    assert state_of(http, session_id) == "active"
+    assert http.post(f"{session_url}/mcp", json=tools_list, headers=mcp_headers).status_code == 200
+
+    revoke = http.post(f"{session_url}/revoke", headers=who("op"))
+    assert (revoke.status_code, revoke.json()) == (200, {"state": "revoked"})
+    assert gw.calls[-1] == ("revoke", session_id, "issued", "sub-op")
+    denied = http.post(f"{session_url}/mcp", json=tools_list, headers=mcp_headers)
+    assert (denied.status_code, denied.json()) == (403, {"detail": {"code": "coding_session_inactive"}})
+    events = http.get(f"{session_url}/events", headers=who("op"))
+    assert events.status_code == 200
+    assert any(event["type"] == "revoke_result" and event["data"]["state"] == "revoked"
+               for event in events.json()["items"])
+
+    env.setenv("CK_CODING_PAUSE_ISSUANCE", "false")
+    assert http.post(f"{BASE}/enrollments/exchange", json={"code": pending["code"]}).status_code == 200
+    assert open_session(http, device).status_code == 200
+
+
+def test_offboard_blocks_stale_identity_and_revokes_device_and_session(env, http, gw):
+    env.setenv("CK_CODING_MCP_API_BASE_URL", "https://api.example.test/api/v1")
+    assert publish(http, mcp_enabled=True).status_code == 200
+    device = enroll(http)
+    pending = http.post(f"{BASE}/enrollments", headers=who("dev-a"), json={"device_name": "spare"}).json()
+    active = open_session(http, device).json()
+    session_id = active["session_id"]
+    session_url = f"{BASE}/sessions/{session_id}"
+    device_url = f"{BASE}/devices/{device['device_id']}"
+    device_revoke_url = f"{device_url}/revoke"
+    mcp_headers = who(active["mcp_gateway"]["token"])
+    tools_list = {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
+
+    assert http.post(f"{session_url}/mcp", json=tools_list, headers=mcp_headers).status_code == 200
+    assert http.post(device_revoke_url, headers=who("dev-a")).status_code == 403
+    assert http.post(f"{session_url}/revoke", headers=who("dev-a")).status_code == 403
+    assert http.get(f"{session_url}/events", headers=who("dev-b")).status_code == 404
+    with env.context() as other_tenant:
+        other_tenant.setenv("CODING_PILOT_TENANT", "other")
+        assert http.post(device_revoke_url, headers=who("op")).status_code == 404
+    assert gw.names() == ["reserve", "issue"]
+
+    # The IdP stops new sign-ins first. The already-issued JWT still maps to the pilot.
+    assert http.get(f"{BASE}/devices", headers=who("dev-a")).status_code == 200
+    env.setenv("CODING_PILOT_SUBJECTS", "sub-b,sub-op")
+    stale_jwt = http.post(f"{BASE}/enrollments", headers=who("dev-a"), json={"device_name": "replacement"})
+    stale_code = http.post(f"{BASE}/enrollments/exchange", json={"code": pending["code"]})
+    stale_mcp = http.post(f"{session_url}/mcp", json=tools_list, headers=mcp_headers)
+    for response in (stale_jwt, stale_code, stale_mcp, open_session(http, device)):
+        assert (response.status_code, response.json()) == (403, {"detail": {"code": "not_in_coding_pilot"}})
+
+    revoke = http.post(device_revoke_url, headers=who("op"))
+    assert (revoke.status_code, revoke.json()) == (
+        200, {"state": "revoked", "sessions": [{"session_id": session_id, "state": "revoked"}]},
+    )
+    assert gw.calls[-1] == ("revoke", session_id, "issued", "sub-op")
+    stale_device = open_session(http, device)
+    assert (stale_device.status_code, stale_device.json()) == (401, {"detail": {"code": "device_credential_invalid"}})
+    assert http.get(f"{session_url}/events", headers=who("op")).status_code == 200
 
 
 @pytest.mark.parametrize("missing", ["CODING_TABLE_NAME", "CODING_PILOT_TENANT"])
