@@ -110,6 +110,17 @@ python3 -B tests/smoke_clients.py   # installed Claude Code and Codex: streamed 
 python3 -B tests/smoke_gateway.py   # pinned LiteLLM: Messages and Responses streams, deny, delete, refusal
 ```
 
+## Protected Claude Messages on the pinned image
+
+The local walkthrough can be followed by this check from the repository root. It builds the protected gateway image for Linux amd64 and runs its probes with the synthetic Bedrock guardrail and model servers inside a container with networking disabled. The base image is a separate build input.
+
+```sh
+DOCKER_CONTEXT=colima-bank-coding-rehearsal PLATFORM=linux/amd64 REF="$(git rev-parse HEAD)" \
+  bash platform/control_plane/backend/scripts/verify-litellm-overlay-image.sh
+```
+
+Use the `messages:` lines to show that the gateway scans both directions of a synthetic tool exchange, withholds denied content and stops when the guardrail has no valid verdict. The same run exercises the explicit stateless Responses contract and shows that the encrypted-reasoning request from the tested Codex version is refused. The local walkthrough is the evidence for the installed clients using CK-issued keys. The image probe is the evidence for enforcement of the tested wire requests.
+
 ## Not shown
 
 Keep these two claims apart from each other and from this demo. Both are pending here:
