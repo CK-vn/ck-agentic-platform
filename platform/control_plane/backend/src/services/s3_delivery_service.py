@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import logging
+from decimal import Decimal
 from pathlib import Path
 from typing import Dict, Any
 
@@ -14,6 +15,13 @@ from core import region_config
 from secure.secrets import TEMPLATE_SECRET_INPUTS, find_raw_secret_parameters
 
 logger = logging.getLogger(__name__)
+
+
+def _encode_tfvar_number(value: Any) -> int | float:
+    """DynamoDB returns stored numbers as Decimal on redeploy and destroy."""
+    if isinstance(value, Decimal):
+        return int(value) if value == value.to_integral_value() else float(value)
+    raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
 
 
 class DeliveredKey(str):
@@ -83,7 +91,7 @@ class S3DeliveryService:
             if fpath.endswith(".tf"):
                 tf_dirs.add(str(Path(fpath).parent))
 
-        tfvars_content = json.dumps(parameters, indent=2).encode("utf-8")
+        tfvars_content = json.dumps(parameters, indent=2, default=_encode_tfvar_number).encode("utf-8")
 
         # Always place tfvars at root for custom deploy.sh scripts
         files["deploy.auto.tfvars.json"] = tfvars_content

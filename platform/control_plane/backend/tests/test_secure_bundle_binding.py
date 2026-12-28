@@ -9,11 +9,13 @@ from __future__ import annotations
 import ast
 import hashlib
 import io
+import json
 import os
 import re
 import shutil
 import subprocess
 import zipfile
+from decimal import Decimal
 
 import pytest
 import yaml
@@ -65,10 +67,21 @@ def test_a_new_deployment_names_the_bytes_it_uploaded(world):
 
 def test_a_redeploy_names_the_bytes_it_uploaded(world):
     did, _ = create(world)
+    world.deployments.update_item(
+        Key={"pk": f"DEPLOY#{did}", "sk": "META"},
+        UpdateExpression="SET #params.instance_count = :count, #params.thresholds = :thresholds",
+        ExpressionAttributeNames={"#params": "parameters"},
+        ExpressionAttributeValues={":count": Decimal("1"), ":thresholds": [Decimal("0.5")]},
+    )
     r = world.http.post(f"/deployments/{did}/redeploy", headers={"x-test-principal": ALICE, "Idempotency-Key": "idem-re-0001"})
     assert r.status_code == 202, r.text
     assert approve_last(world).status_code == 200
-    assert_bound(world, world.sfn.inputs[-1])
+    sent = world.sfn.inputs[-1]
+    assert_bound(world, sent)
+    with zipfile.ZipFile(io.BytesIO(stored(world, sent))) as bundle:
+        tfvars = json.loads(bundle.read("deploy.auto.tfvars.json"))
+    assert type(tfvars["instance_count"]) is int and tfvars["instance_count"] == 1
+    assert tfvars["thresholds"] == [0.5]
 
 
 def test_a_destroy_names_the_bytes_it_uploaded(world):
