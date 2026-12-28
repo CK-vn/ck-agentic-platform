@@ -60,7 +60,7 @@ class FakeGateway:
         self.calls, self.revoke_states, self.issue_error, self.on_issue = [], [], None, None
         self.ready = Ready()
 
-    def readiness(self, harness):
+    def readiness(self, harness, version):
         if harness == "kiro-cli":
             return Ready(model_route="native", model=None)
         return self.ready
@@ -69,7 +69,7 @@ class FakeGateway:
         self.calls.append(("reserve", session_id, developer, harness))
         return {"session_id": session_id, "stage": "reserved"}
 
-    def issue(self, session_id, developer, harness, binding):
+    def issue(self, session_id, developer, harness, binding, version):
         self.calls.append(("issue", session_id))
         if self.on_issue:
             self.on_issue(session_id)
@@ -535,8 +535,8 @@ def test_adapter_port_follows_the_agreed_signatures(env):
     seen = []
 
     class Request:
-        def __init__(self, session_id, developer, harness):
-            self.fields = (session_id, developer, harness)
+        def __init__(self, session_id, developer, harness, client_version):
+            self.fields = (session_id, developer, harness, client_version)
 
     class Stored:
         @classmethod
@@ -551,13 +551,15 @@ def test_adapter_port_follows_the_agreed_signatures(env):
             return self.data
 
     class Adapter:
-        def readiness(self, harness):
+        def readiness(self, harness, version):
+            seen.append((harness, version))
             return Ready()
 
         def reserve(self, request):
             return Result({"reserved_for": request.fields})
 
         def issue(self, request, binding=None):
+            seen.append(request.fields)
             return Grant(Result({"parsed": binding}))
 
         def revoke(self, binding, requested_by=None):
@@ -568,10 +570,12 @@ def test_adapter_port_follows_the_agreed_signatures(env):
     fake.CodingIssueRequest, fake.CodingBinding, fake.get_coding_gateway = Request, Stored, Adapter
     env.setitem(sys.modules, "services.govern_coding_gateway", fake)
     port = svc.gateway_provider()
-    assert port.reserve("s", "d", "claude-code") == {"reserved_for": ("s", "d", "claude-code")}
-    grant = port.issue("s", "d", "claude-code", {"session_id": "s"})
+    assert port.readiness("claude-code", "1.2.3").ready
+    assert port.reserve("s", "d", "claude-code") == {"reserved_for": ("s", "d", "claude-code", "")}
+    grant = port.issue("s", "d", "claude-code", {"session_id": "s"}, "1.2.3")
     assert grant.binding == {"parsed": ("parsed", "s")} and grant.api_key == "sk-synthetic-plaintext"
-    assert port.revoke({"session_id": "s"}, "op") == "Confirmed" and seen == [(("parsed", "s"), "op")]
+    assert port.revoke({"session_id": "s"}, "op") == "Confirmed"
+    assert seen == [("claude-code", "1.2.3"), ("s", "d", "claude-code", "1.2.3"), (("parsed", "s"), "op")]
     env.setitem(sys.modules, "services.govern_coding_gateway", None)
     with pytest.raises(svc.CodingError) as err:
         svc.gateway_provider()

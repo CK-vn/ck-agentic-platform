@@ -33,11 +33,11 @@ from fastapi import HTTPException
 
 from api.routes import llm_gateway as routes  # importing it registers the key executors
 from core.rbac import Role
-from secure import commands, policy_gate
+from secure import commands, policy_gate, protected_routes
 from secure import gateway as gw
 from secure.access import same_principal
 from secure.clients import VendorFailure
-from secure.contracts import SourceMeta, SourceResult, unavailable
+from secure.contracts import IntegrationBinding, SourceMeta, SourceResult, unavailable
 from secure.registry import BindingInvalid, BindingNotFound, RegistryError
 
 NATIVE_HARNESS = "kiro-cli"  # Kiro inference stays on its native route; only its tools are governed
@@ -55,6 +55,7 @@ class CodingIssueRequest:
     session_id: str
     developer: str
     harness: str
+    client_version: str = ""
 
 
 @dataclass(frozen=True)
@@ -127,17 +128,22 @@ class CodingGatewayConfig:
     tpm_limit: int = 100_000
     valid: bool = True
     codex_integration_id: str = ""
+    require_protected_gateway: bool = False
 
     @classmethod
     def from_env(cls, env: Mapping[str, str]) -> "CodingGatewayConfig":
         models = {h: tuple(m.strip() for m in env.get(name, "").split(",") if m.strip()) for h, name in _MODEL_ENV.items()}
+        protected_flag = env.get("CK_CODING_REQUIRE_PROTECTED_GATEWAY", "").strip().lower()
         base = cls(
             enabled=env.get("CK_CODING_PILOT_ENABLED", "").strip().lower() == "true",
             integration_id=env.get("CK_CODING_GATEWAY_INTEGRATION_ID", "").strip(),
             codex_integration_id=env.get("CK_CODING_CODEX_GATEWAY_INTEGRATION_ID", "").strip(),
             models={h: m for h, m in models.items() if m},
+            require_protected_gateway=protected_flag not in ("", "false"),
         )
         try:
+            if protected_flag not in ("", "false", "true"):
+                raise ValueError("protected gateway flag")
             cfg = replace(
                 base,
                 max_budget=float(env.get("CK_CODING_KEY_MAX_BUDGET_USD", "")),
@@ -186,7 +192,7 @@ class CodingGateway:
 
     # ------------------------------------------------------------------ readiness
 
-    def _integration(self, harness: str) -> Any:
+    def _integration(self, harness: str) -> IntegrationBinding:
         """The configured, verified registry binding. Raises CodingGatewayError."""
         cfg = self.config
         if not cfg.enabled:
@@ -230,13 +236,25 @@ class CodingGateway:
             if console.governed and console.mode != engine.MODE_AUTO_APPROVE:
                 raise CodingGatewayError("policy_not_preapproved")
 
-    def _check(self, harness: str) -> Any:
+    def _protected_check(self, found: IntegrationBinding, harness: str, alias: str, client_version: str,
+                         *, observe: bool) -> Optional[datetime]:
+        protocol = protected_routes.PROTOCOLS.get(harness)
+        if protocol is None:
+            raise CodingGatewayError("harness_not_configured")
+        try:
+            evidence = protected_routes.qualification_for(found, protocol, alias, client_version, self._clock())
+            return protected_routes.observe_live(found, evidence, self._clock) if observe else None
+        except protected_routes.ProtectedRouteError as exc:
+            raise CodingGatewayError(exc.code) from None
+
+    def _check(self, harness: str, client_version: str, *, observe: bool = False) -> IntegrationBinding:
         found = self._integration(harness)
         allowed = self.config.models.get(harness)
         if not allowed:
             raise CodingGatewayError("harness_not_configured")
-        # Codex speaks only /v1/responses, which the mandatory guardrail hook refuses (it cannot scan it).
-        if harness == "codex-cli" and any(g.scope == "global" for g in found.guardrail_bindings):
+        # The legacy hook refuses /v1/responses. Bank mode needs positive proof of route support.
+        if (not self.config.require_protected_gateway and harness == "codex-cli"
+                and any(g.scope == "global" for g in found.guardrail_bindings)):
             raise CodingGatewayError("route_refused_by_guardrail")
         served = routes._runtime().litellm(found).list_models()
         if served.data is None:
@@ -244,14 +262,16 @@ class CodingGateway:
         if set(allowed) - set(served.data):
             raise CodingGatewayError("model_not_served")
         self._preapproved(found.id)
+        if self.config.require_protected_gateway:
+            self._protected_check(found, harness, allowed[0], client_version, observe=observe)
         return found
 
-    def readiness(self, harness: str) -> CodingReadiness:
+    def readiness(self, harness: str, client_version: str = "") -> CodingReadiness:
         if harness == NATIVE_HARNESS:
             on = self.config.enabled
             return CodingReadiness(on, "native_model_route" if on else "pilot_disabled", "native")
         try:
-            self._check(harness)
+            self._check(harness, client_version, observe=True)
         except CodingGatewayError as e:
             return CodingReadiness(False, e.code, "gateway")
         return CodingReadiness(True, "ready", "gateway", self.config.models[harness][0])
@@ -281,7 +301,7 @@ class CodingGateway:
             return None
         if binding is None:
             raise CodingGatewayError("binding_required")
-        found = self._check(request.harness)
+        found = self._check(request.harness, request.client_version)
         if binding != replace(self.reserve(request), reserved_at=binding.reserved_at):
             raise CodingGatewayError("binding_mismatch")
 
@@ -289,6 +309,9 @@ class CodingGateway:
         payload = {"op": "create", "integration_id": found.id, "owner": binding.developer,
                    "spec": self.config.spec(binding.key_alias, [binding.model]).model_dump(),
                    "write_only_fields": [routes.KEY_RECIPIENT]}
+        if self.config.require_protected_gateway:
+            payload["protected_admission"] = {"harness": request.harness, "client_version": request.client_version,
+                                              "binding_version": found.binding_version}
         try:
             intent = commands.prepare_command(
                 actor, routes.CODING_KEY_CREATE_ACTION, found.id, routes._create_revision(payload),
@@ -430,3 +453,32 @@ class CodingGateway:
 
 def get_coding_gateway() -> CodingGateway:
     return CodingGateway(CodingGatewayConfig.from_env(os.environ))
+
+
+def enforce_protected_issuance(lease: commands.ExecutionLease, binding: IntegrationBinding, model_alias: str) -> None:
+    """Run after the Secure command lease is acquired and immediately before key generation."""
+    gateway = get_coding_gateway()
+    admission = lease.payload.get("protected_admission")
+    if not gateway.config.require_protected_gateway and admission is None:
+        return
+    try:
+        if not isinstance(admission, dict):
+            raise CodingGatewayError("protected_admission_required")
+        harness, version = admission.get("harness"), admission.get("client_version")
+        if not isinstance(harness, str) or not isinstance(version, str):
+            raise CodingGatewayError("protected_admission_required")
+        current = gateway._integration(harness)
+        if current != binding or binding.binding_version != admission.get("binding_version"):
+            raise CodingGatewayError("binding_mismatch")
+        if gateway.config.models.get(harness, ())[:1] != (model_alias,):
+            raise CodingGatewayError("protected_qualification_mismatch")
+        observed_at = gateway._protected_check(binding, harness, model_alias, version, observe=True)
+        if observed_at is None:
+            raise CodingGatewayError("protected_observation_unavailable")
+        gateway._preapproved(binding.id)
+        commands.verify_executed(lease.intent_id, lease.revision, lease.lease_id)
+        if gateway._integration(harness) != binding:
+            raise CodingGatewayError("binding_mismatch")
+        protected_routes.require_fresh(observed_at, gateway._clock())
+    except (CodingGatewayError, protected_routes.ProtectedRouteError, commands.CommandError) as exc:
+        raise commands.DefinitiveFailure(exc.code, {"code": exc.code}, 503) from None

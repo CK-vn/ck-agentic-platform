@@ -36,6 +36,8 @@ from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, field_validator, model_validator
 
+from .protected_routes import ApprovedQualification, Protocol as ProtectedProtocol
+
 T = TypeVar("T")
 
 _REASON = re.compile(r"^[a-z0-9][a-z0-9_.:-]{0,79}$")
@@ -306,6 +308,7 @@ class IntegrationBinding(_Frozen):
     langfuse_public_key_field: str = "langfuse_public_key"
     langfuse_secret_key_field: str = "langfuse_secret_key"
     guardrail_bindings: List[GuardrailBinding] = Field(default_factory=list)
+    protected_qualifications: Dict[ProtectedProtocol, ApprovedQualification] = Field(default_factory=dict)
     capabilities: Optional[CapabilityReport] = None
     desired_revision: Optional[int] = _REVISION
     observed_revision: Optional[int] = _REVISION

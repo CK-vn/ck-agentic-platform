@@ -5,7 +5,7 @@ emptiness or partial reads as explicit SourceResult states. They never create a 
 never repair a record and never return a stub. `POST /discover` with `apply=false` is a
 read-only dry run.
 
-MUTATIONS ARE APPROVAL-GATED. `discover` with `apply=true`, `verify` and `reconcile` never
+MUTATIONS ARE APPROVAL-GATED. Discovery apply, verify, protected qualification and reconcile never
 write on the request path. They compute the read-only target (plan digest or binding
 version), persist an approval intent through `secure.commands.prepare_command`, make a strict
 durable audit event, and return 202 pending. The registry is written only by the executors in
@@ -36,6 +36,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from core.rbac import Role, authenticated_principal, require_role
 from secure import audit, commands, registry_gate
 from secure.contracts import AdminIntegration, PublicIntegration
+from secure.protected_routes import Qualification
 from secure.registry import (
     BindingInvalid, BindingNotFound, IntegrationRegistry, NotConfiguredStore, RegistryError,
 )
@@ -130,6 +131,10 @@ class TargetVersion(BaseModel):
     expected_version: int = Field(..., ge=1)
 
 
+class ProtectedVerifyRequest(TargetVersion):
+    qualification: Qualification
+
+
 def _gate_http(exc: "commands.CommandError") -> HTTPException:
     return HTTPException(status_code=exc.status_code, detail=exc.to_detail())
 
@@ -179,6 +184,13 @@ def _submit(request: Request, role: Role, action: str, target: str, revision: st
                 logger.error("could not withdraw intent %s after an audit failure", intent.intent_id)
             raise HTTPException(status_code=503, detail={"code": "audit_unavailable", "reason": exc.code,
                                                          "message": "The request could not be audited. Nothing was written."}) from None
+    if action == registry_gate.ACTION_QUALIFY and not registry_gate.qualification_approval_allowed(intent):
+        if intent.status == commands.PENDING:
+            try:
+                commands.cancel_command(actor, intent.intent_id, comment="qualification requires independent admin approval")
+            except commands.CommandError as exc:
+                raise _gate_http(exc) from None
+        raise HTTPException(status_code=409, detail={"code": "protected_approval_required"})
     if intent.status == commands.PENDING:
         return _pending(intent, extra)
     if intent.status == commands.APPROVED and intent.execution_state == commands.EXEC_NONE:
@@ -234,16 +246,23 @@ def discover(
 
 
 def _binding_command(action: str, op: str, integration_id: str, body: TargetVersion, request: Request, role: Role,
-                     registry: IntegrationRegistry, idempotency_key: Optional[str]) -> Any:
+                     registry: IntegrationRegistry, idempotency_key: Optional[str],
+                     qualification: Optional[Qualification] = None) -> Any:
     try:
         binding = registry.get_binding(integration_id)
     except RegistryError as exc:
         raise _fail(exc) from None
+    extra_payload = {}
+    if qualification is None:
+        revision = registry_gate.binding_revision(binding.id, body.expected_version)
+    else:
+        evidence = qualification.model_dump(mode="json")
+        revision = registry_gate.qualification_revision(binding.id, body.expected_version, evidence)
+        extra_payload["qualification"] = evidence
     if binding.binding_version != body.expected_version:
         # The requester's view is out of date: never create an intent for it. The one exception
         # is a retry of a request that already ran, which replays its recorded result.
         actor = commands.actor_from_request(request, role)
-        revision = registry_gate.binding_revision(binding.id, body.expected_version)
         iid = commands.intent_id_for(actor.principal, action, binding.id, _key(idempotency_key, action, binding.id, revision))
         try:
             prior = commands.get_intent(iid)
@@ -251,14 +270,13 @@ def _binding_command(action: str, op: str, integration_id: str, body: TargetVers
             raise _stale() from None
         except commands.CommandError as exc:
             raise _gate_http(exc) from None
-        if prior.execution_state == commands.EXEC_SUCCEEDED:
+        if prior.execution_state == commands.EXEC_SUCCEEDED and (qualification is None or prior.revision == revision):
             return {"status": "executed", "replayed": True, "approval_request_id": prior.intent_id,
                     "result": dict(prior.row.get("execution_result") or {})}
         raise _stale()
-    revision = registry_gate.binding_revision(binding.id, binding.binding_version)
     return _submit(
         request, role, action, binding.id, revision,
-        {"op": op, "integration_id": binding.id, "expected_version": binding.binding_version},
+        {"op": op, "integration_id": binding.id, "expected_version": binding.binding_version, **extra_payload},
         f"{op} integration {binding.gateway_id}", idempotency_key,
         {"integration_id": binding.id, "expected_version": binding.binding_version},
     )
@@ -274,6 +292,21 @@ def verify(
     idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
 ) -> Any:
     return _binding_command(registry_gate.ACTION_VERIFY, "verify", integration_id, body, request, role, registry, idempotency_key)
+
+
+@router.post("/{integration_id}/verify-protected-route")
+def verify_protected_route(
+    integration_id: str,
+    body: ProtectedVerifyRequest,
+    request: Request,
+    role: Role = Depends(require_role(Role.ADMIN)),
+    registry: IntegrationRegistry = Depends(get_registry),
+    idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
+) -> Any:
+    if body.qualification.integration_id != integration_id:
+        raise HTTPException(status_code=422, detail={"code": "protected_qualification_mismatch"})
+    return _binding_command(registry_gate.ACTION_QUALIFY, "qualify_protected_route", integration_id, body,
+                            request, role, registry, idempotency_key, body.qualification)
 
 
 @router.post("/{integration_id}/reconcile")
