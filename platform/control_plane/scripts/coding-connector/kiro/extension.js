@@ -121,17 +121,20 @@ async function connect(context) {
     if (!device) return;
   }
 
-  const version = vscode.version;
-  const headers = { harness: HARNESS, version };
+  const product = JSON.parse(await fs.readFile(path.join(vscode.env.appRoot, 'product.json'), 'utf8'));
+  if (typeof product.version !== 'string' || !/^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?$/.test(product.version)) {
+    throw new Error('Could not determine this Kiro IDE version.');
+  }
+  const harness = { harness: HARNESS, version: product.version };
   try {
-    await post(root, '/devices/' + device.id + '/heartbeat', { harnesses: [headers] }, device.token);
+    await post(root, '/devices/' + device.id + '/heartbeat', { harnesses: [harness] }, device.token);
   } catch (error) {
     if (error.status !== 401) throw error;
     await context.secrets.delete(DEVICE);
     throw new Error('The device credential was rejected. Create a fresh code and choose Connect Kiro again.');
   }
 
-  const reply = await post(root, '/sessions', { device_id: device.id, ...headers }, device.token);
+  const reply = await post(root, '/sessions', { device_id: device.id, ...harness }, device.token);
   let relay;
   try {
     const grant = mcpGrant(reply);
@@ -160,6 +163,12 @@ async function end() {
   if (session) await session.stop();
 }
 
+async function forget(context) {
+  await end();
+  await context.secrets.delete(DEVICE);
+  void vscode.window.showInformationMessage('Kiro enrollment removed from this profile. Revoke the device on the CK website.');
+}
+
 function activate(context) {
   function guarded(action) {
     return async () => {
@@ -184,6 +193,7 @@ function activate(context) {
     vscode.commands.registerCommand('ckKiro.workspace', open),
     vscode.commands.registerCommand('ckKiro.connect', connectKiro),
     vscode.commands.registerCommand('ckKiro.end', guarded(end)),
+    vscode.commands.registerCommand('ckKiro.forget', guarded(forget)),
     vscode.window.registerUriHandler({
       handleUri(uri) {
         if (!uri.query && !uri.fragment && uri.path === '/workspace') return open();
