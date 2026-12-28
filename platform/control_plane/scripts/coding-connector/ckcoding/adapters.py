@@ -8,7 +8,9 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import subprocess
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -37,6 +39,7 @@ _BLOCKED = {
                   "--remote", "--remote-auth-token-env", "--cloud", "--env", "--enable", "-C", "--cd", "--worktree",
                   "--dangerously-bypass-approvals-and-sandbox", "--dangerously-bypass-hook-trust"},
     "kiro-cli": {"--agent", "--cloud", "--repo", "-a", "--trust-all-tools", "--trust-tools",
+                 "--trust-workspace", "--workspace-trust",
                  "--agent-engine", "--v2", "--v3", "--classic", "--legacy-ui"},
 }
 # The oldest version whose MCP loading was observed with a separate KIRO_HOME.
@@ -60,17 +63,48 @@ class Plan:
     files: dict = field(default_factory=dict)  # Path -> text, written 0600 and removed after the run
 
 
+def _bundles_trust_all(arg: str) -> bool:
+    """Kiro accepts bundled short flags, so -ra is --resume --trust-all-tools."""
+    if not arg.startswith("-") or arg.startswith("--"):
+        return False
+    for flag in arg[1:]:
+        if flag == "a":
+            return True
+        if flag in "dfw=":  # these take the rest of the argument as their value
+            return False
+    return False
+
+
+def at_terminal() -> bool:
+    try:
+        return sys.stdin.isatty() and sys.stdout.isatty()
+    except (AttributeError, ValueError):  # a missing or closed stream
+        return False
+
+
+# Headless Kiro 3.14.0 trusts the workspace without asking, and --workspace-trust untrusted
+# also withholds the MCP server of the connector's own agent. Neither is a governed session.
+_HEADLESS = {"--no-interactive", "--output-format"}
+_INTERACTIVE_ONLY = ("Governed Kiro runs only as an interactive session; headless runs are not supported yet. "
+                     "Run `ck-coding run kiro` in a terminal, without --no-interactive or --output-format, "
+                     "and without piping or redirecting its input or output.")
+
+
 def check_args(harness: str, args: list) -> None:
     blocked = _BLOCKED[harness]
     for index, arg in enumerate(args):
         if arg == "--":
-            return
+            break
         name = arg.split("=", 1)[0]
+        if harness == "kiro-cli" and name in _HEADLESS:
+            raise ConnectorError(_INTERACTIVE_ONLY)
         attached = arg[:2] if len(arg) > 2 and arg[:2] in _ATTACHED.get(harness, ()) else None
-        if name in blocked or attached:
+        if name in blocked or attached or (harness == "kiro-cli" and _bundles_trust_all(arg)):
             raise ConnectorError(f"'{attached or name}' would override the governed configuration and is not allowed.")
         if index == 0 and arg in _BLOCKED_COMMANDS[harness]:
             raise ConnectorError(f"'{arg}' is a client management command; run it with the client directly.")
+    if harness == "kiro-cli" and not at_terminal():
+        raise ConnectorError(_INTERACTIVE_ONLY)
 
 
 def check_version(harness: str, version: str) -> None:
@@ -135,6 +169,9 @@ def check_kiro_home(binary: str, env: dict) -> None:
                                 env={**isolated_env(env), "KIRO_HOME": str(profile)})
     except (OSError, subprocess.SubprocessError):
         result = None
+    if result and result.returncode and "not logged in" in result.stdout + result.stderr:
+        raise ConnectorError("Kiro is not signed in, so it was not started. Sign in with the pilot account: "
+                             f"KIRO_HOME={shlex.quote(str(profile))} {shlex.quote(binary)} login")
     if not result or result.returncode or str(profile / "agents") not in result.stdout + result.stderr:
         raise ConnectorError(f"{binary} did not report {profile} as its Kiro home, so the user's MCP servers "
                              "cannot be kept out. Kiro was not started.")
@@ -280,7 +317,8 @@ def kiro_plan(binary: str, session: dict, home: Path, args: list, parent: dict) 
         "mcpServers": {MCP_SERVER: {"url": mcp["url"],
                                     "headers": {"Authorization": "Bearer ${%s}" % MCP_TOKEN_VAR}}},
     }
-    env = {k: v for k, v in parent.items() if not k.startswith("CK_CODING_")}
+    # Without a stored login Kiro would sign in with an inherited API key, as whichever account owns it.
+    env = {k: v for k, v in parent.items() if not k.startswith("CK_CODING_") and k != "KIRO_API_KEY"}
     env[MCP_TOKEN_VAR] = mcp["token"]
     profile = kiro_profile(parent)
     env["KIRO_HOME"] = str(profile)

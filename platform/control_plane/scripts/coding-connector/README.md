@@ -116,6 +116,8 @@ sets `includeMcpJson` to `false`. This was observed on both the V2 and V3 engine
 
 - uses the pilot profile as `KIRO_HOME`, and checks with `kiro-cli agent list` that Kiro reads it;
 - pins `--agent-engine v3`, and refuses `--v2`, `--v3`, `--classic` and `--legacy-ui`;
+- runs only as an interactive session: `--no-interactive`, `--output-format` and piped or redirected
+  input or output are refused ([why](../../docs/agentic-coding-plan-2026-12-25/KIRO-ENTERPRISE.md#headless-runs-not-supported-in-the-pilot));
 - refuses to start if the profile, or a `.kiro/` directory between the working directory and the
   repository root, has an `mcp.json` with servers or an agent that mentions `mcpServers` or
   `includeMcpJson`;

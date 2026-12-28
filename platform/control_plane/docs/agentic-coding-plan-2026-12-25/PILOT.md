@@ -145,7 +145,8 @@ The `accept` report leaves the separate protected-wire and signed-in cases block
 
 ### 2. Kiro: MCP allow and deny, then native inference
 
-`run kiro` uses a dedicated Kiro V3 profile. Trust the synthetic repository when Kiro
+`run kiro` uses a dedicated Kiro V3 profile and needs an interactive terminal: headless Kiro is
+refused and not part of the demo ([why, and the Enterprise rehearsal](KIRO-ENTERPRISE.md)). Trust the synthetic repository when Kiro
 prompts. Keep the repository free of MCP definitions under `.kiro/`. If Kiro asks
 for sign-in, run `KIRO_HOME="$HOME/.ck-coding-connector/kiro-home" kiro-cli login`
 or use the profile path printed by the connector if you set `CK_CODING_STATE_DIR`.

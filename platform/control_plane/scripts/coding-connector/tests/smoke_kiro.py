@@ -1,12 +1,18 @@
-"""Opt-in: which MCP servers does the installed Kiro CLI contact in a connector session?
+"""Opt-in checks of the installed Kiro CLI against the connector.
 
+    python3 -B tests/smoke_kiro.py --offline
     python3 -B tests/smoke_kiro.py [--control]
 
-Runs the production adapter against loopback servers, a throwaway connector state directory and a
-throwaway repository. It uses your Kiro sign-in and asks for at most one reply per launch, billed to
-your Kiro plan. No tool is approved. --control adds a second launch with a synthetic global MCP
-server, to show that the check can fail. The verdict is about the servers contacted, not the reply.
-Run it again before relying on a new Kiro version.
+--offline asks Kiro to validate the generated agent file, with an empty home and network access
+denied. It needs no sign-in or account and sends no request for a reply.
+
+Without it: which MCP servers does Kiro contact in a connector session? This runs the production
+adapter against loopback servers, a throwaway connector state directory and a throwaway repository.
+It uses your Kiro sign-in and asks for at most one reply per launch, billed to your Kiro plan. No
+tool is approved. --control adds a second launch with a synthetic global MCP server, to show that
+the check can fail. The verdict is about the servers contacted, not the reply. It launches Kiro
+headless as a test harness, which `ck-coding run kiro` refuses, so it is not evidence about an
+interactive session. Run both again before relying on a new Kiro version.
 """
 import json
 import os
@@ -87,11 +93,38 @@ def launch(binary, base, env, state, repo):
     return {path for path, _, _ in SEEN}, status, log.read_text(errors="replace")
 
 
+def offline(binary):
+    """Kiro's own validation of the generated agent file. No sign-in, account or network."""
+    passed = True
+    with tempfile.TemporaryDirectory(prefix="ck-kiro-offline-") as directory:
+        directory = Path(directory).resolve()
+        issued = {"session_id": "smoke", "mcp_gateway": {"url": "https://mcp.example.test/mcp", "token": TOKEN}}
+        plan = adapters.kiro_plan(binary, issued, directory, [], {"HOME": str(directory)})
+        ((_, generated),) = plan.files.items()
+        # Without a stored login or an API key Kiro refuses every command. This placeholder is not a key.
+        env = {"HOME": str(directory), "KIRO_HOME": str(directory / "kiro-home"),
+               "PATH": os.environ.get("PATH", ""), "KIRO_API_KEY": "ck-offline-placeholder"}
+        for name, content, valid in (("generated agent file validates", generated, True),
+                                     ("control: a malformed agent file is refused", '{"name": 7}', False)):
+            agent = directory / "agent.json"
+            agent.write_text(content)
+            done = subprocess.run(["sandbox-exec", "-p", "(version 1)(allow default)(deny network*)",
+                                   binary, "agent", "validate", "--path", str(agent)],
+                                  env=env, capture_output=True, text=True, timeout=60)
+            output = (done.stdout + done.stderr).strip()
+            ok = done.returncode == 0 if valid else done.returncode != 0 and "is invalid" in output
+            print(f"{'PASS' if ok else 'FAIL'} kiro-cli: {name}" + ("" if ok else f": {output[-300:]}"))
+            passed = passed and ok
+    return 0 if passed else 1
+
+
 def main():
     binary = shutil.which("kiro-cli")
     if not binary:
         print("SKIP kiro-cli: not installed")
         return 0
+    if "--offline" in sys.argv[1:]:
+        return offline(binary)
     server = ThreadingHTTPServer(("127.0.0.1", 0), Stub)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     base = f"http://127.0.0.1:{server.server_address[1]}"
