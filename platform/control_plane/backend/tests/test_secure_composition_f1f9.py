@@ -84,23 +84,22 @@ def test_an_approved_foundry_deployment_is_built_torn_down_and_only_then_loses_i
 
 
 @pytest.fixture
-def released_gateway_catalog(monkeypatch, tmp_path):
-    """The catalog as it is after an administrator released an image: a real record in the template, not a
-    patched-out admission check."""
+def use_gateway_catalog(monkeypatch, tmp_path):
+    """Select a catalog with an explicit release state for this rehearsal."""
     from api.routes import deployments
     from core.config import settings
     from services.template_catalog import TemplateCatalog
 
-    root = tmp_path / "catalog" / "llm-gateway"
-    shutil.copytree(TEMPLATE_DIR, root, ignore=shutil.ignore_patterns("runtime", RELEASE, ".terraform"))
-    released_template(root, DIGEST)
-    catalog = TemplateCatalog(templates_dir=str(root.parent))
-
-    def release():
+    def select(digest):
+        root = tmp_path / ("released" if digest else "unreleased") / "llm-gateway"
+        if not root.exists():
+            shutil.copytree(TEMPLATE_DIR, root, ignore=shutil.ignore_patterns("runtime", RELEASE, ".terraform"))
+            released_template(root, digest)
+        catalog = TemplateCatalog(templates_dir=str(root.parent))
         monkeypatch.setattr(deployments, "get_catalog", lambda: catalog)
         monkeypatch.setattr(settings, "TEMPLATES_DIR", str(root.parent))   # the platform's own templates
 
-    return release
+    return select
 
 
 def gateway_create(world, key):
@@ -108,18 +107,14 @@ def gateway_create(world, key):
 
 
 def test_a_gateway_needs_a_release_runs_only_the_approved_one_and_can_always_be_destroyed(
-        world, released_gateway_catalog, monkeypatch, tmp_path):
-    from api.routes import deployments
-
-    from core.config import settings
-
-    committed, committed_dir = deployments.get_catalog, settings.TEMPLATES_DIR
+        world, use_gateway_catalog, tmp_path):
     world.policies.policies = [policy(sla_hours=4)]
+    use_gateway_catalog("")
     refused = gateway_create(world, "idem-gw-0001")
     assert refused.status_code == 409 and refused.json()["detail"]["code"] == "overlay_not_released", refused.text
     assert world.approval_rows() == [] and world.sfn.inputs == [] and world.deployed_rows() == []
 
-    released_gateway_catalog()
+    use_gateway_catalog(DIGEST)
     r = gateway_create(world, "idem-gw-0002")
     assert r.status_code == 202, r.text
     assert approve_last(world).status_code == 200
@@ -140,8 +135,7 @@ def test_a_gateway_needs_a_release_runs_only_the_approved_one_and_can_always_be_
     assert build.calls("terraform", "apply")
 
     # The release is withdrawn again: destroying what is already deployed still works.
-    monkeypatch.setattr(deployments, "get_catalog", committed)
-    monkeypatch.setattr(settings, "TEMPLATES_DIR", committed_dir)
+    use_gateway_catalog("")
     did = world.deployed_rows()[0]["deployment_id"]
     set_status(world, did, "deployed")
     assert destroy(world, did).status_code == 202
