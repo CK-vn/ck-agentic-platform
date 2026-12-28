@@ -217,6 +217,16 @@
       "Type": "String",
       "Default": "",
       "Description": "Exact Secrets Manager ARN for the scoped GitHub pilot token"
+    },
+    "CodingDecisionLogGroups": {
+      "Type": "String",
+      "Default": "",
+      "Description": "Approved JSON map of Secure integration IDs to gateway CloudWatch log group ARNs"
+    },
+    "CodingDecisionCursorSecretArn": {
+      "Type": "String",
+      "Default": "",
+      "Description": "Secrets Manager ARN for the shared protected decision pagination signing secret"
     }
   },
   "Conditions": {
@@ -406,6 +416,37 @@
         "true"
       ]
     },
+    "HasCodingDecisionEvidence": {
+      "Fn::And": [
+        {
+          "Condition": "HasCodingProtectedGateway"
+        },
+        {
+          "Fn::Not": [
+            {
+              "Fn::Equals": [
+                {
+                  "Ref": "CodingDecisionLogGroups"
+                },
+                ""
+              ]
+            }
+          ]
+        },
+        {
+          "Fn::Not": [
+            {
+              "Fn::Equals": [
+                {
+                  "Ref": "CodingDecisionCursorSecretArn"
+                },
+                ""
+              ]
+            }
+          ]
+        }
+      ]
+    },
     "HasCodingMcp": {
       "Fn::And": [
         {
@@ -549,6 +590,17 @@
                     },
                     {
                       "Ref": "LitellmSigningSecretArn"
+                    },
+                    {
+                      "Fn::If": [
+                        "HasCodingDecisionEvidence",
+                        {
+                          "Ref": "CodingDecisionCursorSecretArn"
+                        },
+                        {
+                          "Ref": "AWS::NoValue"
+                        }
+                      ]
                     }
                   ]
                 }
@@ -2494,6 +2546,18 @@
                 "Value": {
                   "Ref": "CodingPauseIssuance"
                 }
+              },
+              {
+                "Name": "CK_CODING_DECISION_LOG_GROUPS",
+                "Value": {
+                  "Fn::If": [
+                    "HasCodingDecisionEvidence",
+                    {
+                      "Ref": "CodingDecisionLogGroups"
+                    },
+                    ""
+                  ]
+                }
               }
             ],
             "Secrets": [
@@ -2542,6 +2606,20 @@
                 "ValueFrom": {
                   "Ref": "LitellmSigningSecretArn"
                 }
+              },
+              {
+                "Fn::If": [
+                  "HasCodingDecisionEvidence",
+                  {
+                    "Name": "CK_CODING_DECISION_CURSOR_SECRET",
+                    "ValueFrom": {
+                      "Ref": "CodingDecisionCursorSecretArn"
+                    }
+                  },
+                  {
+                    "Ref": "AWS::NoValue"
+                  }
+                ]
               }
             ],
             "LogConfiguration": {

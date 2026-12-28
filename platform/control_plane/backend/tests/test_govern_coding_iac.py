@@ -63,3 +63,23 @@ def test_protected_coding_observation_is_opt_in_and_region_scoped():
     rule, = grant["PolicyDocument"]["Statement"]
     assert rule["Action"] == ["elasticloadbalancing:DescribeTargetHealth"]
     assert "aws:RequestedRegion" in rule["Condition"]["StringEquals"]
+
+
+def test_gateway_decision_export_uses_an_opt_in_log_map_and_exact_secret():
+    service = json.loads((ROOT / "service.json").read_text())
+    for name in ("CodingDecisionLogGroups", "CodingDecisionCursorSecretArn"):
+        assert service["Parameters"][name]["Default"] == ""
+    assert {"Condition": "HasCodingProtectedGateway"} in service["Conditions"]["HasCodingDecisionEvidence"]["Fn::And"]
+    resources = service["Resources"]
+    container, = resources["Task"]["Properties"]["ContainerDefinitions"]
+    env = {entry["Name"]: entry["Value"] for entry in container["Environment"]}
+    assert env["CK_CODING_DECISION_LOG_GROUPS"] == {
+        "Fn::If": ["HasCodingDecisionEvidence", {"Ref": "CodingDecisionLogGroups"}, ""],
+    }
+    inject = {"Name": "CK_CODING_DECISION_CURSOR_SECRET", "ValueFrom": {"Ref": "CodingDecisionCursorSecretArn"}}
+    assert {"Fn::If": ["HasCodingDecisionEvidence", inject, {"Ref": "AWS::NoValue"}]} in container["Secrets"]
+    execution_policy, = resources["ExecutionRole"]["Properties"]["Policies"]
+    read, = execution_policy["PolicyDocument"]["Statement"]
+    assert {"Fn::If": [
+        "HasCodingDecisionEvidence", {"Ref": "CodingDecisionCursorSecretArn"}, {"Ref": "AWS::NoValue"},
+    ]} in read["Resource"]

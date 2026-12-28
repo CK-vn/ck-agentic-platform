@@ -241,6 +241,14 @@ Exit the three clients. Exiting also asks the server to revoke a session that is
 - Gateway spend rows describe observed usage. When `coverage.gateway_decisions` is `not_configured`, capture the denial separately from the client or a verified gateway decision source. For Kiro, gateway model usage is `not_configured` with reason `native_model_route`.
 - The files should contain no gateway key, device token or MCP token. Check before sharing: they do include user and device identifiers.
 
+For bank-mode decision evidence, set `CodingDecisionLogGroups` to the approved
+JSON map from each Secure integration ID to its exact CloudWatch log group ARN.
+Set `CodingDecisionCursorSecretArn` to the backend-only Secrets Manager secret
+used by all control-plane replicas for decision-page cursors. Its value must
+be at least 32 bytes. Use the bank-approved retention for those logs. Continue
+with `coverage.gateway_decisions.next_cursor` as `decision_cursor` on the same
+session endpoint. The coverage describes the observed records in that window.
+
 Store the exports with the client output, the test output and `git diff` from the demo repository. Start the next rehearsal from step 1.1 with a new copy. To enroll again, revoke the old device in Platform and run `"$CK" forget`.
 
 ### Offboard a developer
