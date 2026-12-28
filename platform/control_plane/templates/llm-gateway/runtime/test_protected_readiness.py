@@ -150,11 +150,14 @@ def assert_refused(response, *statuses):
 
 def test_master_credential_reads_the_live_process_state(gw):
     response = read(gw)
+    # Whatever the guardrail beside this file accepts today: Responses joins the list with its call type.
+    accepted = type(gw.guardrail).async_pre_call_hook.__globals__["SUPPORTED_CALL_TYPES"]
+    protocols = ["anthropic_messages", "openai_responses"] if "aresponses" in accepted else ["anthropic_messages"]
 
     assert response.status_code == 200, response.text
     assert response.json() == {
         "nonce": NONCE, "task_arn": TASK_ARN, "guardrail_id": GID, "guardrail_version": 3,
-        "guardrail_revision": REV, "mode": "enforce", "protocols": ["anthropic_messages"],
+        "guardrail_revision": REV, "mode": "enforce", "protocols": protocols,
         "config_sha256": hashlib.sha256(gw.config.read_bytes()).hexdigest(),
     }
     assert type(response.json()["guardrail_version"]) is int
