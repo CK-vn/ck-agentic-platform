@@ -4,9 +4,11 @@ import json
 from dataclasses import replace
 from datetime import timedelta
 from hashlib import sha256
+from types import SimpleNamespace
 from unittest.mock import Mock
 from urllib.parse import parse_qs, urlsplit
 
+import boto3
 import pytest
 from api.routes import llm_gateway, secure_integrations
 from botocore.exceptions import ClientError
@@ -14,6 +16,7 @@ from core import aws_clients, rbac
 from core.rbac import Role
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
+from moto import mock_aws
 from secure import approval_review, commands, registry_gate
 from secure import protected_routes as protected
 from secure.clients import HttpResponse, litellm
@@ -26,6 +29,7 @@ from secure.registry import (
 )
 from secure_gate_fakes import fake_request, policy
 from services import govern_coding_gateway as cg
+from services import govern_coding_service as coding
 from test_govern_coding_gateway import _gateway, _generated, _register, _request, pilot  # noqa: F401
 from test_secure_discovery_inputs import OTHER_TG, TG, private_aws, private_record  # noqa: F401
 from test_secure_key_lifecycle import AUTO, MASTER, NOW, OTHER, OWNER, _json, env  # noqa: F401
@@ -34,6 +38,7 @@ DIGEST = "sha256:" + "a" * 64
 VERSION = "0.180.0"
 GUARDRAIL = {"scope": "global", "scope_id": "gateway", "guardrail_id": "test-guardrail", "numeric_version": 4,
              "revision": 7, "mode": "enforce", "input_enabled": True, "output_enabled": True}
+SESSION = "00000000000040008000000000000001"
 
 
 class Fleet:
@@ -152,6 +157,14 @@ def bank(pilot, monkeypatch, private_aws):  # noqa: F811 - imported pytest fixtu
         return pilot.fleet.client(service, region)
 
     monkeypatch.setattr(aws_clients, "client", aws_client)
+    pilot.session_rows = {}
+
+    def session(session_id):
+        if session_id not in pilot.session_rows:
+            raise coding.CodingError(404, "session_not_found")
+        return pilot.session_rows[session_id]
+
+    monkeypatch.setattr(coding.CodingService, "from_env", lambda: SimpleNamespace(session=session))
     monkeypatch.setattr(litellm, "default_transport", pilot.fleet.readback)
     return pilot
 
@@ -164,9 +177,16 @@ def _approved(bank, **changes):
     return approved
 
 
-def _issue(bank, *, harness="codex-cli", client_version=VERSION):
-    request = replace(_request(harness=harness), client_version=client_version)
-    return bank.gateway.issue(request, bank.gateway.reserve(request))
+def _issue(bank, *, harness="codex-cli", client_version=VERSION, row_fields=None, binding_fields=None):
+    request = replace(_request(session=SESSION, harness=harness), client_version=client_version)
+    binding = bank.gateway.reserve(request)
+    bank.session_rows[SESSION] = {
+        "session_id": SESSION, "state": "issuing", "issue_open": True, "model_route": "gateway",
+        "owner": request.developer, "harness": harness, "version": client_version,
+        "binding": {**binding.to_dict(), **(binding_fields or {})},
+        **(row_fields or {}),
+    }
+    return bank.gateway.issue(request, binding)
 
 
 def test_bank_exact_tuple_all_serving_tasks_and_recheck_after_claim(bank):
@@ -188,6 +208,11 @@ def test_bank_exact_tuple_all_serving_tasks_and_recheck_after_claim(bank):
         assert call.kwargs["ConsistentRead"] is True
         assert call.kwargs["ProjectionExpression"]
     assert bank.private_ingress.clients["elbv2"].describe_rules.call_count == 4
+    assert grant.binding.guardrail_revision == GUARDRAIL["revision"]
+    metadata = _generated(bank)[0]["body"]["metadata"]
+    assert metadata["ck_coding_session_id"] == SESSION
+    assert metadata["ck_coding_model_alias"] == grant.binding.model
+    assert metadata["ck_managed"] is True and metadata["ck_integration_id"] == bank.a.id
     bank.fleet.http_status = 503
     bank.deployment = None
     assert bank.gateway.revoke(grant.binding).state == "Confirmed"
@@ -242,6 +267,70 @@ def test_bank_uses_the_target_group_of_the_sampled_ecs_service(bank):
     assert bank.gateway.readiness("codex-cli", VERSION).code == "protected_ingress_unconfirmed"
     bank.private_ingress.clients["elbv2"].describe_target_groups.assert_called_once_with(TargetGroupArns=[OTHER_TG])
     assert not bank.fleet.calls and not _generated(bank)
+
+
+@pytest.mark.parametrize("row_fields,binding_fields", [
+    ({"state": "revoke_pending"}, {}),
+    ({"owner": OTHER}, {}),
+    ({"version": "wrong-version"}, {}),
+    ({"session_id": "00000000000040008000000000000002"}, {}),
+    ({}, {"model": "nova-micro"}),
+    ({}, {"reserved_at": "2026-01-01T00:00:00Z"}),
+    ({}, {"guardrail_revision": 99}),
+])
+def test_protected_executor_checks_persisted_session_before_writing(bank, row_fields, binding_fields):
+    _approved(bank)
+    with pytest.raises(cg.CodingGatewayError, match="protected_session_mismatch"):
+        _issue(bank, row_fields=row_fields, binding_fields=binding_fields)
+    assert not _generated(bank)
+
+
+def test_protected_executor_refuses_a_missing_session(bank):
+    _approved(bank)
+    request = replace(_request(session=SESSION, harness="codex-cli"), client_version=VERSION)
+    with pytest.raises(cg.CodingGatewayError, match="protected_session_mismatch"):
+        bank.gateway.issue(request, bank.gateway.reserve(request))
+    assert not _generated(bank)
+
+
+def test_protected_executor_does_not_write_if_its_lease_cannot_be_verified(bank, monkeypatch):
+    _approved(bank)
+
+    def lost_lease(*args):
+        raise commands.AlreadyClaimed("lease lost")
+
+    monkeypatch.setattr(commands, "verify_executed", lost_lease)
+    with pytest.raises(cg.CodingGatewayError, match="already_claimed"):
+        _issue(bank)
+    assert not _generated(bank)
+
+
+def test_protected_open_session_persists_only_the_verified_revision(bank, monkeypatch):
+    _approved(bank)
+    monkeypatch.setenv("CODING_PILOT_SUBJECTS", OWNER)
+    monkeypatch.delenv("CK_CODING_PAUSE_ISSUANCE", raising=False)
+    with mock_aws():
+        table = boto3.resource("dynamodb", region_name="us-east-1").create_table(
+            TableName="protected-sessions", BillingMode="PAY_PER_REQUEST",
+            KeySchema=[{"AttributeName": "pk", "KeyType": "HASH"}, {"AttributeName": "sk", "KeyType": "RANGE"}],
+            AttributeDefinitions=[{"AttributeName": k, "AttributeType": "S"} for k in ("pk", "sk")],
+        )
+        service = coding.CodingService(table, "bank")
+        monkeypatch.setattr(coding.CodingService, "from_env", lambda: service)
+        service.publish("pilot", {
+            "expected_version": 0, "harnesses": ["codex-cli"], "models": ["nova-lite"], "mcp_enabled": False,
+        }, OTHER)
+        code = service.create_enrollment(OWNER, "synthetic laptop")["code"]
+        device = service.exchange(code, service.pending_enrollment(code))
+        result = service.open_session(service.authenticate_device(device["device_token"]), "codex-cli", VERSION)
+
+        row = service.session(result["session_id"], OWNER)
+        sent = _generated(bank)[0]["body"]["metadata"]
+        assert row["state"] == "active" and row["binding"]["guardrail_revision"] == GUARDRAIL["revision"]
+        assert sent["ck_coding_session_id"] == row["session_id"] == row["binding"]["session_id"]
+        assert sent["ck_coding_model_alias"] == row["binding"]["model"]
+        assert result["model_gateway"]["api_key"] not in json.dumps(row)
+        assert "guardrail_revision" not in result
 
 
 @pytest.mark.parametrize("field,value,reason", [

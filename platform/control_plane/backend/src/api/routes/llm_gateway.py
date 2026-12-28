@@ -1670,12 +1670,14 @@ def _execute_create(lease: "commands.ExecutionLease") -> Dict[str, Any]:
     rt = _runtime()
     binding = _write_binding(p["integration_id"])
     spec = _revalidate(rt, binding, p["spec"])
-    if lease.action == CODING_KEY_CREATE_ACTION:
-        from services.govern_coding_gateway import enforce_protected_issuance
+    return _generate_key(rt, binding, spec, p["owner"])
 
-        enforce_protected_issuance(lease, binding, spec.models[0])
+
+def _generate_key(rt: GatewayRuntime, binding: IntegrationBinding, spec: gw.KeySpec, owner: str,
+                  protected_coding: tuple[str, int] | None = None) -> dict[str, Any]:
+    params = {"protected_coding_session": protected_coding[0]} if protected_coding else {}
     try:
-        out = rt.admin(binding).generate(spec, owner=p["owner"])
+        out = rt.admin(binding).generate(spec, owner=owner, **params)
     except VendorFailure as exc:
         if _definitive(exc):
             raise commands.DefinitiveFailure(f"LiteLLM refused the key: {exc.code}", status_code=502)
@@ -1684,7 +1686,11 @@ def _execute_create(lease: "commands.ExecutionLease") -> Dict[str, Any]:
                       key_id=out["token_id"], privileged=True)
     # scope=actor: no verified principal->team/use-case source exists, so a key is owned by
     # its requester only and never claims team or use-case authorization.
-    return {"status": "created", "key_id": out["token_id"], "scope": "actor", "key_view": view.model_dump(), "_key": out["key"]}
+    result = {"status": "created", "key_id": out["token_id"], "scope": "actor",
+              "key_view": view.model_dump(), "_key": out["key"]}
+    if protected_coding:
+        result["guardrail_revision"] = protected_coding[1]
+    return result
 
 
 class RotationIncomplete(RuntimeError):
@@ -1780,11 +1786,18 @@ def _not_a_session_key() -> "commands.DefinitiveFailure":
 
 def _execute_coding_create(lease: "commands.ExecutionLease") -> Dict[str, Any]:
     """One model, a session alias, owned by the requester. Anything else is a console key."""
-    spec, owner = lease.payload.get("spec") or {}, lease.payload.get("owner")
-    if (not _CODING_ALIAS.fullmatch(str(spec.get("alias") or "")) or len(spec.get("models") or []) != 1
+    from services.govern_coding_gateway import enforce_protected_issuance
+
+    p = lease.payload
+    spec_fields, owner = p.get("spec") or {}, p.get("owner")
+    if (not _CODING_ALIAS.fullmatch(str(spec_fields.get("alias") or "")) or len(spec_fields.get("models") or []) != 1
             or not isinstance(owner, str) or not same_principal(owner, lease.requested_by)):
         raise _not_a_session_key()
-    return _execute_create(lease)
+    rt = _runtime()
+    binding = _write_binding(p["integration_id"])
+    spec = _revalidate(rt, binding, spec_fields)
+    protected_coding = enforce_protected_issuance(lease, binding, spec)
+    return _generate_key(rt, binding, spec, owner, protected_coding)
 
 
 def _execute_coding_revoke(lease: "commands.ExecutionLease") -> Dict[str, Any]:

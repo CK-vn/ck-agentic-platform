@@ -47,6 +47,8 @@ CK_MANAGED = "ck_managed"
 CK_INTEGRATION = "ck_integration_id"
 CK_GATEWAY = "ck_gateway_id"
 CK_ROTATED_FROM = "ck_rotated_from"
+CK_CODING_SESSION_ID = "ck_coding_session_id"
+CK_CODING_MODEL_ALIAS = "ck_coding_model_alias"
 
 KeyState = Literal["active", "expired", "blocked", "revoked"]
 
@@ -289,12 +291,16 @@ class GatewayAdmin:
 
     def generate(self, spec: KeySpec, *, owner: str, rotated_from: Optional[str] = None,
                  max_budget: Optional[float] = None, duration: Optional[str] = None,
-                 alias: Optional[str] = None) -> Dict[str, Any]:
+                 alias: str | None = None, protected_coding_session: str | None = None) -> dict[str, Any]:
         metadata: Dict[str, Any] = {
             CK_OWNER: owner, CK_MANAGED: True, CK_INTEGRATION: self.binding.id, CK_GATEWAY: self.binding.gateway_id,
         }
         if rotated_from:
             metadata[CK_ROTATED_FROM] = rotated_from
+        if protected_coding_session is not None:
+            # Only the dedicated coding executor supplies this after checking the session and lease.
+            metadata[CK_CODING_SESSION_ID] = protected_coding_session
+            metadata[CK_CODING_MODEL_ALIAS] = spec.models[0]
         body = {
             "key_alias": alias or spec.alias, "models": list(spec.models),
             "max_budget": spec.max_budget if max_budget is None else max_budget,
