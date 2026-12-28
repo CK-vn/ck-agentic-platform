@@ -181,6 +181,7 @@ def test_key_scoped_spend_drops_unbound_rows_even_if_vendor_ignores_filter():
     assert parse_qs(urlsplit(transport.calls[0]["url"]).query)["api_key"] == [key_id]
     assert result.state is SourceState.PARTIAL
     assert [row.attempt_id for row in result.data] == ["own-request"]
+    assert result.data[0].logical_request_id == "own-request"
     assert key_id not in result.model_dump_json()
 
 

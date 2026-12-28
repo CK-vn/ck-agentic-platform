@@ -210,7 +210,8 @@ Exit the three clients. Exiting also asks the server to revoke a session that is
 
 - `session.harness`, `session.policy_version` and `session.model_route` match the run, and `session.state` is `revoked`.
 - `events` holds the signals above with their `source` and `observed_at`.
-- `complete` is `true` and `gateway_usage.next_cursor` is empty. Otherwise label the export partial. For Kiro, `gateway_usage.state` is `not_configured` with reason `native_model_route`.
+- Check `complete` and the reason for each source under `coverage`. Follow `next_cursor` with the `event_cursor` query argument and `gateway_usage.next_cursor` with `usage_cursor` on the session evidence endpoint. Keep the first export with any continuation pages and deduplicate by source and event ID within the same session.
+- Gateway spend rows describe observed usage. When `coverage.gateway_decisions` is `not_configured`, capture the denial separately from the client or a verified gateway decision source. For Kiro, gateway model usage is `not_configured` with reason `native_model_route`.
 - The files should contain no gateway key, device token or MCP token. Check before sharing: they do include user and device identifiers.
 
 Store the exports with the client output, the test output and `git diff` from the demo repository. Start the next rehearsal from step 1.1 with a new copy. To enroll again, revoke the old device in Platform and run `"$CK" forget`.

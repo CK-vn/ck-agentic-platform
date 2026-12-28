@@ -34,6 +34,7 @@ from . import (
 PINNED_VERSION = "1.106.6"
 _PAGE = re.compile(r"^[1-9][0-9]{0,5}$")
 _KEY_ID = re.compile(r"[0-9a-f]{64}")
+_SESSION_REQUEST_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
 
 
 class LiteLLMClient:
@@ -94,18 +95,19 @@ class LiteLLMClient:
     # ------------------------------------------------------------------ usage
 
     @staticmethod
-    def _row(row: Any) -> UsageRecord:
+    def _row(row: Any, *, session_scoped: bool = False) -> UsageRecord:
         if not isinstance(row, dict):
             raise RowInvalid("not_an_object")
         rid = clean_id(row.get("request_id"))
-        if rid is None:
+        if rid is None or (session_scoped and not _SESSION_REQUEST_ID.fullmatch(rid)):
             raise RowInvalid("no_request_id")
         md = row.get("metadata") if isinstance(row.get("metadata"), dict) else {}
         # Named fields only. `metadata.additional_usage_values`, response bodies and any
         # other numeric field in the row are deliberately never read.
         model = row.get("model")
         return UsageRecord(
-            source="litellm", attempt_id=rid, logical_request_id=clean_id(md.get(CK_REQUEST_ID)) or rid,
+            source="litellm", attempt_id=rid,
+            logical_request_id=rid if session_scoped else clean_id(md.get(CK_REQUEST_ID)) or rid,
             model=model if isinstance(model, str) and model else None,
             input_tokens=strict_int(row.get("prompt_tokens"), required=True),
             output_tokens=strict_int(row.get("completion_tokens"), required=True),
@@ -153,7 +155,7 @@ class LiteLLMClient:
                 try:
                     if key_id is not None and (not isinstance(row, dict) or row.get("api_key") != key_id):
                         raise RowInvalid("key_scope_unverified")
-                    records.append(self._row(row))
+                    records.append(self._row(row, session_scoped=key_id is not None))
                 except RowInvalid:
                     skipped += 1
             pages_read += 1
