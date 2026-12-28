@@ -1,5 +1,6 @@
 """Synthetic checks of the Kiro launch boundary: approval mode and account. Nothing starts Kiro."""
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -36,6 +37,19 @@ class KiroAuthority(unittest.TestCase):
         plan = adapters.kiro_plan("/bin/kiro-cli", session, Path("/tmp/session-home"), [], parent)
         self.assertNotIn("KIRO_API_KEY", plan.env)
         self.assertEqual(plan.env["PATH"], "/usr/bin")
+
+    def test_a_signed_out_kiro_is_reported_with_the_pilot_sign_in_command(self):
+        with tempfile.TemporaryDirectory() as directory:
+            binary = Path(directory) / "kiro-cli"
+            # What Kiro 3.14.0 prints for `agent list` without a sign-in.
+            binary.write_text("#!/bin/sh\n"
+                              "echo 'error: You are not logged in, please log in with kiro-cli login' >&2\n"
+                              "exit 1\n")
+            binary.chmod(0o700)
+            env = {"HOME": directory, "PATH": "/usr/bin:/bin"}
+            with self.assertRaises(ConnectorError) as raised:
+                adapters.check_kiro_home(str(binary), env)
+            self.assertIn(f"KIRO_HOME={adapters.kiro_profile(env)} {binary} login", str(raised.exception))
 
 
 if __name__ == "__main__":

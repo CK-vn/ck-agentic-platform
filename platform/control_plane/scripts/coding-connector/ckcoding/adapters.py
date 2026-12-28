@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -148,6 +149,9 @@ def check_kiro_home(binary: str, env: dict) -> None:
                                 env={**isolated_env(env), "KIRO_HOME": str(profile)})
     except (OSError, subprocess.SubprocessError):
         result = None
+    if result and result.returncode and "not logged in" in result.stdout + result.stderr:
+        raise ConnectorError("Kiro is not signed in, so it was not started. Sign in with the pilot account: "
+                             f"KIRO_HOME={shlex.quote(str(profile))} {shlex.quote(binary)} login")
     if not result or result.returncode or str(profile / "agents") not in result.stdout + result.stderr:
         raise ConnectorError(f"{binary} did not report {profile} as its Kiro home, so the user's MCP servers "
                              "cannot be kept out. Kiro was not started.")
