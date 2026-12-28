@@ -14,7 +14,7 @@ from typing import Any, Dict, List, Mapping, Optional
 
 from secure.clients import HttpResponse
 from secure.contracts import IntegrationBinding
-from secure.registry import StoreError
+from secure.registry import StoreError, _binding_storage_fields
 
 ACCOUNT = "111111111111"
 NOW = datetime(2026, 12, 23, 12, 0, 0, tzinfo=timezone.utc)
@@ -100,7 +100,7 @@ class FakeStore:
     """In-memory store. Mutation is only possible through put(); reads never write."""
 
     def __init__(self, *bindings: IntegrationBinding, fail: Optional[StoreError] = None, raw: Optional[List[dict]] = None):
-        self.items: Dict[str, dict] = {b.id: {"id": b.id, "binding_json": b.model_dump_json()} for b in bindings}
+        self.items: Dict[str, dict] = {b.id: {"id": b.id, **_binding_storage_fields(b)} for b in bindings}
         for r in raw or []:
             self.items[r["id"]] = r
         self.fail, self.puts, self.reads, self.race = fail, [], 0, None
@@ -121,7 +121,7 @@ class FakeStore:
         result = self.items.get(integration_id)
         late = self.late_commits.pop(integration_id, None)
         if late is not None:  # the timed-out write lands just AFTER this read observed the old state
-            self.items[integration_id] = {"id": integration_id, "binding_json": late.model_dump_json()}
+            self.items[integration_id] = {"id": integration_id, **_binding_storage_fields(late)}
             self.puts.append(integration_id)
         return result
 
@@ -147,7 +147,7 @@ class FakeStore:
         if not ok:
             raise StoreError("store_conflict")
         self.puts.append(binding.id)
-        self.items[binding.id] = {"id": binding.id, "binding_json": binding.model_dump_json()}
+        self.items[binding.id] = {"id": binding.id, **_binding_storage_fields(binding)}
         if step:  # committed, then the caller still sees an error (timeout after commit)
             if step.get("reads_fail"):
                 self.fail = StoreError("store_unreachable")

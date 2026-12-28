@@ -1739,6 +1739,8 @@ def _execute_rotate(lease: "commands.ExecutionLease") -> Dict[str, Any]:
     now = rt.now()
     admin = rt.admin(_write_binding(p["integration_id"]))
     info = admin.key_info(p["key_id"])
+    if info is not None and _CODING_ALIAS.fullmatch(str(info.get("key_alias") or "")):
+        raise commands.DefinitiveFailure("coding session keys cannot be rotated", {"code": "coding_key_rotation_forbidden"}, 403)
     if info is None or gw.key_state(info, now) != "active":
         raise commands.DefinitiveFailure("only an active key can be rotated", status_code=409)
     seconds = gw.remaining_seconds(info, now)
@@ -1886,6 +1888,8 @@ def _key_command(integration_id: str, key_id: str, request: Request, role: Role,
     is_owner = isinstance(owner, str) and same_principal(owner, actor.principal) and md.get(gw.CK_MANAGED) is True
     if not is_owner and role < Role.ADMIN:
         raise HTTPException(status_code=403, detail="only the key owner or an ADMIN can change this key")
+    if action == KEY_ROTATE_ACTION and _CODING_ALIAS.fullmatch(str(info.get("key_alias") or "")):
+        raise HTTPException(status_code=403, detail={"code": "coding_key_rotation_forbidden"})
     payload = {"op": verb, "integration_id": binding.id, "key_id": key_id,
                "owner": commands.normalize_principal(actor.principal)}
     if action == KEY_ROTATE_ACTION:

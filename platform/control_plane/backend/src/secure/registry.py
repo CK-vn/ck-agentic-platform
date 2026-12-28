@@ -25,17 +25,18 @@ import json
 import re
 from dataclasses import dataclass, field
 from datetime import datetime
+from decimal import Decimal
 from ipaddress import IPv4Network
 from typing import Any, Callable, Dict, List, Literal, Mapping, Optional, Protocol, Tuple, Union
 
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, ConfigDict, StrictInt, ValidationError
 
 from .clients import ClientConfig, Transport, VendorFailure, default_transport, get_json
 from .contracts import (
     CapabilityReport, IntegrationBinding, PrivateGatewayOutputs, PublicIntegration, SourceMeta, SourceResult,
     derive_integration_id, empty, is_integration_id, live, not_configured, parse_arn, partial, unavailable,
 )
-from .protected_routes import ApprovedQualification
+from .protected_routes import ApprovedQualification, Protocol as ProtectedProtocol
 
 MAX_PAGE = 100
 DEFAULT_PAGE = 50
@@ -198,6 +199,32 @@ class BindingInvalid(RegistryError):
 # ----------------------------------------------------------------------------- stores
 
 
+_PROTECTED_QUALIFICATIONS = "protected_qualifications_json"
+_QUALIFICATIONS_SCHEMA_VERSION = 1
+
+
+class _StoredQualifications(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    schema_version: StrictInt
+    binding_version: StrictInt
+    qualifications: Dict[ProtectedProtocol, ApprovedQualification]
+
+
+def _binding_storage_fields(binding: IntegrationBinding) -> Dict[str, Any]:
+    """Keep the base document readable by older replicas. Qualifications share its conditional write."""
+    fields = {
+        "binding_json": binding.model_dump_json(exclude={"protected_qualifications"}),
+        "binding_version": binding.binding_version,
+    }
+    if binding.protected_qualifications:
+        fields[_PROTECTED_QUALIFICATIONS] = _StoredQualifications(
+            schema_version=_QUALIFICATIONS_SCHEMA_VERSION, binding_version=binding.binding_version,
+            qualifications=binding.protected_qualifications,
+        ).model_dump_json()
+    return fields
+
+
 class IntegrationStore(Protocol):
     def read_page(self, *, after: Optional[str], limit: int) -> List[Mapping[str, Any]]: ...
     def get(self, integration_id: str) -> Optional[Mapping[str, Any]]: ...
@@ -249,6 +276,12 @@ class DynamoIntegrationStore:
     def __init__(self, table: Any):
         self._t = table
 
+    @staticmethod
+    def _record(item: Mapping[str, Any]) -> Dict[str, Any]:
+        return {"id": item["sk"], "binding_json": item.get("binding_json"),
+                "binding_version": item.get("binding_version"),
+                _PROTECTED_QUALIFICATIONS: item.get(_PROTECTED_QUALIFICATIONS)}
+
     def read_page(self, *, after: Optional[str], limit: int) -> List[Mapping[str, Any]]:
         from boto3.dynamodb.conditions import Key
 
@@ -263,7 +296,7 @@ class DynamoIntegrationStore:
                 if start:
                     kw["ExclusiveStartKey"] = start
                 resp = self._t.query(**kw)
-                items += [{"id": i["sk"], "binding_json": i.get("binding_json")} for i in resp.get("Items", [])]
+                items += [self._record(i) for i in resp.get("Items", [])]
                 start = resp.get("LastEvaluatedKey")
                 if not start or len(items) >= limit:
                     break
@@ -276,13 +309,13 @@ class DynamoIntegrationStore:
             item = self._t.get_item(Key={"pk": PARTITION_KEY, "sk": integration_id}, ConsistentRead=True).get("Item")
         except Exception as exc:  # noqa: BLE001
             raise _ddb_error(exc) from None
-        return {"id": item["sk"], "binding_json": item.get("binding_json")} if item else None
+        return self._record(item) if item else None
 
     def put(self, binding: IntegrationBinding) -> None:
         """Optimistic write: a stale binding_version is refused rather than overwritten."""
         item = {
-            "pk": PARTITION_KEY, "sk": binding.id, "binding_json": binding.model_dump_json(),
-            "binding_version": binding.binding_version, "gateway_id": binding.gateway_id, "region": binding.region,
+            "pk": PARTITION_KEY, "sk": binding.id, "gateway_id": binding.gateway_id, "region": binding.region,
+            **_binding_storage_fields(binding),
         }
         kw: Dict[str, Any] = {"Item": item}
         if binding.binding_version == 1:
@@ -417,10 +450,25 @@ class IntegrationRegistry:
 
     @staticmethod
     def _parse(record: Mapping[str, Any]) -> IntegrationBinding:
-        b = IntegrationBinding.model_validate_json(record["binding_json"])
+        base = json.loads(record["binding_json"])
+        if isinstance(base, dict):
+            base.pop("protected_qualifications", None)  # Only the versioned item attribute can qualify a route.
+        b = IntegrationBinding.model_validate(base)
         if b.id != record["id"]:
             raise ValueError("record id mismatch")
-        return b
+        # Keep valid binding data available for revocation, even when admission evidence is unusable.
+        raw, item_version = record.get(_PROTECTED_QUALIFICATIONS), record.get("binding_version")
+        if not isinstance(raw, str) or type(item_version) not in (int, Decimal) or item_version != b.binding_version:
+            return b
+        try:
+            metadata = _StoredQualifications.model_validate_json(raw)
+        except ValidationError:
+            return b
+        if (metadata.schema_version != _QUALIFICATIONS_SCHEMA_VERSION or metadata.binding_version != b.binding_version
+                or any(q.evidence.integration_id != b.id or q.evidence.protocol != protocol
+                       for protocol, q in metadata.qualifications.items())):
+            return b
+        return b.updated(protected_qualifications=metadata.qualifications)
 
     def list_integrations(self, limit: int = DEFAULT_PAGE, cursor: Optional[str] = None) -> SourceResult[Any]:
         meta = self._meta()
