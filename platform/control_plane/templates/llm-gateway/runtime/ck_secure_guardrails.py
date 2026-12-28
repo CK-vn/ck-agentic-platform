@@ -699,7 +699,11 @@ class CKSecureBedrockGuardrail(BedrockGuardrail):
         except HTTPException as exc:
             status, said = exc.status_code, exc.detail
         if status != 200:  # the native hook reads this text to decide whether to split
-            raise HTTPException(status, "The content is too large for one guardrail call" if self._is_input_too_large_error(said)
+            too_large = self._is_input_too_large_error(said)
+            if too_large and len(content) == 1:
+                # Preserve the text boundary so the verdict covers the entire item.
+                raise _Refusal(413, _TOO_LARGE, "The mandatory guardrail could not scan the entire text item")
+            raise HTTPException(status, "The content is too large for one guardrail call" if too_large
                                 else "The guardrail service refused the call")
         answer = reply.json()
         verdict = _verdict(answer)

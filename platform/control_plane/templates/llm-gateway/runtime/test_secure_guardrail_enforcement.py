@@ -1357,6 +1357,29 @@ def upstream_calls(e):
     return e.llm_bodies + getattr(e, "sent", [])
 
 
+@pytest.mark.parametrize("route", ["chat", "messages"])
+@pytest.mark.parametrize("source", ["INPUT", "OUTPUT"])
+def test_rejects_a_text_item_that_the_service_cannot_scan_whole(proxy, route, source):
+    client, _ = proxy
+    with respx.mock(assert_all_called=False) as respx_mock:
+        edges = (Edges if route == "chat" else ClaudeEdges)(respx_mock)
+        edges.verdict = lambda side, _: (
+            httpx.Response(400, json={"message": "Input is too long"}) if side == source else answer()
+        )
+        body = {"messages": [{"role": "user", "content": "Synthetic request"}], "stream": False}
+        if route == "chat":
+            response = client.post("/chat/completions", headers=AUTH, json={"model": "m", "caching": False, **body})
+        else:
+            response = post_messages(client, _nested(**body))
+
+    assert response.status_code == 413 and "ck_guardrail_payload_too_large" in response.text
+    sides = [side for side, _ in edges.scans]
+    assert sides[0] == "INPUT" and sides[-1] == source
+    if source == "INPUT":
+        assert len(sides) == 1
+    assert len(upstream_calls(edges)) == (0 if source == "INPUT" else 1)
+
+
 @pytest.mark.parametrize("where", ["first", "second"])
 @pytest.mark.parametrize("route", ["chat", "messages"])
 def test_one_bad_answer_among_good_ones_is_never_merged_away(proxy, route, where):
