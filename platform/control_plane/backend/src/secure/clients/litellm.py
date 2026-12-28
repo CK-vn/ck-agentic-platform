@@ -105,8 +105,9 @@ class LiteLLMClient:
     def _row(row: Any, *, session_scoped: bool = False) -> UsageRecord:
         if not isinstance(row, dict):
             raise RowInvalid("not_an_object")
-        rid = clean_id(row.get("request_id"))
-        if rid is None:
+        raw_id = row.get("request_id")
+        rid = raw_id if session_scoped else clean_id(raw_id)
+        if not isinstance(rid, str) or not rid:
             raise RowInvalid("no_request_id")
         if session_scoped:
             if not rid.isascii() or not rid.isprintable():

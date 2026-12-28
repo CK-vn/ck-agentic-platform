@@ -185,9 +185,10 @@ def test_key_scoped_spend_drops_unbound_rows_even_if_vendor_ignores_filter():
     assert key_id not in result.model_dump_json()
 
 
-def test_key_scoped_spend_keeps_long_responses_usage_with_a_safe_reference():
+@pytest.mark.parametrize("size", [185, 217, 385, 425])
+def test_key_scoped_spend_keeps_long_responses_usage_with_a_safe_reference(size):
     key_id = "a" * 64
-    responses_id = "resp_" + "xY9_-" * 36 + "=="
+    responses_id = ("resp_" + "xY9_-" * size)[:size - 2] + "=="
     row = spend_row(rid=responses_id, api_key=key_id, logical="client-content-canary")
     client, _, _ = litellm(routes={"/spend/logs/v2": spend_page([row, row])})
 
