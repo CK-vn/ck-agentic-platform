@@ -5,7 +5,7 @@ The Devices & Sessions tab is at `/govern/dev-tools?tab=pilot`. It uses the conn
 ## Configure the pilot
 
 1. Use an isolated pilot tenant and a synthetic repository. Provision the coding table and opt in using the [AWS backend parameters](../../infrastructure/aws-backend/README.md#agentic-coding-pilot). Assign Cognito identities for the developer and a separate operator. Include both subjects in the pilot allowlist.
-2. Register and verify the pilot model gateway through Secure. [Pre-approve its session keys](#pre-approve-session-keys). Specify an approved served alias for each tool and size the session quotas for rehearsal. LiteLLM's pinned CK mandatory guardrail refuses Responses requests on protected gateways. Set `CodingCodexGatewayIntegrationId` to a separately approved Responses-capable binding when the Claude binding is protected. A protected gateway also refuses message shapes beyond what its guardrail can scan, so check actual Claude tool calls in rehearsal.
+2. Register and verify the pilot model gateway through Secure. [Pre-approve its session keys](#pre-approve-session-keys). Specify an approved served alias for each tool and size the session quotas for rehearsal. [Qualify each protected model route](#qualify-protected-claude-and-codex-routes) for bank mode. A legacy environment can route Codex through a separately approved Responses-capable binding using `CodingCodexGatewayIntegrationId`.
 3. Set the pilot MCP API base URL and publish a policy from **Pilot policies**. Assign the harnesses to the policy, set the model aliases, enable pilot MCP tools, and add `onboarding_standard` and `draft_pr_preview` to the MCP allowlist. If the policy lists model aliases, include both the Claude and the Codex alias. To create an actual draft PR in the synthetic repository, configure the scoped GitHub integration and add `create_draft_pr`.
 4. For Kiro Enterprise profile evidence, supply the pilot profile ID and its Region. The optional readback displays the vendor-reported policy revision associated with that profile. Verify the enabled controls on the actual enrolled Kiro CLI separately.
 
@@ -41,6 +41,32 @@ printf 'header = "Authorization: Bearer %s"\n' "$APPROVER_TOKEN" |
 To withdraw a pre-approval, disable or delete the policy. Request a new policy with a fresh idempotency key if the scope changes.
 
 `llm_gateway_key` auto-approval policies no longer pre-approve the pilot. A deployment that had written them by hand needs the two policies above. Key commands already queued under `llm_gateway_key` can still be approved and run.
+
+### Qualify protected Claude and Codex routes
+
+In the approved sandbox, deploy the reviewed overlay digest. Set
+`CodingRequireProtectedGateway=true` and keep new pilot keys paused while the
+release is qualified. Use the separate, scoped rehearsal
+credential to exercise the actual installed client, including an allowed tool
+round trip, an input denial before inference, an output denial and a fresh
+request after revocation. Capture each result with its protocol and client version.
+
+For each passing protocol, submit the exact sandbox receipt to
+`POST /secure/integrations/{integration_id}/verify-protected-route`. The body
+contains the current `expected_version` and a `qualification` with the
+integration ID, protocol, model alias, launcher-reported client version,
+running image digest, guardrail ID, published version and binding revision,
+SSM config version, loaded config SHA-256, ECS task definition ARN,
+`rehearsed_at` and `rehearsal_result`. Use `anthropic_messages` for Claude Code
+and `openai_responses` for Codex CLI. The receipt says `passed` only for the
+tested tuple. A different administrator approves it through **Operate → Approvals**.
+
+After approval, keep the subject allowlist limited to the rehearsal accounts.
+Resume issuance in the sandbox and open a test session from a managed device
+with the qualified client version. Confirm the session opens under protected
+admission, and revoke it as the operator. Add pilot users after this rehearsal
+passes. On rollback, pause issuance and revoke active grants through the same
+binding before changing it.
 
 ## Live prerequisites
 
