@@ -258,6 +258,30 @@ def _endpoint(v: Optional[str]) -> Optional[str]:
     return f"https://{p.hostname.lower()}"
 
 
+class PrivateGatewayOutputs(_Frozen):
+    """Deployment outputs that can be compared with live AWS inventory."""
+
+    model_config = ConfigDict(frozen=True, extra="ignore")
+
+    gateway_endpoint: str
+    vpc_id: str = Field(pattern=r"^vpc-[0-9a-f]{8,17}$")
+    alb_arn: str
+    alb_dns_name: str
+    private_dns_zone_id: str = Field(pattern=r"^Z[A-Z0-9]+$")
+    private_certificate_arn: str
+
+    @field_validator("gateway_endpoint")
+    @classmethod
+    def _private_origin(cls, value: str) -> str:
+        # Use the exact origin emitted by Terraform so URL parsing and Route 53
+        # agree on the hostname before any network request.
+        if _endpoint(value) != value or not re.fullmatch(
+            r"https://(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", value,
+        ):
+            raise ValueError("expected a canonical HTTPS origin with a DNS name")
+        return value
+
+
 def parse_arn(value: str, service: str, resource_re: str) -> "re.Match[str]":
     m = _ARN.match(value or "")
     if not m or m.group(2) != service:

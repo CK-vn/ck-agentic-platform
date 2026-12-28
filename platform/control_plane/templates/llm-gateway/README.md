@@ -78,6 +78,55 @@ The deployment provisions:
 - CloudWatch log group `/aws/ecs/<name>/litellm` (30-day retention)
 - IAM task role with `bedrock:InvokeModel`, `bedrock:Converse*`, `bedrock:ApplyGuardrail`
 
+### Private bank pilot
+
+Set `private_ingress` in the bank's Terraform inputs. Supply `existing_vpc_id` and
+`private_ingress.subnet_ids` for the approved VPC and private subnets in at least
+two Availability Zones. Supply `hostname`, `hosted_zone_id`, `hosted_zone_name`,
+and `certificate_arn` for the private Route 53 zone and the bank's ACM certificate.
+Leave `private_ingress` unset for the public CloudFront deployment.
+
+Set `inference_cidrs` and `admin_cidrs` to disjoint IPv4 ranges as the ALB will see
+them after VPN, proxy, or NAT routing. Both classes use the same internal HTTPS
+origin. The inference allowlist is `GET /v1/models` and `POST` to
+`/v1/chat/completions`, `/v1/messages`, or `/v1/responses`. The control plane
+and ops use the same target group for authenticated management, including
+protected readiness, key verification and revocation. Management paths from
+inference-only ranges receive 403. Install the bank's CA trust chain in both
+the backend and the approved clients.
+
+The private `models` map is keyed by approved LiteLLM alias. Each entry takes a
+geographic system inference `profile_arn` in the deployment account and region,
+and the full approved set of destination foundation `model_arns`. Planning reads
+the live profile and requires an exact match. The task role grants access to the
+source and destination model ARNs only via the approved profiles. Enable `require_mandatory_guardrail`
+and supply an enforcing guardrail ID and published version. Terraform creates Bedrock
+interface endpoints by default. Set `create_bedrock_endpoints = false` within
+`private_ingress` when using bank-managed connectivity.
+
+The deployment pipeline must persist the Terraform outputs and the approved
+`private_ingress.admin_cidrs` input on the deployed `llm-gateway` row. Secure checks
+the row's AWS account, ECS service, target group, VPC, ALB, HTTPS listener,
+certificate selection, and private DNS alias against AWS inventory. It verifies
+that the recorded operations sources and the allowed inference routes forward
+only to the ECS target group, then checks TLS and readiness from the backend.
+Pass the approved private zone ARNs in the backend stack's
+`SecurePrivateGatewayZoneArns` parameter, and scope
+the existing secret and configuration permissions to this gateway. When enabling
+protected runtime readback, authorize `elasticloadbalancing:DescribeTargetHealth`
+for the bank control-plane role as part of readiness. The bank deploy role needs
+read access to the approved network, TLS and inference-profile inventory, and
+permission to change the named record in the approved hosted zone.
+
+Before an authorized SSA sandbox apply, confirm the released image digest,
+provider account and role, destination regions, DNS and CA trust, and backend
+network reachability. Capture the reviewed Git SHA, the approved configuration
+digest and synthetic results without exposing Terraform state, credentials or
+customer data. After apply, verify TLS from the managed client, admin denial
+with a developer key, and access denial from outside the pilot networks. From
+the control plane, verify and revoke a synthetic key. Preserve the binding and
+the admin path during rollback until revocation is confirmed.
+
 ## Upgrading LiteLLM
 
 `runtime/litellm-upstream.json` is the only place the upstream image is named: release, image digest, and the

@@ -4,12 +4,16 @@
 # restarting the service rolls out new configuration without rebuilding the image.
 
 locals {
+  model_targets = local.private_mode ? {
+    for alias, profile in local.private_models : alias => split("/", profile.profile_arn)[1]
+  } : { for model in distinct(var.enabled_models) : model => model }
+
   litellm_config = yamlencode({
     model_list = [
-      for m in var.enabled_models : {
-        model_name = m
+      for alias in(local.private_mode ? keys(local.model_targets) : var.enabled_models) : {
+        model_name = alias
         litellm_params = {
-          model           = "bedrock/${m}"
+          model           = "bedrock/${local.model_targets[alias]}"
           aws_region_name = data.aws_region.current.region
           # Bedrock Converse rejects LangChain/OpenAI-family tool_choice values
           # ("any"). LangChain's create_tool_calling_agent and with_structured_output
@@ -102,6 +106,23 @@ resource "aws_ssm_parameter" "config" {
   tags = merge(local.common_tags, { Name = "${local.tag_name} Config" })
 
   lifecycle {
+    precondition {
+      condition = !local.private_mode || (
+        var.require_mandatory_guardrail && var.guardrail_mode == "enforce" &&
+        can(regex("^[a-z0-9]+$", var.attach_guardrail_id)) && length(local.private_models) > 0 &&
+        alltrue([
+          for alias, profile in local.private_models : (
+            can(regex("^[A-Za-z0-9][A-Za-z0-9._-]*$", alias)) &&
+            startswith(profile.profile_arn, "${local.bedrock_arn_prefix}:${data.aws_region.current.region}:${data.aws_caller_identity.current.account_id}:inference-profile/") &&
+            can(regex("/[a-z][a-z0-9-]*\\.[A-Za-z0-9.:-]+$", profile.profile_arn)) &&
+            !can(regex("/global\\.", profile.profile_arn)) &&
+            length(profile.model_arns) > 0 &&
+            alltrue([for arn in profile.model_arns : can(regex("^${local.bedrock_arn_prefix}:[a-z0-9-]+::foundation-model/[A-Za-z0-9.:-]+$", arn))])
+          )
+        ])
+      )
+      error_message = "Private ingress requires a mandatory enforcing guardrail and exact regional Bedrock foundation-model ARNs for approved geographic inference profiles in the deployment account."
+    }
     precondition {
       condition     = !var.require_mandatory_guardrail || local.attach_gr
       error_message = "require_mandatory_guardrail is true but attach_guardrail_id is empty: the gateway would serve requests without its mandatory guardrail."

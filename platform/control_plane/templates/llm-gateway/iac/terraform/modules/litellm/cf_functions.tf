@@ -13,7 +13,7 @@
 # constraint (unlike Lambda@Edge), no cold start, and no IAM role.
 
 locals {
-  auth_enabled = var.fsi_app_signing_secret != ""
+  auth_enabled = !local.private_mode && var.fsi_app_signing_secret != ""
 }
 
 resource "aws_cloudfront_function" "auth" {

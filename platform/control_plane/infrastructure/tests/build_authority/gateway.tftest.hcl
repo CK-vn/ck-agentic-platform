@@ -49,7 +49,7 @@ run "with_its_key_the_console_is_behind_the_gate" {
     error_message = "the gate does not verify with this gateway's key and audience"
   }
   assert {
-    condition     = [for f in one(aws_cloudfront_distribution.litellm.default_cache_behavior).function_association : f.event_type if f.event_type == "viewer-request"] == ["viewer-request"]
+    condition     = [for f in one(aws_cloudfront_distribution.litellm[0].default_cache_behavior).function_association : f.event_type if f.event_type == "viewer-request"] == ["viewer-request"]
     error_message = "the gate is not in front of the console"
   }
 }

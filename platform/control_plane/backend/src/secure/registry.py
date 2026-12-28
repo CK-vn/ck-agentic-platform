@@ -9,9 +9,9 @@ Writes happen only in `apply_discovery(expected_digest=...)`, `verify(expected_v
 raises `StaleTarget` (HTTP 409 `requires_new_approval`) instead of writing when it has moved.
 `discover()` / `plan_discovery()` are read-only previews. The routes reach the writers only through
 `secure.registry_gate` executors, after approval and a strict durable audit event. Discovery works from existing deployment records and real
-tagged inventory. When the record lacks the ECS cluster/service, the service is resolved
-from tag inventory and accepted only if its load balancer and the CloudFront distribution in
-the record confirm the gateway endpoint. Ambiguity or a missing match is reported as
+tagged inventory. Private gateways require AWS and TLS evidence even when the record
+includes ECS ARNs. Legacy tag inventory requires the load balancer and CloudFront
+distribution to confirm the gateway endpoint. Ambiguity or a missing match is reported as
 `unresolved`; a name is never guessed.
 
 IDs are `derive_integration_id(region, gateway_id)`, so scan order, insertion order and
@@ -25,13 +25,15 @@ import json
 import re
 from dataclasses import dataclass, field
 from datetime import datetime
+from ipaddress import IPv4Network
 from typing import Any, Callable, Dict, List, Literal, Mapping, Optional, Protocol, Tuple, Union
 
 from pydantic import BaseModel, ValidationError
 
+from .clients import ClientConfig, Transport, VendorFailure, default_transport, get_json
 from .contracts import (
-    CapabilityReport, IntegrationBinding, PublicIntegration, SourceMeta, SourceResult, derive_integration_id,
-    empty, is_integration_id, live, not_configured, partial, unavailable,
+    CapabilityReport, IntegrationBinding, PrivateGatewayOutputs, PublicIntegration, SourceMeta, SourceResult,
+    derive_integration_id, empty, is_integration_id, live, not_configured, parse_arn, partial, unavailable,
 )
 
 MAX_PAGE = 100
@@ -39,6 +41,18 @@ DEFAULT_PAGE = 50
 PARTITION_KEY = "INTEGRATION"
 GATEWAY_TEMPLATE = "llm-gateway"
 FOUNDATION_TEMPLATE = "foundation-stack"
+PRIVATE_INGRESS = "private_alb"
+PRIVATE_OUTPUTS = ("private_dns_zone_id", "private_certificate_arn")
+# Matches the Terraform private_inference listener rules.
+_PRIVATE_INFERENCE_PATHS = {
+    "GET": ("/v1/models",),
+    "POST": ("/v1/chat/completions", "/v1/messages", "/v1/responses"),
+}
+_RULE_CONDITION_CONFIG = {
+    "http-request-method": "HttpRequestMethodConfig",
+    "path-pattern": "PathPatternConfig",
+    "source-ip": "SourceIpConfig",
+}
 
 # Fields that discovery owns. Everything else on a binding (guardrail bindings, revisions,
 # capabilities) is server-managed state that re-discovery must not overwrite.
@@ -661,7 +675,13 @@ class IntegrationRegistry:
         if not master:
             return fail("master_secret_missing")
 
-        if outputs.get("cluster_arn") and outputs.get("service_arn"):
+        ingress = outputs.get("ingress_mode") or "cloudfront"
+        if ingress not in ("cloudfront", PRIVATE_INGRESS) or (
+            ingress == "cloudfront" and any(outputs.get(key) for key in PRIVATE_OUTPUTS)
+        ):
+            return fail("ingress_mode_invalid")
+
+        if ingress == "cloudfront" and outputs.get("cluster_arn") and outputs.get("service_arn"):
             cluster_arn, service_arn = outputs["cluster_arn"], outputs["service_arn"]
         else:
             if self._inventory is None:
@@ -755,11 +775,109 @@ class AwsDeploymentSource:
         return self._scan(FOUNDATION_TEMPLATE)
 
 
+def _in_account(arn: Any, service: str, resource: str, region: str, account: Any) -> bool:
+    if not isinstance(arn, str):
+        return False
+    try:
+        parsed = parse_arn(arn, service, resource)
+    except ValueError:
+        return False
+    return (parsed.group(3), parsed.group(4)) == (region, account)
+
+
+def _private_ops_sources(params: Mapping[str, Any]) -> set[str]:
+    ingress = params.get("private_ingress")
+    cidrs = ingress.get("admin_cidrs") if isinstance(ingress, dict) else None
+    if not isinstance(cidrs, list) or not all(isinstance(cidr, str) and "/" in cidr for cidr in cidrs):
+        return set()
+    try:
+        networks = [IPv4Network(cidr, strict=False) for cidr in cidrs]
+    except ValueError:
+        return set()
+    return {str(network) for network in networks} if all(network.prefixlen for network in networks) else set()
+
+
+def _fixed_forbidden(actions: List[Mapping[str, Any]]) -> bool:
+    return (
+        len(actions) == 1 and actions[0].get("Type") == "fixed-response"
+        and actions[0].get("FixedResponseConfig", {}).get("StatusCode") == "403"
+    )
+
+
+def _forwards_only_to(actions: List[Mapping[str, Any]], target_group_arn: str) -> bool:
+    if len(actions) != 1 or actions[0].get("Type") != "forward":
+        return False
+    action = actions[0]
+    direct = action.get("TargetGroupArn")
+    if "ForwardConfig" not in action:
+        return direct == target_group_arn
+    groups = action["ForwardConfig"].get("TargetGroups") or []
+    return (
+        direct in (None, target_group_arn) and len(groups) == 1
+        and groups[0].get("TargetGroupArn") == target_group_arn and groups[0].get("Weight", 1) > 0
+    )
+
+
+def _rule_conditions(conditions: List[Mapping[str, Any]]) -> Optional[frozenset[Tuple[str, Tuple[str, ...]]]]:
+    values_by_field: Dict[str, Tuple[str, ...]] = {}
+    for condition in conditions:
+        name = condition.get("Field")
+        config_name = _RULE_CONDITION_CONFIG.get(name)
+        if not config_name or name in values_by_field:
+            return None
+        config = condition.get(config_name) or {}
+        legacy = condition.get("Values") or []
+        values = config.get("Values", legacy if name == "path-pattern" else [])
+        if (
+            condition.get("RegexValues") or config.get("RegexValues")
+            or not values or (legacy and sorted(legacy) != sorted(values))
+        ):
+            return None
+        values_by_field[name] = tuple(sorted(values))
+    return frozenset(values_by_field.items())
+
+
+def _confirms_private_rules(elb: Any, listener_arn: str, target_group_arn: str, ops_sources: set[str]) -> bool:
+    expected = {
+        frozenset({("http-request-method", (method,)), ("path-pattern", paths)})
+        for method, paths in _PRIVATE_INFERENCE_PATHS.items()
+    }
+    expected.update(frozenset({("source-ip", (cidr,))}) for cidr in ops_sources)
+    rule_count = len(expected) + 1  # DescribeRules includes the default rule.
+    if rule_count > 400:
+        return False
+    result = elb.describe_rules(ListenerArn=listener_arn, PageSize=rule_count)
+    rules = result.get("Rules") or []
+    if result.get("NextMarker") or len(rules) != rule_count or len({r.get("Priority") for r in rules}) != rule_count:
+        return False
+    default_seen = False
+    for rule in rules:
+        conditions = rule.get("Conditions") or []
+        actions = rule.get("Actions") or []
+        if rule.get("Transforms"):
+            return False
+        if rule.get("IsDefault") is True:
+            if default_seen or rule.get("Priority") != "default" or conditions or not _fixed_forbidden(actions):
+                return False
+            default_seen = True
+            continue
+        match = _rule_conditions(conditions)
+        if (
+            rule.get("IsDefault") is not False or match is None or match not in expected
+            or not _forwards_only_to(actions, target_group_arn)
+        ):
+            return False
+        expected.remove(match)
+    return default_seen and not expected
+
+
 class AwsInventory:
     """Resolve ECS from tagged inventory and read rollout state. `client(service, region)`."""
 
-    def __init__(self, client: Callable[[str, str], Any], max_pages: int = 5):
+    def __init__(self, client: Callable[[str, str], Any], max_pages: int = 5, *,
+                 private_transport: Transport = default_transport):
         self._client, self._max = client, max_pages
+        self._private_transport = private_transport
 
     def find_ecs_service(self, rec: Mapping[str, Any]) -> Union[EcsMatch, str]:
         region, reason = deployment_region(rec)
@@ -769,35 +887,140 @@ class AwsInventory:
         params = rec.get("parameters") or {}
         project = params.get("project_name") or rec.get("project_name")
         env = params.get("environment")
-        if not (project and env):
-            return "inventory_tags_missing"
-        filters = [{"Key": "Module", "Values": [GATEWAY_TEMPLATE]}, {"Key": "Project", "Values": [str(project)]},
-                   {"Key": "Environment", "Values": [str(env)]}]
+        private = outputs.get("ingress_mode") == PRIVATE_INGRESS
         try:
-            tagging, ecs = self._client("resourcegroupstaggingapi", region), self._client("ecs", region)
-            arns: List[str] = []
-            pages = tagging.get_paginator("get_resources").paginate(TagFilters=filters, ResourceTypeFilters=["ecs:service"])
-            for i, page in enumerate(pages):
-                if i >= self._max:
-                    return "inventory_truncated"
-                arns += [m["ResourceARN"] for m in page.get("ResourceTagMappingList", [])]
+            cluster, service_arn = outputs.get("cluster_arn"), outputs.get("service_arn")
+            ops_sources = _private_ops_sources(params) if private else set()
+            if private and (not ops_sources or bool(cluster) != bool(service_arn) or outputs.get("cloudfront_distribution_id")):
+                return "endpoint_unconfirmed"
+            if private and cluster and service_arn:
+                arns = [service_arn]
+            else:
+                if not (project and env):
+                    return "inventory_tags_missing"
+                arns, error = self._tagged_services(region, str(project), str(env))
+                if error:
+                    return error
             if not arns:
                 return "ecs_service_not_found"
+            evidence = PrivateGatewayOutputs.model_validate(outputs) if private else None
+            ecs = self._client("ecs", region)
             confirmed: List[EcsMatch] = []
             for arn in sorted(arns):
                 parts = arn.split("/")
                 if len(parts) != 3:
                     continue  # old-format ARN has no cluster; cannot be confirmed
-                svc = ecs.describe_services(cluster=parts[1], services=[arn]).get("services", [])
-                if len(svc) == 1 and self._confirms(svc[0], outputs, region):
-                    confirmed.append(EcsMatch(cluster_arn=svc[0]["clusterArn"], service_arn=svc[0]["serviceArn"], endpoint_confirmed=True))
+                if private and not _in_account(arn, "ecs", r"service/[\w-]+/[\w-]+", region, rec.get("aws_account")):
+                    continue
+                services = ecs.describe_services(cluster=parts[1], services=[arn]).get("services", [])
+                if len(services) != 1:
+                    continue
+                svc = services[0]
+                if evidence is not None:
+                    expected_cluster = f"{parts[0].rsplit(':', 1)[0]}:cluster/{parts[1]}"
+                    if svc.get("serviceArn") != arn or svc.get("clusterArn") != expected_cluster or (
+                        cluster and cluster != expected_cluster
+                    ) or not self._confirms_private(svc, evidence, region, rec.get("aws_account"), ops_sources):
+                        continue
+                elif not self._confirms(svc, outputs, region):
+                    continue
+                confirmed.append(EcsMatch(cluster_arn=svc["clusterArn"], service_arn=svc["serviceArn"], endpoint_confirmed=True))
+        except ValidationError:
+            return "endpoint_unconfirmed"
         except Exception as exc:  # noqa: BLE001
             response = getattr(exc, "response", None)
             code = response.get("Error", {}).get("Code", "") if isinstance(response, dict) else ""
             return "inventory_denied" if "AccessDenied" in code or "Unauthorized" in code else "inventory_error"
         if len(confirmed) == 1:
+            if evidence is not None and not self._private_endpoint_ready(evidence.gateway_endpoint):
+                return "private_endpoint_unavailable"
             return confirmed[0]
         return "ecs_service_ambiguous" if len(confirmed) > 1 else "endpoint_unconfirmed"
+
+    def _tagged_services(self, region: str, project: str, env: str) -> Tuple[List[str], Optional[str]]:
+        filters = [{"Key": "Module", "Values": [GATEWAY_TEMPLATE]}, {"Key": "Project", "Values": [project]},
+                   {"Key": "Environment", "Values": [env]}]
+        tagging = self._client("resourcegroupstaggingapi", region)
+        pages = tagging.get_paginator("get_resources").paginate(TagFilters=filters, ResourceTypeFilters=["ecs:service"])
+        arns: List[str] = []
+        for i, page in enumerate(pages):
+            if i >= self._max:
+                return [], "inventory_truncated"
+            arns.extend(m["ResourceARN"] for m in page.get("ResourceTagMappingList", []))
+        return arns, None
+
+    def _confirms_private(self, svc: Mapping[str, Any], evidence: PrivateGatewayOutputs,
+                          region: str, account: Any, ops_sources: set[str]) -> bool:
+        lbs = svc.get("loadBalancers") or []
+        if svc.get("status") != "ACTIVE" or len(lbs) != 1:
+            return False
+        target = lbs[0]
+        tg_arn = target.get("targetGroupArn")
+        if target.get("containerName") != "litellm" or target.get("containerPort") != 4000 or not all((
+            _in_account(tg_arn, "elasticloadbalancing", r"targetgroup/[\w-]+/[0-9a-f]+", region, account),
+            _in_account(evidence.alb_arn, "elasticloadbalancing", r"loadbalancer/app/[\w-]+/[0-9a-f]+", region, account),
+            _in_account(evidence.private_certificate_arn, "acm", r"certificate/[0-9a-f-]+", region, account),
+        )):
+            return False
+        elb = self._client("elbv2", region)
+        groups = elb.describe_target_groups(TargetGroupArns=[tg_arn]).get("TargetGroups", [])
+        if len(groups) != 1:
+            return False
+        group = groups[0]
+        if (group.get("TargetGroupArn"), group.get("VpcId"), group.get("TargetType"), group.get("Port"),
+            group.get("LoadBalancerArns")) != (tg_arn, evidence.vpc_id, "ip", 4000, [evidence.alb_arn]):
+            return False
+        load_balancers = elb.describe_load_balancers(LoadBalancerArns=[evidence.alb_arn]).get("LoadBalancers", [])
+        if len(load_balancers) != 1:
+            return False
+        lb = load_balancers[0]
+        if (lb.get("LoadBalancerArn"), lb.get("VpcId"), lb.get("DNSName"), lb.get("Type"), lb.get("Scheme")) != (
+            evidence.alb_arn, evidence.vpc_id, evidence.alb_dns_name, "application", "internal",
+        ):
+            return False
+        listeners = elb.describe_listeners(LoadBalancerArn=evidence.alb_arn, PageSize=2)
+        if listeners.get("NextMarker") or len(listeners.get("Listeners", [])) != 1:
+            return False
+        listener = listeners["Listeners"][0]
+        arn = listener.get("ListenerArn", "")
+        listener_prefix = evidence.alb_arn.replace(":loadbalancer/app/", ":listener/app/", 1) + "/"
+        certificates = [cert.get("CertificateArn") for cert in listener.get("Certificates", [])]
+        if (
+            (listener.get("Protocol"), listener.get("Port"), certificates)
+            != ("HTTPS", 443, [evidence.private_certificate_arn])
+            or not re.fullmatch(re.escape(listener_prefix) + r"[0-9a-f]+", arn)
+            or not _fixed_forbidden(listener.get("DefaultActions") or [])
+            or not _confirms_private_rules(elb, arn, tg_arn, ops_sources)
+        ):
+            return False
+        return self._confirms_private_dns(evidence, region, lb["CanonicalHostedZoneId"])
+
+    def _confirms_private_dns(self, evidence: PrivateGatewayOutputs, region: str, alb_zone: str) -> bool:
+        dns = self._client("route53", region)
+        zone_id = evidence.private_dns_zone_id
+        zone = dns.get_hosted_zone(Id=zone_id)
+        if not zone["HostedZone"]["Config"].get("PrivateZone") or not any(
+            (vpc.get("VPCId"), vpc.get("VPCRegion")) == (evidence.vpc_id, region) for vpc in zone.get("VPCs", [])
+        ):
+            return False
+        name = evidence.gateway_endpoint.removeprefix("https://") + "."
+        records = dns.list_resource_record_sets(HostedZoneId=zone_id, StartRecordName=name,
+                                                StartRecordType="A", MaxItems="2")["ResourceRecordSets"]
+        matches = [r for r in records if (r.get("Name"), r.get("Type")) == (name, "A")]
+        if len(matches) != 1 or "SetIdentifier" in matches[0]:
+            return False
+        alias = matches[0].get("AliasTarget") or {}
+        target = alias.get("DNSName", "").lower().rstrip(".").removeprefix("dualstack.")
+        return bool(alb_zone) and alias.get("HostedZoneId") == alb_zone and target == evidence.alb_dns_name
+
+    def _private_endpoint_ready(self, endpoint: str) -> bool:
+        # This route crosses the ops-only listener rule. It needs no credential.
+        # The same hostname-validating transport is used by the gateway admin client.
+        try:
+            data = get_json(self._private_transport, f"{endpoint}/health/readiness", {}, ClientConfig(max_bytes=4096))
+        except VendorFailure:
+            return False
+        return isinstance(data, dict) and data.get("status") == "healthy"
 
     def _confirms(self, service: Mapping[str, Any], outputs: Mapping[str, Any], region: str) -> bool:
         """ECS service -> target group -> ALB DNS == outputs.alb_dns_name, and that DNS is the origin

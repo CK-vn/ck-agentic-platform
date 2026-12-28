@@ -10,6 +10,7 @@ import pytest
 from botocore.exceptions import ClientError
 
 from secure.clients.langfuse import fetch_project_id
+from secure.clients.litellm import LiteLLMClient
 from secure.registry import (
     AwsDeploymentSource, AwsInventory, EcsMatch, FoundationLangfuseDirectory, IntegrationRegistry, RegistryError, Rollout,
 )
@@ -83,6 +84,218 @@ def test_inventory_needs_the_record_outputs_to_confirm_and_maps_denial():
     assert aws([svc_arn("svc-1")])[0].find_ecs_service(bare) == "endpoint_unconfirmed"
     assert aws([svc_arn("svc-1")], deny=True)[0].find_ecs_service(REC) == "inventory_denied"
     assert aws([])[0].find_ecs_service({**REC, "parameters": {}, "project_name": None}) == "inventory_tags_missing"
+
+
+PRIVATE_HOST = "gateway.pilot.example.test"
+VPC = "vpc-0123456789abcdef0"
+ZONE = "Z0123456789EXAMPLE"
+ALB = f"arn:aws:elasticloadbalancing:us-east-1:{ACCOUNT}:loadbalancer/app/gateway/0123456789abcdef"
+LISTENER = ALB.replace(":loadbalancer/", ":listener/") + "/1111111111111111"
+TG = f"arn:aws:elasticloadbalancing:us-east-1:{ACCOUNT}:targetgroup/gateway/0123456789abcdef"
+OTHER_TG = TG.replace("targetgroup/gateway/", "targetgroup/unexpected/")
+CERT = f"arn:aws:acm:us-east-1:{ACCOUNT}:certificate/00000000-0000-0000-0000-000000000001"
+OPS_CIDRS = ["10.22.0.0/24", "10.23.0.0/24"]
+ARTIFACTS = {
+    "ingress_mode": "private_alb",
+    "gateway_endpoint": f"https://{PRIVATE_HOST}",
+    "private_dns_zone_id": ZONE,
+    "alb_arn": ALB,
+    "alb_dns_name": "internal-gateway.us-east-1.elb.amazonaws.com",
+    "private_certificate_arn": CERT,
+    "vpc_id": VPC,
+}
+
+
+@pytest.fixture
+def private_aws():
+    from unittest.mock import Mock
+
+    svc = {
+        "status": "ACTIVE", "serviceArn": svc_arn("gw-alpha-svc"),
+        "clusterArn": f"arn:aws:ecs:us-east-1:{ACCOUNT}:cluster/gw-alpha-cluster",
+        "loadBalancers": [{"targetGroupArn": TG, "containerName": "litellm", "containerPort": 4000}],
+    }
+    group = {"TargetGroupArn": TG, "LoadBalancerArns": [ALB], "VpcId": VPC, "TargetType": "ip", "Port": 4000}
+    lb = {"LoadBalancerArn": ALB, "DNSName": ARTIFACTS["alb_dns_name"], "VpcId": VPC,
+          "Type": "application", "Scheme": "internal", "CanonicalHostedZoneId": "ZELBEXAMPLE"}
+    zone = {"HostedZone": {"Config": {"PrivateZone": True}}, "VPCs": [{"VPCId": VPC, "VPCRegion": "us-east-1"}]}
+    alias = {"Name": PRIVATE_HOST + ".", "Type": "A", "AliasTarget": {
+        "DNSName": "dualstack." + lb["DNSName"] + ".", "HostedZoneId": lb["CanonicalHostedZoneId"]}}
+    listener = {"ListenerArn": LISTENER, "Protocol": "HTTPS", "Port": 443, "Certificates": [{"CertificateArn": CERT}],
+                "DefaultActions": [{"Type": "fixed-response", "FixedResponseConfig": {"StatusCode": "403"}}]}
+    rules = [
+        {"Priority": "default", "IsDefault": True, "Conditions": [], "Actions": listener["DefaultActions"]},
+        {"Priority": "10", "IsDefault": False, "Actions": [{"Type": "forward", "TargetGroupArn": TG}],
+         "Conditions": [
+             {"Field": "http-request-method", "HttpRequestMethodConfig": {"Values": ["GET"]}},
+             {"Field": "path-pattern", "Values": ["/v1/models"], "PathPatternConfig": {"Values": ["/v1/models"]}},
+         ]},
+        {"Priority": "11", "IsDefault": False, "Actions": [{"Type": "forward", "TargetGroupArn": TG,
+                                                         "ForwardConfig": {"TargetGroups": [{"TargetGroupArn": TG, "Weight": 1}]}}],
+         "Conditions": [
+             {"Field": "http-request-method", "HttpRequestMethodConfig": {"Values": ["POST"]}},
+             {"Field": "path-pattern", "PathPatternConfig": {"Values": ["/v1/responses", "/v1/messages", "/v1/chat/completions"]}},
+         ]},
+        *[
+            {"Priority": str(100 + index), "IsDefault": False, "Actions": [{"Type": "forward", "TargetGroupArn": TG}],
+             "Conditions": [{"Field": "source-ip", "SourceIpConfig": {"Values": [cidr]}}]}
+            for index, cidr in enumerate(OPS_CIDRS)
+        ],
+    ]
+    rules_response = {"Rules": rules}
+    clients = {
+        "ecs": Mock(**{"describe_services.return_value": {"services": [svc]}}),
+        "elbv2": Mock(**{"describe_target_groups.return_value": {"TargetGroups": [group]},
+                        "describe_load_balancers.return_value": {"LoadBalancers": [lb]},
+                        "describe_listeners.return_value": {"Listeners": [listener]},
+                        "describe_rules.return_value": rules_response}),
+        "route53": Mock(**{"get_hosted_zone.return_value": zone,
+                          "list_resource_record_sets.return_value": {"ResourceRecordSets": [alias]}}),
+        "resourcegroupstaggingapi": Tagging([svc["serviceArn"]]),
+    }
+    probe = FakeTransport({"/health/readiness": json_response({"status": "healthy"})})
+    inv = AwsInventory(lambda service, region: clients[service], private_transport=probe)
+    return SimpleNamespace(inv=inv, probe=probe, clients=clients, svc=svc, group=group, lb=lb, zone=zone,
+                           alias=alias, listener=listener, rules=rules, rules_response=rules_response)
+
+
+def private_record(full):
+    rec = record("gw-alpha", full=full)
+    rec["aws_account"] = ACCOUNT
+    rec["parameters"]["private_ingress"] = {"admin_cidrs": OPS_CIDRS.copy()}
+    rec["outputs"].pop("cloudfront_distribution_id")
+    rec["outputs"].update(ARTIFACTS)
+    return rec
+
+
+@pytest.mark.parametrize("full", [True, False])
+def test_private_discovery_proves_the_same_endpoint_with_exact_arns_or_tagged_inventory(private_aws, full):
+    rec = private_record(full)
+    reg = IntegrationRegistry(FakeStore(), deployments=AwsDeploymentSource(Table([{"Items": [rec]}])),
+                              inventory=private_aws.inv, now=lambda: NOW)
+    plan = reg.plan_discovery()
+    assert plan.candidates[0].status == "resolved"
+    assert next(iter(plan.bindings.values())).gateway_endpoint == ARTIFACTS["gateway_endpoint"]
+    assert (private_aws.clients["resourcegroupstaggingapi"].filters is None) == full
+    assert private_aws.clients["ecs"].describe_services.call_count == 1
+    [call] = private_aws.clients["elbv2"].describe_rules.call_args_list
+    assert call.kwargs.get("ListenerArn") == LISTENER
+    assert 1 <= call.kwargs.get("PageSize", 0) <= 400
+    assert [(call["url"], call["headers"]) for call in private_aws.probe.calls] == [
+        (f"https://{PRIVATE_HOST}/health/readiness", {"Accept": "application/json"}),
+    ]
+
+
+def test_private_binding_verifies_admin_api_on_the_proven_origin(private_aws):
+    rec = private_record(True)
+    private_aws.probe.routes["/key/list"] = json_response({"keys": []})
+    reg = IntegrationRegistry(
+        FakeStore(), deployments=AwsDeploymentSource(Table([{"Items": [rec]}])),
+        inventory=private_aws.inv, now=lambda: NOW,
+        client_factory=lambda binding: (
+            LiteLLMClient(binding, resolve_secret=lambda arn: "synthetic-master", transport=private_aws.probe), None,
+        ),
+    )
+    plan = reg.plan_discovery()
+    binding = next(iter(plan.bindings.values()))
+    reg.apply_discovery(expected_digest=plan.plan_digest)
+    verified = reg.verify(binding.id, expected_version=1)
+    assert verified.capabilities.capabilities["litellm.keys_api"].state == "available"
+    admin_call = next(call for call in private_aws.probe.calls if call["path"] == "/key/list")
+    assert admin_call["url"].startswith(f"https://{PRIVATE_HOST}/key/list?")
+    assert admin_call["headers"]["Authorization"] == "Bearer synthetic-master"
+
+
+def test_private_outputs_cannot_fall_back_to_legacy_direct_arn_discovery(private_aws):
+    rec = private_record(True)
+    rec["outputs"].pop("ingress_mode")
+    reg = IntegrationRegistry(FakeStore(), deployments=AwsDeploymentSource(Table([{"Items": [rec]}])),
+                              inventory=private_aws.inv, now=lambda: NOW)
+    result = reg.plan_discovery()
+    assert result.candidates[0].reason == "ingress_mode_invalid"
+    assert not result.bindings
+    assert private_aws.probe.calls == []
+
+
+@pytest.mark.parametrize(("part", "field", "value"), [
+    ("svc", "status", "DRAINING"),
+    ("svc", "serviceArn", svc_arn("another-service")),
+    ("group", "VpcId", "vpc-foreign"),
+    ("group", "LoadBalancerArns", [ALB, ALB + "2"]),
+    ("lb", "Scheme", "internet-facing"),
+    ("zone", "VPCs", []),
+    ("alias", "AliasTarget", {"DNSName": "different.example.test.", "HostedZoneId": "ZELBEXAMPLE"}),
+    ("listener", "Protocol", "HTTP"),
+    ("listener", "DefaultActions", [{"Type": "forward", "TargetGroupArn": TG}]),
+])
+def test_private_discovery_rejects_a_mismatched_inventory_link(private_aws, part, field, value):
+    getattr(private_aws, part)[field] = value
+    assert private_aws.inv.find_ecs_service(private_record(True)) == "endpoint_unconfirmed"
+
+
+@pytest.mark.parametrize(("index", "field", "value"), [
+    (0, "Actions", [{"Type": "forward", "TargetGroupArn": TG}]),
+    (1, "Actions", [{"Type": "forward", "TargetGroupArn": OTHER_TG}]),
+    (2, "Actions", [{"Type": "forward", "TargetGroupArn": TG,
+                     "ForwardConfig": {"TargetGroups": [{"TargetGroupArn": TG}, {"TargetGroupArn": OTHER_TG}]}}]),
+    (2, "Actions", [{"Type": "forward", "ForwardConfig": {"TargetGroups": [{"TargetGroupArn": OTHER_TG}]}}]),
+    (3, "Actions", [{"Type": "forward", "TargetGroupArn": OTHER_TG}]),
+    (3, "Conditions", [{"Field": "source-ip", "SourceIpConfig": {"Values": ["10.0.0.0/8"]}}]),
+    (3, "Conditions", []),
+    (3, "Transforms", [{"Type": "url-rewrite"}]),
+])
+def test_private_discovery_rejects_listener_rule_drift_before_tls(private_aws, index, field, value):
+    private_aws.rules[index][field] = value
+    assert private_aws.inv.find_ecs_service(private_record(True)) == "endpoint_unconfirmed"
+    assert private_aws.probe.calls == []
+
+
+@pytest.mark.parametrize("drift", ["wrong_method", "wildcard_path", "regex_path", "missing_ops", "extra_rule", "truncated"])
+def test_private_discovery_requires_complete_unambiguous_route_inventory(private_aws, drift):
+    if drift == "wrong_method":
+        private_aws.rules[1]["Conditions"][0]["HttpRequestMethodConfig"]["Values"] = ["POST"]
+    elif drift == "wildcard_path":
+        private_aws.rules[2]["Conditions"][1]["PathPatternConfig"]["Values"] = ["/v1/*"]
+    elif drift == "regex_path":
+        private_aws.rules[1]["Conditions"][1]["PathPatternConfig"]["RegexValues"] = [".*"]
+    elif drift == "missing_ops":
+        private_aws.rules.pop()
+    elif drift == "extra_rule":
+        private_aws.rules.append({**private_aws.rules[1], "Priority": "12"})
+    else:
+        private_aws.rules_response["NextMarker"] = "truncated"
+
+    assert private_aws.inv.find_ecs_service(private_record(False)) == "endpoint_unconfirmed"
+
+
+def test_private_discovery_requires_recorded_approved_operations_sources(private_aws):
+    rec = private_record(True)
+    rec["parameters"].pop("private_ingress")
+    assert private_aws.inv.find_ecs_service(rec) == "endpoint_unconfirmed"
+    assert private_aws.probe.calls == []
+
+
+def test_private_discovery_rejects_wrong_account_and_form_endpoints_without_connecting(private_aws):
+    rec = private_record(True)
+    for patches in ({"gateway_endpoint": "https://different.example.test"}, {"gateway_endpoint": f"https://{PRIVATE_HOST}/other"}):
+        assert private_aws.inv.find_ecs_service({**rec, "outputs": {**rec["outputs"], **patches}}) == "endpoint_unconfirmed"
+    assert private_aws.inv.find_ecs_service({**rec, "aws_account": "999999999999"}) == "endpoint_unconfirmed"
+    assert private_aws.probe.calls == []
+
+
+@pytest.mark.parametrize("status", [302, 403, 503])
+def test_private_discovery_requires_tls_and_admin_network_readiness(private_aws, status):
+    from secure.clients import HttpResponse
+
+    private_aws.inv._private_transport = lambda *args, **kwargs: HttpResponse(status)
+    assert private_aws.inv.find_ecs_service(private_record(True)) == "private_endpoint_unavailable"
+
+
+def test_private_discovery_refuses_invalid_tls_without_a_binding(private_aws):
+    from secure.clients import TransportError
+
+    private_aws.probe.routes["/health/readiness"] = TransportError("tls_error")
+    assert private_aws.inv.find_ecs_service(private_record(True)) == "private_endpoint_unavailable"
 
 
 def rollout_clients(version, modified, created, state="COMPLETED", running=2, desired=2):

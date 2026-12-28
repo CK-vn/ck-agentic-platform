@@ -85,6 +85,19 @@ def test_discovery_policy_is_read_only_and_adds_no_secret_or_write_access():
     assert [s["Resource"] for s in stmts if s["Resource"] == "*"] == ["*"]  # ELB Describe has no resource-level scoping
 
 
+def test_private_gateway_discovery_requires_approved_zone_arns():
+    name = "SecurePrivateGatewayZoneArns"
+    parameter = load("service.json")["Parameters"][name]
+    assert parameter["Type"] == "CommaDelimitedList" and parameter["Default"] == ""
+    policy = _policies()["SecurePrivateGatewayDiscovery"]
+    assert policy["_condition"] == "HasSecurePrivateGatewayZones"
+    zone, listener = [statement for statement, _ in _statements(policy)]
+    assert zone["Action"] == ["route53:GetHostedZone", "route53:ListResourceRecordSets"]
+    assert zone["Resource"] == {"Ref": name}
+    assert listener["Action"] == ["elasticloadbalancing:DescribeListeners", "elasticloadbalancing:DescribeRules"]
+    assert listener["Resource"] == "*"
+
+
 def test_pre_existing_secret_grants_were_not_widened():
     """The three secretsmanager statements that existed before this change are unchanged."""
     allowed = {
