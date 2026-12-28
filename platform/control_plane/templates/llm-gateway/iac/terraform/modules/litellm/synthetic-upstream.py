@@ -1,14 +1,34 @@
 import json
+import os
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from uuid import uuid4
 
 
 class Upstream(BaseHTTPRequestHandler):
+    def log_message(self, *_args):
+        pass
+
+    def do_GET(self):
+        self.send_response(200 if self.path == "/health" else 404)
+        self.end_headers()
+
     def do_POST(self):
-        request = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
-        model = request["model"]
-        if self.path.endswith("/messages"):
+        try:
+            size = int(self.headers.get("Content-Length", "0"))
+            if not 0 < size <= 2_000_000:
+                self.send_error(413)
+                return
+            request = json.loads(self.rfile.read(size))
+            model = request["model"]
+            if not isinstance(model, str):
+                raise ValueError("model")
+        except (TypeError, ValueError, KeyError):
+            self.send_error(400)
+            return
+
+        if self.path == "/v1/messages":
             message = {
-                "id": "msg_synthetic", "type": "message", "role": "assistant", "model": model,
+                "id": "msg_" + uuid4().hex, "type": "message", "role": "assistant", "model": model,
                 "content": [], "stop_reason": None, "stop_sequence": None,
                 "usage": {"input_tokens": 10, "output_tokens": 0},
             }
@@ -20,14 +40,14 @@ class Upstream(BaseHTTPRequestHandler):
                 {"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": None}, "usage": {"output_tokens": 5}},
                 {"type": "message_stop"},
             ]
-        elif self.path.endswith("/responses"):
+        elif self.path == "/v1/responses":
             response = {
-                "id": "resp_synthetic", "object": "response", "created_at": 1735080000,
+                "id": "resp_" + uuid4().hex, "object": "response", "created_at": 1735080000,
                 "model": model, "output": [], "tools": [], "temperature": 1,
                 "parallel_tool_calls": True, "tool_choice": "auto", "top_p": 1,
                 "status": "in_progress", "metadata": {},
             }
-            item = {"id": "msg_synthetic", "type": "message", "role": "assistant", "content": [], "status": "in_progress"}
+            item = {"id": "msg_" + uuid4().hex, "type": "message", "role": "assistant", "content": [], "status": "in_progress"}
             part = {"type": "output_text", "text": "Synthetic streamed reply", "annotations": []}
             events = [
                 {"type": "response.created", "response": response},
@@ -36,6 +56,8 @@ class Upstream(BaseHTTPRequestHandler):
                  "part": {**part, "text": ""}},
                 {"type": "response.output_text.delta", "output_index": 0, "content_index": 0, "item_id": item["id"],
                  "delta": part["text"]},
+                {"type": "response.output_item.done", "output_index": 0,
+                 "item": {**item, "status": "completed", "content": [part]}},
                 {"type": "response.completed", "response": {
                     **response, "status": "completed", "output": [{**item, "status": "completed", "content": [part]}],
                     "usage": {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15,
@@ -46,7 +68,7 @@ class Upstream(BaseHTTPRequestHandler):
             self.send_error(404)
             return
         if not request.get("stream"):
-            if self.path.endswith("/messages"):
+            if self.path == "/v1/messages":
                 reply = {**message, "content": [{"type": "text", "text": "Synthetic reply"}],
                          "stop_reason": "end_turn", "usage": {"input_tokens": 10, "output_tokens": 1}}
             else:
@@ -69,4 +91,5 @@ class Upstream(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
 
-ThreadingHTTPServer(("0.0.0.0", 9000), Upstream).serve_forever()
+if __name__ == "__main__":
+    ThreadingHTTPServer((os.environ.get("CK_SYNTHETIC_BIND_HOST", "0.0.0.0"), 9000), Upstream).serve_forever()

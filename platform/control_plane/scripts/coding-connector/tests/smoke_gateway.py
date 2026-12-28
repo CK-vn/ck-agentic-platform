@@ -26,7 +26,8 @@ network = "ck-coding-spike-" + suffix
 db = network + "-db"
 proxy = network + "-proxy"
 upstream = network + "-upstream"
-root = Path(__file__).parent
+upstream_script = (Path(__file__).resolve().parents[3] / "templates" / "llm-gateway" /
+                   "iac" / "terraform" / "modules" / "litellm" / "synthetic-upstream.py")
 scratch = TemporaryDirectory(prefix="ck-coding-gateway-")
 config = Path(scratch.name) / "gateway.yaml"
 master = "sk-local-agentic-coding-spike"
@@ -71,7 +72,7 @@ try:
     docker("network", "create", network)
     docker("create", "--name", upstream, "--network", network,
            "--entrypoint", "/app/.venv/bin/python", "ghcr.io/berriai/litellm:v1.106.6", "/app/pilot-upstream.py")
-    docker("cp", str(root / "synthetic-upstream.py"), upstream + ":/app/pilot-upstream.py")
+    docker("cp", str(upstream_script), upstream + ":/app/pilot-upstream.py")
     docker("start", upstream)
     docker("run", "--detach", "--rm", "--name", db, "--network", network,
            "-e", "POSTGRES_USER=pilot", "-e", "POSTGRES_PASSWORD=synthetic",

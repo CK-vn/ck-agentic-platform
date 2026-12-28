@@ -28,7 +28,8 @@ repository="$(python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1])
 account="$(aws sts get-caller-identity --query Account --output text)" || { echo "setup error: no AWS credentials" >&2; exit 2; }
 
 # Builds from the commit and runs every check inside the image. What is pushed below is this image, not a second build.
-REF="$sha" KEEP_IMAGE=1 "$here/verify-litellm-overlay-image.sh" || { echo "FAILED: the image did not verify; nothing was pushed" >&2; exit 1; }
+REF="$sha" KEEP_IMAGE=1 PLATFORM=linux/amd64 "$here/verify-litellm-overlay-image.sh" --provenance=false --sbom=false \
+  || { echo "FAILED: the image did not verify; nothing was pushed" >&2; exit 1; }
 verified="$("$DOCKER" image inspect --format '{{.Id}}' "litellm-overlay-verify:$(printf %.12s "$sha")")"
 
 label="$source_tag-$(date -u +%Y%m%d%H%M%S)"
@@ -38,15 +39,24 @@ for region in "$@"; do
   target="$registry/$repository:$label"
   aws ecr get-login-password --region "$region" | "$DOCKER" login --username AWS --password-stdin "$registry" >/dev/null
   "$DOCKER" tag "$verified" "$target"
-  "$DOCKER" push "$target" || { echo "FAILED: the push to $registry was refused; nothing was recorded" >&2; exit 1; }
-  pushed="$("$DOCKER" image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$target" | sed -n "s|^$registry/$repository@||p" | sort -u)"
+  push_log="$("$DOCKER" push --platform linux/amd64 "$target")" \
+    || { echo "FAILED: the push to $registry was refused; nothing was recorded" >&2; exit 1; }
+  printf '%s\n' "$push_log"
+  pushed="$(sed -nE 's/^.*digest: (sha256:[0-9a-f]{64}) size: [0-9]+$/\1/p' <<<"$push_log")"
   [[ "$pushed" =~ ^sha256:[0-9a-f]{64}$ ]] \
     || { echo "FAILED: Docker reported no single digest for $target; nothing was recorded" >&2; exit 1; }
   [ -z "$digest" ] || [ "$digest" = "$pushed" ] || { echo "FAILED: $region holds other bytes ($pushed) than the first region ($digest)" >&2; exit 1; }
   digest="$pushed"
-  found="$(aws ecr describe-images --region "$region" --registry-id "$account" --repository-name "$repository" \
-             --image-ids imageDigest="$digest" --query 'imageDetails[0].imageDigest' --output text)" || found=""
-  [ "$found" = "$digest" ] || { echo "FAILED: $registry/$repository does not hold $digest after the push" >&2; exit 1; }
+  found="$(aws ecr batch-get-image --region "$region" --registry-id "$account" --repository-name "$repository" \
+             --image-ids imageDigest="$digest" --query 'images[0].[imageId.imageDigest,imageManifestMediaType]' --output text)"
+  read -r found_digest media_type <<<"$found"
+  if [ "$found_digest" != "$digest" ] || {
+      [ "$media_type" != application/vnd.oci.image.manifest.v1+json ] &&
+      [ "$media_type" != application/vnd.docker.distribution.manifest.v2+json ]
+    }; then
+    echo "FAILED: $registry/$repository does not hold $digest as a single-platform manifest" >&2
+    exit 1
+  fi
   echo "released $registry/$repository@$digest (label $label)"
 done
 

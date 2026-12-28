@@ -54,7 +54,6 @@ from services import govern_coding_gateway as coding_gateway
 from services.govern_coding_mcp import CodingMcpAccess
 
 CONTROL_PLANE = Path(__file__).resolve().parents[2]
-CONNECTOR = CONTROL_PLANE / "scripts" / "coding-connector"
 DEMO_REPO = CONTROL_PLANE / "docs" / "agentic-coding-plan-2026-12-25" / "demo-onboarding"
 
 from ckcoding import accept, adapters, api as connector_api, cli, session as connector_session, verify  # noqa: E402
@@ -212,17 +211,8 @@ litellm_settings:
   telemetry: false
 """)
 
-    # The connector's synthetic provider with two changes: the Responses event Codex needs to print a
-    # message, and unique response IDs (the gateway stores one spend row per ID).
-    source = (CONNECTOR / "tests" / "synthetic-upstream.py").read_text()
-    completed = '{"type": "response.completed"'
-    for old, new in ((completed, '{"type": "response.output_item.done", "output_index": 0, '
-                                 '"item": {**item, "status": "completed", "content": [part]}}, ' + completed),
-                     ('"msg_synthetic"', '"msg_" + uuid4().hex'), ('"resp_synthetic"', '"resp_" + uuid4().hex')):
-        assert old in source, "synthetic-upstream.py changed; review this patch"
-        source = source.replace(old, new)
-    responder = workdir / "provider.py"
-    responder.write_text("from uuid import uuid4\n" + source)
+    responder = (CONTROL_PLANE / "templates" / "llm-gateway" / "iac" / "terraform" /
+                 "modules" / "litellm" / "synthetic-upstream.py")
 
     def docker(*args):
         return subprocess.check_output(["docker", *args], text=True, stderr=subprocess.PIPE).strip()

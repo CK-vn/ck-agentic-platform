@@ -73,7 +73,14 @@
       "type": "string",
       "required": false,
       "default": "dev",
-      "description": "Deployment environment (dev/staging/prod)"
+      "description": "Deployment environment (dev/staging/prod/coding-demo)"
+    },
+    {
+      "name": "synthetic_coding_demo",
+      "type": "boolean",
+      "required": false,
+      "default": false,
+      "description": "Dedicated coding-demo environment with synthetic Messages and Responses aliases. Requires one task and an empty Bedrock model list."
     },
     {
       "name": "litellm_desired_count",

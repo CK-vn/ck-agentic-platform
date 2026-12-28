@@ -1,5 +1,7 @@
 # Coding pilot: synthetic customer demonstration
 
+[Demo on the deployed CK website](AWS-DEMO.md)
+
 A single command walks a synthetic onboarding repository from install to revocation, in about two minutes. It shows how the CK control plane behaves. It is not evidence about a deployed environment, a bank's configuration, or any real model. The signed-in rehearsal against a deployment is still [PILOT.md](PILOT.md).
 
 Say this before you start:

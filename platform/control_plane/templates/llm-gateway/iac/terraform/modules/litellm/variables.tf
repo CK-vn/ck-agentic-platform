@@ -46,6 +46,12 @@ variable "enabled_models" {
   type        = list(string)
 }
 
+variable "synthetic_coding_demo" {
+  description = "Use the task-local synthetic Messages and Responses provider in a dedicated coding-demo deployment."
+  type        = bool
+  default     = false
+}
+
 variable "litellm_version" {
   description = "LiteLLM container image tag"
   type        = string
