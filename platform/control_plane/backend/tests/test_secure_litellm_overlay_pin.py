@@ -77,10 +77,19 @@ def fake_cli(tmp_path: Path) -> tuple:
     bin_ = tmp_path / "bin"
     bin_.mkdir(exist_ok=True)
     log = tmp_path / "calls.log"
+    context_file = tmp_path / "build-context"
     log.write_text("")
     (bin_ / "docker").write_text(f"""#!/bin/sh
+set -e
 echo "docker $*" >> {log}
 case "$1" in
+  build)
+    for arg do context="$arg"; done
+    printf '%s\n' "$context" > "{context_file}" ;;
+  cp)
+    case "$2" in
+      fakectr:/etc/litellm/*) cp "$(cat "{context_file}")/${{2##*/}}" "$3" ;;
+    esac ;;
   image) echo "id=sha256:fake" ;;
   create) echo fakectr ;;
 esac
@@ -156,8 +165,13 @@ def test_the_source_tag_is_the_same_in_python_terraform_and_the_verifier(templat
 
     tag = sg.expected_image_tag(str(template), REVIEWED_VERSION)
     assert tag == terraform_locals(template)["local.image_tag"]
-    ver, _ = verifier_build(template, tmp_path)
+    ver, calls = verifier_build(template, tmp_path)
     assert f"production image tag = {tag}" in ver.stdout
+    dockerfile = (template / "runtime" / "Dockerfile").read_text()
+    copied = re.search(r"^COPY (.+) /etc/litellm/$", dockerfile, re.M).group(1).split()
+    inspected = {line.split()[2].rsplit("/", 1)[-1] for line in calls if line.startswith("docker cp fakectr:")}
+    hashed = re.findall(r'filesha256\("\$\{local\.runtime_dir\}/([^"]+)"\)', (template / ECR).read_text())
+    assert ver.returncode == 0 and inspected == set(copied) == set(hashed) - {"Dockerfile"}
 
 
 def test_a_new_upstream_digest_is_a_new_tag_everywhere(template):

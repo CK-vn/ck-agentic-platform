@@ -132,7 +132,7 @@ class Model(Quiet):
         if self.path.startswith("/v1/messages"):
             return self.messages(body)
         if self.path == "/v1/responses":
-            return self.responses(body)
+            return self.serve_responses(body)
         if body.get("stream"):
             def frame(delta, finish=None):
                 return "data: " + json.dumps({"id": "s", "object": "chat.completion.chunk", "created": 1, "model": "m",
@@ -161,7 +161,7 @@ class Model(Quiet):
                   {"type": "message_stop"}]
         self.reply(200, "".join(f"event: {e['type']}\ndata: {json.dumps(e)}\n\n" for e in events).encode(), "text/event-stream")
 
-    def responses(self, body):
+    def serve_responses(self, body):
         continued = any(item.get("type") == "function_call_output" for item in body["input"])
         if continued:
             item = {"type": "message", "id": "msg_final", "role": "assistant", "status": "completed",

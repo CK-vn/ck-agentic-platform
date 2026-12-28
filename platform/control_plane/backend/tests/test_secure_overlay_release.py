@@ -60,6 +60,7 @@ def stub_registry(tmp_path: Path, *, images: dict, denied: bool = False, pushed:
     log, state = tmp_path / "calls.log", tmp_path / "images.json"
     log.write_text("")
     state.write_text(json.dumps(images))
+    context_file = tmp_path / "build-context"
     (bin_ / "aws").write_text(f"""#!/usr/bin/env python3
 import json, sys
 a = sys.argv[1:]
@@ -77,9 +78,14 @@ if "describe-images" in a:
 sys.exit(99)
 """)
     (bin_ / "docker").write_text(f"""#!/usr/bin/env python3
-import json, sys
+import json, sys, shutil
+from pathlib import Path
 a = sys.argv[1:]
 open({str(log)!r}, "a").write("docker " + " ".join(a) + "\\n")
+context_file = Path({str(context_file)!r})
+if a[0] == "build": context_file.write_text(a[-1])
+if a[0] == "cp" and a[1].startswith("fakectr:/etc/litellm/"):
+    shutil.copyfile(Path(context_file.read_text()) / a[1].rsplit("/", 1)[-1], a[2])
 if a[0] == "login": sys.stdin.read()
 if a[0] == "push":
     if {push_exit!r}: sys.exit({push_exit!r})
