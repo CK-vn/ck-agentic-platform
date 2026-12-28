@@ -19,6 +19,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from ckcoding import accept  # noqa: E402
 
+print("evidence source: synthetic (local LiteLLM proxy with mandatory guardrail disabled)", flush=True)
+
 suffix = uuid4().hex[:8]
 network = "ck-coding-spike-" + suffix
 db = network + "-db"
@@ -75,9 +77,13 @@ try:
            "-e", "POSTGRES_USER=pilot", "-e", "POSTGRES_PASSWORD=synthetic",
            "-e", "POSTGRES_DB=pilot", "postgres:15-alpine")
     for _ in range(20):
-        if subprocess.run(["docker", "exec", db, "pg_isready", "-U", "pilot", "-d", "pilot"], capture_output=True).returncode == 0:
+        ready = subprocess.run(["docker", "exec", db, "pg_isready", "-h", "127.0.0.1", "-U", "pilot", "-d", "pilot"],
+                               capture_output=True)
+        if ready.returncode == 0:
             break
         time.sleep(1)
+    else:
+        raise RuntimeError("disposable Postgres did not accept TCP connections")
     docker("create", "--name", proxy,
            "--network", network, "-p", "127.0.0.1::4000",
            "ghcr.io/berriai/litellm:v1.106.6", "--port", "4000", "--config", "/app/coding-pilot.yaml")

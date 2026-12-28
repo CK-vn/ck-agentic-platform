@@ -11,6 +11,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -201,13 +202,50 @@ def cmd_accept(args, keychain) -> int:
     harness = CLIENTS[args.client]
     if args.outside_model and harness == "kiro-cli":
         raise ConnectorError("--outside-model applies to claude and codex; Kiro's inference is native.")
+    if args.report_json is None:
+        if args.environment is not None:
+            raise ConnectorError("--environment requires --report-json.")
+        return _run_accept(args, keychain, harness, None)
+    evidence = accept.Evidence(harness, args.environment, args.await_revoke)
+    if harness != "kiro-cli" and not args.outside_model:
+        evidence.record("model_outside_policy", "blocked", "outside_alias_unconfirmed")
+    try:
+        return _run_accept(args, keychain, harness, evidence)
+    finally:
+        evidence.write(args.report_json)
+
+
+def _run_accept(args, keychain, harness: str, evidence: accept.Evidence | None) -> int:
     _, version, config, api, _ = connect(harness, dict(os.environ), keychain)
+    if evidence is not None:
+        evidence.set_version(version)
     closed = []
-    with sessions.interruptible_close(lambda session_id: closed.append(close_session(api, session_id))) as issue:
-        issued = parse_session(issue(session_request(api, config, harness, version)), harness)
+
+    def close(session_id):
+        started = time.monotonic()
+        confirmed = close_session(api, session_id)
+        closed.append(confirmed)
+        if evidence is not None:
+            evidence.record("session_close", "pass" if confirmed else "fail",
+                            None if confirmed else "close_not_confirmed", started)
+
+    with sessions.interruptible_close(close) as issue:
+        started = time.monotonic()
+        try:
+            payload = issue(session_request(api, config, harness, version))
+            if evidence is not None and payload.get("mcp_gateway") is None:
+                evidence.record("mcp_allow_deny", "blocked", "mcp_not_issued")
+                evidence.record("mcp_after_revoke", "blocked", "mcp_not_issued")
+            issued = parse_session(payload, harness)
+        except ConnectorError:
+            if evidence is not None:
+                evidence.record("session_open", "fail", "session_unusable", started)
+            raise
+        if evidence is not None:
+            evidence.record("session_open", "pass", None, started)
         print(f"session {issued['session_id']} | policy {issued['policy_version']} | "
               f"route {issued['model_route']}", flush=True)
-        probes = accept.Probes(harness, issued, args.outside_model)
+        probes = accept.Probes(harness, issued, args.outside_model, evidence)
         passed = probes.allow()
         if args.await_revoke:
             passed = probes.await_revoke(issued["session_id"], args.await_revoke) and passed
@@ -215,7 +253,10 @@ def cmd_accept(args, keychain) -> int:
     passed = accept.report(confirmed, "session close", "revoked" if confirmed else "not confirmed") and passed
     if not args.await_revoke:
         passed = probes.refused() and passed
-    print("ACCEPTED" if passed else "NOT ACCEPTED")
+    if evidence is None:
+        print("ACCEPTED" if passed else "NOT ACCEPTED")
+    else:
+        print("PROBES PASSED" if passed else "PROBES FAILED")
     return 0 if passed else 1
 
 
@@ -286,6 +327,8 @@ def parser() -> argparse.ArgumentParser:
                        help="a model the gateway serves but this session's key must not reach (claude, codex)")
     check.add_argument("--await-revoke", type=int, metavar="SECONDS",
                        help="wait for an operator to revoke the session before closing it")
+    check.add_argument("--report-json", type=Path, metavar="PATH", help="write a private JSON case report")
+    check.add_argument("--environment", metavar="ALIAS", help="operator-reported environment alias for the report")
     check.set_defaults(func=cmd_accept)
     launch = commands.add_parser("run", help="start a governed client session")
     launch.add_argument("client", choices=sorted(CLIENTS))

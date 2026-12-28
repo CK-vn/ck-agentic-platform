@@ -91,6 +91,26 @@ The panel names below are on the Devices & Sessions tab. Select a session to see
 
 For a quick acceptance check after enrollment, run `"$CK" accept kiro`. It checks one allowed MCP call, one denial, session closure, and refusal of the same grant after revoke. After Secure approves the model integrations, repeat with `accept claude` and `accept codex`, using `--outside-model ALIAS` to check a served model outside that session's allowlist. The `run` steps below exercise the installed clients. [Connector acceptance options](../../scripts/coding-connector/README.md#pilot-acceptance)
 
+For a metadata report, add `--report-json PATH`. Use a separate path for each client and run. The connector atomically replaces the file with mode `0600` in an existing directory. Give it an approved environment alias from the rehearsal manifest with `--environment ALIAS`. The alias is recorded as `operator-reported`. If omitted, the environment is `unspecified`.
+
+```sh
+EVIDENCE_DIR="$(mktemp -d)"
+"$CK" accept kiro --environment rehearsal-1 --report-json "$EVIDENCE_DIR/kiro.json"
+"$CK" accept claude --environment rehearsal-1 --report-json "$EVIDENCE_DIR/claude.json" --outside-model "$CLAUDE_OUTSIDE_ALIAS"
+"$CK" accept codex --environment rehearsal-1 --report-json "$EVIDENCE_DIR/codex.json" --outside-model "$CODEX_OUTSIDE_ALIAS"
+```
+
+By supplying `--outside-model`, the operator attests that the gateway serves the alias and the session policy excludes it. Confirm both against the rehearsal configuration first. The alias itself is omitted from the report. The `model_outside_policy` check expects HTTP 403 after an issued-model ping succeeds. A 403 for `model_unregistered` covers only an unregistered name. Missing an attested alias blocks `model_outside_policy`, and a missing MCP grant blocks `mcp_allow_deny` and `mcp_after_revoke`.
+
+| Evidence required per lane | Case or source |
+|---|---|
+| Direct CLI checks for Claude and Codex | Session open and close, issued-model ping, unregistered-name and served out-of-policy denials, and a fresh model request returning HTTP 401 after revoke |
+| Direct CLI checks for MCP on Claude, Codex and Kiro | The `onboarding_standard` allow and unregistered-tool deny decisions, then HTTP 403 with `coding_session_inactive` for a fresh MCP call after revoke |
+| Protected wire for Claude and Codex | Separately capture the protected Messages or Responses stream, tool arguments and continuation coverage, and guardrail allow and deny outcomes. Record revocation during an already-running stream under `stream_in_flight_after_revoke` |
+| Signed-in acceptance for each client | Use steps 2–6 with the enrolled client. Record `tool_round_trip` separately, including the actual MCP or model tool result and the client's continuation |
+
+The `accept` report leaves the separate protected-wire and signed-in cases blocked. Kiro's model gateway cases are `not_applicable` because it uses native inference. `--await-revoke SECONDS` also records whether refusal was observed while waiting, before automatic close. Use the session timeline to confirm the operator identity. Review the per-case statuses even when the CLI exits 0. The exit status covers the probes performed, and a successful one-shot ping demonstrates only that the issued route answered. The report excludes response content, credentials, URLs and unverified request IDs. Keep authenticated request IDs from the deployment's evidence export when available. Assemble the rehearsal bundle by case, client version, environment and evidence source.
+
 ### 2. Kiro: MCP allow and deny, then native inference
 
 `run kiro` uses a dedicated Kiro V3 profile. Trust the synthetic repository when Kiro
@@ -205,12 +225,15 @@ The pilot enforces explicit MCP tool lists and the configured model and session-
 
 ## Local verification
 
-Use `accept --outside-model` for a live model denial on an approved integration. For a local demonstration with generated traffic and a synthetic upstream, run the disposable LiteLLM smoke with Docker and the local LiteLLM v1.106.6 and PostgreSQL 15 images:
+Use the following debugger-free commands from the repository root. Run the client smoke with installed CLIs. The gateway smoke needs Docker and local images `ghcr.io/berriai/litellm:v1.106.6` and `postgres:15-alpine`.
 
 ```sh
-python3 platform/control_plane/scripts/coding-connector/tests/smoke_gateway.py
+cd platform/control_plane/scripts/coding-connector
+python3 -B -m unittest discover -s tests -v
+python3 -B tests/smoke_clients.py
+python3 -B tests/smoke_gateway.py
 ```
 
-The smoke sends synthetic Messages and Responses requests through a real local LiteLLM proxy. It checks streamed responses, model denial, deletion, and denial of a fresh request with the deleted credential. It uses a synthetic upstream and does not enable the CK mandatory guardrail.
+Label this evidence `synthetic`. The Keychain test is opt-in. The client smoke records streamed model replies, the MCP call, and continuation through a loopback fixture for Claude and Codex. It validates Kiro's local agent file. The proxy smoke records streamed Messages and Responses replies from a synthetic upstream, model denial, deletion, and denial of a fresh request with the deleted credential. The proxy smoke runs without the CK mandatory guardrail. Protected-wire, in-flight revocation, and signed-in rehearsal results need separate evidence.
 
 Record staged results for the Kiro enterprise profile, Claude and Codex model endpoints, GitHub pilot repository, and deployed control plane. When the GitHub token can read checks, the evidence export includes the check runs on the verified draft PR commit. Keep a replay labeled as simulated if a path has not passed rehearsal. Managed-device controls have separate acceptance criteria in the [implementation plan](IMPLEMENTATION.md).

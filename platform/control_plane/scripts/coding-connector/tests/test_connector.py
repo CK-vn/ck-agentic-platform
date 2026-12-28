@@ -641,6 +641,81 @@ class Accept(unittest.TestCase):
         self.assertIn("PASS model unregistered name: refused (403)", out)
         self.assertIn("NOTE model allowlist: not checked", out)
 
+    def test_accept_report_writes_only_allowlisted_fields(self):
+        path = self.root / "acceptance.json"
+        path.write_text("old report")
+        path.chmod(0o644)
+        old_inode = path.stat().st_ino
+        self.server.replies["messages"] = self.model({
+            "content": ["synthetic-response-payload", MODEL_KEY], "request_id": DEVICE_TOKEN,
+        })
+        code, out = self.accept("claude", "--outside-model", "other-served",
+                                "--environment", "rehearsal-1", "--report-json", str(path))
+        self.assertEqual(code, 0, out)
+        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+        self.assertNotEqual(path.stat().st_ino, old_inode)
+        raw = path.read_text()
+        for value in (*SECRETS, "synthetic-response-payload", self.server.url, "other-served", "pilot-model"):
+            self.assertNotIn(value, raw)
+        report = json.loads(raw)
+        self.assertEqual(set(report), {"schema_version", "harness", "client_version", "environment", "cases"})
+        self.assertEqual(report["schema_version"], 1)
+        self.assertEqual(report["harness"], "claude-code")
+        self.assertRegex(report["client_version"], r"^\d+\.\d+\.\d+")
+        self.assertEqual(report["environment"], {"name": "rehearsal-1", "source": "operator-reported"})
+        cases = {case["case_id"]: case for case in report["cases"]}
+        for item in cases.values():
+            self.assertEqual(set(item), {"case_id", "lane", "source", "status", "error_code",
+                                         "observed_at", "latency_ms"})
+        for case in ("model_ping", "model_outside_policy", "model_after_revoke", "mcp_after_revoke"):
+            self.assertEqual(cases[case]["status"], "pass")
+            self.assertIsNotNone(cases[case]["latency_ms"])
+        self.assertEqual(cases["model_outside_policy"]["source"], "operator-reported")
+
+    def test_accept_report_marks_missing_required_checks_blocked(self):
+        path = self.root / "acceptance.json"
+        self.server.replies["sessions"][1]["mcp_gateway"] = None
+        code, out = self.accept("codex", "--report-json", str(path))
+        self.assertEqual(code, 0, out)
+        self.assertIn("PROBES PASSED", out)
+        self.assertNotIn("ACCEPTED", out)
+        report = json.loads(path.read_text())
+        self.assertEqual(report["environment"], {"name": None, "source": "unspecified"})
+        cases = {case["case_id"]: case for case in report["cases"]}
+        self.assertEqual(cases["model_ping"]["status"], "pass")
+        for case in ("model_outside_policy", "mcp_allow_deny", "mcp_after_revoke", "protected_wire",
+                     "signed_in_acceptance", "tool_round_trip", "stream_in_flight_after_revoke"):
+            self.assertEqual(cases[case]["status"], "blocked", case)
+            self.assertIsNone(cases[case]["latency_ms"])
+        self.assertEqual(cases["model_outside_policy"]["error_code"], "outside_alias_unconfirmed")
+        self.assertEqual(cases["mcp_allow_deny"]["error_code"], "mcp_not_issued")
+
+        code, out = self.accept("kiro", "--report-json", str(path))
+        self.assertEqual(code, 1, out)
+        cases = {case["case_id"]: case for case in json.loads(path.read_text())["cases"]}
+        self.assertEqual(cases["model_ping"]["status"], "not_applicable")
+        self.assertEqual(cases["mcp_allow_deny"]["error_code"], "mcp_not_issued")
+        self.assertEqual(cases["session_close"]["status"], "pass")
+
+    def test_accept_report_records_failed_runtime_checks(self):
+        path = self.root / "acceptance.json"
+        normal = self.server.replies["responses"]
+        self.server.replies["responses"] = lambda body: (
+            (503, {"detail": {"code": MODEL_KEY}}) if self.refused() else
+            (401, {}) if body["model"] == "other-served" else normal(body)
+        )
+        code, out = self.accept("codex", "--outside-model", "other-served", "--report-json", str(path))
+        self.assertEqual(code, 1, out)
+        raw = path.read_text()
+        self.assertNotIn(MODEL_KEY, raw)
+        cases = {case["case_id"]: case for case in json.loads(raw)["cases"]}
+        self.assertEqual(cases["model_ping"]["status"], "pass")
+        self.assertEqual(cases["model_outside_policy"]["status"], "fail")
+        self.assertEqual(cases["model_outside_policy"]["error_code"], "expected_http_403")
+        self.assertEqual(cases["model_after_revoke"]["status"], "fail")
+        self.assertEqual(cases["model_after_revoke"]["error_code"], "revocation_refusal_unverified")
+        self.assertEqual(cases["mcp_after_revoke"]["status"], "pass")
+
     def test_served_model_outside_the_allowlist(self):
         code, out = self.accept("claude", "--outside-model", "other-served")
         self.assertEqual(code, 0, out)
