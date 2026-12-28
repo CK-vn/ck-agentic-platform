@@ -20,9 +20,11 @@ ref="${REF:-HEAD}"
 sha="$(git -C "$repo" rev-parse --verify "$ref^{commit}" 2>/dev/null)" || { echo "setup error: $ref is not a commit" >&2; exit 2; }
 platform="${PLATFORM:-linux/amd64}"
 rt="platform/control_plane/templates/llm-gateway/runtime"
-probe="$here/litellm_overlay_probe.py"
-reader="$here/../src/secure/litellm_pin.py"
-for f in "$probe" "$reader"; do [ -f "$f" ] || { echo "setup error: $f is missing" >&2; exit 2; }; done
+probe_path="platform/control_plane/backend/scripts/litellm_overlay_probe.py"
+reader_path="platform/control_plane/backend/src/secure/litellm_pin.py"
+for path in "$probe_path" "$reader_path"; do
+    git -C "$repo" cat-file -e "$sha:$path" 2>/dev/null || { echo "setup error: $ref has no $path" >&2; exit 2; }
+done
 for f in ck_secure_guardrails.py litellm-upstream.json; do
   git -C "$repo" cat-file -e "$sha:$rt/$f" 2>/dev/null || { echo "setup error: $ref has no $rt/$f" >&2; exit 2; }
 done
@@ -34,9 +36,18 @@ ctx="$(mktemp -d)"; tag="litellm-overlay-verify:$(printf %.12s "$sha")"; ctr="";
 cleanup() { rm -rf "$ctx"; [ -z "$ctr" ] || "$DOCKER" rm -f "$ctr" >/dev/null 2>&1 || true; [ -z "$built" ] || [ "${KEEP_IMAGE:-}" = 1 ] || "$DOCKER" rmi -f "$tag" >/dev/null 2>&1 || true; }
 trap cleanup EXIT
 
-git -C "$repo" archive "$sha" "$rt" | tar -x -C "$ctx"
+git -C "$repo" archive "$sha" "$rt" "$probe_path" "$reader_path" | tar -x -C "$ctx"
+probe="$ctx/$probe_path"
+reader="$ctx/$reader_path"
 pinned="$(python3 -I "$reader" "$ctx/$rt")" || { echo "setup error: $ref does not pin exact upstream bytes" >&2; exit 2; }
 read -r version digest production_tag <<<"$pinned"
+overlay_files="$(python3 -I -c '
+import runpy
+import sys
+
+source = runpy.run_path(sys.argv[1])
+print("\n".join(name for name in source["OVERLAY_FILES"] if name != "Dockerfile"))
+' "$reader")"
 
 if ! "$DOCKER" info >/dev/null 2>&1; then
   echo "PENDING: no Docker daemon is reachable. The overlay image was NOT built and NOTHING was verified in an image." >&2
@@ -59,6 +70,10 @@ echo "base  ghcr.io/berriai/litellm-database:$version@$digest"
 # Mapping the Bedrock runtime name to loopback is what lets the real proxy and boto3 talk to the in-container fake.
 ctr="$("$DOCKER" create --platform "$platform" --network none --add-host bedrock-runtime.us-east-1.amazonaws.com:127.0.0.1 \
         --entrypoint python3 "$tag" /litellm_overlay_probe.py "$module_sha256" "$pin_sha256")"
+while IFS= read -r name; do
+    "$DOCKER" cp "$ctr:/etc/litellm/$name" "$ctx/image-file"
+    cmp -s "$ctx/$rt/$name" "$ctx/image-file" || { echo "FAILED: $name differs from $sha" >&2; exit 1; }
+done <<<"$overlay_files"
 "$DOCKER" cp "$probe" "$ctr:/litellm_overlay_probe.py" >/dev/null
 if ! "$DOCKER" start -a "$ctr"; then echo "FAILED: the overlay probe failed inside the image" >&2; exit 1; fi
 echo "OK: the overlay image verified ($sha, $platform, LiteLLM $version@$digest)"
