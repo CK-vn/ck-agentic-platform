@@ -59,6 +59,12 @@ _EVENT_DATA = (
 )
 
 
+def event_metadata(data: Mapping[str, Any]) -> Dict[str, Any]:
+    """The event fields allowed in storage and in a session evidence export."""
+    return {key: value[:256] if isinstance(value, str) else value for key, value in data.items()
+            if key in _EVENT_DATA and isinstance(value, (str, int, bool))}
+
+
 class CodingError(Exception):
     """`code` is a machine-readable reason; it never carries vendor text or credentials."""
 
@@ -511,7 +517,7 @@ class CodingService:
             values["revoked_at"] = _iso()
         if not self._update_session(session_id, values, expected=session["state"]):
             return self.session(session_id)["state"]
-        self._lifecycle(session_id, "revoke_result", {"state": state})
+        self._lifecycle(session_id, "revoke_result", {"state": state, "actor": requested_by})
         return state
 
     def revoke(self, session_id: str, actor: str) -> str:
@@ -531,11 +537,9 @@ class CodingService:
         session = self.session(session_id)
         pk = f"{self.pk}#S#{session_id}"
         # Allowlisted scalars only: prompts, headers and keys have nowhere to go.
-        kept = {k: v[:256] if isinstance(v, str) else v for k, v in (data or {}).items()
-                if k in _EVENT_DATA and isinstance(v, (str, int, bool))}
         event = {"pk": pk, "sk": f"EVT#{observed_at}#{event_id}", "event_id": event_id, "type": type[:64],
                  "source": source, "observed_at": observed_at, "policy_version": session["policy_version"],
-                 "data": kept}
+                 "data": event_metadata(data or {})}
         if request_id:
             event["request_id"] = request_id[:128]
         return self._transact([

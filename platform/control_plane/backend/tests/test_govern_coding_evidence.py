@@ -8,7 +8,96 @@ from fastapi.testclient import TestClient
 from moto import mock_aws
 
 from api.routes import govern_coding, govern_coding_evidence
+from secure.telemetry import UsageRecord
 from services import govern_coding_service as coding
+from test_govern_coding import BASE, enroll, open_session, publish, who
+from test_govern_coding import env, gw  # noqa: F401 - shared fixtures
+
+
+def _open_for_export():
+    app = FastAPI()
+    app.include_router(govern_coding.router)
+    app.include_router(govern_coding_evidence.router)
+    client = TestClient(app)
+    assert publish(client).status_code == 200
+    opened = open_session(client, enroll(client))
+    assert opened.status_code == 200
+    session = opened.json()
+    return client, session, f"{BASE}/sessions/{session['session_id']}/evidence"
+
+
+def test_export_continues_each_source_and_deduplicates_usage(env, gw):
+    client, session, url = _open_for_export()
+    env.setattr(govern_coding_evidence, "_EXPORT_EVENT_PAGES", 1)
+    env.setattr(govern_coding_evidence, "_EXPORT_EVENT_LIMIT", 1)
+    service = coding.CodingService.from_env()
+    service.record_event(
+        session["session_id"], event_id="fixture-decision", type="mcp_tool_decision",
+        source="mcp_gateway", observed_at="2090-01-01T00:00:00+00:00",
+        data={"decision": "denied", "reason": "tool_not_allowed", "prompt": "private-canary"},
+    )
+    usage_seen = []
+
+    def usage(row, cursor=None):
+        assert row["session_id"] == session["session_id"]
+        usage_seen.append(cursor)
+        log = UsageRecord(
+            source="litellm", attempt_id="request-one" if cursor is None else "request-two",
+            model="model-1", input_tokens=4, output_tokens=6, total_tokens=10, cost_usd=0.001,
+        )
+        return {
+            "state": "partial" if cursor is None else "live",
+            "reason": "page_limit" if cursor is None else None,
+            "items": [log, log],
+            "next_cursor": "2" if cursor is None else None,
+        }
+
+    env.setattr(govern_coding_evidence, "_gateway_usage", usage)
+    response = client.get(url, headers=who("dev-a"))
+    assert response.status_code == 200
+    first = response.json()
+    assert first["complete"] is False
+    assert first["coverage"]["events"]["reason"] == "page_limit"
+    assert first["coverage"]["gateway_usage"]["reason"] == "page_limit"
+    assert first["coverage"]["gateway_decisions"]["state"] == "not_configured"
+    assert len(first["gateway_usage"]["items"]) == 1
+    model_event, = [item for item in first["events"] if item["source"] == "litellm"]
+    assert model_event["request_id"] == "request-one"
+    assert model_event["session_id"] == session["session_id"]
+    assert model_event["model_alias"] == "model-1"
+    assert first["gateway_usage"]["items"][0]["total_tokens"] == 10
+
+    resume = {"event_cursor": first["next_cursor"], "usage_cursor": first["gateway_usage"]["next_cursor"]}
+    response = client.get(url, headers=who("op"), params=resume)
+    assert response.status_code == 200
+    next_page = response.json()
+    assert usage_seen == [None, "2"]
+    decision, = [item for item in next_page["events"] if item["source"] == "mcp_gateway"]
+    assert (decision["decision"], decision["reason_code"]) == ("denied", "tool_not_allowed")
+    assert "private-canary" not in response.text
+    assert session["model_gateway"]["api_key"] not in response.text
+
+    assert client.get(url, headers=who("dev-b"), params=resume).status_code == 404
+    env.setenv("CODING_PILOT_TENANT", "other")
+    assert client.get(url, headers=who("op"), params=resume).status_code == 404
+    assert usage_seen == [None, "2"]
+
+
+def test_export_keeps_revocation_evidence_when_usage_is_unavailable(env, gw):
+    client, session, url = _open_for_export()
+    env.setattr(govern_coding_evidence, "_gateway_usage", lambda row, cursor=None: {
+        "state": "unavailable", "reason": "gateway_unavailable", "items": [],
+    })
+    session_url = url.rsplit("/", 1)[0]
+    assert client.post(f"{session_url}/revoke", headers=who("op")).json() == {"state": "revoked"}
+    response = client.get(url, headers=who("op"))
+    assert response.status_code == 200
+    report = response.json()
+    assert report["complete"] is False
+    assert report["coverage"]["gateway_usage"] == {"state": "unavailable", "reason": "gateway_unavailable"}
+    revoke, = [event for event in report["events"] if event["type"] == "revoke_result"]
+    assert revoke["data"] == {"state": "revoked", "actor": "sub-op"}
+    assert session["model_gateway"]["api_key"] not in response.text
 
 
 @mock_aws
