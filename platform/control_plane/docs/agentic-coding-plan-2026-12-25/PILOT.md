@@ -9,6 +9,12 @@ The Devices & Sessions tab is at `/govern/dev-tools?tab=pilot`. It uses the conn
 3. Set the pilot MCP API base URL and publish a policy from **Pilot policies**. Assign the harnesses to the policy, set the model aliases, enable pilot MCP tools, and add `onboarding_standard` and `draft_pr_preview` to the MCP allowlist. If the policy lists model aliases, include both the Claude and the Codex alias. To create an actual draft PR in the synthetic repository, configure the scoped GitHub integration and add `create_draft_pr`.
 4. For Kiro Enterprise profile evidence, supply the pilot profile ID and its Region. The optional readback displays the vendor-reported policy revision associated with that profile. Verify the enabled controls on the actual enrolled Kiro CLI separately.
 
+### Bank identity and managed devices
+
+Use the deployment's existing Cognito federation for the bank IdP. Bank IAM signs off on the pilot group and its role mapping. Configure `CodingPilotTenant` and the exact Cognito `sub` values in `CodingPilotSubjects` on the server. An allowlisted subject can enroll as a developer. A verified Cognito `operator` or `admin` group grants operator access to an allowlisted subject. Reserve admin membership for the two independent approval administrators and confirm that the developer account cannot revoke sessions or devices. Keep each subject's verified role and tenant with the rehearsal evidence. Label device inventory and the launcher's reported client version as client-reported.
+
+Before admitting bank users, Bank IAM verifies federated sign-in with the approved tenant and group. The endpoint owner verifies the effective policy, credential store, sandbox permissions, and egress on the managed device and OS. This runbook uses the macOS connector. An approved Windows or VDI environment requires its own connector and managed-config acceptance.
+
 ### Pre-approve session keys
 
 Each pilot integration needs two policies of kind `coding_gateway_key`, one for `create` and one for `revoke`. They cover coding session keys only. Console virtual keys (`llm_gateway_key`) keep their own approvals. A stricter `llm_gateway_key` or wildcard rule still applies to session keys.
@@ -188,6 +194,18 @@ Exit the three clients. Exiting also asks the server to revoke a session that is
 - The files should contain no gateway key, device token or MCP token. Check before sharing: they do include user and device identifiers.
 
 Store the exports with the client output, the test output and `git diff` from the demo repository. Start the next rehearsal from step 1.1 with a new copy. To enroll again, revoke the old device in Platform and run `"$CK" forget`.
+
+### Offboard a developer
+
+1. Have Bank IAM remove the user's pilot access in the bank IdP. Treat any previously issued Cognito JWT, device token, enrollment code, and session grants as usable until the relevant CK or gateway control rejects them.
+2. Remove the user's Cognito subject from `CodingPilotSubjects` and verify the new allowlist across replicas. As a separate allowlisted operator, revoke each device and check the result for each session. Revoke any remaining session directly and retry any pending or failed gateway revocation. Retain the old gateway binding and revoke approval until cleanup finishes.
+3. Verify refusal with a previously issued JWT, device token, and unexchanged enrollment code in the rehearsal. Check that previously issued model keys and MCP grants are refused on fresh requests. A removed subject can receive `not_in_coding_pilot` on MCP. Verify session revocation separately in the operator timeline and retain the evidence. The bank owner also withdraws native Kiro access where applicable.
+
+### Pause issuance and drain the pilot
+
+1. Set `CodingPauseIssuance=true` (`CK_CODING_PAUSE_ISSUANCE=true` on the backend) and keep `CodingPilotEnabled=true`. Wait for all replicas to receive the setting and the previous tasks to drain. Verify that creating an enrollment, exchanging a valid pre-issued code, and opening a session with a valid device all return HTTP 503 `coding_issuance_paused`.
+2. Use the operator account to read the session evidence and revoke every active session. Confirm refusal of fresh requests as in step 5. Capture final evidence before changing identity mappings or disconnecting the gateway administration path. Pause alone leaves previously issued grants usable until withdrawal or expiry.
+3. Keep issuance paused during rollback. Restore the approved group mapping and managed device configuration after draining the grants. Set `CodingPauseIssuance=false` only when the pilot is approved to resume.
 
 ### Inputs still needed
 
