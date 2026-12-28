@@ -259,7 +259,8 @@ def chat(content, headers=None, **body):
 def claude(result="the note is fine", **body):
     """The second turn of a coding client's tool loop: system, a typed tool, the earlier call and its result."""
     return post("/v1/messages", {
-        "model": "claude", "max_tokens": 64, "system": [{"type": "text", "text": "You are a coding assistant."}],
+        "model": "claude", "max_tokens": 64, "caching": False,
+        "system": [{"type": "text", "text": "You are a coding assistant."}],
         "tools": [{"name": "read_note", "description": "Read a note", "input_schema": {"type": "object", "properties": {"q": {"type": "string"}}}}],
         "messages": [{"role": "user", "content": "read my note"},
                      {"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_00", "name": "read_note", "input": {"q": "first note"}}]},
