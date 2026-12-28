@@ -160,6 +160,7 @@ for name, text in [
     ('SecureConfigParameterArns','SSM parameter ARNs the integration adapters may read to reconcile desired config revision'),
     ('SecureRolloutParameterArns','SSM parameter ARNs a future approved rollout may write. Leave empty until the rollout lane ships'),
     ('SecureRolloutServiceArns','ECS service ARNs a future approved rollout may update. Leave empty until the rollout lane ships'),
+    ('SecurePrivateGatewayZoneArns','Private Route 53 hosted-zone ARNs approved for Secure gateway discovery. Empty disables private DNS inventory access'),
 ]:
     params[name]={'Type':'CommaDelimitedList','Default':'','Description':text}
 # Secure T09 durable validation jobs. The worker is a Lambda container image: nothing is created for it until
@@ -201,6 +202,7 @@ conditions['HasSecureWorkerLangfuse']=has('SecureWorkerLangfuseSecretArns')
 conditions['HasSecureGatewayInference']={'Fn::Equals':[ref('SecureWorkerGatewayInference'),'true']}
 conditions['HasSecureReads']={'Fn::Or':[{'Condition':'HasSecureSecrets'},{'Condition':'HasSecureConfigParams'}]}
 conditions['HasSecureRollout']={'Fn::Or':[{'Condition':'HasSecureRolloutParams'},{'Condition':'HasSecureRolloutServices'}]}
+conditions['HasSecurePrivateGatewayZones']=has('SecurePrivateGatewayZoneArns')
 conditions['HasCodingPilot'] = {'Fn::And': [
     {'Fn::Equals': [ref('CodingPilotEnabled'), 'true']},
     *[{'Fn::Not': [{'Fn::Equals': [ref(name), '']}]}
@@ -277,6 +279,12 @@ r['TaskRole']['Properties']['Policies'].append({'PolicyName':'SecureIntegrationD
     stmt(['cloudfront:GetDistribution'], sub('arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/*')),
     stmt(['elasticloadbalancing:DescribeTargetGroups','elasticloadbalancing:DescribeLoadBalancers'], '*'),
 ])})
+r['TaskRole']['Properties']['Policies'].append(iff('HasSecurePrivateGatewayZones', {
+    'PolicyName':'SecurePrivateGatewayDiscovery','PolicyDocument':policy([
+        stmt(['route53:GetHostedZone','route53:ListResourceRecordSets'], ref('SecurePrivateGatewayZoneArns')),
+        stmt(['elasticloadbalancing:DescribeListeners','elasticloadbalancing:DescribeRules'], '*'),
+    ]),
+}))
 # Write-only secret inputs created by the backend (lane B, secure/secrets.py). Fixed namespace and
 # tags on purpose: the backend constant SECRET_NAME_PREFIX is `ck-secure-input/`. Create/tag only
 # with the managed-by tag and the three allowed tag keys; read only secrets carrying that tag.

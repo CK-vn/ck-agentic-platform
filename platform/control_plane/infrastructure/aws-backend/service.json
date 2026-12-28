@@ -82,6 +82,11 @@
       "Default": "",
       "Description": "ECS service ARNs a future approved rollout may update. Leave empty until the rollout lane ships"
     },
+    "SecurePrivateGatewayZoneArns": {
+      "Type": "CommaDelimitedList",
+      "Default": "",
+      "Description": "Private Route 53 hosted-zone ARNs approved for Secure gateway discovery. Empty disables private DNS inventory access"
+    },
     "SecureWorkerImageUri": {
       "Type": "String",
       "Default": "",
@@ -328,6 +333,23 @@
         },
         {
           "Condition": "HasSecureRolloutServices"
+        }
+      ]
+    },
+    "HasSecurePrivateGatewayZones": {
+      "Fn::Not": [
+        {
+          "Fn::Equals": [
+            {
+              "Fn::Join": [
+                "",
+                {
+                  "Ref": "SecurePrivateGatewayZoneArns"
+                }
+              ]
+            },
+            ""
+          ]
         }
       ]
     },
@@ -907,6 +929,40 @@
                 }
               ]
             }
+          },
+          {
+            "Fn::If": [
+              "HasSecurePrivateGatewayZones",
+              {
+                "PolicyName": "SecurePrivateGatewayDiscovery",
+                "PolicyDocument": {
+                  "Version": "2012-10-17",
+                  "Statement": [
+                    {
+                      "Effect": "Allow",
+                      "Action": [
+                        "route53:GetHostedZone",
+                        "route53:ListResourceRecordSets"
+                      ],
+                      "Resource": {
+                        "Ref": "SecurePrivateGatewayZoneArns"
+                      }
+                    },
+                    {
+                      "Effect": "Allow",
+                      "Action": [
+                        "elasticloadbalancing:DescribeListeners",
+                        "elasticloadbalancing:DescribeRules"
+                      ],
+                      "Resource": "*"
+                    }
+                  ]
+                }
+              },
+              {
+                "Ref": "AWS::NoValue"
+              }
+            ]
           },
           {
             "PolicyName": "SecureInputSecrets",

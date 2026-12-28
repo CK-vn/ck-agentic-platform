@@ -15,6 +15,7 @@
 # =============================================================================
 
 resource "aws_cloudfront_distribution" "litellm" {
+  count           = local.private_mode ? 0 : 1
   enabled         = true
   is_ipv6_enabled = true
   comment         = "${var.name} LLM Gateway"
@@ -35,7 +36,7 @@ resource "aws_cloudfront_distribution" "litellm" {
     # Same random_password already used by aws_lb_listener_rule.http_origin_verify.
     custom_header {
       name  = "x-origin-verify"
-      value = random_password.origin_verify.result
+      value = random_password.origin_verify[0].result
     }
   }
 
@@ -102,4 +103,9 @@ resource "aws_cloudfront_distribution" "litellm" {
   }
 
   tags = merge(local.common_tags, { Name = "${local.tag_name} CloudFront" })
+}
+
+moved {
+  from = aws_cloudfront_distribution.litellm
+  to   = aws_cloudfront_distribution.litellm[0]
 }

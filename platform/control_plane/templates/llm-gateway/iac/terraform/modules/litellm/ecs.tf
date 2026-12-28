@@ -77,17 +77,17 @@ resource "aws_iam_role_policy" "ecs_task_bedrock" {
 
   policy = jsonencode({
     Version = "2012-10-17"
-    Statement = [
+    Statement = concat([
       {
         Sid    = "InvokeBedrockModelsAndProfiles"
         Effect = "Allow"
-        Action = [
+        Action = local.private_mode ? ["bedrock:InvokeModel", "bedrock:InvokeModelWithResponseStream"] : [
           "bedrock:InvokeModel",
           "bedrock:InvokeModelWithResponseStream",
           "bedrock:Converse",
           "bedrock:ConverseStream",
         ]
-        Resource = [
+        Resource = local.private_mode ? [for profile in data.aws_bedrock_inference_profile.private_models : profile.inference_profile_arn] : [
           "arn:aws:bedrock:*::foundation-model/*",
           "arn:aws:bedrock:*:*:inference-profile/*",
           "arn:aws:bedrock:*:*:application-inference-profile/*",
@@ -97,7 +97,7 @@ resource "aws_iam_role_policy" "ecs_task_bedrock" {
         Sid      = "ApplyBedrockGuardrails"
         Effect   = "Allow"
         Action   = ["bedrock:ApplyGuardrail"]
-        Resource = "*"
+        Resource = local.private_mode ? local.private_guardrail_arn : "*"
       },
       {
         Sid      = "ReadConfigParameter"
@@ -114,7 +114,17 @@ resource "aws_iam_role_policy" "ecs_task_bedrock" {
         ]
         Resource = "${aws_cloudwatch_log_group.litellm.arn}:*"
       },
-    ]
+      ], local.private_mode ? [{
+        Sid      = "InvokeApprovedProfileDestinations"
+        Effect   = "Allow"
+        Action   = ["bedrock:InvokeModel", "bedrock:InvokeModelWithResponseStream"]
+        Resource = sort(tolist(setunion(local.destination_models, local.source_models)))
+        Condition = {
+          StringEquals = {
+            "bedrock:InferenceProfileArn" = [for profile in data.aws_bedrock_inference_profile.private_models : profile.inference_profile_arn]
+          }
+        }
+    }] : [])
   })
 }
 
@@ -271,8 +281,16 @@ resource "aws_ecs_service" "litellm" {
     container_port   = 4000
   }
 
-  depends_on = [aws_lb_listener.http]
-  tags       = merge(local.common_tags, { Name = "${local.tag_name} Service" })
+  depends_on = [
+    aws_lb_listener_rule.http_origin_verify,
+    aws_lb_listener_rule.https_origin_verify,
+    aws_lb_listener_rule.private_inference,
+    aws_lb_listener_rule.private_admin,
+    aws_iam_role_policy.ecs_task_bedrock,
+    aws_vpc_endpoint.bedrock_runtime,
+    aws_vpc_endpoint.bedrock,
+  ]
+  tags = merge(local.common_tags, { Name = "${local.tag_name} Service" })
 }
 
 # Note: ECS service autoscaling intentionally omitted. The Control Plane's

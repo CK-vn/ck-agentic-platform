@@ -72,7 +72,7 @@ def leaks(plan: dict, given: tuple[str, ...]) -> list[tuple[str, str]]:
                 continue
             text = json.dumps(value)
             found += [(name, f"{address}.{attribute}") for secret, name in secrets.items() if secret in text
-                      and not (name == "random_password.origin_verify" and (kind, attribute) in EDGE_SINKS)]
+                      and not (name.removesuffix("[0]") == "random_password.origin_verify" and (kind, attribute) in EDGE_SINKS)]
     return found
 
 
