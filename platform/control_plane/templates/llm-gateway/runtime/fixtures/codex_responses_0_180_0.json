@@ -1,0 +1,95 @@
+{
+  "provenance": {
+    "client": "codex-cli 0.180.0",
+    "platform": "macOS",
+    "base_commit": "7b7f84a",
+    "capture_date": "2026-12-28",
+    "source": "Production ckcoding.adapters.codex_plan with fresh HOME/CODEX_HOME, empty synthetic Git repo and PR-01 smoke_clients.Stub. macOS sandbox-exec denied network except the local stub port. Both runs exited 0 after two POST /v1/responses requests and one pilot_echo MCP call.",
+    "normalization": "Reduced text and tool inventory to synthetic examples, replaced generated metadata and IDs, and factored the second request into appended input items. Both captured requests included reasoning.encrypted_content and neither had previous_response_id or conversation.",
+    "opaque_variant": "A second run inserted a synthetic reasoning item before the function call in the stub SSE. Codex replayed it before the call in the next input with content:null. The baseline run completed without that item."
+  },
+  "initial_request": {
+    "model": "pilot-model",
+    "stream": true,
+    "tool_choice": "auto",
+    "parallel_tool_calls": true,
+    "reasoning": {"summary": "auto"},
+    "store": false,
+    "include": ["reasoning.encrypted_content"],
+    "prompt_cache_key": "thread_synthetic",
+    "client_metadata": {
+      "originator": "codex_exec",
+      "thread_id": "thread_synthetic",
+      "x-codex-turn-metadata": "{\"session_id\":\"thread_synthetic\",\"request_kind\":\"turn\"}"
+    },
+    "tools": [
+      {
+        "type": "namespace",
+        "name": "mcp__ck_gateway",
+        "description": "Tools in the mcp__ck_gateway namespace.",
+        "tools": [
+          {
+            "type": "function",
+            "name": "pilot_echo",
+            "description": "synthetic",
+            "strict": false,
+            "parameters": {"type": "object", "properties": {}}
+          }
+        ]
+      }
+    ],
+    "input": [
+      {
+        "type": "message",
+        "id": "msg_instructions",
+        "role": "developer",
+        "content": [{"type": "input_text", "text": "Synthetic coding instructions."}]
+      },
+      {
+        "type": "message",
+        "id": "msg_prompt",
+        "role": "user",
+        "content": [{"type": "input_text", "text": "Call the pilot_echo MCP tool once, then say hello."}]
+      }
+    ]
+  },
+  "continuation_items": [
+    {
+      "type": "function_call",
+      "status": "completed",
+      "id": "fc_synthetic",
+      "name": "pilot_echo",
+      "namespace": "mcp__ck_gateway",
+      "arguments": "{}",
+      "call_id": "call_synthetic"
+    },
+    {
+      "type": "function_call_output",
+      "id": "fco_synthetic",
+      "call_id": "call_synthetic",
+      "output": [
+        {"type": "input_text", "text": "Wall time: 0.0020 seconds\nOutput:"},
+        {"type": "input_text", "text": "synthetic tool result"}
+      ]
+    }
+  ],
+  "replayed_reasoning_item": {
+    "type": "reasoning",
+    "id": "rs_synthetic",
+    "summary": [],
+    "content": null,
+    "encrypted_content": "synthetic-opaque-reasoning-placeholder"
+  },
+  "sse": [
+    [
+      "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"r1\"}}\n\n",
+      "event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"id\":\"fc_synthetic\",\"call_id\":\"call_synthetic\",\"name\":\"pilot_echo\",\"arguments\":\"{}\",\"status\":\"completed\",\"namespace\":\"mcp__ck_gateway\"}}\n\n",
+      "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"output\":[{\"type\":\"function_call\",\"id\":\"fc_synthetic\",\"call_id\":\"call_synthetic\",\"name\":\"pilot_echo\",\"arguments\":\"{}\",\"status\":\"completed\",\"namespace\":\"mcp__ck_gateway\"}],\"usage\":{\"input_tokens\":1,\"output_tokens\":2,\"total_tokens\":3,\"input_tokens_details\":{\"cached_tokens\":0},\"output_tokens_details\":{\"reasoning_tokens\":0}}}}\n\n"
+    ],
+    [
+      "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"r1\"}}\n\n",
+      "event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"message\",\"id\":\"m1\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"synthetic reply\",\"annotations\":[]}]}}\n\n",
+      "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"output\":[{\"type\":\"message\",\"id\":\"m1\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"synthetic reply\",\"annotations\":[]}]}],\"usage\":{\"input_tokens\":1,\"output_tokens\":2,\"total_tokens\":3,\"input_tokens_details\":{\"cached_tokens\":0},\"output_tokens_details\":{\"reasoning_tokens\":0}}}}\n\n"
+    ]
+  ]
+}
