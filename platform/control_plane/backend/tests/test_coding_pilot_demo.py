@@ -17,6 +17,8 @@ import io
 import json
 import os
 import re
+import select
+import shlex
 import shutil
 import subprocess
 import sys
@@ -25,6 +27,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from urllib.parse import urlsplit
 from contextlib import contextmanager, redirect_stdout
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -39,6 +42,7 @@ import uvicorn
 from fastapi import FastAPI
 from moto import mock_aws
 
+from coding_pilot_demo_client import MemoryKeychain
 from test_govern_coding_gateway import _approved, _register
 from test_secure_key_lifecycle import MASTER, env  # noqa: F401 - fixture
 
@@ -52,7 +56,6 @@ from services.govern_coding_mcp import CodingMcpAccess
 CONTROL_PLANE = Path(__file__).resolve().parents[2]
 CONNECTOR = CONTROL_PLANE / "scripts" / "coding-connector"
 DEMO_REPO = CONTROL_PLANE / "docs" / "agentic-coding-plan-2026-12-25" / "demo-onboarding"
-sys.path.append(str(CONNECTOR))
 
 from ckcoding import accept, adapters, api as connector_api, cli, session as connector_session, verify  # noqa: E402
 
@@ -69,6 +72,14 @@ MODELS = {"claude": "pilot-claude", "codex": "pilot-codex"}
 PROMPT = "Say hello from the synthetic onboarding repository."
 REPLY = "Synthetic streamed reply"
 PROBE = 'from onboarding import create_onboarding as c; print(c({"name": " ", "email": "not-an-email"}))'
+PILOT_POLICY = {
+    "expected_version": 0,
+    "display_name": "Synthetic pilot",
+    "harnesses": list(CLIENTS.values()),
+    "models": list(MODELS.values()),
+    "mcp_enabled": True,
+    "allowed_tools": ["onboarding_standard", "draft_pr_preview"],
+}
 
 STAGES = {
     "install": ("Synthetic repository and installed clients", "local"),
@@ -160,22 +171,6 @@ class Demo:
         say("\nFixtures in this run:\n" + "\n".join(f"  - {line}" for line in FIXTURES))
         say("Not shown by this run:\n" + "\n".join(f"  - {line}" for line in PENDING))
         say(f"\nMetadata files: {self.out}")
-
-
-class MemoryKeychain:
-    """Keeps the demonstration's device credential out of the presenter's login Keychain."""
-
-    def __init__(self):
-        self.items: dict = {}
-
-    def get(self, account):
-        return self.items.get(account)
-
-    def set(self, account, secret):
-        self.items[account] = secret
-
-    def delete(self, account):
-        self.items.pop(account, None)
 
 
 class Watch(io.TextIOBase):
@@ -306,8 +301,11 @@ def control_plane():
 
 
 @pytest.fixture
-def world(env, monkeypatch, tmp_path):  # noqa: F811
-    out = Path(os.environ.get("CK_CODING_DEMO_OUT") or tempfile.mkdtemp(prefix="ck-coding-demo-")).resolve()
+def world(env, monkeypatch, tmp_path, request):  # noqa: F811
+    interactive = request.node.name == "test_coding_pilot_interactive_demo"
+    out = tmp_path if interactive else Path(
+        os.environ.get("CK_CODING_DEMO_OUT") or tempfile.mkdtemp(prefix="ck-coding-demo-")
+    ).resolve()
     out.mkdir(parents=True, exist_ok=True)
     issued: list = []  # every credential handed out, to prove none reaches the exported files
     binding = env.a.updated(verified_at=datetime.now(timezone.utc))
@@ -369,7 +367,8 @@ def world(env, monkeypatch, tmp_path):  # noqa: F811
             yield SimpleNamespace(demo=demo, call=call, cp_url=cp_url, issued=issued, tmp=tmp_path,
                                   keychain=MemoryKeychain())
         finally:
-            demo.finish()
+            if not interactive:
+                demo.finish()
             http.close()
 
 
@@ -498,16 +497,65 @@ def paused(world, monkeypatch, device: dict) -> None:
     world.issued.append(issued_before["code"])
 
 
+def prepare_demo_repository(directory: Path) -> Path:
+    repo = directory / "onboarding-api"
+    shutil.copytree(DEMO_REPO, repo, ignore=shutil.ignore_patterns("__pycache__"))
+    subprocess.run(["git", "init", "-q", str(repo)], check=True, capture_output=True)
+    subprocess.run(["git", "add", "-A"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "-c", "user.name=demo", "-c", "user.email=demo@example.invalid", "commit", "-qm", "baseline"],
+        cwd=repo, check=True, capture_output=True,
+    )
+    return repo
+
+
+@contextmanager
+def presenter_console(api_url: str):
+    frontend = CONTROL_PLANE / "frontend"
+    if not (frontend / "node_modules" / "vite").exists():
+        pytest.fail("Install the frontend dependencies with npm ci first.")
+    with subprocess.Popen(
+        ["node", "demo/serve.mjs", api_url, os.environ.get("CK_CODING_DEMO_WEB_PORT", "4317")],
+        cwd=frontend, stdout=subprocess.PIPE, text=True,
+    ) as process:
+        try:
+            ready, _, _ = select.select([process.stdout], [], [], 30)
+            address = process.stdout.readline().strip() if ready else ""
+            if not address.startswith("http://127.0.0.1:"):
+                pytest.fail("The gateway demo console did not start. Check the Node output and demo port.")
+            yield address
+        finally:
+            if process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+
+
+@pytest.mark.skipif(os.environ.get("CK_CODING_DEMO_INTERACTIVE") != "1", reason="manual three-window demo")
+def test_coding_pilot_interactive_demo(world):
+    repo = prepare_demo_repository(world.tmp)
+    status, policy = world.call("operator", "POST", "/policies/pilot/publish", PILOT_POLICY)
+    assert (status, policy["version"]) == (200, 1)
+
+    with presenter_console(world.cp_url) as address:
+        say(f"\nGateway console: {address}")
+        say("Create one enrollment code as Developer for each client.")
+        for name in MODELS:
+            command = [sys.executable, str(Path(__file__).with_name("coding_pilot_demo_client.py").resolve()),
+                       name, "--port", str(urlsplit(world.cp_url).port), "--repo", str(repo)]
+            say(f"{name.capitalize()} terminal: {shlex.join(command)}")
+        say("Keep this terminal open while using the browser and both client terminals.")
+        input("Press Enter here to stop the demo: ")
+
+
 def test_coding_pilot_customer_demo(world, monkeypatch):
     demo, call = world.demo, world.call
     say("\nCK coding pilot demonstration. Synthetic data only. Each stage names the source of its evidence.")
 
     with demo.stage("install"):
-        repo = world.tmp / "onboarding-api"
-        shutil.copytree(DEMO_REPO, repo, ignore=shutil.ignore_patterns("__pycache__"))
-        for args in (["init", "-q"], ["add", "-A"], ["-c", "user.name=demo", "-c", "user.email=demo@example.invalid",
-                                                     "commit", "-qm", "baseline"]):
-            subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True)
+        repo = prepare_demo_repository(world.tmp)
         tests = subprocess.run([sys.executable, "-B", "-m", "unittest"], cwd=repo, capture_output=True, text=True)
         probe = subprocess.run([sys.executable, "-B", "-c", PROBE], cwd=repo, capture_output=True, text=True)
         assert tests.returncode == 0 and probe.stdout.startswith("(201,")
@@ -519,9 +567,7 @@ def test_coding_pilot_customer_demo(world, monkeypatch):
         monkeypatch.chdir(repo)
 
     with demo.stage("policy"):
-        policy = {"expected_version": 0, "display_name": "Synthetic pilot", "harnesses": list(CLIENTS.values()),
-                  "models": list(MODELS.values()), "mcp_enabled": True,
-                  "allowed_tools": ["onboarding_standard", "draft_pr_preview"]}
+        policy = PILOT_POLICY
         status, body = call("developer", "POST", "/policies/pilot/publish", policy)
         say(f"developer publishes -> {status} {body['detail']['code']}")
         assert status == 403

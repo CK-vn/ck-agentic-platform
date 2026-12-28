@@ -71,6 +71,27 @@ Points to make out loud:
 - **Incomplete exports**: no gateway decision log is configured for this stock gateway, so model sessions say `complete=False` with `decision_log_group_not_authorized`. Model denials in this demo are what the client observed.
 - **Usage rows** include refused attempts, with zero tokens. A `model_request_observed` event does not mean the request was allowed. The model name shown is the gateway's configured route; the responder behind it is local.
 
+## Interactive demo with three windows
+
+Use the native Claude Code and Codex terminal interfaces alongside the CK Agentic Coding web panel. All three use the same local control plane and model proxy. The panel uses synthetic Developer and Operator identities. Displayed token counts and cost estimates come from the synthetic gateway traffic.
+
+Install the frontend dependencies with `npm ci` in `platform/control_plane/frontend`. Then start the demo from `platform/control_plane/backend`:
+
+```sh
+CK_CODING_DEMO=1 CK_CODING_DEMO_INTERACTIVE=1 \
+  /tmp/ck-demo-venv/bin/python -m pytest -q -s --disable-warnings tests/test_coding_pilot_demo.py -k interactive
+```
+
+The server prints the web URL and the two client commands. Keep the server terminal open.
+
+1. Open the web URL. As **Developer**, create two enrollment codes with distinct device names. Use each code once.
+2. Run the printed Claude and Codex commands in separate terminal tabs. Enter the corresponding codes and review any workspace prompt each client presents. Ask each client to say hello from the synthetic repository.
+3. Switch the web panel to **Operator**, click **Refresh**, and select one of the active sessions. Show the client version, model route, usage and timeline. Spend data may take a few seconds to appear.
+4. Click **Revoke session** and wait for **Revoke confirmed**. Send a new prompt from that same client session to see it refused. The other client's session can still make a request until you revoke it as well.
+5. Exit both clients. Press Enter in the server terminal to stop the demo and remove its disposable containers.
+
+The web server listens on loopback. Set `CK_CODING_DEMO_WEB_PORT` if the default port 4317 is already in use. This mode uses the stock synthetic gateway and does not produce the automated walkthrough's twelve-step report. The protected image check below covers guardrail enforcement separately.
+
 ## What the run leaves behind
 
 | File | Content |
