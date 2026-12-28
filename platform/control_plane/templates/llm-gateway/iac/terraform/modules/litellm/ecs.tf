@@ -217,7 +217,10 @@ resource "aws_ecs_task_definition" "litellm" {
         { name = "DISABLE_SWAGGER_UI", value = "True" },
         { name = "LITELLM_DISABLE_SWAGGER_UI", value = "True" },
         { name = "DISABLE_ADMIN_UI", value = "False" },
-        ], local.attach_lf ? [
+        ], local.private_mode ? [
+        { name = "PYTHONPATH", value = "/etc/litellm" },
+        { name = "LITELLM_WORKER_STARTUP_HOOKS", value = "ck_protected_readiness:install" },
+        ] : [], local.attach_lf ? [
         { name = "LANGFUSE_HOST", value = var.langfuse_host },
       ] : [])
 

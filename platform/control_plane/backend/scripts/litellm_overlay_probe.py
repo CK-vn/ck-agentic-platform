@@ -346,7 +346,11 @@ def startup_checks():
 def start_proxy():
     os.environ["CK_GUARDRAIL_MARKER"] = "/tmp/ck_guardrail_ready"  # the container's default
     log = open(f"{WORK}/litellm.log", "wb")
-    proc = subprocess.Popen(["litellm", "--config", CFG, "--port", "4000", "--num_workers", "2", "--telemetry", "False"], env=ENV, stdout=log, stderr=subprocess.STDOUT, cwd="/")
+    worker_env = {**ENV, "PYTHONPATH": CFG_DIR, "LITELLM_WORKER_STARTUP_HOOKS": "ck_protected_readiness:install"}
+    proc = subprocess.Popen(
+        ["litellm", "--config", CFG, "--port", "4000", "--num_workers", "1", "--telemetry", "False"],
+        env=worker_env, stdout=log, stderr=subprocess.STDOUT, cwd="/",
+    )
     up = wait_for("http://127.0.0.1:4000/health/liveliness", 900)
     return proc, up
 
@@ -355,6 +359,18 @@ def proxy_checks():
     ok = lambda r: r  # noqa: E731
     rc, out = run([sys.executable, MOD, "--ready", CFG])
     check("--ready: the running proxy instantiated exactly the configured binding", rc == 0, f"rc={rc} {out[-200:]}")
+    readiness_url = f"http://127.0.0.1:4000/ck/protected-readiness?nonce={'1' * 32}"
+    for headers, statuses, label in (
+        ({}, {401, 403}, "protected readback requires authentication"),
+        (MASTER, {503}, "protected readback requires ECS task identity"),
+    ):
+        try:
+            with urllib.request.urlopen(urllib.request.Request(readiness_url, headers=headers), timeout=8) as reply:
+                status, body = reply.status, reply.read()
+        except urllib.error.HTTPError as error:
+            status, body = error.code, error.read()
+        expected = not headers or b"ck_readiness_task_identity_unavailable" in body
+        check(label, status in statuses and expected, f"HTTP {status}")
     write_config(f"{WORK}/rev8.json", config(revision=REV + 1))
     rc, _ = run([sys.executable, MOD, "--ready", f"{WORK}/rev8.json"])
     check("--ready is not healthy for a config naming a different revision", rc == 1, f"rc={rc}")

@@ -38,6 +38,7 @@ locals {
     filesha256("${local.runtime_dir}/ck_coding_decision_event.py"),
     filesha256("${local.runtime_dir}/ck_responses_parser.py"),
     filesha256("${local.runtime_dir}/ck_responses_wire.py"),
+    filesha256("${local.runtime_dir}/ck_protected_readiness.py"),
     filesha256("${local.runtime_dir}/litellm-upstream.json"),
   ])), 0, 12)
   image_tag = "${local.upstream.version}-ck-${local.runtime_sha}"

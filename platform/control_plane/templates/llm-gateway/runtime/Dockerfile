@@ -18,4 +18,4 @@ FROM ghcr.io/berriai/litellm-database:$LITELLM_VERSION@$LITELLM_DIGEST
 # Next to config.yaml: LiteLLM resolves `ck_secure_guardrails.CKSecureBedrockGuardrail`
 # relative to the config file's directory. The pin goes with it: --startup checks the
 # installed SDK bytes against sdk_files_sha256 before the proxy may start.
-COPY ck_secure_guardrails.py ck_coding_decision_event.py ck_responses_parser.py ck_responses_wire.py litellm-upstream.json /etc/litellm/
+COPY ck_secure_guardrails.py ck_coding_decision_event.py ck_responses_parser.py ck_responses_wire.py ck_protected_readiness.py litellm-upstream.json /etc/litellm/
