@@ -80,7 +80,7 @@ variables {
   litellm_version       = "v1.106.6"
   master_key_secret_arn = "arn:aws:secretsmanager:us-east-1:111122223333:secret:gw-master-AbCdEf"
   # A release of the current sources. The committed record may hold no digest yet.
-  overlay_release = { repository = "ck-secure-litellm-overlay", source_tag = "v1.106.6-ck-f77616db7c6f", digest = "sha256:1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a" }
+  overlay_release = { repository = "ck-secure-litellm-overlay", source_tag = "v1.106.6-ck-98b7852ea200", digest = "sha256:1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a" }
 }
 
 run "binds_numeric_version_default_on_pre_and_post_call" {
@@ -148,7 +148,7 @@ run "ecs_runs_the_released_digest_and_no_tag" {
 run "an_unreleased_image_is_refused" {
   command = plan
   variables {
-    overlay_release = { repository = "ck-secure-litellm-overlay", source_tag = "v1.106.6-ck-f77616db7c6f", digest = "" }
+    overlay_release = { repository = "ck-secure-litellm-overlay", source_tag = "v1.106.6-ck-98b7852ea200", digest = "" }
   }
   expect_failures = [null_resource.released_image]
 }
@@ -156,7 +156,7 @@ run "an_unreleased_image_is_refused" {
 run "a_tag_instead_of_a_digest_is_refused" {
   command = plan
   variables {
-    overlay_release = { repository = "ck-secure-litellm-overlay", source_tag = "v1.106.6-ck-f77616db7c6f", digest = "v1.106.6-ck-f77616db7c6f" }
+    overlay_release = { repository = "ck-secure-litellm-overlay", source_tag = "v1.106.6-ck-98b7852ea200", digest = "v1.106.6-ck-98b7852ea200" }
   }
   expect_failures = [null_resource.released_image]
 }
@@ -280,6 +280,14 @@ run "private_gateway_has_separate_ops_and_inference_rules" {
   assert {
     condition     = yamldecode(aws_ssm_parameter.config.value).model_list[0].model_name == "pilot-chat"
     error_message = "The published alias comes from the bank-approved model map."
+  }
+  assert {
+    condition = (
+      strcontains(jsondecode(aws_ecs_task_definition.litellm.container_definitions)[0].command[0], "--num_workers 1 ") &&
+      one([for entry in jsondecode(aws_ecs_task_definition.litellm.container_definitions)[0].environment :
+      entry.value if entry.name == "LITELLM_WORKER_STARTUP_HOOKS"]) == "ck_protected_readiness:install"
+    )
+    error_message = "Protected private admission reads the loaded configuration of one serving worker per ECS task."
   }
   assert {
     condition = {

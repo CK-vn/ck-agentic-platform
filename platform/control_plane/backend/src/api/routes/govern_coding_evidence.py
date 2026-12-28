@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta, timezone
 import json
 import logging
 import os
 from typing import Literal
 from uuid import uuid4
 
+from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request
 from pydantic import BaseModel, ConfigDict
@@ -18,21 +20,28 @@ from starlette.concurrency import run_in_threadpool
 from api.routes.govern_coding import (
     PilotUser, _CodingRoute, _bearer, get_service, require_device, require_pilot_developer, require_pilot_operator,
 )
-from core import region_scope
-from services.govern_coding_gateway import CodingBinding, get_coding_gateway
+from core import aws_clients, region_scope
+from services.govern_coding_decisions import (
+    DECISION_CURSOR_MAX_LENGTH, DECISION_WINDOW, DecisionEvidence, authorized_decision_log_groups,
+    decode_decision_cursor, encode_decision_cursor, read_model_decisions,
+)
+from services.govern_coding_gateway import CodingBinding, CodingGatewayError, get_coding_gateway
 from services.govern_coding_github import github_check_summary
 from services.govern_coding_kiro import read_kiro_enterprise_policy
 from services.govern_coding_mcp import (
     ApprovalError, CodingMcpAccess, CodingMcpTools, CodingToolApprovals,
     ToolDecision, ToolSession, handle_mcp_message, pilot_tools,
 )
-from services.govern_coding_service import CodingError, CodingService, now_epoch, require_pilot_subject
+from services.govern_coding_service import CodingError, CodingService, event_metadata, now_epoch, require_pilot_subject
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/govern/coding", tags=["govern-coding"], route_class=_CodingRoute)
 # Session records live in the control plane. Vendor evidence is scoped to the session key or pilot profile.
 REGION_SCOPE = region_scope.declare("govern_coding_evidence", region_scope.CONTROL_PLANE, prefix="/govern/coding")
 _MAX_MCP_BODY = 32 * 1024
+_EXPORT_EVENT_PAGES = 5
+_EXPORT_EVENT_LIMIT = 100
+_DECISION_LOGS_CONFIG = Config(connect_timeout=2, read_timeout=3, retries={"total_max_attempts": 1})
 
 # SYNC ON PURPOSE: the blocking database and gateway reads run in FastAPI's threadpool.
 # The MCP POST streams the request body asynchronously and moves its I/O calls to that pool.
@@ -108,6 +117,57 @@ def _gateway_usage(row: dict, cursor: str | None = None) -> dict:
     }
 
 
+def _gateway_decisions(
+    row: dict, session_id: str, tenant: str, now: datetime, cursor: str | None,
+) -> DecisionEvidence:
+    invalid_cursor = HTTPException(400, {"code": "decision_cursor_invalid"})
+    try:
+        groups = authorized_decision_log_groups(os.environ.get("CK_CODING_DECISION_LOG_GROUPS", ""))
+    except (ValueError, RecursionError):
+        return DecisionEvidence("unavailable", "decision_log_groups_invalid")
+    saved = row.get("binding")
+    integration_id = saved.get("integration_id") if isinstance(saved, dict) else None
+    log_group = groups.get(integration_id) if isinstance(integration_id, str) else None
+    secret = os.environ.get("CK_CODING_DECISION_CURSOR_SECRET", "")
+    if not log_group or len(secret.encode()) < 32:
+        if cursor is not None:
+            raise invalid_cursor
+        reason = "decision_log_group_not_authorized" if not log_group else "decision_cursor_not_configured"
+        return DecisionEvidence("not_configured", reason)
+
+    binding = CodingBinding.from_dict(saved)
+    revision = binding.guardrail_revision
+    if type(revision) is not int or revision < 1:
+        if cursor is not None:
+            raise invalid_cursor
+        return DecisionEvidence("unknown", "decision_guardrail_revision_unknown")
+
+    # Signing binds the opaque AWS token and fixed end time to the entire authorized query.
+    # The account/endpoint and group appear only in the MAC input, never in the response cursor.
+    scope = (tenant, session_id, binding.integration_id, binding.gateway_id, binding.gateway_endpoint,
+             binding.model, revision, row["created_at"], log_group)
+    try:
+        end, token = decode_decision_cursor(secret, scope, cursor) if cursor is not None else (now, None)
+    except ValueError:
+        raise invalid_cursor from None
+    start = max(datetime.fromisoformat(row["created_at"]), end - DECISION_WINDOW)
+    try:
+        verified = get_coding_gateway().decision_binding(binding)
+        result = read_model_decisions(
+            session_id=session_id, binding=binding, verified_binding=verified, guardrail_revision=revision,
+            authorized_log_groups=groups,
+            logs_client=lambda region: aws_clients.client("logs", region, config=_DECISION_LOGS_CONFIG),
+            start=start, end=end, cursor=token,
+        )
+    except CodingGatewayError as exc:
+        return DecisionEvidence("unavailable", exc.code)
+    except aws_clients.RoleAssumptionError:
+        return DecisionEvidence("unavailable", "decision_log_unavailable")
+    if result.next_cursor is not None:
+        result = replace(result, next_cursor=encode_decision_cursor(secret, scope, end, result.next_cursor))
+    return result
+
+
 @router.get("/sessions/{session_id}/usage")
 def session_usage(
     session_id: str, cursor: str | None = Query(None, pattern=r"^[1-9][0-9]{0,5}$"),
@@ -129,44 +189,98 @@ def session_kiro_policy(
 
 @router.get("/sessions/{session_id}/evidence")
 def export_session_evidence(
-    session_id: str, user: PilotUser = Depends(require_pilot_developer),
+    session_id: str,
+    event_cursor: str | None = Query(None, min_length=1, max_length=512),
+    usage_cursor: str | None = Query(None, pattern=r"^[1-9][0-9]{0,5}$"),
+    decision_cursor: str | None = Query(None, min_length=1, max_length=DECISION_CURSOR_MAX_LENGTH),
+    user: PilotUser = Depends(require_pilot_developer),
     svc: CodingService = Depends(get_service),
 ):
     row = svc.session(session_id, user.own_records_only)
-    items: list[dict] = []
-    cursor = None
-    for _ in range(5):
-        page = svc.events(session_id, user.own_records_only, 100, cursor)
-        items.extend(page["items"])
+    native = row["model_route"] == "native"
+    exported_at = datetime.now(UTC)
+    if native:
+        if decision_cursor is not None:
+            raise HTTPException(400, {"code": "decision_cursor_invalid"})
+        decisions = None
+    else:
+        decisions = _gateway_decisions(row, session_id, svc.tenant, exported_at, decision_cursor)
+    items: dict[tuple[str, str], dict] = {}
+    cursor = event_cursor
+    event_reason = None
+    for _ in range(_EXPORT_EVENT_PAGES):
+        try:
+            page = svc.events(session_id, user.own_records_only, _EXPORT_EVENT_LIMIT, cursor)
+        except (BotoCoreError, ClientError):
+            event_reason = "coding_store_unavailable"
+            break
+        for event in page["items"]:
+            data = event_metadata(event.get("data") or {})
+            visible = {key: event[key] for key in (
+                "event_id", "type", "source", "observed_at", "policy_version", "request_id",
+            ) if key in event}
+            visible.update(session_id=session_id, data=data)
+            for key, field in (("model", "model_alias"), ("decision", "decision"), ("reason", "reason_code")):
+                if key in data:
+                    visible[field] = data[key]
+            items[(visible["source"], visible["event_id"])] = visible
         cursor = page.get("next_cursor")
         if not cursor:
             break
+    if not event_reason and cursor:
+        event_reason = "page_limit"
+    event_state = "complete"
+    if event_reason:
+        event_state = "partial" if items else "unavailable"
     fields = (
         "session_id", "device_id", "owner", "harness", "version", "policy_id",
         "policy_version", "model_route", "state", "created_at", "revoked_at",
     )
-    pr = next((event["data"] for event in items
+    pr = next((event["data"] for event in items.values()
                if event.get("source") == "mcp_gateway" and event.get("data", {}).get("pr_url")), None)
-    usage = _gateway_usage(row)
-    items.extend({
-        "event_id": f"model-{log.attempt_id}",
-        "type": "model_request_observed",
-        "source": "litellm",
-        "observed_at": log.started_at.isoformat() if log.started_at else None,
-        "policy_version": row["policy_version"],
-        "request_id": log.logical_request_id,
-        "data": {"model": log.model},
-    } for log in usage["items"])
-    items.sort(key=lambda event: event.get("observed_at") or "\uffff")
-    usage_complete = usage["state"] in {"live", "empty"} or row["model_route"] == "native"
+    usage = _gateway_usage(row, usage_cursor)
+    rows = {log.attempt_id: log for log in usage["items"] if log.attempt_id}
+    usage["items"] = list(rows.values())
+    bound_alias = (row.get("binding") or {}).get("model")
+    for request_id, log in rows.items():
+        event_id = f"model-{request_id}"
+        items[("litellm", event_id)] = {
+            "event_id": event_id,
+            "type": "model_request_observed",
+            "source": "litellm",
+            "observed_at": log.started_at.isoformat() if log.started_at else None,
+            "session_id": session_id,
+            "policy_version": row["policy_version"],
+            "request_id": request_id,
+            "model_alias": bound_alias or log.model,
+            "data": {"model": log.model},
+        }
+    if decisions is not None:
+        for decision in decisions.items:
+            items[(decision["source"], decision["event_id"])] = {**decision, "policy_version": row["policy_version"]}
+    usage_complete = native or (usage["state"] in {"live", "empty"} and not usage.get("next_cursor"))
+    coverage = {
+        "events": {"state": event_state, "reason": event_reason},
+        "gateway_usage": {"state": usage["state"], "reason": usage["reason"]},
+        "gateway_decisions": {"state": "not_applicable", "reason": "native_model_route"} if decisions is None else {
+            "state": decisions.state, "reason": decisions.reason, "next_cursor": decisions.next_cursor,
+            "source_readable": decisions.source_readable, "scan_exhausted": decisions.scan_exhausted,
+        },
+    }
+    complete = (
+        not (event_cursor or usage_cursor or decision_cursor or event_reason)
+        and usage_complete
+        and coverage["gateway_decisions"]["state"] in {"complete", "not_applicable"}
+    )
     return {
         "session": {key: row.get(key) for key in fields},
-        "events": items,
-        "complete": cursor is None and usage_complete,
+        "events": sorted(items.values(), key=lambda event: event.get("observed_at") or "\uffff"),
+        "complete": complete,
         "next_cursor": cursor,
-        "gateway_usage": usage,
+        "gateway_usage": {**usage, "complete": usage_complete},
+        "coverage": coverage,
         "ci": github_check_summary(pr["pr_url"], pr["commit_sha"]) if pr and pr.get("commit_sha") else None,
-        "exported_at": datetime.now(timezone.utc),
+        "exported_at": exported_at,
     }
 
 

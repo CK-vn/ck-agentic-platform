@@ -29,15 +29,17 @@ from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, Mapping, Optional, Tuple
 
+from botocore.exceptions import BotoCoreError, ClientError
 from fastapi import HTTPException
 
 from api.routes import llm_gateway as routes  # importing it registers the key executors
+from core.aws_clients import RoleAssumptionError
 from core.rbac import Role
-from secure import commands, policy_gate
+from secure import commands, policy_gate, protected_routes
 from secure import gateway as gw
 from secure.access import same_principal
 from secure.clients import VendorFailure
-from secure.contracts import SourceMeta, SourceResult, unavailable
+from secure.contracts import IntegrationBinding, SourceMeta, SourceResult, unavailable
 from secure.registry import BindingInvalid, BindingNotFound, RegistryError
 
 NATIVE_HARNESS = "kiro-cli"  # Kiro inference stays on its native route; only its tools are governed
@@ -45,6 +47,7 @@ _MODEL_ENV = {"claude-code": "CK_CODING_CLAUDE_MODELS", "codex-cli": "CK_CODING_
 #: An issuance whose answer was lost cannot still be in flight after this.
 SETTLED_AFTER = timedelta(minutes=10)
 _CODE = re.compile(r"^[a-z][a-z0-9_:]{0,79}$")
+_SESSION_UUID4 = re.compile(r"[0-9a-f]{12}4[0-9a-f]{3}[89ab][0-9a-f]{15}")
 
 
 # --------------------------------------------------------------------------- shapes
@@ -55,6 +58,7 @@ class CodingIssueRequest:
     session_id: str
     developer: str
     harness: str
+    client_version: str = ""
 
 
 @dataclass(frozen=True)
@@ -71,6 +75,7 @@ class CodingBinding:
     model: str
     reserved_at: str
     key_id: Optional[str] = None
+    guardrail_revision: int | None = None
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -127,17 +132,22 @@ class CodingGatewayConfig:
     tpm_limit: int = 100_000
     valid: bool = True
     codex_integration_id: str = ""
+    require_protected_gateway: bool = False
 
     @classmethod
     def from_env(cls, env: Mapping[str, str]) -> "CodingGatewayConfig":
         models = {h: tuple(m.strip() for m in env.get(name, "").split(",") if m.strip()) for h, name in _MODEL_ENV.items()}
+        protected_flag = env.get("CK_CODING_REQUIRE_PROTECTED_GATEWAY", "").strip().lower()
         base = cls(
             enabled=env.get("CK_CODING_PILOT_ENABLED", "").strip().lower() == "true",
             integration_id=env.get("CK_CODING_GATEWAY_INTEGRATION_ID", "").strip(),
             codex_integration_id=env.get("CK_CODING_CODEX_GATEWAY_INTEGRATION_ID", "").strip(),
             models={h: m for h, m in models.items() if m},
+            require_protected_gateway=protected_flag not in ("", "false"),
         )
         try:
+            if protected_flag not in ("", "false", "true"):
+                raise ValueError("protected gateway flag")
             cfg = replace(
                 base,
                 max_budget=float(env.get("CK_CODING_KEY_MAX_BUDGET_USD", "")),
@@ -186,7 +196,7 @@ class CodingGateway:
 
     # ------------------------------------------------------------------ readiness
 
-    def _integration(self, harness: str) -> Any:
+    def _integration(self, harness: str) -> IntegrationBinding:
         """The configured, verified registry binding. Raises CodingGatewayError."""
         cfg = self.config
         if not cfg.enabled:
@@ -230,28 +240,50 @@ class CodingGateway:
             if console.governed and console.mode != engine.MODE_AUTO_APPROVE:
                 raise CodingGatewayError("policy_not_preapproved")
 
-    def _check(self, harness: str) -> Any:
+    def _protected_check(self, found: IntegrationBinding, harness: str, alias: str, client_version: str,
+                         *, observe: bool) -> tuple[int, datetime | None]:
+        protocol = protected_routes.PROTOCOLS.get(harness)
+        if protocol is None:
+            raise CodingGatewayError("harness_not_configured")
+        try:
+            evidence = protected_routes.qualification_for(found, protocol, alias, client_version, self._clock())
+            observed_at = None
+            if observe:
+                observed_at = protected_routes.observe_live(found, evidence, self._clock, require_private_ingress=True)
+            return evidence.guardrail_revision, observed_at
+        except protected_routes.ProtectedRouteError as exc:
+            raise CodingGatewayError(exc.code) from None
+
+    def _check(self, harness: str, client_version: str, *, observe: bool = False) -> IntegrationBinding:
         found = self._integration(harness)
         allowed = self.config.models.get(harness)
         if not allowed:
             raise CodingGatewayError("harness_not_configured")
-        # Codex speaks only /v1/responses, which the mandatory guardrail hook refuses (it cannot scan it).
-        if harness == "codex-cli" and any(g.scope == "global" for g in found.guardrail_bindings):
+        protected = self.config.require_protected_gateway
+        # The legacy hook refuses /v1/responses. Bank mode needs positive proof of route support.
+        if not protected and harness == "codex-cli" and any(g.scope == "global" for g in found.guardrail_bindings):
             raise CodingGatewayError("route_refused_by_guardrail")
+        if protected:
+            self._preapproved(found.id)
+            self._protected_check(found, harness, allowed[0], client_version, observe=observe)
+            if not observe:
+                # The executor will observe the routing before using the gateway credential.
+                return found
         served = routes._runtime().litellm(found).list_models()
         if served.data is None:
             raise CodingGatewayError("models_unavailable")
         if set(allowed) - set(served.data):
             raise CodingGatewayError("model_not_served")
-        self._preapproved(found.id)
+        if not protected:
+            self._preapproved(found.id)
         return found
 
-    def readiness(self, harness: str) -> CodingReadiness:
+    def readiness(self, harness: str, client_version: str = "") -> CodingReadiness:
         if harness == NATIVE_HARNESS:
             on = self.config.enabled
             return CodingReadiness(on, "native_model_route" if on else "pilot_disabled", "native")
         try:
-            self._check(harness)
+            self._check(harness, client_version, observe=True)
         except CodingGatewayError as e:
             return CodingReadiness(False, e.code, "gateway")
         return CodingReadiness(True, "ready", "gateway", self.config.models[harness][0])
@@ -263,6 +295,9 @@ class CodingGateway:
         if request.harness == NATIVE_HARNESS:
             return None
         found = self._integration(request.harness)
+        return self._reservation(request, found)
+
+    def _reservation(self, request: CodingIssueRequest, found: IntegrationBinding) -> CodingBinding:
         allowed = self.config.models.get(request.harness)
         if not allowed:
             raise CodingGatewayError("harness_not_configured")
@@ -281,7 +316,7 @@ class CodingGateway:
             return None
         if binding is None:
             raise CodingGatewayError("binding_required")
-        found = self._check(request.harness)
+        found = self._check(request.harness, request.client_version)
         if binding != replace(self.reserve(request), reserved_at=binding.reserved_at):
             raise CodingGatewayError("binding_mismatch")
 
@@ -289,6 +324,10 @@ class CodingGateway:
         payload = {"op": "create", "integration_id": found.id, "owner": binding.developer,
                    "spec": self.config.spec(binding.key_alias, [binding.model]).model_dump(),
                    "write_only_fields": [routes.KEY_RECIPIENT]}
+        if self.config.require_protected_gateway:
+            payload["protected_admission"] = {"harness": request.harness, "client_version": request.client_version,
+                                              "binding_version": found.binding_version, "session_id": binding.session_id,
+                                              "reserved_at": binding.reserved_at}
         try:
             intent = commands.prepare_command(
                 actor, routes.CODING_KEY_CREATE_ACTION, found.id, routes._create_revision(payload),
@@ -313,14 +352,14 @@ class CodingGateway:
         if "key" not in out:
             raise CodingGatewayError("already_issued")  # the plaintext was shown once; revoke and start a new session
         return CodingModelGrant(
-            binding=replace(binding, key_id=out["key_id"]),
+            binding=replace(binding, key_id=out["key_id"], guardrail_revision=out.get("guardrail_revision")),
             base_url=binding.gateway_endpoint.rstrip("/") + ("/v1" if binding.harness == "codex-cli" else ""),
             model=binding.model, api_key=out["key"], expires_at=out["key_view"].get("expires_at"),
         )
 
     # ------------------------------------------------------------------ the session's own binding
 
-    def _same_binding(self, binding: CodingBinding) -> Tuple[Any, str, str]:
+    def _same_binding(self, binding: CodingBinding) -> tuple[IntegrationBinding | None, str, str]:
         """(integration, state, code) for a persisted binding; no integration unless it is still the same one."""
         try:
             found = routes._registry().get_binding(binding.integration_id)
@@ -340,6 +379,13 @@ class CodingGateway:
                               fetched_at=self._clock(), complete=True, window_start=start, window_end=end)
             return unavailable(meta, code)
         return routes._runtime().litellm(found).list_usage(start, end, cursor, key_id=binding.key_id)
+
+    def decision_binding(self, binding: CodingBinding) -> IntegrationBinding | None:
+        """Resolve the exact current registry binding for a historical session, even after revoke."""
+        found, _, code = self._same_binding(binding)
+        if code == "registry_unavailable":
+            raise CodingGatewayError(code)
+        return found if found is not None and found.verified_at is not None else None
 
     # ------------------------------------------------------------------ revoke
 
@@ -430,3 +476,69 @@ class CodingGateway:
 
 def get_coding_gateway() -> CodingGateway:
     return CodingGateway(CodingGatewayConfig.from_env(os.environ))
+
+
+def enforce_protected_issuance(
+    lease: commands.ExecutionLease, binding: IntegrationBinding, spec: gw.KeySpec,
+    *, validate_models: Callable[[], None],
+) -> tuple[str, int] | None:
+    """Check routing before authenticated model discovery and recheck the lease before generation."""
+    gateway = get_coding_gateway()
+    admission = lease.payload.get("protected_admission")
+    if not gateway.config.require_protected_gateway and admission is None:
+        validate_models()
+        return None
+    try:
+        if (not isinstance(admission, dict) or lease.action != routes.CODING_KEY_CREATE_ACTION
+                or lease.target != binding.id or lease.transient.get(routes.KEY_RECIPIENT) is not True):
+            raise CodingGatewayError("protected_admission_required")
+        harness, version = admission.get("harness"), admission.get("client_version")
+        session_id, reserved_at = admission.get("session_id"), admission.get("reserved_at")
+        if (not isinstance(harness, str) or not isinstance(version, str)
+                or not isinstance(session_id, str) or not _SESSION_UUID4.fullmatch(session_id)
+                or not isinstance(reserved_at, str) or not reserved_at):
+            raise CodingGatewayError("protected_admission_required")
+        current = gateway._integration(harness)
+        if current != binding or binding.binding_version != admission.get("binding_version"):
+            raise CodingGatewayError("binding_mismatch")
+        if gateway.config.models.get(harness, ())[:1] != tuple(spec.models):
+            raise CodingGatewayError("protected_qualification_mismatch")
+        revision, observed_at = gateway._protected_check(binding, harness, spec.models[0], version, observe=True)
+        if observed_at is None:
+            raise CodingGatewayError("protected_observation_unavailable")
+        validate_models()
+        gateway._preapproved(binding.id)
+        request = CodingIssueRequest(session_id, lease.requested_by, harness, version)
+        _verify_session_reservation(gateway, binding, request, reserved_at, spec)
+        if gateway._integration(harness) != binding:
+            raise CodingGatewayError("binding_mismatch")
+        commands.verify_executed(lease.intent_id, lease.revision, lease.lease_id)
+        protected_routes.require_fresh(observed_at, gateway._clock())
+        return session_id, revision
+    except (CodingGatewayError, protected_routes.ProtectedRouteError, commands.CommandError) as exc:
+        raise commands.DefinitiveFailure(exc.code, {"code": exc.code}, 503) from None
+
+
+def _verify_session_reservation(
+    gateway: CodingGateway, binding: IntegrationBinding, request: CodingIssueRequest, reserved_at: str, spec: gw.KeySpec,
+) -> None:
+    from services.govern_coding_service import CodingError, CodingService
+
+    try:
+        row = CodingService.from_env().session(request.session_id)
+    except CodingError as exc:
+        code = "protected_session_mismatch" if exc.status == 404 else "protected_session_unavailable"
+        raise CodingGatewayError(code) from None
+    except (BotoCoreError, ClientError, RoleAssumptionError):
+        raise CodingGatewayError("protected_session_unavailable") from None
+    saved = row.get("binding")
+    if (row.get("session_id") != request.session_id or row.get("state") != "issuing" or row.get("issue_open") is not True
+            or row.get("model_route") != "gateway"
+            or (row.get("harness"), row.get("version")) != (request.harness, request.client_version)
+            or not isinstance(row.get("owner"), str) or not same_principal(row["owner"], request.developer)
+            or not isinstance(saved, dict)):
+        raise CodingGatewayError("protected_session_mismatch")
+    reserved = gateway._reservation(request, binding)
+    if (gateway.config.spec(reserved.key_alias, [reserved.model]) != spec
+            or CodingBinding.from_dict(saved) != replace(reserved, reserved_at=reserved_at)):
+        raise CodingGatewayError("protected_session_mismatch")

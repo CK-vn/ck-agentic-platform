@@ -36,6 +36,7 @@ if getattr(litellm, "version", None) and not str(litellm.version).startswith("1.
 import httpx  # noqa: E402
 import respx  # noqa: E402
 import yaml  # noqa: E402
+from fastapi import Request  # noqa: E402
 
 GID, VER, REV = "gr0abc123", "3", 7
 APPLY_URL = rf"https://bedrock-runtime\.us-east-1\.amazonaws\.com/guardrail/{GID}/version/{VER}/apply"
@@ -56,6 +57,8 @@ def config(**kw):
     return {
         "model_list": [
             {"model_name": "m", "litellm_params": {"model": "openai/m", "api_base": "https://llm.mock/v1", "api_key": "x"}},
+            {"model_name": "responses-native", "model_info": {"ck_responses_stateless": True},
+             "litellm_params": {"model": "openai/m", "api_base": "https://responses.mock/v1", "api_key": "x"}},
             # The ways /v1/messages leaves this release: Anthropic wire, Bedrock event stream, translated chat completions.
             {"model_name": "claude", "litellm_params": {"model": "anthropic/claude-sonnet-4-5", "api_base": "https://claude.mock", "api_key": "x"}},
             {"model_name": "claude-bedrock", "litellm_params": {"model": f"bedrock/{BEDROCK_MODEL}", "aws_region_name": "us-east-1"}},
@@ -71,7 +74,8 @@ def config(**kw):
 @pytest.fixture(scope="module")
 def proxy(tmp_path_factory):
     d = tmp_path_factory.mktemp("gw")
-    shutil.copy(HERE / "ck_secure_guardrails.py", d / "ck_secure_guardrails.py")
+    for name in ("ck_secure_guardrails.py", "ck_responses_parser.py", "ck_responses_wire.py", "ck_coding_decision_event.py"):
+        shutil.copy(HERE / name, d / name)
     shutil.copy(HERE / "litellm-upstream.json", d / "litellm-upstream.json")
     os.environ["CK_GUARDRAIL_MARKER"] = str(d / "marker")
     (d / "config.yaml").write_text(yaml.safe_dump(config()))
@@ -131,6 +135,285 @@ def chat(client, content, *, headers=None, **body):
     return client.post("/chat/completions", headers={**AUTH, **(headers or {})},
                        json={"model": "m", "messages": [{"role": "user", "content": content}], "caching": False, **body})
 
+
+def responses_request(**overrides):
+    return {"model": "responses-native", "input": [{"role": "user", "content": "synthetic prompt"}],
+            "store": False, "stream": True, "tools": [{"type": "function", "name": "lookup",
+                "description": "synthetic schema", "parameters": {"type": "object"}}], **overrides}
+
+
+def responses_reply(item):
+    return {"id": "resp_synthetic", "object": "response", "created_at": 1, "model": "m",
+            "status": "completed", "output": [item]}
+
+
+def responses_item(value, *, tool=False):
+    if tool:
+        return {"type": "function_call", "id": "fc_synthetic", "call_id": "call_synthetic",
+                "name": "lookup", "arguments": json.dumps({"query": value}), "status": "completed"}
+    return {"type": "message", "id": "msg_synthetic", "status": "completed", "role": "assistant",
+            "content": [{"type": "output_text", "text": value, "annotations": []}]}
+
+
+def responses_events(item):
+    reply = responses_reply(item)
+    is_tool = item["type"] == "function_call"
+    head = {"arguments": ""} if is_tool else {"content": []}
+    events = [
+        {"type": "response.created", "response": {**reply, "status": "in_progress", "output": []}},
+        {"type": "response.output_item.added", "output_index": 0,
+         "item": {**item, **head, "status": "in_progress"}},
+    ]
+    location = {"item_id": item["id"], "output_index": 0}
+    if not is_tool:
+        location["content_index"] = 0
+    event_type, field = ("function_call_arguments", "arguments") if is_tool else ("output_text", "text")
+    value = item[field] if is_tool else item["content"][0][field]
+    split = len(value) // 2
+    for piece in (value[:split], value[split:]):
+        events.append({"type": f"response.{event_type}.delta", **location, "delta": piece})
+    events.extend([
+        {"type": f"response.{event_type}.done", **location, field: value},
+        {"type": "response.output_item.done", "output_index": 0, "item": item},
+        {"type": "response.completed", "response": reply},
+    ])
+    return events
+
+
+class ResponsesEdges(Edges):
+    def __init__(self, router, replies=(), *, frames=None, stream=None):
+        super().__init__(router)
+        self.sent, self.replies = [], list(replies) or [responses_item("synthetic reply")]
+        self.frames, self.stream = frames, stream
+        router.post("https://responses.mock/v1/responses").mock(side_effect=self._responses)
+
+    def _responses(self, req):
+        body = json.loads(req.content)
+        self.sent.append(body)
+        if self.stream is not None:
+            return httpx.Response(200, stream=self.stream, headers={"content-type": "text/event-stream"})
+        item = self.replies.pop(0)
+        if not body.get("stream", False):
+            return httpx.Response(200, json=responses_reply(item))
+        wire = self.frames if self.frames is not None else sse(responses_events(item)) + "data: [DONE]\n\n"
+        return httpx.Response(200, text=wire, headers={"content-type": "text/event-stream"})
+
+
+def test_responses_explicit_tool_loop_on_pinned_proxy(proxy):
+    client, _ = proxy
+    call = responses_item("safe argument", tool=True)
+    with respx.mock(assert_all_called=False) as router:
+        edge = ResponsesEdges(router, [call, responses_item("synthetic final")])
+        body = responses_request()
+        first = client.post("/v1/responses", headers=AUTH, json=body)
+        assert first.is_success and "response.output_item.done" in first.text and "safe argument" in first.text, first.text
+        body["input"] += [call, {"type": "function_call_output", "call_id": call["call_id"],
+                                 "output": [{"type": "input_text", "text": "synthetic tool result"}]}]
+        second = client.post("/v1/responses", headers=AUTH, json=body)
+    assert second.is_success and "synthetic final" in second.text and "response.completed" in second.text, second.text
+    assert edge.sent[-1] == {**body, "model": "m"}
+    assert [source for source, _ in edge.scans] == ["INPUT", "OUTPUT", "INPUT", "OUTPUT"]
+    assert "synthetic schema" in edge.scans[0][1] and "safe argument" in edge.scans[1][1]
+    assert "synthetic tool result" in edge.scans[2][1]
+
+
+@pytest.mark.parametrize("body,headers,code", [
+    (responses_request(include=["reasoning.encrypted_content"]), {}, "ck_guardrail_responses_encrypted_reasoning"),
+    (responses_request(previous_response_id=None), {}, "ck_guardrail_responses_implicit_state"),
+    (responses_request(store=True), {}, "ck_guardrail_responses_implicit_state"),
+    (responses_request(), {"X-Codex-Turn-State": "opaque"}, "ck_guardrail_responses_implicit_state"),
+    (responses_request(fallbacks=["m"]), {}, "ck_guardrail_responses_unsupported_shape"),
+    (responses_request(extra_body={"fallbacks": ["m"]}), {}, "ck_guardrail_responses_unsupported_shape"),
+    (responses_request(model="m"), {}, "ck_guardrail_responses_upstream_unverified"),
+    (responses_request(input="BLOCKME"), {}, "ck_guardrail_blocked"),
+])
+def test_responses_denies_before_upstream(proxy, body, headers, code):
+    client, _ = proxy
+    with respx.mock(assert_all_called=False) as router:
+        edge = ResponsesEdges(router)
+        response = client.post("/v1/responses", headers={**AUTH, **headers}, json=body)
+    assert response.status_code == 400 and code in response.text, response.text
+    assert edge.sent == []
+
+
+def test_responses_rejects_duplicate_wire_keys(proxy):
+    client, _ = proxy
+    raw = json.dumps(responses_request())[:-1] + ', "store": false}'
+    with respx.mock(assert_all_called=False) as router:
+        edge = ResponsesEdges(router)
+        response = client.post("/v1/responses", headers={**AUTH, "Content-Type": "application/json"}, content=raw)
+    assert response.status_code == 400 and "ck_guardrail_responses_unsupported_shape" in response.text
+    assert edge.sent == []
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_responses_output_denial_releases_no_content(proxy, stream):
+    client, _ = proxy
+    with respx.mock(assert_all_called=False) as router:
+        edge = ResponsesEdges(router, [responses_item("BLOCKME synthetic withheld", tool=stream)])
+        response = client.post("/v1/responses", headers=AUTH, json=responses_request(stream=stream))
+    assert len(edge.sent) == 1 and [source for source, _ in edge.scans] == ["INPUT", "OUTPUT"]
+    assert "ck_guardrail_blocked" in response.text, response.text
+    assert "synthetic withheld" not in response.text and "response.output_item" not in response.text
+
+
+@pytest.mark.parametrize("which", ["mismatch", "incomplete", "trailing", "opaque", "invalid json"])
+def test_responses_refuses_unverified_stream(proxy, which):
+    client, _ = proxy
+    events = responses_events(responses_item("synthetic withheld"))
+    if which == "mismatch":
+        events[2]["delta"] = "mismatched "
+    elif which == "incomplete":
+        events.pop()
+    elif which == "trailing":
+        events.append(events[0])
+    elif which == "opaque":
+        events.insert(1, {"type": "response.output_item.done", "output_index": 0,
+                           "item": {"type": "reasoning", "encrypted_content": "opaque"}})
+    wire = sse(events)
+    if which == "invalid json":
+        wire = "data: {\n\n" + wire
+    with respx.mock(assert_all_called=False) as router:
+        edge = ResponsesEdges(router, frames=wire)
+        response = client.post("/v1/responses", headers=AUTH, json=responses_request())
+    assert [source for source, _ in edge.scans] == ["INPUT"], response.text
+    assert "ck_guardrail_unreadable_response" in response.text, response.text
+    assert "synthetic withheld" not in response.text and "response.output_item" not in response.text
+
+
+def test_responses_stalled_partial_frame_is_bounded_and_withheld(proxy, monkeypatch):
+    import ck_responses_wire as wire
+
+    client, _ = proxy
+    monkeypatch.setattr(wire, "RESPONSES_TIMEOUT", 0.25)
+    stalled = Stalling([b"event: response.created\ndata: {", b'\"type\":'])
+    with respx.mock(assert_all_called=False) as router:
+        edge = ResponsesEdges(router, stream=stalled)
+        response = client.post("/v1/responses", headers=AUTH, json=responses_request())
+    assert stalled.closed and [source for source, _ in edge.scans] == ["INPUT"]
+    assert "ck_guardrail_unavailable" in response.text and "event: response.created" not in response.text
+
+
+class ChunkedResponses(httpx.AsyncByteStream):
+    def __init__(self, raw, chunk_bytes):
+        self.raw, self.chunk_bytes = raw, chunk_bytes
+
+    async def __aiter__(self):
+        for start in range(0, len(self.raw), self.chunk_bytes):
+            yield self.raw[start:start + self.chunk_bytes]
+
+
+def test_split_responses_frames_and_utf8_are_checked_before_release(proxy, monkeypatch):
+    import ck_responses_wire as wire
+
+    client, _ = proxy
+    events = responses_events(responses_item("synthetic café"))
+    raw = sse(events).replace("\\u00e9", "é").encode()
+    with respx.mock(assert_all_called=False) as router:
+        allowed = ResponsesEdges(router, stream=ChunkedResponses(raw, 1))
+        response = client.post("/v1/responses", headers=AUTH, json=responses_request())
+    assert response.is_success and "synthetic caf" in response.text and "response.completed" in response.text
+    assert allowed.scans[-1][0] == "OUTPUT" and "synthetic café" in allowed.scans[-1][1]
+
+    monkeypatch.setattr(wire, "MAX_SSE_BYTES", len(raw) - 1)
+    with respx.mock(assert_all_called=False) as router:
+        withheld = ResponsesEdges(router, stream=ChunkedResponses(raw, 13))
+        response = client.post("/v1/responses", headers=AUTH, json=responses_request())
+    assert "ck_guardrail_response_too_large" in response.text and "response.created" not in response.text
+    assert [source for source, _ in withheld.scans] == ["INPUT"]
+
+
+def test_responses_yields_nothing_while_output_verdict_is_pending(monkeypatch, tmp_path):
+    import ck_responses_wire as wire
+    import ck_secure_guardrails as ck
+    from litellm.proxy._types import UserAPIKeyAuth
+
+    monkeypatch.setattr(ck, "MARKER", str(tmp_path / "marker"))
+    item = responses_item("synthetic held reply")
+
+    async def run():
+        entered, release = asyncio.Event(), asyncio.Event()
+        guard = _guardrail()
+
+        async def judge(*args):
+            entered.set()
+            await release.wait()
+            return []
+
+        async def upstream():
+            yield object()  # the already verified response supplies the only releasable events
+
+        monkeypatch.setattr(guard, "_judge", judge)
+        token = wire.current_exchange.set(wire.Exchange(output=[item], reply=responses_events(item)))
+        try:
+            iterator = guard.async_post_call_streaming_iterator_hook(UserAPIKeyAuth(), upstream(), {})
+            async with ck.contextlib.aclosing(iterator):
+                first = asyncio.create_task(anext(iterator))
+                await asyncio.wait_for(entered.wait(), 1)
+                assert not first.done()
+                release.set()
+                assert b"response.created" in await asyncio.wait_for(first, 1)
+        finally:
+            wire.current_exchange.reset(token)
+
+    asyncio.run(run())
+
+
+def test_responses_refuses_a_missing_verdict_in_a_chunk_before_the_merge():
+    from types import SimpleNamespace
+
+    from fastapi import HTTPException
+    from ck_responses_wire import Exchange, current_exchange
+    from ck_secure_guardrails import CKSecureBedrockGuardrail
+
+    token = current_exchange.set(Exchange())
+    try:
+        with pytest.raises(HTTPException) as refused:
+            CKSecureBedrockGuardrail._merge_bedrock_guardrail_responses([
+                SimpleNamespace(response={}), SimpleNamespace(response={"action": "NONE"})
+            ])
+    finally:
+        current_exchange.reset(token)
+    assert refused.value.status_code == 503
+    assert refused.value.detail["code"] == "ck_guardrail_unavailable"
+
+
+@pytest.mark.parametrize("protocol", ["responses", "messages"])
+@pytest.mark.parametrize("verdict", ["allow", "input deny", "output deny"])
+def test_protected_coding_requests_emit_one_metadata_only_terminal_decision(proxy, protocol, verdict, capsys):
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+
+    client, _ = proxy
+    alias = "responses-native" if protocol == "responses" else "claude"
+    metadata = {"ck_managed": True, "ck_coding_session_id": "0123456789ab4def8123456789abcdef",
+                "ck_integration_id": "sec-0123456789abcdef", "ck_coding_model_alias": alias}
+
+    async def key(request: Request):
+        return UserAPIKeyAuth(request_route=request.url.path, models=[alias], metadata=metadata)
+
+    secret = "synthetic confidential text"
+    prompt = f"{secret} BLOCKME" if verdict == "input deny" else secret
+    reply = f"{secret} BLOCKME" if verdict == "output deny" else secret
+    client.app.dependency_overrides[user_api_key_auth] = key
+    try:
+        with respx.mock(assert_all_called=False) as router:
+            if protocol == "responses":
+                ResponsesEdges(router, [responses_item(reply)])
+                client.post("/v1/responses", headers=AUTH, json=responses_request(input=prompt))
+            else:
+                ClaudeEdges(router, [text(reply)])
+                post_messages(client, claude_code({"role": "user", "content": [text(prompt)]}))
+    finally:
+        client.app.dependency_overrides.pop(user_api_key_auth)
+    records = [json.loads(line) for line in capsys.readouterr().out.splitlines()
+               if line.startswith('{"event":"ck.coding.model_decision"')]
+    assert len(records) == 1
+    event = records[0]
+    assert event["model_alias"] == alias and event["session_id"] == metadata["ck_coding_session_id"]
+    assert event["decision"] == ("allow" if verdict == "allow" else "deny")
+    assert event["reason_code"] == ("ck_guardrail_allowed" if verdict == "allow" else "ck_guardrail_blocked")
+    assert secret not in json.dumps(event)
 
 # ----------------------------------------------------------------------------- input
 
@@ -218,7 +501,6 @@ def test_guardrail_failure_fails_closed_before_the_model(proxy, failure):
 
 
 @pytest.mark.parametrize("path,body", [
-    ("/v1/responses", {"model": "m", "input": "please BLOCKME"}),
     ("/completions", {"model": "m", "prompt": "please BLOCKME"}),
     ("/v1/embeddings", {"model": "m", "input": "please BLOCKME"}),
 ])

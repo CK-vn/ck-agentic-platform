@@ -128,20 +128,39 @@ def test_a_python_other_than_the_runtime_is_refused_unless_acknowledged():
 OVERLAY_SCRIPT = BACKEND / "scripts" / "verify-litellm-overlay-image.sh"
 
 
-def _fake_docker(tmp_path: Path, *, info: int = 0, build: int = 0, probe: int = 0, smoke: int = 0) -> dict:
+def _fake_docker(tmp_path: Path, *, info: int = 0, build: int = 0, probe: int = 0,
+                 smoke: int = 0, changed_overlay_file: bool = False) -> dict:
     """A docker that records every call and lists the build context it was handed. `start -a` is the probe, `exec` the smoke."""
     log = tmp_path / "docker.log"
     bin_ = tmp_path / "docker"
+    context = tmp_path / "context"
     bin_.write_text(f"""#!/bin/sh
 echo "$@" >> {log}
 case "$1" in
   info) exit {info} ;;
-  build) for last; do :; done; (cd "$last" && find . -type f | sort | sed 's|^|CONTEXT |') >> {log}; exit {build} ;;
+  build)
+    for last; do :; done
+    printf '%s\n' "$last" > {context}
+    (cd "$last" && find . -type f | sort | sed 's|^|CONTEXT |') >> {log}
+    exit {build}
+    ;;
   image) echo "id=sha256:fake os/arch=linux/amd64 size=1"; exit 0 ;;
   create) echo fakectr; exit 0 ;;
   start) if [ "$2" = "-a" ]; then exit {probe}; fi; exit 0 ;;
   exec) exit {smoke} ;;
-  cp|rm|rmi|logs) exit 0 ;;
+  cp)
+    case "$2" in
+      fakectr:/etc/litellm/*)
+        if [ {int(changed_overlay_file)} = 1 ]; then
+          printf '%s\n' changed > "$3"
+        else
+          cp "$(cat {context})/$(basename "$2")" "$3"
+        fi
+        ;;
+    esac
+    exit 0
+    ;;
+  rm|rmi|logs) exit 0 ;;
 esac
 exit 99
 """)
@@ -187,6 +206,13 @@ def test_a_failed_overlay_probe_fails_the_gate(tmp_path):
     assert r.returncode == 1 and "overlay probe failed inside the image" in r.stderr
 
 
+def test_the_overlay_gate_refuses_a_byte_mismatch_before_start(tmp_path):
+    env = _fake_docker(tmp_path, changed_overlay_file=True)
+    r = _gate(OVERLAY_SCRIPT, env)
+    assert r.returncode == 1 and "differs from" in r.stderr
+    assert "start -a" not in Path(env["DOCKER_LOG"]).read_text()
+
+
 def test_the_worker_gate_passes_only_when_build_probe_and_both_handlers_pass_and_is_isolated(tmp_path):
     env = _fake_docker(tmp_path)
     r = _gate(IMAGE_SCRIPT, env)
@@ -207,7 +233,12 @@ def test_the_overlay_gate_passes_only_when_build_and_probe_pass_and_is_isolated(
     assert r.returncode == 0 and "OK: the overlay image verified" in r.stdout and "module sha256 = " in r.stdout
     log = Path(env["DOCKER_LOG"]).read_text()
     context = [line.split()[1] for line in log.splitlines() if line.startswith("CONTEXT ")]
-    assert sorted(context) == ["./Dockerfile", "./ck_secure_guardrails.py", "./litellm-upstream.json", "./test_secure_guardrail_enforcement.py"]  # the runtime directory and nothing else
+    assert sorted(context) == [
+        "./Dockerfile", "./ck_coding_decision_event.py", "./ck_protected_readiness.py", "./ck_responses_parser.py",
+        "./ck_responses_wire.py", "./ck_secure_guardrails.py", "./fixtures/codex_responses_0_180_0.json",
+        "./litellm-upstream.json", "./test_coding_decision_event.py", "./test_protected_readiness.py",
+        "./test_responses_parser.py", "./test_secure_guardrail_enforcement.py",
+    ]
     (create,) = [line for line in log.splitlines() if line.startswith("create ")]
     assert "--network none" in create and "--add-host bedrock-runtime.us-east-1.amazonaws.com:127.0.0.1" in create
     assert not [line for line in log.splitlines() if any(f in line.split() for f in ("-v", "--volume", "--mount", "--env-file", "--privileged"))]
@@ -297,7 +328,7 @@ def _failing_exec(tmp_path: Path, failures: int, logs: str, answer: str = "") ->
         if [ "$n" -lt {failures} ]; then echo "{answer}"; exit 1; fi; exit 0 ;;"""
     fake = Path(env["DOCKER"])
     fake.write_text(fake.read_text().replace("  exec) exit 0 ;;", exec_case)
-                    .replace("  cp|rm|rmi|logs) exit 0 ;;", f"  logs) cat {tmp_path / 'logs'}; exit 0 ;;\n  cp|rm|rmi) exit 0 ;;"))
+                    .replace("  rm|rmi|logs) exit 0 ;;", f"  logs) cat {tmp_path / 'logs'}; exit 0 ;;\n  rm|rmi) exit 0 ;;"))
     return env
 
 

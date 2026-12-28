@@ -59,6 +59,12 @@ _EVENT_DATA = (
 )
 
 
+def event_metadata(data: Mapping[str, Any]) -> Dict[str, Any]:
+    """The event fields allowed in storage and in a session evidence export."""
+    return {key: value[:256] if isinstance(value, str) else value for key, value in data.items()
+            if key in _EVENT_DATA and isinstance(value, (str, int, bool))}
+
+
 class CodingError(Exception):
     """`code` is a machine-readable reason; it never carries vendor text or credentials."""
 
@@ -127,21 +133,22 @@ class GatewayPort:
         self._module = module
         self._gateway = module.get_coding_gateway()
 
-    def _request(self, session_id: str, developer: str, harness: str) -> Any:
-        return self._module.CodingIssueRequest(session_id=session_id, developer=developer, harness=harness)
+    def _request(self, session_id: str, developer: str, harness: str, version: str = "") -> Any:
+        return self._module.CodingIssueRequest(session_id=session_id, developer=developer, harness=harness,
+                                               client_version=version)
 
     def _binding(self, row: Mapping[str, Any]) -> Any:
         return self._module.CodingBinding.from_dict(dict(row))
 
-    def readiness(self, harness: str) -> Any:
-        return self._gateway.readiness(harness)
+    def readiness(self, harness: str, version: str) -> Any:
+        return self._gateway.readiness(harness, version)
 
     def reserve(self, session_id: str, developer: str, harness: str) -> Optional[Dict[str, Any]]:
         binding = self._gateway.reserve(self._request(session_id, developer, harness))
         return None if binding is None else binding.to_dict()
 
-    def issue(self, session_id: str, developer: str, harness: str, binding: Mapping[str, Any]) -> Optional[_Grant]:
-        grant = self._gateway.issue(self._request(session_id, developer, harness), self._binding(binding))
+    def issue(self, session_id: str, developer: str, harness: str, binding: Mapping[str, Any], version: str) -> Optional[_Grant]:
+        grant = self._gateway.issue(self._request(session_id, developer, harness, version), self._binding(binding))
         if grant is None:
             return None
         return _Grant(grant.binding.to_dict(), grant.base_url, grant.model, grant.api_key, grant.expires_at)
@@ -396,7 +403,7 @@ class CodingService:
                 raise CodingError(503, "mcp_gateway_not_configured") from None
         gateway = gateway_provider()
         try:
-            readiness = gateway.readiness(harness)
+            readiness = gateway.readiness(harness, version)
         except Exception as exc:  # noqa: BLE001 - reported as a reason code, never as vendor text
             raise CodingError(503, _reason(exc, "gateway_unavailable")) from None
         if not readiness.ready:
@@ -468,7 +475,7 @@ class CodingService:
     def _issue(self, gateway: Any, session: Mapping[str, Any], binding: Dict[str, Any]) -> Any:
         session_id, owner = session["session_id"], session["owner"]
         try:
-            grant = gateway.issue(session_id, owner, session["harness"], binding)
+            grant = gateway.issue(session_id, owner, session["harness"], binding, session["version"])
             if grant is None:
                 raise CodingError(502, "gateway_grant_missing")
         except Exception as exc:  # noqa: BLE001 - the key may or may not exist: reconcile it
@@ -519,7 +526,7 @@ class CodingService:
             values["revoked_at"] = _iso()
         if not self._update_session(session_id, values, expected=session["state"]):
             return self.session(session_id)["state"]
-        self._lifecycle(session_id, "revoke_result", {"state": state})
+        self._lifecycle(session_id, "revoke_result", {"state": state, "actor": requested_by})
         return state
 
     def revoke(self, session_id: str, actor: str) -> str:
@@ -539,11 +546,9 @@ class CodingService:
         session = self.session(session_id)
         pk = f"{self.pk}#S#{session_id}"
         # Allowlisted scalars only: prompts, headers and keys have nowhere to go.
-        kept = {k: v[:256] if isinstance(v, str) else v for k, v in (data or {}).items()
-                if k in _EVENT_DATA and isinstance(v, (str, int, bool))}
         event = {"pk": pk, "sk": f"EVT#{observed_at}#{event_id}", "event_id": event_id, "type": type[:64],
                  "source": source, "observed_at": observed_at, "policy_version": session["policy_version"],
-                 "data": kept}
+                 "data": event_metadata(data or {})}
         if request_id:
             event["request_id"] = request_id[:128]
         return self._transact([

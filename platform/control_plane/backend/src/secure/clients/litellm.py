@@ -10,6 +10,7 @@ Endpoint shapes follow the v1.106 documentation:
   GET /v1/models                     {"data":[{"id":...}]}
   GET /key/list, /guardrails/list    probed for availability only
   GET /spend/logs/v2                 {"data":[SpendLogs...],"total","page","page_size","total_pages"}
+  GET /ck/protected-readiness        CK overlay only, authenticated live route marker
 
 They are contract fixtures until the canary lane confirms them against the pinned image;
 a 404 is reported as `unsupported` rather than falling back to another API.
@@ -17,6 +18,7 @@ a 404 is reported as `unsupported` rather than falling back to another API.
 
 from __future__ import annotations
 
+import hashlib
 import re
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -34,6 +36,7 @@ from . import (
 PINNED_VERSION = "1.106.6"
 _PAGE = re.compile(r"^[1-9][0-9]{0,5}$")
 _KEY_ID = re.compile(r"[0-9a-f]{64}")
+_SESSION_REQUEST_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
 
 
 class LiteLLMClient:
@@ -74,6 +77,11 @@ class LiteLLMClient:
     def _get(self, path: str, **params: Any) -> Any:
         return get_json(self._transport, self._url(path, **params), self._headers(), self._cfg)
 
+    def protected_readback(self, nonce: str) -> Any:
+        return get_json(self._transport, self._url("/ck/protected-readiness", nonce=nonce),
+                        {**self._headers(), "Cache-Control": "no-store"},
+                        ClientConfig(timeout_s=min(self._cfg.timeout_s, 2.0), max_bytes=4096))
+
     # ------------------------------------------------------------------ models
 
     def list_models(self) -> SourceResult[Any]:
@@ -94,18 +102,27 @@ class LiteLLMClient:
     # ------------------------------------------------------------------ usage
 
     @staticmethod
-    def _row(row: Any) -> UsageRecord:
+    def _row(row: Any, *, session_scoped: bool = False) -> UsageRecord:
         if not isinstance(row, dict):
             raise RowInvalid("not_an_object")
-        rid = clean_id(row.get("request_id"))
-        if rid is None:
+        raw_id = row.get("request_id")
+        rid = raw_id if session_scoped else clean_id(raw_id)
+        if not isinstance(rid, str) or not rid:
             raise RowInvalid("no_request_id")
+        if session_scoped:
+            if not rid.isascii() or not rid.isprintable():
+                raise RowInvalid("no_request_id")
+            if not _SESSION_REQUEST_ID.fullmatch(rid):
+                # Responses spend rows can carry a longer gateway envelope.
+                # Use a stable reference without exporting the embedded routing data.
+                rid = "gwreq-" + hashlib.sha256(rid.encode("ascii")).hexdigest()
         md = row.get("metadata") if isinstance(row.get("metadata"), dict) else {}
         # Named fields only. `metadata.additional_usage_values`, response bodies and any
         # other numeric field in the row are deliberately never read.
         model = row.get("model")
         return UsageRecord(
-            source="litellm", attempt_id=rid, logical_request_id=clean_id(md.get(CK_REQUEST_ID)) or rid,
+            source="litellm", attempt_id=rid,
+            logical_request_id=rid if session_scoped else clean_id(md.get(CK_REQUEST_ID)) or rid,
             model=model if isinstance(model, str) and model else None,
             input_tokens=strict_int(row.get("prompt_tokens"), required=True),
             output_tokens=strict_int(row.get("completion_tokens"), required=True),
@@ -153,7 +170,7 @@ class LiteLLMClient:
                 try:
                     if key_id is not None and (not isinstance(row, dict) or row.get("api_key") != key_id):
                         raise RowInvalid("key_scope_unverified")
-                    records.append(self._row(row))
+                    records.append(self._row(row, session_scoped=key_id is not None))
                 except RowInvalid:
                     skipped += 1
             pages_read += 1

@@ -95,6 +95,10 @@ protected readiness, key verification and revocation. Management paths from
 inference-only ranges receive 403. Install the bank's CA trust chain in both
 the backend and the approved clients.
 
+Private gateway tasks run one proxy worker each. Increase the ECS task count
+to scale the fleet. Protected admission checks the loaded configuration on
+each serving task before issuing a key.
+
 The private `models` map is keyed by approved LiteLLM alias. Each entry takes a
 geographic system inference `profile_arn` in the deployment account and region,
 and the full approved set of destination foundation `model_arns`. Planning reads
@@ -112,9 +116,9 @@ that the recorded operations sources and the allowed inference routes forward
 only to the ECS target group, then checks TLS and readiness from the backend.
 Pass the approved private zone ARNs in the backend stack's
 `SecurePrivateGatewayZoneArns` parameter, and scope
-the existing secret and configuration permissions to this gateway. When enabling
-protected runtime readback, authorize `elasticloadbalancing:DescribeTargetHealth`
-for the bank control-plane role as part of readiness. The bank deploy role needs
+the existing secret and configuration permissions to this gateway. Set
+`CodingRequireProtectedGateway=true` to enable protected admission and the backend
+stack's target health read permission in the governed regions. The bank deploy role needs
 read access to the approved network, TLS and inference-profile inventory, and
 permission to change the named record in the approved hosted zone.
 

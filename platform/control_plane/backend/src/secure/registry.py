@@ -4,8 +4,8 @@ Reads (`list_integrations`, `get_binding`, `probe_binding`) never write. A faile
 unconfigured store is reported as such; it is never replaced by a synthetic binding, and
 nothing is auto-created because a GET found the table empty.
 
-Writes happen only in `apply_discovery(expected_digest=...)`, `verify(expected_version=...)` and
-`reconcile(expected_version=...)`. Each is bound to the exact target the caller approved and
+Writes happen through discovery, verification, qualification or reconciliation. Each write
+is bound to the exact target the caller approved and
 raises `StaleTarget` (HTTP 409 `requires_new_approval`) instead of writing when it has moved.
 `discover()` / `plan_discovery()` are read-only previews. The routes reach the writers only through
 `secure.registry_gate` executors, after approval and a strict durable audit event. Discovery works from existing deployment records and real
@@ -25,16 +25,18 @@ import json
 import re
 from dataclasses import dataclass, field
 from datetime import datetime
+from decimal import Decimal
 from ipaddress import IPv4Network
 from typing import Any, Callable, Dict, List, Literal, Mapping, Optional, Protocol, Tuple, Union
 
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, ConfigDict, StrictInt, ValidationError
 
 from .clients import ClientConfig, Transport, VendorFailure, default_transport, get_json
 from .contracts import (
     CapabilityReport, IntegrationBinding, PrivateGatewayOutputs, PublicIntegration, SourceMeta, SourceResult,
     derive_integration_id, empty, is_integration_id, live, not_configured, parse_arn, partial, unavailable,
 )
+from .protected_routes import ApprovedQualification, Protocol as ProtectedProtocol
 
 MAX_PAGE = 100
 DEFAULT_PAGE = 50
@@ -197,6 +199,32 @@ class BindingInvalid(RegistryError):
 # ----------------------------------------------------------------------------- stores
 
 
+_PROTECTED_QUALIFICATIONS = "protected_qualifications_json"
+_QUALIFICATIONS_SCHEMA_VERSION = 1
+
+
+class _StoredQualifications(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    schema_version: StrictInt
+    binding_version: StrictInt
+    qualifications: Dict[ProtectedProtocol, ApprovedQualification]
+
+
+def _binding_storage_fields(binding: IntegrationBinding) -> Dict[str, Any]:
+    """Keep the base document readable by older replicas. Qualifications share its conditional write."""
+    fields = {
+        "binding_json": binding.model_dump_json(exclude={"protected_qualifications"}),
+        "binding_version": binding.binding_version,
+    }
+    if binding.protected_qualifications:
+        fields[_PROTECTED_QUALIFICATIONS] = _StoredQualifications(
+            schema_version=_QUALIFICATIONS_SCHEMA_VERSION, binding_version=binding.binding_version,
+            qualifications=binding.protected_qualifications,
+        ).model_dump_json()
+    return fields
+
+
 class IntegrationStore(Protocol):
     def read_page(self, *, after: Optional[str], limit: int) -> List[Mapping[str, Any]]: ...
     def get(self, integration_id: str) -> Optional[Mapping[str, Any]]: ...
@@ -248,6 +276,12 @@ class DynamoIntegrationStore:
     def __init__(self, table: Any):
         self._t = table
 
+    @staticmethod
+    def _record(item: Mapping[str, Any]) -> Dict[str, Any]:
+        return {"id": item["sk"], "binding_json": item.get("binding_json"),
+                "binding_version": item.get("binding_version"),
+                _PROTECTED_QUALIFICATIONS: item.get(_PROTECTED_QUALIFICATIONS)}
+
     def read_page(self, *, after: Optional[str], limit: int) -> List[Mapping[str, Any]]:
         from boto3.dynamodb.conditions import Key
 
@@ -262,7 +296,7 @@ class DynamoIntegrationStore:
                 if start:
                     kw["ExclusiveStartKey"] = start
                 resp = self._t.query(**kw)
-                items += [{"id": i["sk"], "binding_json": i.get("binding_json")} for i in resp.get("Items", [])]
+                items += [self._record(i) for i in resp.get("Items", [])]
                 start = resp.get("LastEvaluatedKey")
                 if not start or len(items) >= limit:
                     break
@@ -275,13 +309,13 @@ class DynamoIntegrationStore:
             item = self._t.get_item(Key={"pk": PARTITION_KEY, "sk": integration_id}, ConsistentRead=True).get("Item")
         except Exception as exc:  # noqa: BLE001
             raise _ddb_error(exc) from None
-        return {"id": item["sk"], "binding_json": item.get("binding_json")} if item else None
+        return self._record(item) if item else None
 
     def put(self, binding: IntegrationBinding) -> None:
         """Optimistic write: a stale binding_version is refused rather than overwritten."""
         item = {
-            "pk": PARTITION_KEY, "sk": binding.id, "binding_json": binding.model_dump_json(),
-            "binding_version": binding.binding_version, "gateway_id": binding.gateway_id, "region": binding.region,
+            "pk": PARTITION_KEY, "sk": binding.id, "gateway_id": binding.gateway_id, "region": binding.region,
+            **_binding_storage_fields(binding),
         }
         kw: Dict[str, Any] = {"Item": item}
         if binding.binding_version == 1:
@@ -416,10 +450,25 @@ class IntegrationRegistry:
 
     @staticmethod
     def _parse(record: Mapping[str, Any]) -> IntegrationBinding:
-        b = IntegrationBinding.model_validate_json(record["binding_json"])
+        base = json.loads(record["binding_json"])
+        if isinstance(base, dict):
+            base.pop("protected_qualifications", None)  # Only the versioned item attribute can qualify a route.
+        b = IntegrationBinding.model_validate(base)
         if b.id != record["id"]:
             raise ValueError("record id mismatch")
-        return b
+        # Keep valid binding data available for revocation, even when admission evidence is unusable.
+        raw, item_version = record.get(_PROTECTED_QUALIFICATIONS), record.get("binding_version")
+        if not isinstance(raw, str) or type(item_version) not in (int, Decimal) or item_version != b.binding_version:
+            return b
+        try:
+            metadata = _StoredQualifications.model_validate_json(raw)
+        except ValidationError:
+            return b
+        if (metadata.schema_version != _QUALIFICATIONS_SCHEMA_VERSION or metadata.binding_version != b.binding_version
+                or any(q.evidence.integration_id != b.id or q.evidence.protocol != protocol
+                       for protocol, q in metadata.qualifications.items())):
+            return b
+        return b.updated(protected_qualifications=metadata.qualifications)
 
     def list_integrations(self, limit: int = DEFAULT_PAGE, cursor: Optional[str] = None) -> SourceResult[Any]:
         meta = self._meta()
@@ -540,6 +589,15 @@ class IntegrationRegistry:
         binding = self._load_expected(integration_id, expected_version)
         report = self._probe(binding)
         updated = binding.updated(capabilities=report, verified_at=self._now(), binding_version=expected_version + 1)
+        self._save_expected(updated)
+        return updated
+
+    def publish_protected_qualification(self, integration_id: str, qualification: ApprovedQualification, *,
+                                        expected_version: int) -> IntegrationBinding:
+        """Persist the approval executor's verified qualification with a conditional write."""
+        binding = self._load_expected(integration_id, expected_version)
+        qualifications = {**binding.protected_qualifications, qualification.evidence.protocol: qualification}
+        updated = binding.updated(protected_qualifications=qualifications, binding_version=expected_version + 1)
         self._save_expected(updated)
         return updated
 
@@ -752,6 +810,28 @@ class AwsDeploymentSource:
     def __init__(self, table: Any, max_pages: int = 20):
         self._t, self._max = table, max_pages
 
+    @classmethod
+    def from_control_plane(cls) -> AwsDeploymentSource:
+        from core import aws_clients, region_config
+        from core.config import settings
+
+        dynamodb = aws_clients.resource("dynamodb", region_config.table_region("DEPLOYMENTS"))
+        return cls(dynamodb.Table(settings.DEPLOYMENTS_TABLE_NAME))
+
+    def get_gateway_record(self, deployment_id: str) -> Optional[Mapping[str, Any]]:
+        """Read the exact deployment row for an already identified registry binding."""
+        return self._t.get_item(
+            Key={"pk": f"DEPLOY#{deployment_id}", "sk": "META"},
+            ConsistentRead=True,
+            ProjectionExpression=(
+                "deployment_id, template_id, #status, aws_region, #region, aws_account, #outputs, "
+                "#parameters.private_ingress.admin_cidrs"
+            ),
+            ExpressionAttributeNames={
+                "#status": "status", "#region": "region", "#outputs": "outputs", "#parameters": "parameters",
+            },
+        ).get("Item")
+
     def _scan(self, template_id: str) -> List[Dict[str, Any]]:
         from boto3.dynamodb.conditions import Attr
 
@@ -878,6 +958,41 @@ class AwsInventory:
                  private_transport: Transport = default_transport):
         self._client, self._max = client, max_pages
         self._private_transport = private_transport
+
+    def confirms_private_binding(self, record: Optional[Mapping[str, Any]], binding: IntegrationBinding,
+                                 service: Mapping[str, Any]) -> bool:
+        """Prove private routing to the ECS service and target group in the caller's live snapshot."""
+        if (not binding.verified_at or not record or not is_deployed(record)
+                or record.get("template_id") != GATEWAY_TEMPLATE or record.get("deployment_id") != binding.gateway_id
+                or deployment_region(record) != (binding.region, None)
+                or (service.get("clusterArn"), service.get("serviceArn")) != (binding.cluster_arn, binding.service_arn)):
+            return False
+        account = record.get("aws_account")
+        if not _in_account(binding.service_arn, "ecs", r"service/[\w-]+/[\w-]+", binding.region, account):
+            return False
+        outputs, params = record.get("outputs"), record.get("parameters")
+        if (not isinstance(outputs, Mapping) or not isinstance(params, Mapping)
+                or outputs.get("ingress_mode") != PRIVATE_INGRESS or outputs.get("cloudfront_distribution_id")
+                or outputs.get("gateway_endpoint") != binding.gateway_endpoint
+                or outputs.get("master_key_secret_arn") != binding.master_secret_arn):
+            return False
+        recorded_service = outputs.get("cluster_arn"), outputs.get("service_arn")
+        if recorded_service != (None, None) and recorded_service != (binding.cluster_arn, binding.service_arn):
+            return False
+        param = outputs.get("config_parameter_arn")
+        name = outputs.get("config_parameter_name")
+        if not param and isinstance(name, str) and name:
+            param = _ssm_arn_from_name(name, binding.master_secret_arn)
+        if param != binding.config_parameter_arn:
+            return False
+        ops_sources = _private_ops_sources(params)
+        if not ops_sources:
+            return False
+        try:
+            evidence = PrivateGatewayOutputs.model_validate(outputs)
+        except ValidationError:
+            return False
+        return self._confirms_private(service, evidence, binding.region, account, ops_sources)
 
     def find_ecs_service(self, rec: Mapping[str, Any]) -> Union[EcsMatch, str]:
         region, reason = deployment_region(rec)

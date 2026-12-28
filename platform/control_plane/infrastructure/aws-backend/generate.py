@@ -176,6 +176,7 @@ coding_parameter_env = {
     'CodingPilotSubjects': ('CODING_PILOT_SUBJECTS', 'Comma-separated Cognito subject IDs authorized for the pilot'),
     'CodingGatewayIntegrationId': ('CK_CODING_GATEWAY_INTEGRATION_ID', 'Secure registry integration ID approved for the pilot'),
     'CodingCodexGatewayIntegrationId': ('CK_CODING_CODEX_GATEWAY_INTEGRATION_ID', 'Optional approved Codex integration ID for a gateway that serves Responses'),
+    'CodingRequireProtectedGateway': ('CK_CODING_REQUIRE_PROTECTED_GATEWAY', 'Require live protected gateway evidence for Claude and Codex coding sessions'),
     'CodingClaudeModels': ('CK_CODING_CLAUDE_MODELS', 'Comma-separated Claude model aliases on that gateway'),
     'CodingCodexModels': ('CK_CODING_CODEX_MODELS', 'Comma-separated Codex model aliases on that gateway'),
     'CodingKeyMaxBudgetUsd': ('CK_CODING_KEY_MAX_BUDGET_USD', 'Maximum USD budget for each pilot session credential'),
@@ -190,6 +191,15 @@ coding_parameter_env = {
 }
 for name, (_, description) in coding_parameter_env.items():
     params[name] = {'Type': 'String', 'Default': '', 'Description': description}
+params['CodingRequireProtectedGateway'].update(Default='false', AllowedValues=['true', 'false'])
+params['CodingDecisionLogGroups'] = {
+    'Type': 'String', 'Default': '',
+    'Description': 'Approved JSON map of Secure integration IDs to gateway CloudWatch log group ARNs',
+}
+params['CodingDecisionCursorSecretArn'] = {
+    'Type': 'String', 'Default': '',
+    'Description': 'Secrets Manager ARN for the shared protected decision pagination signing secret',
+}
 params['CodingKeyTtl'].update(Default='1h', AllowedValues=['1h', '1d'])
 # ECS requires string environment values. The gateway also validates each bound at startup.
 params['CodingKeyRpm'].update(Default='60', AllowedPattern=r'(?:[1-9][0-9]{0,3}|10000)')
@@ -207,6 +217,12 @@ conditions['HasCodingPilot'] = {'Fn::And': [
     {'Fn::Equals': [ref('CodingPilotEnabled'), 'true']},
     *[{'Fn::Not': [{'Fn::Equals': [ref(name), '']}]}
       for name in ('CodingPilotTenant', 'CodingPilotSubjects')],
+]}
+conditions['HasCodingProtectedGateway'] = {'Fn::Equals': [ref('CodingRequireProtectedGateway'), 'true']}
+conditions['HasCodingDecisionEvidence'] = {'Fn::And': [
+    {'Condition': 'HasCodingProtectedGateway'},
+    *[{'Fn::Not': [{'Fn::Equals': [ref(name), '']}]}
+      for name in ('CodingDecisionLogGroups', 'CodingDecisionCursorSecretArn')],
 ]}
 conditions['HasCodingMcp'] = {'Fn::And': [
     {'Condition': 'HasCodingPilot'},
@@ -229,6 +245,7 @@ r={}
 r['Cluster']=resource('ECS::Cluster',ClusterName=PREFIX,ClusterSettings=[{'Name':'containerInsights','Value':'enabled'}])
 r['Logs']=resource('Logs::LogGroup',LogGroupName='/ecs/'+PREFIX,RetentionInDays=14)
 secret_arns=[ref('DatabaseSecretArn'),ref('SigningSecretArn'),ref('LangfuseSigningSecretArn'),ref('LitellmSigningSecretArn')]
+secret_arns.append(iff('HasCodingDecisionEvidence', ref('CodingDecisionCursorSecretArn')))
 r['ExecutionRole']=resource('IAM::Role',AssumeRolePolicyDocument=trust('ecs-tasks.amazonaws.com'),ManagedPolicyArns=['arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy'],Policies=[{'PolicyName':'RuntimeSecrets','PolicyDocument':policy([stmt(['secretsmanager:GetSecretValue'],secret_arns)])}])
 read_actions=['bedrock:List*','bedrock:Get*','bedrock:InvokeModel','bedrock:InvokeModelWithResponseStream','bedrock:ApplyGuardrail','bedrock-agentcore:List*','bedrock-agentcore:Get*','cloudwatch:Get*','cloudwatch:List*','cloudwatch:Describe*','logs:Describe*','logs:FilterLogEvents','logs:GetLogEvents','cloudtrail:LookupEvents','cloudtrail:List*','cloudtrail:Get*','ce:Get*','ce:List*','ec2:Describe*','ecs:List*','ecs:Describe*','sagemaker:List*','sagemaker:Describe*','servicequotas:List*','servicequotas:Get*','iam:List*','iam:Get*','config:Describe*','config:Get*','guardduty:List*','guardduty:Get*','securityhub:Describe*','securityhub:Get*','securityhub:List*','access-analyzer:List*','access-analyzer:Get*','sts:GetCallerIdentity','tag:GetResources','tag:GetTagKeys','backup:List*','backup:Describe*','macie2:List*','macie2:Get*','xray:Get*','xray:BatchGet*']
 r['TaskRole']=resource('IAM::Role',AssumeRolePolicyDocument=trust('ecs-tasks.amazonaws.com'),Policies=[{'PolicyName':'ControlPlaneStores','PolicyDocument':policy([stmt(['dynamodb:GetItem','dynamodb:PutItem','dynamodb:UpdateItem','dynamodb:DeleteItem','dynamodb:Query','dynamodb:Scan','dynamodb:BatchGetItem','dynamodb:BatchWriteItem','dynamodb:DescribeTable'],[sub('arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/ck-agentic-platform-*')]),stmt(['s3:ListBucket','s3:GetBucketLocation'],sub('arn:${AWS::Partition}:s3:::${ArtifactsBucket}')),stmt(['s3:GetObject','s3:PutObject','s3:DeleteObject'],sub('arn:${AWS::Partition}:s3:::${ArtifactsBucket}/*'))])},{'PolicyName':'GovernanceReadsAndInference','PolicyDocument':policy([stmt(read_actions),{**stmt(['cloudwatch:PutMetricData']),'Condition':{'StringLike':{'cloudwatch:namespace':'AVA/*'}}}])}])
@@ -284,6 +301,13 @@ r['TaskRole']['Properties']['Policies'].append(iff('HasSecurePrivateGatewayZones
         stmt(['route53:GetHostedZone','route53:ListResourceRecordSets'], ref('SecurePrivateGatewayZoneArns')),
         stmt(['elasticloadbalancing:DescribeListeners','elasticloadbalancing:DescribeRules'], '*'),
     ]),
+}))
+r['TaskRole']['Properties']['Policies'].append(iff('HasCodingProtectedGateway', {
+    'PolicyName': 'CodingProtectedTargetHealth',
+    'PolicyDocument': policy([{
+        **stmt(['elasticloadbalancing:DescribeTargetHealth'], '*'),
+        'Condition': GOVERNED_ONLY,
+    }]),
 }))
 # Write-only secret inputs created by the backend (lane B, secure/secrets.py). Fixed namespace and
 # tags on purpose: the backend constant SECRET_NAME_PREFIX is `ck-secure-input/`. Create/tag only
@@ -422,7 +446,13 @@ env.update({name: ref(parameter) for parameter, (name, _) in coding_parameter_en
 env['CODING_TABLE_NAME'] = {'Fn::If': ['HasCodingPilot', coding_table_name, '']}
 env['CK_CODING_PILOT_ENABLED'] = {'Fn::If': ['HasCodingPilot', 'true', 'false']}
 env['CK_CODING_PAUSE_ISSUANCE'] = ref('CodingPauseIssuance')
+env['CK_CODING_DECISION_LOG_GROUPS'] = {
+    'Fn::If': ['HasCodingDecisionEvidence', ref('CodingDecisionLogGroups'), ''],
+}
 r['Task']=resource('ECS::TaskDefinition',Family=PREFIX,RequiresCompatibilities=['FARGATE'],NetworkMode='awsvpc',Cpu='1024',Memory='3072',ExecutionRoleArn=get('ExecutionRole'),TaskRoleArn=get('TaskRole'),RuntimePlatform={'CpuArchitecture':'X86_64','OperatingSystemFamily':'LINUX'},ContainerDefinitions=[{'Name':'backend','Image':ref('ImageUri'),'Essential':True,'PortMappings':[{'ContainerPort':8000,'Protocol':'tcp'}],'Command':['python','/app/src/deployment_start.py'],'Environment':[{'Name':k,'Value':v} for k,v in env.items()],'Secrets':[{'Name':'DB_USERNAME','ValueFrom':{'Fn::Join':['',[ref('DatabaseSecretArn'),':username::']]}},{'Name':'DB_PASSWORD','ValueFrom':{'Fn::Join':['',[ref('DatabaseSecretArn'),':password::']]}},{'Name':'FSI_APP_SIGNING_SECRET','ValueFrom':ref('SigningSecretArn')},{'Name':'LANGFUSE_EDGE_SIGNING_SECRET','ValueFrom':ref('LangfuseSigningSecretArn')},{'Name':'LITELLM_EDGE_SIGNING_SECRET','ValueFrom':ref('LitellmSigningSecretArn')}],'LogConfiguration':{'LogDriver':'awslogs','Options':{'awslogs-group':ref('Logs'),'awslogs-region':ref('AWS::Region'),'awslogs-stream-prefix':'backend'}},'HealthCheck':{'Command':['CMD-SHELL','curl -fsS http://localhost:8000/ping || exit 1'],'Interval':30,'Timeout':5,'Retries':3,'StartPeriod':120}}])
+r['Task']['Properties']['ContainerDefinitions'][0]['Secrets'].append(iff('HasCodingDecisionEvidence', {
+    'Name': 'CK_CODING_DECISION_CURSOR_SECRET', 'ValueFrom': ref('CodingDecisionCursorSecretArn'),
+}))
 r['Alb']=resource('ElasticLoadBalancingV2::LoadBalancer',Scheme='internal',Subnets=split('PrivateSubnets'),SecurityGroups=[ref('AlbSecurityGroup')],Type='application')
 r['TargetGroup']=resource('ElasticLoadBalancingV2::TargetGroup',VpcId=ref('VpcId'),Port=8000,Protocol='HTTP',TargetType='ip',HealthCheckPath='/ping',HealthCheckIntervalSeconds=30,HealthyThresholdCount=2,UnhealthyThresholdCount=3,TargetGroupAttributes=[{'Key':'deregistration_delay.timeout_seconds','Value':'30'}])
 r['Listener']=resource('ElasticLoadBalancingV2::Listener',LoadBalancerArn=ref('Alb'),Port=80,Protocol='HTTP',DefaultActions=[{'Type':'forward','TargetGroupArn':ref('TargetGroup')}])

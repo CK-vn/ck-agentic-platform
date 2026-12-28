@@ -122,7 +122,7 @@ def pilot(monkeypatch):
             "operator": {"sub": "operator", "cognito:groups": ["operator"]},
         }.__getitem__)
         monkeypatch.setattr(coding, "gateway_provider", lambda: SimpleNamespace(
-            readiness=lambda harness: SimpleNamespace(ready=True, model_route="native"),
+            readiness=lambda harness, version: SimpleNamespace(ready=True, model_route="native"),
         ))
         app = FastAPI()
         app.include_router(govern_coding.router)

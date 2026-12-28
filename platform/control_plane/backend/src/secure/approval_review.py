@@ -21,12 +21,12 @@ import re
 from typing import Any, Dict, Iterator, List, Mapping, Optional
 
 from core.rbac import Role
-from secure import app_factory_gate, commands, deploy_inputs
+from secure import app_factory_gate, commands, deploy_inputs, protected_routes, registry_gate
 
 logger = logging.getLogger(__name__)
 
 _GUARDRAIL = "guardrail:deploy"
-ACTIONS = ("application:deploy", "application:delete", _GUARDRAIL)
+ACTIONS = ("application:deploy", "application:delete", _GUARDRAIL, registry_gate.ACTION_QUALIFY)
 MAX_ITEMS, MAX_CHARS = 200, 500
 
 _FOUNDRY_OPS = ("foundry", "foundry_git")
@@ -180,6 +180,17 @@ def _build(row: Mapping[str, Any]) -> Dict[str, Any]:
         raise ValueError("payload is not an object")
     if row.get("command_action") == _GUARDRAIL:
         return _build_guardrail(row, payload)
+    if row.get("command_action") == registry_gate.ACTION_QUALIFY:
+        qualification = protected_routes.Qualification.model_validate(payload.get("qualification"))
+        fields = qualification.model_dump(mode="json", exclude={"image_digest", "config_sha256"})
+        return {
+            **_EMPTY, "operation": "qualify_protected_route", "title": "Verify a protected coding route",
+            "revision": str(row.get("command_revision") or ""), "source": {"kind": "platform-registry"},
+            "model_access": {"mode": "not-applicable"},
+            "fields": _rows({**fields, "expected_binding_version": payload["expected_version"]})
+            + [{"name": "image_digest", "value": qualification.image_digest},
+               {"name": "config_sha256", "value": qualification.config_sha256}],
+        }
     warnings: List[str] = []
     op = payload.get("op") if isinstance(payload.get("op"), str) else ""
     request, server = _mapping(payload.get("request")), _mapping(payload.get("server"))
@@ -242,7 +253,7 @@ def row_for(row: Dict[str, Any], role: Optional[Role]) -> Dict[str, Any]:
     out = commands.public_row(row)
     if row.get("command_action") not in ACTIONS or not row.get("command_payload"):
         return out
-    needed = required_role(row)
+    needed = Role.ADMIN if row.get("command_action") == registry_gate.ACTION_QUALIFY else required_role(row)
     if not isinstance(role, Role) or role < needed:
         out["review_requires_role"] = needed.name
         return out

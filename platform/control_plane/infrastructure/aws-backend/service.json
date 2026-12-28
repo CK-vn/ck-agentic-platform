@@ -143,6 +143,15 @@
       "Default": "",
       "Description": "Optional approved Codex integration ID for a gateway that serves Responses"
     },
+    "CodingRequireProtectedGateway": {
+      "Type": "String",
+      "Default": "false",
+      "Description": "Require live protected gateway evidence for Claude and Codex coding sessions",
+      "AllowedValues": [
+        "true",
+        "false"
+      ]
+    },
     "CodingClaudeModels": {
       "Type": "String",
       "Default": "",
@@ -208,6 +217,16 @@
       "Type": "String",
       "Default": "",
       "Description": "Exact Secrets Manager ARN for the scoped GitHub pilot token"
+    },
+    "CodingDecisionLogGroups": {
+      "Type": "String",
+      "Default": "",
+      "Description": "Approved JSON map of Secure integration IDs to gateway CloudWatch log group ARNs"
+    },
+    "CodingDecisionCursorSecretArn": {
+      "Type": "String",
+      "Default": "",
+      "Description": "Secrets Manager ARN for the shared protected decision pagination signing secret"
     }
   },
   "Conditions": {
@@ -389,6 +408,45 @@
         }
       ]
     },
+    "HasCodingProtectedGateway": {
+      "Fn::Equals": [
+        {
+          "Ref": "CodingRequireProtectedGateway"
+        },
+        "true"
+      ]
+    },
+    "HasCodingDecisionEvidence": {
+      "Fn::And": [
+        {
+          "Condition": "HasCodingProtectedGateway"
+        },
+        {
+          "Fn::Not": [
+            {
+              "Fn::Equals": [
+                {
+                  "Ref": "CodingDecisionLogGroups"
+                },
+                ""
+              ]
+            }
+          ]
+        },
+        {
+          "Fn::Not": [
+            {
+              "Fn::Equals": [
+                {
+                  "Ref": "CodingDecisionCursorSecretArn"
+                },
+                ""
+              ]
+            }
+          ]
+        }
+      ]
+    },
     "HasCodingMcp": {
       "Fn::And": [
         {
@@ -532,6 +590,17 @@
                     },
                     {
                       "Ref": "LitellmSigningSecretArn"
+                    },
+                    {
+                      "Fn::If": [
+                        "HasCodingDecisionEvidence",
+                        {
+                          "Ref": "CodingDecisionCursorSecretArn"
+                        },
+                        {
+                          "Ref": "AWS::NoValue"
+                        }
+                      ]
                     }
                   ]
                 }
@@ -955,6 +1024,36 @@
                         "elasticloadbalancing:DescribeRules"
                       ],
                       "Resource": "*"
+                    }
+                  ]
+                }
+              },
+              {
+                "Ref": "AWS::NoValue"
+              }
+            ]
+          },
+          {
+            "Fn::If": [
+              "HasCodingProtectedGateway",
+              {
+                "PolicyName": "CodingProtectedTargetHealth",
+                "PolicyDocument": {
+                  "Version": "2012-10-17",
+                  "Statement": [
+                    {
+                      "Effect": "Allow",
+                      "Action": [
+                        "elasticloadbalancing:DescribeTargetHealth"
+                      ],
+                      "Resource": "*",
+                      "Condition": {
+                        "StringEquals": {
+                          "aws:RequestedRegion": {
+                            "Ref": "SecureGovernedRegions"
+                          }
+                        }
+                      }
                     }
                   ]
                 }
@@ -2351,6 +2450,12 @@
                 }
               },
               {
+                "Name": "CK_CODING_REQUIRE_PROTECTED_GATEWAY",
+                "Value": {
+                  "Ref": "CodingRequireProtectedGateway"
+                }
+              },
+              {
                 "Name": "CK_CODING_CLAUDE_MODELS",
                 "Value": {
                   "Ref": "CodingClaudeModels"
@@ -2441,6 +2546,18 @@
                 "Value": {
                   "Ref": "CodingPauseIssuance"
                 }
+              },
+              {
+                "Name": "CK_CODING_DECISION_LOG_GROUPS",
+                "Value": {
+                  "Fn::If": [
+                    "HasCodingDecisionEvidence",
+                    {
+                      "Ref": "CodingDecisionLogGroups"
+                    },
+                    ""
+                  ]
+                }
               }
             ],
             "Secrets": [
@@ -2489,6 +2606,20 @@
                 "ValueFrom": {
                   "Ref": "LitellmSigningSecretArn"
                 }
+              },
+              {
+                "Fn::If": [
+                  "HasCodingDecisionEvidence",
+                  {
+                    "Name": "CK_CODING_DECISION_CURSOR_SECRET",
+                    "ValueFrom": {
+                      "Ref": "CodingDecisionCursorSecretArn"
+                    }
+                  },
+                  {
+                    "Ref": "AWS::NoValue"
+                  }
+                ]
               }
             ],
             "LogConfiguration": {
