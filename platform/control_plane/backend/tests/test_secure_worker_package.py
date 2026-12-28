@@ -328,7 +328,7 @@ def _failing_exec(tmp_path: Path, failures: int, logs: str, answer: str = "") ->
         if [ "$n" -lt {failures} ]; then echo "{answer}"; exit 1; fi; exit 0 ;;"""
     fake = Path(env["DOCKER"])
     fake.write_text(fake.read_text().replace("  exec) exit 0 ;;", exec_case)
-                    .replace("  cp|rm|rmi|logs) exit 0 ;;", f"  logs) cat {tmp_path / 'logs'}; exit 0 ;;\n  cp|rm|rmi) exit 0 ;;"))
+                    .replace("  rm|rmi|logs) exit 0 ;;", f"  logs) cat {tmp_path / 'logs'}; exit 0 ;;\n  rm|rmi) exit 0 ;;"))
     return env
 
 
