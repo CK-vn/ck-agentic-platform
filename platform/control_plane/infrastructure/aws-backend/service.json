@@ -143,6 +143,15 @@
       "Default": "",
       "Description": "Optional approved Codex integration ID for a gateway that serves Responses"
     },
+    "CodingRequireProtectedGateway": {
+      "Type": "String",
+      "Default": "false",
+      "Description": "Require live protected gateway evidence for Claude and Codex coding sessions",
+      "AllowedValues": [
+        "true",
+        "false"
+      ]
+    },
     "CodingClaudeModels": {
       "Type": "String",
       "Default": "",
@@ -387,6 +396,14 @@
             }
           ]
         }
+      ]
+    },
+    "HasCodingProtectedGateway": {
+      "Fn::Equals": [
+        {
+          "Ref": "CodingRequireProtectedGateway"
+        },
+        "true"
       ]
     },
     "HasCodingMcp": {
@@ -955,6 +972,36 @@
                         "elasticloadbalancing:DescribeRules"
                       ],
                       "Resource": "*"
+                    }
+                  ]
+                }
+              },
+              {
+                "Ref": "AWS::NoValue"
+              }
+            ]
+          },
+          {
+            "Fn::If": [
+              "HasCodingProtectedGateway",
+              {
+                "PolicyName": "CodingProtectedTargetHealth",
+                "PolicyDocument": {
+                  "Version": "2012-10-17",
+                  "Statement": [
+                    {
+                      "Effect": "Allow",
+                      "Action": [
+                        "elasticloadbalancing:DescribeTargetHealth"
+                      ],
+                      "Resource": "*",
+                      "Condition": {
+                        "StringEquals": {
+                          "aws:RequestedRegion": {
+                            "Ref": "SecureGovernedRegions"
+                          }
+                        }
+                      }
                     }
                   ]
                 }
@@ -2348,6 +2395,12 @@
                 "Name": "CK_CODING_CODEX_GATEWAY_INTEGRATION_ID",
                 "Value": {
                   "Ref": "CodingCodexGatewayIntegrationId"
+                }
+              },
+              {
+                "Name": "CK_CODING_REQUIRE_PROTECTED_GATEWAY",
+                "Value": {
+                  "Ref": "CodingRequireProtectedGateway"
                 }
               },
               {

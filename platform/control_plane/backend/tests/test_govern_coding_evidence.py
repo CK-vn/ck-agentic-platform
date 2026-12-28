@@ -116,7 +116,7 @@ def test_native_session_mcp_approval_and_revocation(monkeypatch):
         "operator": {"sub": "operator", "cognito:groups": ["operator"]},
     }.__getitem__)
     monkeypatch.setattr(coding, "gateway_provider", lambda: SimpleNamespace(
-        readiness=lambda harness: SimpleNamespace(ready=True, model_route="native"),
+        readiness=lambda harness, version: SimpleNamespace(ready=True, model_route="native"),
     ))
 
     app = FastAPI()

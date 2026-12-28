@@ -112,9 +112,9 @@ that the recorded operations sources and the allowed inference routes forward
 only to the ECS target group, then checks TLS and readiness from the backend.
 Pass the approved private zone ARNs in the backend stack's
 `SecurePrivateGatewayZoneArns` parameter, and scope
-the existing secret and configuration permissions to this gateway. When enabling
-protected runtime readback, authorize `elasticloadbalancing:DescribeTargetHealth`
-for the bank control-plane role as part of readiness. The bank deploy role needs
+the existing secret and configuration permissions to this gateway. Set
+`CodingRequireProtectedGateway=true` to enable protected admission and the backend
+stack's target health read permission in the governed regions. The bank deploy role needs
 read access to the approved network, TLS and inference-profile inventory, and
 permission to change the named record in the approved hosted zone.
 

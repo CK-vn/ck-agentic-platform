@@ -210,6 +210,7 @@ conditions['HasCodingPilot'] = {'Fn::And': [
     *[{'Fn::Not': [{'Fn::Equals': [ref(name), '']}]}
       for name in ('CodingPilotTenant', 'CodingPilotSubjects')],
 ]}
+conditions['HasCodingProtectedGateway'] = {'Fn::Equals': [ref('CodingRequireProtectedGateway'), 'true']}
 conditions['HasCodingMcp'] = {'Fn::And': [
     {'Condition': 'HasCodingPilot'},
     {'Fn::Not': [{'Fn::Equals': [ref('CodingMcpApiBaseUrl'), '']}]},
@@ -286,6 +287,13 @@ r['TaskRole']['Properties']['Policies'].append(iff('HasSecurePrivateGatewayZones
         stmt(['route53:GetHostedZone','route53:ListResourceRecordSets'], ref('SecurePrivateGatewayZoneArns')),
         stmt(['elasticloadbalancing:DescribeListeners','elasticloadbalancing:DescribeRules'], '*'),
     ]),
+}))
+r['TaskRole']['Properties']['Policies'].append(iff('HasCodingProtectedGateway', {
+    'PolicyName': 'CodingProtectedTargetHealth',
+    'PolicyDocument': policy([{
+        **stmt(['elasticloadbalancing:DescribeTargetHealth'], '*'),
+        'Condition': GOVERNED_ONLY,
+    }]),
 }))
 # Write-only secret inputs created by the backend (lane B, secure/secrets.py). Fixed namespace and
 # tags on purpose: the backend constant SECRET_NAME_PREFIX is `ck-secure-input/`. Create/tag only
